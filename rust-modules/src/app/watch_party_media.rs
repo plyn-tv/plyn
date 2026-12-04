@@ -2,7 +2,7 @@ use plx_owp::json::{Json, Text};
 use plx_owp::matching::Candidate;
 use plx_owp::party::HostError;
 use plx_plex::plex::{
-    CatalogIds, ClientKeys, CopyRoute, GuidLookupError, KeyedClients, Media, Metadata, TitleCopies, TitleIdentity,
+    CatalogIds, ClientKeys, FoundBy, GuidLookupError, KeyedClients, Media, Metadata, TitleCopies, TitleIdentity,
     TitleQuery,
 };
 
@@ -195,8 +195,8 @@ pub(crate) fn resolve(media: &Json, library: &(impl Library + ?Sized)) -> Resolu
                 }
             }
             via = via.or(copies.route.map(|route| match route {
-                CopyRoute::Id => Via::Guid,
-                CopyRoute::Title => Via::Title,
+                FoundBy::Id => Via::Guid,
+                FoundBy::Title => Via::Title,
             }));
         }
     }

@@ -244,7 +244,7 @@ impl crate::app::watch_party_media::Library for DemoShelf {
         _query: &plx_plex::plex::TitleQuery,
     ) -> Result<plx_plex::plex::TitleCopies, plx_plex::plex::GuidLookupError> {
         let rows = if machine == "m1" { vec![sintel()] } else { Vec::new() };
-        Ok(plx_plex::plex::TitleCopies { rows, route: Some(plx_plex::plex::CopyRoute::Id) })
+        Ok(plx_plex::plex::TitleCopies { rows, route: Some(plx_plex::plex::FoundBy::Id) })
     }
 }
 

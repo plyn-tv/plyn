@@ -20,14 +20,14 @@ pub enum TitleQuery {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CopyRoute {
+pub enum FoundBy {
     Id,
     Title,
 }
 
 pub struct TitleCopies {
     pub rows: Vec<Metadata>,
-    pub route: Option<CopyRoute>,
+    pub route: Option<FoundBy>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -101,7 +101,7 @@ fn titled(
     kind: Kind,
     wanted: &TitleIdentity,
     fetch: &mut impl FnMut(&str) -> Option<MediaContainer>,
-) -> Result<(Vec<Metadata>, Option<CopyRoute>), GuidLookupError> {
+) -> Result<(Vec<Metadata>, Option<FoundBy>), GuidLookupError> {
     let title = wanted.title.trim();
     let mut searched = None;
     if wanted.ids.has_catalogue_id() || wanted.ids.plex.is_some() {
@@ -123,7 +123,7 @@ fn titled(
             first
         });
         if !rows.is_empty() {
-            return Ok((rows, Some(CopyRoute::Id)));
+            return Ok((rows, Some(FoundBy::Id)));
         }
         if wanted.ids.has_catalogue_id() && !title.is_empty() {
             searched = Some(hits);
@@ -140,10 +140,10 @@ fn titled(
     let same =
         hits.into_iter().filter(|hit| fold_title(&hit.title) == folded && years_agree(wanted.year, year_of(hit)));
     if !wanted.ids.has_catalogue_id() {
-        return Ok((same.collect(), Some(CopyRoute::Title)));
+        return Ok((same.collect(), Some(FoundBy::Title)));
     }
     let kept = same.take(TITLE_FALLBACK_CHECKS).filter(|hit| !CatalogIds::of(hit).contradicts(&wanted.ids)).collect();
-    Ok((kept, Some(CopyRoute::Title)))
+    Ok((kept, Some(FoundBy::Title)))
 }
 
 fn is_exact(row: &Metadata, wanted: &CatalogIds) -> bool {

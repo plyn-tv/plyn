@@ -51,7 +51,7 @@ fn plezy(server: &str, item: &str, version: &str) -> Json {
 struct Shelf {
     servers: Vec<&'static str>,
     items: Vec<(&'static str, &'static str, String)>,
-    copies: Vec<(&'static str, Option<Vec<String>>, Option<CopyRoute>)>,
+    copies: Vec<(&'static str, Option<Vec<String>>, Option<FoundBy>)>,
     asked: RefCell<Vec<String>>,
 }
 
@@ -100,7 +100,7 @@ fn a_copy_found_by_the_shortcut_and_by_the_library_is_one_candidate() {
     let shelf = Shelf {
         servers: vec!["m1"],
         items: vec![("m1", "11", row.clone())],
-        copies: vec![("m1", Some(vec![row]), Some(CopyRoute::Id))],
+        copies: vec![("m1", Some(vec![row]), Some(FoundBy::Id))],
         ..Shelf::default()
     };
     let resolution = resolve(&movie_descriptor(Some(plezy("m1", "11", "101"))), &shelf);
@@ -127,8 +127,8 @@ fn every_server_of_the_profile_is_asked_and_each_playable_version_is_a_candidate
     let shelf = Shelf {
         servers: vec!["m1", "m2"],
         copies: vec![
-            ("m1", Some(vec![movie_row("11", &[(101, &[(5_400_000, 10, "/a/x.mkv")]), (102, &[])])]), Some(CopyRoute::Id)),
-            ("m2", Some(vec![movie_row("21", &[(201, &[(5_400_000, 30, "/c/x.mkv")])])]), Some(CopyRoute::Title)),
+            ("m1", Some(vec![movie_row("11", &[(101, &[(5_400_000, 10, "/a/x.mkv")]), (102, &[])])]), Some(FoundBy::Id)),
+            ("m2", Some(vec![movie_row("21", &[(201, &[(5_400_000, 30, "/c/x.mkv")])])]), Some(FoundBy::Title)),
         ],
         ..Shelf::default()
     };
@@ -146,7 +146,7 @@ fn a_server_that_does_not_answer_is_an_error_only_when_nothing_was_found() {
     assert_eq!(resolution.unanswered, 1);
     let partial = Shelf {
         servers: vec!["m1", "m2"],
-        copies: vec![("m1", None, None), ("m2", Some(vec![movie_row("21", &[(201, &[(5_400_000, 30, "/c/x.mkv")])])]), Some(CopyRoute::Id))],
+        copies: vec![("m1", None, None), ("m2", Some(vec![movie_row("21", &[(201, &[(5_400_000, 30, "/c/x.mkv")])])]), Some(FoundBy::Id))],
         ..Shelf::default()
     };
     let resolution = resolve(&movie_descriptor(None), &partial);
@@ -219,7 +219,7 @@ fn references_round_trip_and_anything_else_is_refused() {
 fn log_lines_carry_counts_and_the_route_never_a_title_an_id_or_a_reference() {
     let shelf = Shelf {
         servers: vec!["f00dfeed"],
-        copies: vec![("f00dfeed", Some(vec![movie_row("4321", &[(8765, &[(5_400_000, 10, "/Secret/Example.Title.mkv")])])]), Some(CopyRoute::Id))],
+        copies: vec![("f00dfeed", Some(vec![movie_row("4321", &[(8765, &[(5_400_000, 10, "/Secret/Example.Title.mkv")])])]), Some(FoundBy::Id))],
         ..Shelf::default()
     };
     let resolution = resolve(&movie_descriptor(None), &shelf);

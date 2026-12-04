@@ -20,7 +20,7 @@ mod catalog_ids;
 mod client;
 mod media_delete;
 pub use catalog_ids::CatalogIds;
-pub use title_copies::{CopyRoute, TitleCopies, TitleIdentity, TitleQuery, TITLE_FALLBACK_CHECKS, TITLE_SEARCH_LIMIT};
+pub use title_copies::{FoundBy, TitleCopies, TitleIdentity, TitleQuery, TITLE_FALLBACK_CHECKS, TITLE_SEARCH_LIMIT};
 pub use media_delete::DeleteResult;
 // WHICH client a slot holds, as a value a step is handed instead of reading the registry itself.
 mod client_keys;

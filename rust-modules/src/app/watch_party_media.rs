@@ -1,4 +1,4 @@
-use plx_owp::json::Json;
+use plx_owp::json::{Json, Text};
 use plx_owp::matching::Candidate;
 use plx_owp::party::HostError;
 use plx_plex::plex::{
@@ -209,6 +209,125 @@ pub(crate) fn probe(reference: &str, library: &impl Library) -> Option<i64> {
     let item = library.item(machine, rating_key)?;
     let media = item.media.iter().find(|media| media.id.0 == version)?;
     version_duration(&item, media)
+}
+
+pub(crate) fn describe_playing(
+    machine: &str,
+    rating_key: &str,
+    part_id: i64,
+    player_duration_ms: Option<i64>,
+    library: &impl Library,
+) -> Option<(Json, String)> {
+    let item = library.item(machine, rating_key)?;
+    let show = (item.kind == "episode" && is_key(&item.grandparent_rating_key))
+        .then(|| library.item(machine, &item.grandparent_rating_key))
+        .flatten();
+    let version = item.media.iter().find(|version| version.part.iter().any(|part| part.id == part_id));
+    let media = describe(&item, show.as_ref(), version, player_duration_ms)?;
+    let reference = format!("{machine}:{rating_key}:{}", version.map_or(0, |version| version.id.0));
+    Some((media, reference))
+}
+
+pub(crate) fn describe(item: &Metadata, show: Option<&Metadata>, version: Option<&Media>, player_duration_ms: Option<i64>) -> Option<Json> {
+    let kind = match item.kind.as_str() {
+        "movie" => "movie",
+        "episode" => "episode",
+        _ => "video",
+    };
+    let mut members = vec![member("kind", text(kind)), member("title", text(&descriptor_text(&item.title)?))];
+    if kind == "movie" && item.year > 0 {
+        members.push(member("year", Json::Int(item.year)));
+    }
+    if let Some(ids) = ids_json(&CatalogIds::of(item)) {
+        members.push(member("ids", ids));
+    }
+    if kind == "episode" {
+        let series_title = show.and_then(|show| descriptor_text(&show.title)).or_else(|| descriptor_text(&item.grandparent_title));
+        if let Some(series_title) = series_title {
+            let mut series = vec![member("title", text(&series_title))];
+            if let Some(show) = show {
+                if show.year > 0 {
+                    series.push(member("year", Json::Int(show.year)));
+                }
+                if let Some(ids) = ids_json(&CatalogIds::of(show)) {
+                    series.push(member("ids", ids));
+                }
+            }
+            members.push(member("series", Json::Object(series)));
+        }
+        if let Some(season) = item.parent_index.filter(|season| *season >= 0) {
+            members.push(member("season", Json::Int(season)));
+        }
+        if item.index > 0 {
+            members.push(member("episode", Json::Int(item.index)));
+        }
+    }
+    let duration = version.and_then(|version| version_duration(item, version)).or(player_duration_ms).filter(|ms| *ms > 0);
+    if let Some(ms) = duration {
+        members.push(member("durationMs", Json::Int(ms)));
+    }
+    let hints = version.and_then(file_hints);
+    let with_file = hints.map(|hints| {
+        let mut full = members.clone();
+        full.push(member("file", hints));
+        Json::Object(full)
+    });
+    with_file
+        .filter(|media| plx_owp::media::check(media, plx_owp::media::Direction::Send).is_ok())
+        .or_else(|| Some(Json::Object(members)).filter(|media| plx_owp::media::check(media, plx_owp::media::Direction::Send).is_ok()))
+}
+
+fn file_hints(version: &Media) -> Option<Json> {
+    let mut members = Vec::new();
+    let size: Option<i64> = version.part.iter().map(|part| (part.size > 0).then_some(part.size)).sum();
+    if let Some(size) = size.filter(|size| *size > 0) {
+        members.push(member("sizeBytes", Json::Int(size)));
+    }
+    if let Some(name) = single_part_name(version).as_deref().and_then(descriptor_text) {
+        members.push(member("name", text(&name)));
+    }
+    (!members.is_empty()).then_some(Json::Object(members))
+}
+
+fn ids_json(ids: &CatalogIds) -> Option<Json> {
+    let members: Vec<(Text, Json)> = [("imdb", &ids.imdb), ("tmdb", &ids.tmdb), ("tvdb", &ids.tvdb), ("plex", &ids.plex)]
+        .into_iter()
+        .filter_map(|(namespace, id)| id.as_deref().map(|id| member(namespace, text(id))))
+        .collect();
+    (!members.is_empty()).then_some(Json::Object(members))
+}
+
+fn member(name: &str, value: Json) -> (Text, Json) {
+    (Text::new(name), value)
+}
+
+fn text(value: &str) -> Json {
+    Json::Str(Text::new(value))
+}
+
+pub(crate) fn descriptor_text(raw: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut space = false;
+    for c in raw.chars() {
+        if matches!(c, '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | ' ') {
+            space = !out.is_empty();
+            continue;
+        }
+        if plx_owp::text::forbidden(c) {
+            continue;
+        }
+        if space {
+            out.push(' ');
+        }
+        space = false;
+        out.push(c);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+pub(crate) fn describe_line(describe: u64, described: bool) -> String {
+    let outcome = if described { "built" } else { "refused" };
+    format!("watchparty: describe #{describe}: descriptor {outcome}")
 }
 
 pub(crate) fn resolve_line(search: u64, resolution: &Resolution) -> String {

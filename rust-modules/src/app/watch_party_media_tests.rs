@@ -233,3 +233,57 @@ fn log_lines_carry_counts_and_the_route_never_a_title_an_id_or_a_reference() {
         }
     }
 }
+
+fn json(text: &str) -> Json {
+    plx_owp::json::read(text).expect("valid JSON").value
+}
+
+#[test]
+fn a_movie_is_described_with_its_ids_year_version_length_and_file_hints() {
+    let row = item(
+        r#"{"ratingKey":"11","type":"movie","guid":"plex://movie/000000000000000000000001","title":"Example\tTitle\u200e","year":2001,
+            "Guid":[{"id":"imdb://tt0000001"},{"id":"tmdb://10001"}],
+            "Media":[{"id":101,"Part":[{"id":1011,"duration":3000,"size":10,"file":"/a/Example.cd1.mkv"},{"id":1012,"duration":2000,"size":15,"file":"/a/Example.cd2.mkv"}]}]}"#,
+    );
+    let media = describe(&row, None, row.media.first(), Some(9)).expect("a descriptor");
+    assert_eq!(
+        media,
+        json(r#"{"kind":"movie","title":"Example Title","year":2001,"ids":{"imdb":"tt0000001","tmdb":"10001","plex":"plex://movie/000000000000000000000001"},"durationMs":5000,"file":{"sizeBytes":25}}"#)
+    );
+}
+
+#[test]
+fn an_episode_is_described_through_its_show_with_no_year_and_never_the_show_length() {
+    let shelf = Shelf {
+        servers: vec!["m1"],
+        items: vec![
+            ("m1", "51", r#"{"ratingKey":"51","type":"episode","guid":"plex://episode/000000000000000000000051","title":"Pilot","year":2010,"index":2,"parentIndex":1,"grandparentRatingKey":"41","grandparentTitle":"Example Show",
+                "Guid":[{"id":"imdb://tt0000020"}],"Media":[{"id":510,"Part":[{"id":5101,"size":30,"file":"/s/Example.S01E02.mkv"}]}]}"#.to_owned()),
+            ("m1", "41", r#"{"ratingKey":"41","type":"show","guid":"plex://show/000000000000000000000041","title":"Example Show","year":2010,"duration":9999000,"Guid":[{"id":"tvdb://70001"}]}"#.to_owned()),
+        ],
+        ..Shelf::default()
+    };
+    let (media, reference) = describe_playing("m1", "51", 5101, Some(1_500_000), &shelf).expect("described");
+    assert_eq!(reference, "m1:51:510");
+    assert_eq!(
+        media,
+        json(r#"{"kind":"episode","title":"Pilot","ids":{"imdb":"tt0000020","plex":"plex://episode/000000000000000000000051"},"series":{"title":"Example Show","year":2010,"ids":{"tvdb":"70001","plex":"plex://show/000000000000000000000041"}},"season":1,"episode":2,"durationMs":1500000,"file":{"sizeBytes":30,"name":"Example.S01E02.mkv"}}"#)
+    );
+}
+
+#[test]
+fn anything_else_is_a_video_and_a_nameless_item_has_no_descriptor() {
+    let clip = item(r#"{"ratingKey":"61","type":"clip","title":"Behind the scenes","year":2001}"#);
+    assert_eq!(describe(&clip, None, None, Some(120_000)), Some(json(r#"{"kind":"video","title":"Behind the scenes","durationMs":120000}"#)));
+    let nameless = item(r#"{"ratingKey":"62","type":"movie","title":" \u202a "}"#);
+    assert_eq!(describe(&nameless, None, None, Some(120_000)), None);
+}
+
+#[test]
+fn protocol_text_folds_blanks_and_drops_control_and_direction_marks() {
+    assert_eq!(descriptor_text("  A \t\n B\u{200e} "), Some("A B".to_owned()));
+    assert_eq!(descriptor_text("\u{202a}\u{0007}"), None);
+    assert_eq!(descriptor_text("L\u{e9}on"), Some("L\u{e9}on".to_owned()));
+    assert_eq!(describe_line(3, true), "watchparty: describe #3: descriptor built");
+    assert_eq!(describe_line(4, false), "watchparty: describe #4: descriptor refused");
+}

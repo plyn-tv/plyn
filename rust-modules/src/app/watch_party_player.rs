@@ -9,6 +9,7 @@ use plx_owp::party::{HostError, PlayerAction, Reads};
 pub(crate) struct PlayingFile {
     pub machine: String,
     pub rating_key: String,
+    pub part_id: i64,
 }
 
 impl PlayingFile {
@@ -28,6 +29,7 @@ pub(crate) trait PlayerPort {
     fn observe(&self) -> Observed;
     fn run(&mut self, action: PlayerAction) -> Result<Option<Expect>, HostError>;
     fn can_set_rate(&self) -> bool;
+    fn in_player(&self) -> bool;
 }
 
 pub(crate) struct NoPlayer;
@@ -51,6 +53,10 @@ impl PlayerPort for NoPlayer {
     fn can_set_rate(&self) -> bool {
         false
     }
+
+    fn in_player(&self) -> bool {
+        false
+    }
 }
 
 pub(crate) struct LivePlayer<'a> {
@@ -72,7 +78,8 @@ impl PlayerPort for LivePlayer<'_> {
         }
         let rating_key = plx_media::route::cur_rk(ps);
         let machine = plx_plex::plex::client_for(plx_media::route::cur_sid(ps))?.machine_id().to_owned();
-        (!rating_key.is_empty() && !machine.is_empty()).then_some(PlayingFile { machine, rating_key })
+        let part_id = plx_media::route::cur_part_id(ps);
+        (!rating_key.is_empty() && !machine.is_empty()).then_some(PlayingFile { machine, rating_key, part_id })
     }
 
     fn observe(&self) -> Observed {
@@ -128,6 +135,10 @@ impl PlayerPort for LivePlayer<'_> {
     fn can_set_rate(&self) -> bool {
         self.session.attempt_view().backend() != Some(plx_media::player::attempt_view::Backend::Uri)
             && !plx_media::player::speed_offer(self.session).is_empty()
+    }
+
+    fn in_player(&self) -> bool {
+        self.in_player
     }
 }
 

@@ -64,6 +64,11 @@ struct Attached {
     file: PlayingFile,
 }
 
+struct Hosting {
+    file: PlayingFile,
+    reference: String,
+}
+
 pub(crate) struct WatchParty {
     adapter: WatchPartyAdapter,
     relays: Option<Relays>,
@@ -83,6 +88,11 @@ pub(crate) struct WatchParty {
     attached: Option<Attached>,
     players: u64,
     reads: Option<Reads>,
+    hosting: Option<Hosting>,
+    describing: Option<PlayingFile>,
+    refused: Option<PlayingFile>,
+    describes: u64,
+    position_ms: Option<i64>,
 }
 
 impl WatchParty {
@@ -106,6 +116,11 @@ impl WatchParty {
             attached: None,
             players: 0,
             reads: None,
+            hosting: None,
+            describing: None,
+            refused: None,
+            describes: 0,
+            position_ms: None,
         }
     }
 
@@ -137,6 +152,9 @@ impl WatchParty {
         self.commands.clear();
         self.attached = None;
         self.reads = None;
+        self.hosting = None;
+        self.describing = None;
+        self.refused = None;
         Ok(())
     }
 
@@ -210,7 +228,7 @@ impl WatchParty {
     pub(crate) fn in_room_for_test() -> WatchParty {
         let mut party = WatchParty::new(WatchPartyAdapter::fixture());
         party.start("Ann", Some("http://relay.test")).expect("Ann and this build's client pass the checks");
-        party.attached = Some(Attached { player: 1, file: PlayingFile { machine: "m1".to_owned(), rating_key: "11".to_owned() } });
+        party.attached = Some(Attached { player: 1, file: PlayingFile { machine: "m1".to_owned(), rating_key: "11".to_owned(), part_id: 1011 } });
         party
     }
 
@@ -264,7 +282,7 @@ impl WatchParty {
                         self.run_all(inputs);
                     }
                 }
-                arrival @ (Arrival::Resolved { .. } | Arrival::Probed { .. }) => {
+                arrival @ (Arrival::Resolved { .. } | Arrival::Probed { .. } | Arrival::Described { .. }) => {
                     if let Some(input) = self.answered(arrival) {
                         self.run(input);
                     }
@@ -289,8 +307,18 @@ impl WatchParty {
 
     fn follow(&mut self, tick: u32, player: &mut impl PlayerPort) {
         let file = player.file();
+        self.position_ms = file.as_ref().map(|_| player.observe().reads.position_ms);
         if self.attached.as_ref().is_some_and(|attached| file.as_ref() != Some(&attached.file)) {
             self.detach(tick);
+        }
+        if file.is_none() && !player.in_player() {
+            self.describing = None;
+            if self.hosting.take().is_some() {
+                self.call(tick, Request::ClearMedia);
+            }
+        }
+        if let Some(file) = file.as_ref().filter(|_| self.is_host()) {
+            self.describe_if_new(file, player.observe().reads.duration_ms);
         }
         if self.attached.is_none() {
             if let (Some(file), Some(reference)) = (file, self.wanted_reference()) {
@@ -318,7 +346,26 @@ impl WatchParty {
     }
 
     fn wanted_reference(&self) -> Option<String> {
+        if let Some(hosting) = &self.hosting {
+            return Some(hosting.reference.clone());
+        }
         self.party.as_ref()?.state().choice.as_ref().map(|choice| choice.reference.clone())
+    }
+
+    fn is_host(&self) -> bool {
+        self.party.as_ref().is_some_and(|party| party.state().is_host && party.state().room.is_some())
+    }
+
+    fn describe_if_new(&mut self, file: &PlayingFile, duration_ms: Option<i64>) {
+        let known = self.hosting.as_ref().is_some_and(|hosting| &hosting.file == file)
+            || self.describing.as_ref() == Some(file)
+            || self.refused.as_ref() == Some(file);
+        if known {
+            return;
+        }
+        self.describes += 1;
+        self.describing = Some(file.clone());
+        self.adapter.describe((self.generation, self.describes), file.clone(), duration_ms);
     }
 
     fn track(&mut self, event: TrackerEvent) {
@@ -364,6 +411,21 @@ impl WatchParty {
                 }
                 plx_base::eventlog::log(&copies::probe_line(probe, duration_ms));
                 Some(PartyInput::Probed { at, probe, duration_ms })
+            }
+            Arrival::Described { key: (generation, describe), described } => {
+                if generation != self.generation || describe != self.describes {
+                    return None;
+                }
+                let file = self.describing.take()?;
+                plx_base::eventlog::log(&copies::describe_line(describe, described.is_some()));
+                let Some((media, reference)) = described else {
+                    self.refused = Some(file);
+                    return None;
+                };
+                self.hosting = Some(Hosting { file, reference: reference.clone() });
+                self.calls += 1;
+                let request = Request::SetMedia { media, reference, position_ms: self.position_ms.unwrap_or(0).max(0) };
+                Some(PartyInput::Call { at, call: self.calls, request })
             }
             Arrival::Net { .. } | Arrival::Got { .. } => None,
         }

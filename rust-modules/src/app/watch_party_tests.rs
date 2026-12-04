@@ -307,12 +307,14 @@ mod room_player {
         position_ms: i64,
         runs: Vec<PlayerAction>,
         refuse: bool,
+        in_player: bool,
     }
 
     impl FakePlayer {
         fn on(machine: &str, rating_key: &str) -> FakePlayer {
             FakePlayer {
-                file: Some(PlayingFile { machine: machine.to_owned(), rating_key: rating_key.to_owned() }),
+                file: Some(PlayingFile { machine: machine.to_owned(), rating_key: rating_key.to_owned(), part_id: 1011 }),
+                in_player: true,
                 progress: Progress { settled: true, paused: false, rate_permille: Some(1000) },
                 position_ms: 60_000,
                 runs: Vec::new(),
@@ -359,6 +361,10 @@ mod room_player {
 
         fn can_set_rate(&self) -> bool {
             true
+        }
+
+        fn in_player(&self) -> bool {
+            self.in_player
         }
     }
 
@@ -483,5 +489,127 @@ mod room_presses {
         assert_eq!(request_of(Press::Rate { permille: 1500 }), Request::SetRate { rate: 1.5 });
         assert_eq!(request_of(Press::Play), Request::Play);
         assert_eq!(request_of(Press::Pause), Request::Pause);
+    }
+}
+
+mod hosting {
+    use super::*;
+    use crate::app::watch_party_player::{Observed, PlayerPort, PlayingFile};
+    use crate::app::watch_party_tracker::{Expect, Progress};
+    use plx_owp::party::{HostError, PlayerAction, Reads};
+
+    struct HostPlayer {
+        file: Option<PlayingFile>,
+        in_player: bool,
+    }
+
+    impl PlayerPort for HostPlayer {
+        fn file(&self) -> Option<PlayingFile> {
+            self.file.clone()
+        }
+
+        fn observe(&self) -> Observed {
+            Observed {
+                reads: Reads {
+                    position_ms: 3_120_000,
+                    paused: false,
+                    buffering: false,
+                    duration_ms: Some(8_889_000),
+                    first_frame_shown: true,
+                    seek_accuracy_ms: 0,
+                },
+                progress: Progress { settled: true, paused: false, rate_permille: Some(1000) },
+            }
+        }
+
+        fn run(&mut self, _action: PlayerAction) -> Result<Option<Expect>, HostError> {
+            Ok(None)
+        }
+
+        fn can_set_rate(&self) -> bool {
+            false
+        }
+
+        fn in_player(&self) -> bool {
+            self.in_player
+        }
+    }
+
+    fn on(rating_key: &str, part_id: i64) -> HostPlayer {
+        HostPlayer {
+            file: Some(PlayingFile { machine: "m1".to_owned(), rating_key: rating_key.to_owned(), part_id }),
+            in_player: true,
+        }
+    }
+
+    fn sent(party: &mut WatchParty, kind: &str) -> Vec<String> {
+        let marker = format!("\"type\":\"{kind}\"");
+        fixture(party).sent.iter().filter(|(_, text)| text.contains(&marker)).map(|(_, text)| text.clone()).collect()
+    }
+
+    fn shared(party: &mut WatchParty, tick: u32, player: &mut HostPlayer, reference: &str) {
+        party.pump_with(tick, player);
+        let (key, _) = fixture(party).describes.last().expect("the file is described").clone();
+        fixture(party).arrive(Arrival::Described { key, described: Some((movie(), reference.to_owned())) });
+        party.pump_with(tick + 10, player);
+        party.pump_with(tick + 20, player);
+    }
+
+    #[test]
+    fn the_host_shares_each_new_file_at_its_position_and_clears_the_room_only_when_it_leaves() {
+        let mut party = rig(Some(BASE));
+        create_and_join(&mut party, 1000);
+        let mut player = on("11", 1011);
+        party.pump_with(1050, &mut player);
+        shared(&mut party, 1100, &mut player, "m1:11:101");
+        assert_eq!(fixture(&mut party).describes.len(), 1, "one description per file");
+        let set_media = sent(&mut party, "setMedia");
+        assert_eq!(set_media.len(), 1);
+        assert!(set_media[0].contains("\"positionMs\":3120000"), "{}", set_media[0]);
+        assert_eq!(party.attached.as_ref().map(|attached| attached.file.rating_key.clone()), Some("11".to_owned()));
+
+        let mut next = on("12", 1021);
+        party.pump_with(1300, &mut next);
+        assert!(party.attached.is_none(), "the earlier file is detached");
+        assert_eq!(fixture(&mut party).describes.len(), 2, "the next file is described");
+        assert!(sent(&mut party, "clearMedia").is_empty(), "a continuing host never clears");
+
+        party.pump_with(1400, &mut HostPlayer { file: None, in_player: false });
+        assert_eq!(sent(&mut party, "clearMedia").len(), 1);
+        let (late, _) = fixture(&mut party).describes.last().expect("described").clone();
+        fixture(&mut party).arrive(Arrival::Described { key: late, described: Some((movie(), "m1:12:121".to_owned())) });
+        party.pump_with(1500, &mut HostPlayer { file: None, in_player: false });
+        assert_eq!(sent(&mut party, "setMedia").len(), 1, "a description that lands after the host left is dropped");
+    }
+
+    #[test]
+    fn a_failed_file_detaches_but_the_room_keeps_its_media() {
+        let mut party = rig(Some(BASE));
+        create_and_join(&mut party, 1000);
+        let mut player = on("11", 1011);
+        shared(&mut party, 1100, &mut player, "m1:11:101");
+        assert!(party.attached.is_some());
+        party.pump_with(1300, &mut HostPlayer { file: None, in_player: true });
+        assert!(party.attached.is_none());
+        assert!(sent(&mut party, "clearMedia").is_empty());
+    }
+
+    #[test]
+    fn nothing_is_described_outside_a_room_or_twice_after_a_refusal() {
+        let mut alone = rig(Some(BASE));
+        alone.pump_with(1100, &mut on("11", 1011));
+        assert!(fixture(&mut alone).describes.is_empty());
+
+        let mut party = rig(Some(BASE));
+        create_and_join(&mut party, 1000);
+        let mut player = on("11", 1011);
+        party.pump_with(1100, &mut player);
+        let (key, _) = fixture(&mut party).describes.last().expect("described").clone();
+        fixture(&mut party).arrive(Arrival::Described { key, described: None });
+        for tick in 0..5 {
+            party.pump_with(1200 + tick * 40, &mut player);
+        }
+        assert_eq!(fixture(&mut party).describes.len(), 1);
+        assert!(sent(&mut party, "setMedia").is_empty());
     }
 }

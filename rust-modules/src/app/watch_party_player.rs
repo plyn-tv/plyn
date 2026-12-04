@@ -117,10 +117,14 @@ impl PlayerPort for LivePlayer<'_> {
                 (pa.request_seek(ps, position_ms.max(0).saturating_mul(1_000_000)), Expect::Settled, "the player refused the seek")
             }
             PlayerAction::SetRate { rate } => {
-                let permille = nearest_rate(&plx_media::player::speed_offer(ps), rate)
-                    .ok_or_else(|| HostError::new("this playback offers no speed"))?;
+                let offer = plx_media::player::speed_offer(ps);
+                let ladder: &[i32] = if offer.is_empty() { &plx_media::player::PLAY_RATES } else { &offer };
+                let permille = nearest_rate(ladder, rate).ok_or_else(|| HostError::new("this playback offers no speed"))?;
                 if permille == ps.requested_rate_permille() {
                     return Ok(None);
+                }
+                if offer.is_empty() {
+                    return Err(HostError::new("this playback offers no speed"));
                 }
                 (pa.set_play_rate(ps, permille), Expect::Rate(permille), "the player refused the speed")
             }

@@ -1,0 +1,200 @@
+use super::catalog_ids::CatalogIds;
+use super::client::{urlenc_str, Client, QueryBuilder};
+use super::library::{metadata_path, GuidLookupError};
+use super::models::{MediaContainer, Metadata};
+
+pub const TITLE_SEARCH_LIMIT: i64 = 50;
+pub const TITLE_FALLBACK_CHECKS: usize = 5;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TitleIdentity {
+    pub title: String,
+    pub year: Option<i64>,
+    pub ids: CatalogIds,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TitleQuery {
+    Movie(TitleIdentity),
+    Episode { show: TitleIdentity, season: i64, episode: i64, ids: CatalogIds },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Movie,
+    Show,
+}
+
+impl Kind {
+    fn plex_type(self) -> i64 {
+        match self {
+            Kind::Movie => 1,
+            Kind::Show => 2,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Kind::Movie => "movie",
+            Kind::Show => "show",
+        }
+    }
+
+    fn search_types(self) -> &'static str {
+        match self {
+            Kind::Movie => "movies",
+            Kind::Show => "tv",
+        }
+    }
+}
+
+impl Client {
+    pub fn find_title_copies(&self, query: &TitleQuery) -> Result<Vec<Metadata>, GuidLookupError> {
+        title_copies(query, |path| self.get_json(path))
+    }
+}
+
+fn title_copies(
+    query: &TitleQuery,
+    mut fetch: impl FnMut(&str) -> Option<MediaContainer>,
+) -> Result<Vec<Metadata>, GuidLookupError> {
+    let found = match query {
+        TitleQuery::Movie(movie) => titled(Kind::Movie, movie, &mut fetch)?,
+        TitleQuery::Episode { show, season, episode, ids } => {
+            let mut episodes = Vec::new();
+            for show in titled(Kind::Show, show, &mut fetch)? {
+                let rows = answer(&mut fetch, &episode_path(&show.rating_key, *season, *episode))?.metadata;
+                episodes.extend(rows.into_iter().filter(|row| is_episode(row, *season, *episode)));
+            }
+            episodes.retain(|row| !CatalogIds::of(row).contradicts(ids));
+            episodes
+        }
+    };
+    Ok(found.into_iter().map(|row| with_versions(row, &mut fetch)).collect())
+}
+
+fn answer(
+    fetch: &mut impl FnMut(&str) -> Option<MediaContainer>,
+    path: &str,
+) -> Result<MediaContainer, GuidLookupError> {
+    fetch(path).ok_or(GuidLookupError::Unanswered)
+}
+
+fn titled(
+    kind: Kind,
+    wanted: &TitleIdentity,
+    fetch: &mut impl FnMut(&str) -> Option<MediaContainer>,
+) -> Result<Vec<Metadata>, GuidLookupError> {
+    let title = wanted.title.trim();
+    let mut searched = None;
+    if wanted.ids.has_catalogue_id() || wanted.ids.plex.is_some() {
+        let guids: Vec<String> = wanted.ids.plex.iter().cloned().chain(wanted.ids.legacy_prefixes()).collect();
+        let mut rows = answer(fetch, &guid_copies_path(kind, &guids))?.metadata;
+        let mut hits = Vec::new();
+        if wanted.ids.has_catalogue_id() && !title.is_empty() {
+            hits = search(kind, title, fetch)?;
+        }
+        rows.extend(hits.extract_if(.., |hit| verified(hit, &wanted.ids)));
+        rows.retain(|row| verified(row, &wanted.ids));
+        rows.sort_by_key(|row| !is_exact(row, &wanted.ids));
+        let mut keys: Vec<String> = Vec::new();
+        rows.retain(|row| {
+            let first = !keys.contains(&row.rating_key);
+            if first {
+                keys.push(row.rating_key.clone());
+            }
+            first
+        });
+        if !rows.is_empty() {
+            return Ok(rows);
+        }
+        if wanted.ids.has_catalogue_id() && !title.is_empty() {
+            searched = Some(hits);
+        }
+    }
+    if title.is_empty() {
+        return Ok(Vec::new());
+    }
+    let hits = match searched {
+        Some(hits) => hits,
+        None => search(kind, title, fetch)?,
+    };
+    let folded = fold_title(title);
+    let same =
+        hits.into_iter().filter(|hit| fold_title(&hit.title) == folded && years_agree(wanted.year, year_of(hit)));
+    if !wanted.ids.has_catalogue_id() {
+        return Ok(same.collect());
+    }
+    Ok(same.take(TITLE_FALLBACK_CHECKS).filter(|hit| !CatalogIds::of(hit).contradicts(&wanted.ids)).collect())
+}
+
+fn is_exact(row: &Metadata, wanted: &CatalogIds) -> bool {
+    wanted.plex.as_deref().is_some_and(|plex| row.guid == plex)
+}
+
+fn verified(row: &Metadata, wanted: &CatalogIds) -> bool {
+    is_exact(row, wanted) || CatalogIds::of(row).shares_an_id(wanted)
+}
+
+fn search(
+    kind: Kind,
+    title: &str,
+    fetch: &mut impl FnMut(&str) -> Option<MediaContainer>,
+) -> Result<Vec<Metadata>, GuidLookupError> {
+    let container = answer(fetch, &title_search_path(kind, title))?;
+    Ok(container.hub.into_iter().filter(|hub| hub.kind == kind.name()).flat_map(|hub| hub.metadata).collect())
+}
+
+fn with_versions(row: Metadata, fetch: &mut impl FnMut(&str) -> Option<MediaContainer>) -> Metadata {
+    if !row.media.is_empty() {
+        return row;
+    }
+    fetch(&metadata_path(&row.rating_key, true)).and_then(|container| container.metadata.into_iter().next()).unwrap_or(row)
+}
+
+fn is_episode(row: &Metadata, season: i64, episode: i64) -> bool {
+    row.kind == "episode" && row.index == episode && row.parent_index.unwrap_or(season) == season
+}
+
+fn year_of(row: &Metadata) -> Option<i64> {
+    (row.year > 0).then_some(row.year)
+}
+
+fn years_agree(wanted: Option<i64>, found: Option<i64>) -> bool {
+    match (wanted, found) {
+        (Some(wanted), Some(found)) => (wanted - found).abs() <= 1,
+        _ => true,
+    }
+}
+
+fn fold_title(title: &str) -> String {
+    title.chars().flat_map(char::to_lowercase).filter(|c| c.is_alphanumeric()).collect()
+}
+
+fn guid_copies_path(kind: Kind, guids: &[String]) -> String {
+    let joined = guids.iter().map(|guid| urlenc_str(guid)).collect::<Vec<_>>().join(",");
+    format!("/library/all?type={}&guid={joined}&includeGuids=1", kind.plex_type())
+}
+
+fn title_search_path(kind: Kind, title: &str) -> String {
+    QueryBuilder::new("/hubs/search")
+        .str("query", title)
+        .str("searchTypes", kind.search_types())
+        .int("includeGuids", 1)
+        .int("limit", TITLE_SEARCH_LIMIT)
+        .build()
+}
+
+fn episode_path(show_rating_key: &str, season: i64, episode: i64) -> String {
+    QueryBuilder::new("/library/all")
+        .int("type", 4)
+        .str("show.id", show_rating_key)
+        .int("season.index", season)
+        .int("episode.index", episode)
+        .int("includeGuids", 1)
+        .build()
+}
+
+#[cfg(test)]
+#[path = "title_copies_tests.rs"]
+mod tests;

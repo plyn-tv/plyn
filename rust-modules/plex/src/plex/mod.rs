@@ -20,6 +20,7 @@ mod catalog_ids;
 mod client;
 mod media_delete;
 pub use catalog_ids::CatalogIds;
+pub use title_copies::{TitleIdentity, TitleQuery, TITLE_FALLBACK_CHECKS, TITLE_SEARCH_LIMIT};
 pub use media_delete::DeleteResult;
 // WHICH client a slot holds, as a value a step is handed instead of reading the registry itself.
 mod client_keys;
@@ -54,6 +55,7 @@ pub const SIDECAR_MAX_BYTES: usize = 4 * 1024 * 1024;
 /// Theme music MP3 fetches are bounded before transport allocation and decoding.
 pub const THEME_MAX_BYTES: usize = 16 * 1024 * 1024;
 mod timeline;
+mod title_copies;
 mod queue_window;
 mod transcoder;
 

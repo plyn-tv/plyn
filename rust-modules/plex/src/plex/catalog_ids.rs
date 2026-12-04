@@ -33,7 +33,34 @@ impl CatalogIds {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.plex.is_none() && self.imdb.is_none() && self.tmdb.is_none() && self.tvdb.is_none()
+        self.plex.is_none() && !self.has_catalogue_id()
+    }
+
+    pub fn has_catalogue_id(&self) -> bool {
+        self.imdb.is_some() || self.tmdb.is_some() || self.tvdb.is_some()
+    }
+
+    pub fn shares_an_id(&self, other: &CatalogIds) -> bool {
+        self.pairs(other).any(|(mine, theirs)| matches!((mine, theirs), (Some(a), Some(b)) if a == b))
+    }
+
+    pub fn contradicts(&self, other: &CatalogIds) -> bool {
+        self.pairs(other).any(|(mine, theirs)| matches!((mine, theirs), (Some(a), Some(b)) if a != b))
+    }
+
+    pub fn legacy_prefixes(&self) -> Vec<String> {
+        [
+            ("com.plexapp.agents.imdb", &self.imdb),
+            ("com.plexapp.agents.themoviedb", &self.tmdb),
+            ("com.plexapp.agents.thetvdb", &self.tvdb),
+        ]
+        .into_iter()
+        .filter_map(|(agent, id)| id.as_ref().map(|id| format!("{agent}://{id}?")))
+        .collect()
+    }
+
+    fn pairs<'a>(&'a self, other: &'a CatalogIds) -> impl Iterator<Item = (&'a Option<String>, &'a Option<String>)> {
+        [(&self.imdb, &other.imdb), (&self.tmdb, &other.tmdb), (&self.tvdb, &other.tvdb)].into_iter()
     }
 
     fn fill(&mut self, namespace: Namespace, value: String) {

@@ -451,7 +451,7 @@ impl Client {
 /// The path of [`Client::metadata`] (`skip_refresh` false, the detail read) and of
 /// [`Client::metadata_background`] (`skip_refresh` true): one item with its chapters, markers and
 /// on-deck episode. `skipRefresh=1` is the only difference between the two.
-fn metadata_path(rating_key: &str, skip_refresh: bool) -> String {
+pub(super) fn metadata_path(rating_key: &str, skip_refresh: bool) -> String {
     QueryBuilder::new(format!("/library/metadata/{rating_key}"))
         .int("includeChapters", 1)
         .int("includeMarkers", 1)

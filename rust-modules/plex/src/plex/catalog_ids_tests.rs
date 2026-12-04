@@ -68,6 +68,31 @@ fn malformed_and_unknown_ids_are_dropped() {
 }
 
 #[test]
+fn legacy_prefixes_end_with_a_question_mark_so_a_longer_id_never_matches() {
+    assert_eq!(
+        ids(Some("plex://movie/000000000000000000000001"), Some("tt0000001"), Some("10001"), Some("20001")).legacy_prefixes(),
+        vec![
+            "com.plexapp.agents.imdb://tt0000001?".to_owned(),
+            "com.plexapp.agents.themoviedb://10001?".to_owned(),
+            "com.plexapp.agents.thetvdb://20001?".to_owned(),
+        ]
+    );
+    assert!(ids(Some("plex://movie/000000000000000000000001"), None, None, None).legacy_prefixes().is_empty());
+}
+
+#[test]
+fn ids_are_shared_or_contradicted_only_where_both_sides_hold_the_same_catalogue() {
+    let wanted = ids(Some("plex://movie/000000000000000000000001"), Some("tt0000001"), None, Some("20001"));
+    assert!(wanted.shares_an_id(&ids(None, Some("tt0000001"), Some("10001"), None)));
+    assert!(!wanted.contradicts(&ids(None, Some("tt0000001"), Some("10001"), None)));
+    assert!(wanted.contradicts(&ids(None, Some("tt0000001"), None, Some("20002"))));
+    assert!(!wanted.shares_an_id(&ids(Some("plex://movie/000000000000000000000001"), None, Some("10001"), None)));
+    assert!(!wanted.contradicts(&CatalogIds::default()));
+    assert!(wanted.has_catalogue_id());
+    assert!(!ids(Some("plex://movie/000000000000000000000001"), None, None, None).has_catalogue_id());
+}
+
+#[test]
 fn a_row_without_a_guid_array_or_with_a_null_one_has_no_catalogue_ids() {
     assert!(ids_of(r#"{"ratingKey":"401","type":"movie"}"#).is_empty());
     assert!(ids_of(r#"{"ratingKey":"402","type":"movie","Guid":null}"#).is_empty());

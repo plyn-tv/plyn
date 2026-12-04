@@ -3852,6 +3852,10 @@ impl Bridge<'_> {
         crate::dev::watch_party_log(self.watch_party);
     }
 
+    pub(crate) fn watch_party_route(&mut self, now: u32, press: super::watch_party::Press) -> bool {
+        self.watch_party.route(now, press)
+    }
+
     pub(crate) fn watch_party_leave_for_exit(&mut self) {
         self.watch_party.leave_for_exit(super::clock::now, || {
             plx_shell_sdl::init::delay_ms(plx_machine::motion::report::IDLE_POLL_MS)

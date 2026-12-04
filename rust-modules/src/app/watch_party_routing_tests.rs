@@ -1,0 +1,120 @@
+use super::*;
+use crate::app::run::lifecycle_regression_tests::app;
+use crate::app::watch_party::WatchParty;
+use crate::app::App;
+use plx_screens::registry::PlayerReq;
+
+fn in_room(app: &mut App) {
+    app.runtime.watch_party.driver = WatchParty::in_room_for_test();
+}
+
+fn presses_the_room_got(app: &mut App) -> usize {
+    app.runtime.watch_party.driver.take_outcomes().len()
+}
+
+fn press(app: &mut App, req: PlayerReq) {
+    player_requests(
+        &mut app.player,
+        &mut app.adapters.player,
+        &mut app.repause_at,
+        vec![req],
+        0,
+        &mut app.refresh_hubs,
+        &mut app.pages,
+        &mut app.runtime.bridge(&mut app.bridge),
+    );
+}
+
+fn every_route() -> Vec<(&'static str, PlayerReq)> {
+    vec![
+        ("hud play", PlayerReq::Transport(Some(true))),
+        ("hud pause", PlayerReq::Transport(Some(false))),
+        ("hud play/pause", PlayerReq::Transport(None)),
+        ("seek to, chapters", PlayerReq::SeekTo(61_000_000_000)),
+        ("commit seek", PlayerReq::CommitSeek(62_000_000_000)),
+        ("speed", PlayerReq::More(plx_appkit::more_menu::Action::SetSpeed(1500))),
+    ]
+}
+
+#[test]
+fn with_an_attached_player_every_hud_route_goes_to_the_room() {
+    let _serial = plx_base::testlock::serial();
+    for (route, req) in every_route() {
+        let mut app = app();
+        in_room(&mut app);
+        press(&mut app, req);
+        assert_eq!(presses_the_room_got(&mut app), 1, "{route}");
+    }
+}
+
+#[test]
+fn without_an_attached_player_no_hud_route_reaches_the_room() {
+    let _serial = plx_base::testlock::serial();
+    for (route, req) in every_route() {
+        let mut app = app();
+        let mut party = WatchParty::in_room_for_test();
+        party.detach_for_test();
+        app.runtime.watch_party.driver = party;
+        press(&mut app, req);
+        assert_eq!(presses_the_room_got(&mut app), 0, "{route}");
+    }
+}
+
+#[test]
+fn skip_intro_and_auto_skip_seek_through_the_room() {
+    let _serial = plx_base::testlock::serial();
+    let mut app = app();
+    in_room(&mut app);
+    let prompt = plx_appkit::skip_pill::Prompt {
+        kind: plx_data::metadata::MarkerKind::Intro,
+        marker: plx_data::metadata::Marker {
+            kind: plx_data::metadata::MarkerKind::Intro,
+            start_ms: 30_000,
+            end_ms: 90_000,
+            final_seg: false,
+        },
+        action: plx_appkit::skip_pill::SkipAction::Seek(90_000_000_000),
+        automatic: false,
+    };
+    let finished = perform_skip_prompt(
+        &mut app.player,
+        &mut app.adapters.player,
+        &mut app.repause_at,
+        prompt,
+        &mut app.refresh_hubs,
+        &mut app.pages,
+        &mut app.runtime.bridge(&mut app.bridge),
+    );
+    assert!(!finished);
+    assert_eq!(presses_the_room_got(&mut app), 1);
+}
+
+#[test]
+fn the_remote_transport_keys_go_to_the_room_only_on_the_player() {
+    let _serial = plx_base::testlock::serial();
+    for play in [Some(true), Some(false), None] {
+        let mut app = app();
+        in_room(&mut app);
+        assert!(!room_takes_transport(&mut app, play), "off the player PLAY starts playback: {play:?}");
+        assert_eq!(presses_the_room_got(&mut app), 0);
+        let routed = route_transport(&app.player.session, &app.adapters.player, &mut app.runtime.bridge(&mut app.bridge),
+            0, &mut app.pages, play);
+        assert!(routed, "{play:?}");
+        assert_eq!(presses_the_room_got(&mut app), 1, "{play:?}");
+    }
+}
+
+#[test]
+fn a_transport_press_asks_the_room_for_the_state_the_player_would_take() {
+    use crate::app::watch_party::Press;
+    for (play, viewer_paused, press) in [
+        (Some(true), true, Press::Play),
+        (Some(true), false, Press::Play),
+        (Some(false), true, Press::Pause),
+        (Some(false), false, Press::Pause),
+        (None, true, Press::Play),
+        (None, false, Press::Pause),
+    ] {
+        assert_eq!(transport_press(play, viewer_paused), press, "{play:?} {viewer_paused}");
+    }
+}

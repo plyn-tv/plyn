@@ -126,7 +126,8 @@ impl PlayerPort for LivePlayer<'_> {
     }
 
     fn can_set_rate(&self) -> bool {
-        !plx_media::player::speed_offer(self.session).is_empty()
+        self.session.attempt_view().backend() != Some(plx_media::player::attempt_view::Backend::Uri)
+            && !plx_media::player::speed_offer(self.session).is_empty()
     }
 }
 

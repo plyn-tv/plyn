@@ -1755,6 +1755,9 @@ unsafe fn ingest_key(app: &mut App, press: KeyPress) {
         // `a_mounted_player_page_owns_input_so_the_ladder_never_sees_ok`), so `tree_owns_key`
         // above took the key; the row's press is the engine's, `PlayerScreen::row_pressed`.
         // The arm stays, empty, so OK keeps its place in front of the arms below.
+    } else if matches!(key, Key::Pause | Key::Play | Key::PlayPause)
+        && super::playback::room_takes_transport(app, match key { Key::Play => Some(true), Key::Pause => Some(false), _ => None })
+    {
     } else if matches!(key, Key::Pause) {
         key_pause(&mut app.player.session, &mut app.adapters.player, app.last_input, &mut app.pages);
     } else if matches!(key, Key::Play) {

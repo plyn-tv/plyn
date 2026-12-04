@@ -42,6 +42,23 @@ pub(crate) fn client() -> String {
     format!("{}/{}", plx_plex::plex::identity::PRODUCT, plx_plex::plex::identity::version())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Press {
+    Play,
+    Pause,
+    Seek { position_ns: i64 },
+    Rate { permille: i32 },
+}
+
+fn request_of(press: Press) -> Request {
+    match press {
+        Press::Play => Request::Play,
+        Press::Pause => Request::Pause,
+        Press::Seek { position_ns } => Request::Seek { position_ms: position_ns.max(0) / 1_000_000 },
+        Press::Rate { permille } => Request::SetRate { rate: f64::from(permille) / 1000.0 },
+    }
+}
+
 struct Attached {
     player: u64,
     file: PlayingFile,
@@ -179,6 +196,27 @@ impl WatchParty {
         let call = self.calls;
         self.run(PartyInput::Call { at: self.moment(), call, request });
         Some(call)
+    }
+
+    pub(crate) fn route(&mut self, tick: u32, press: Press) -> bool {
+        if self.attached.is_none() {
+            return false;
+        }
+        self.call(tick, request_of(press));
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn in_room_for_test() -> WatchParty {
+        let mut party = WatchParty::new(WatchPartyAdapter::fixture());
+        party.start("Ann", Some("http://relay.test")).expect("Ann and this build's client pass the checks");
+        party.attached = Some(Attached { player: 1, file: PlayingFile { machine: "m1".to_owned(), rating_key: "11".to_owned() } });
+        party
+    }
+
+    #[cfg(all(test, feature = "sim", feature = "play-feed"))]
+    pub(crate) fn detach_for_test(&mut self) {
+        self.attached = None;
     }
 
     pub(crate) fn leave_for_exit(&mut self, now: impl Fn() -> u32, pause: impl Fn()) {

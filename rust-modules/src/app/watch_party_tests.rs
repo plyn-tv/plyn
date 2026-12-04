@@ -457,3 +457,31 @@ mod room_player {
         assert_ne!(party.tracker.running(), Some(903), "no reload to wait for");
     }
 }
+
+mod room_presses {
+    use super::*;
+
+    #[test]
+    fn a_press_goes_to_the_room_only_while_a_player_is_attached_and_a_refusal_is_kept() {
+        let mut party = WatchParty::in_room_for_test();
+        for press in [Press::Play, Press::Pause, Press::Seek { position_ns: 61_500_000_000 }, Press::Rate { permille: 1500 }] {
+            assert!(party.route(1000, press), "{press:?}");
+        }
+        let outcomes = party.take_outcomes();
+        assert_eq!(outcomes.len(), 4, "{outcomes:?}");
+        assert!(outcomes.iter().all(|(_, outcome)| matches!(outcome, Outcome::Failed(error) if error.code == "not_in_room")), "{outcomes:?}");
+
+        let mut free = rig(Some(BASE));
+        assert!(!free.route(1000, Press::Pause));
+        assert!(free.take_outcomes().is_empty());
+    }
+
+    #[test]
+    fn a_press_becomes_the_room_request_in_milliseconds_and_as_a_rate() {
+        assert_eq!(request_of(Press::Seek { position_ns: 61_500_999_999 }), Request::Seek { position_ms: 61_500 });
+        assert_eq!(request_of(Press::Seek { position_ns: -5_000_000_000 }), Request::Seek { position_ms: 0 });
+        assert_eq!(request_of(Press::Rate { permille: 1500 }), Request::SetRate { rate: 1.5 });
+        assert_eq!(request_of(Press::Play), Request::Play);
+        assert_eq!(request_of(Press::Pause), Request::Pause);
+    }
+}

@@ -102,6 +102,8 @@ pub(crate) struct WatchParty {
     position_ms: Option<i64>,
     suspended: bool,
     rejoin: bool,
+    #[cfg(any(test, feature = "devtriggers"))]
+    watch_wanted: bool,
 }
 
 impl WatchParty {
@@ -132,6 +134,8 @@ impl WatchParty {
             position_ms: None,
             suspended: false,
             rejoin: false,
+            #[cfg(any(test, feature = "devtriggers"))]
+            watch_wanted: false,
         }
     }
 
@@ -274,6 +278,26 @@ impl WatchParty {
         let state = self.party.as_ref()?.state();
         let local_ms = state.room_position_ms(now_ms)?.saturating_add(state.offset_ms).max(0);
         Some(local_ms.saturating_mul(1_000_000))
+    }
+
+    #[cfg(any(test, feature = "devtriggers"))]
+    pub(crate) fn want_watch(&mut self) {
+        self.watch_wanted = true;
+    }
+
+    #[cfg(any(test, feature = "devtriggers"))]
+    pub(crate) fn take_watch(&mut self, tick: u32) -> Option<(String, String, Option<i64>)> {
+        if !std::mem::take(&mut self.watch_wanted) {
+            return None;
+        }
+        let now_ms = self.clock.at(tick);
+        let state = self.party.as_ref()?.state();
+        let reference = state.choice.as_ref()?.reference.clone();
+        let (machine, rating_key, _) = copies::parse_reference(&reference)?;
+        let resume_ns = state
+            .room_position_ms(now_ms)
+            .map(|room_ms| room_ms.saturating_add(state.offset_ms).max(0).saturating_mul(1_000_000));
+        Some((machine.to_owned(), rating_key.to_owned(), resume_ns))
     }
 
     pub(crate) fn leave(&mut self, tick: u32) {

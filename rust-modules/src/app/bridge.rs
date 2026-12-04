@@ -3860,6 +3860,11 @@ impl Bridge<'_> {
         self.watch_party.foreground(now)
     }
 
+    #[cfg(feature = "devtriggers")]
+    pub(crate) fn watch_party_take_watch(&mut self, now: u32) -> Option<(String, String, Option<i64>)> {
+        self.watch_party.take_watch(now)
+    }
+
     pub(crate) fn watch_party_leave(&mut self, now: u32) {
         self.watch_party.leave(now);
     }

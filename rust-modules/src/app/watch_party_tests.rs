@@ -445,6 +445,19 @@ mod room_player {
     }
 
     #[test]
+    fn watch_asks_once_for_the_chosen_copy() {
+        let mut party = rig(Some(BASE));
+        guest_with_choice(&mut party, 1000);
+        assert_eq!(party.take_watch(1100), None, "nothing was asked");
+        party.want_watch();
+        assert_eq!(party.take_watch(1100), Some(("m1".to_owned(), "11".to_owned(), None)), "the room clock is not known yet");
+        assert_eq!(party.take_watch(1200), None, "once");
+        let mut alone = rig(Some(BASE));
+        alone.want_watch();
+        assert_eq!(alone.take_watch(1100), None, "no room, no choice");
+    }
+
+    #[test]
     fn a_speed_rounds_to_one_the_player_offers_and_the_current_one_needs_no_reload() {
         for (rate, permille) in [(0.96, 1000), (1.04, 1000), (1.5, 1500), (1.44, 1500), (0.3, 500), (2.5, 2000), (1.0, 1000), (1.13, 1250), (0.63, 750)] {
             assert_eq!(nearest_rate(&OFFER, rate), Some(permille), "{rate}");

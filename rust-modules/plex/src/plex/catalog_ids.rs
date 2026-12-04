@@ -1,0 +1,81 @@
+use super::models::Metadata;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CatalogIds {
+    pub plex: Option<String>,
+    pub imdb: Option<String>,
+    pub tmdb: Option<String>,
+    pub tvdb: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+enum Namespace {
+    Imdb,
+    Tmdb,
+    Tvdb,
+}
+
+impl CatalogIds {
+    pub fn of(item: &Metadata) -> CatalogIds {
+        let mut ids = CatalogIds {
+            plex: item.guid.starts_with("plex://").then(|| item.guid.clone()),
+            ..CatalogIds::default()
+        };
+        for guid in &item.guids {
+            if let Some((namespace, value)) = modern_id(&guid.id) {
+                ids.fill(namespace, value);
+            }
+        }
+        if let Some((namespace, value)) = legacy_id(&item.guid) {
+            ids.fill(namespace, value);
+        }
+        ids
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.plex.is_none() && self.imdb.is_none() && self.tmdb.is_none() && self.tvdb.is_none()
+    }
+
+    fn fill(&mut self, namespace: Namespace, value: String) {
+        let slot = match namespace {
+            Namespace::Imdb => &mut self.imdb,
+            Namespace::Tmdb => &mut self.tmdb,
+            Namespace::Tvdb => &mut self.tvdb,
+        };
+        slot.get_or_insert(value);
+    }
+}
+
+fn modern_id(id: &str) -> Option<(Namespace, String)> {
+    let (scheme, value) = id.split_once("://")?;
+    match scheme {
+        "imdb" => imdb(value).map(|value| (Namespace::Imdb, value)),
+        "tmdb" => decimal(value).map(|value| (Namespace::Tmdb, value)),
+        "tvdb" => decimal(value).map(|value| (Namespace::Tvdb, value)),
+        _ => None,
+    }
+}
+
+fn legacy_id(guid: &str) -> Option<(Namespace, String)> {
+    let (scheme, rest) = guid.split_once("://")?;
+    let value = rest.split_once('?').map_or(rest, |(value, _)| value);
+    match scheme {
+        "com.plexapp.agents.imdb" => imdb(value).map(|value| (Namespace::Imdb, value)),
+        "com.plexapp.agents.themoviedb" => decimal(value).map(|value| (Namespace::Tmdb, value)),
+        "com.plexapp.agents.thetvdb" => decimal(value).map(|value| (Namespace::Tvdb, value)),
+        _ => None,
+    }
+}
+
+fn imdb(value: &str) -> Option<String> {
+    let digits = value.get(2..).filter(|_| value.get(..2).is_some_and(|prefix| prefix.eq_ignore_ascii_case("tt")))?;
+    decimal(digits).map(|digits| format!("tt{digits}"))
+}
+
+fn decimal(value: &str) -> Option<String> {
+    (!value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())).then(|| value.to_owned())
+}
+
+#[cfg(test)]
+#[path = "catalog_ids_tests.rs"]
+mod tests;

@@ -16,8 +16,10 @@
 //! `session::install_or_drop_after_write`).
 #![allow(dead_code)]
 
+mod catalog_ids;
 mod client;
 mod media_delete;
+pub use catalog_ids::CatalogIds;
 pub use media_delete::DeleteResult;
 // WHICH client a slot holds, as a value a step is handed instead of reading the registry itself.
 mod client_keys;

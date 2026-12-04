@@ -1338,6 +1338,7 @@ unsafe fn host_background(app: &mut App, fr: &mut Frame, edge: Lifecycle, playin
     // launch's. The second edge (`DID`) finds an empty visit and emits nothing; the return to
     // the foreground starts a fresh visit of the same screen.
     end_route_visit(app, false);
+    app.runtime.bridge(&mut app.bridge).watch_party_background(clock::now());
     app.instr.set_suspended(true);
     log(&format!(
         "LIFECYCLE: background (playing={})",
@@ -1475,6 +1476,9 @@ unsafe fn host_foreground(app: &mut App, edge: Lifecycle, playing: bool,
         app.note_presentation_damage(plx_machine::present::Provenance::Lifecycle);
         // A decoder-release park is claimed by this edge like any other park.
         app.decoder_parked = false;
+        if let Some(resume_ns) = app.runtime.bridge(&mut app.bridge).watch_party_foreground(clock::now()) {
+            let _ = app.player.lifecycle.step(&ForegroundEvent::Rejoin { resume_ns }, &mut Vec::new());
+        }
         let activation = did_foreground_with_link(app);
         if matches!(activation, ForegroundActivation::Launched) {
             finish_foreground_launch(app);
@@ -2793,6 +2797,7 @@ pub(super) fn request_local_erasure(rec: &mut super::recorder::Recplay,
     }
     let failed = super::finish_recording(rec, bridge.landgate());
     bridge.recording_retired_for_erasure(failed);
+    bridge.watch_party_leave(clock::now());
     delete_all_local_data_and_sign_out(pages);
     true
 }
@@ -2876,6 +2881,7 @@ pub(super) fn execute_loop_command(req: plx_screens::registry::LoopReq,
             // whole of mounting the owned screen it lands on — see
             // `enter_profiles_from_onboard`'s doc.
             plx_screens::registry::LoopReq::AccountChangeProfile => {
+                bridge.watch_party_leave(clock::now());
                 resources.theme_music.stop_immediate();
                 super::bridge::execute_session_command(pages,
                     plx_session::auth::SessionCmd::StartSwitch(plx_session::auth::Picker::ChangeProfile));
@@ -2885,11 +2891,13 @@ pub(super) fn execute_loop_command(req: plx_screens::registry::LoopReq,
                 super::bridge::switch_profile(pages);
             }
             plx_screens::registry::LoopReq::AccountSignIn => {
+                bridge.watch_party_leave(clock::now());
                 resources.theme_music.stop_immediate();
                 super::bridge::execute_session_command(pages, plx_session::auth::SessionCmd::StartLogin);
                 super::bridge::nav_root(pages, AppArg::Login);
             }
             plx_screens::registry::LoopReq::AccountSignOut => {
+                bridge.watch_party_leave(clock::now());
                 resources.theme_music.stop_immediate();
                 super::bridge::execute_session_command(pages, plx_session::auth::SessionCmd::SignOut);
                 super::bridge::nav_root(pages, AppArg::Login);

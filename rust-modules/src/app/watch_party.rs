@@ -100,6 +100,8 @@ pub(crate) struct WatchParty {
     refused: Option<PlayingFile>,
     describes: u64,
     position_ms: Option<i64>,
+    suspended: bool,
+    rejoin: bool,
 }
 
 impl WatchParty {
@@ -128,6 +130,8 @@ impl WatchParty {
             refused: None,
             describes: 0,
             position_ms: None,
+            suspended: false,
+            rejoin: false,
         }
     }
 
@@ -162,6 +166,7 @@ impl WatchParty {
         self.hosting = None;
         self.describing = None;
         self.refused = None;
+        self.rejoin = false;
         Ok(())
     }
 
@@ -247,8 +252,34 @@ impl WatchParty {
         );
         party.adapter.fixture_mut().arrive(Arrival::Net { key, event: plx_owp::party::NetEvent::Text(joined) });
         party.pump(1000);
+        let pong = r#"{"type":"pong","id":1,"serverTime":1000000}"#.to_owned();
+        party.adapter.fixture_mut().arrive(Arrival::Net { key, event: plx_owp::party::NetEvent::Text(pong) });
+        party.pump(1000);
         party.attached = Some(Attached { player: 1, file: PlayingFile { machine: "m1".to_owned(), rating_key: "11".to_owned(), part_id: 1011 } });
         party
+    }
+
+    pub(crate) fn background(&mut self, tick: u32) {
+        self.suspended = true;
+        self.rejoin |= self.attached.is_some();
+        self.detach(tick);
+    }
+
+    pub(crate) fn foreground(&mut self, tick: u32) -> Option<i64> {
+        self.suspended = false;
+        if !std::mem::take(&mut self.rejoin) {
+            return None;
+        }
+        let now_ms = self.clock.at(tick);
+        let state = self.party.as_ref()?.state();
+        let local_ms = state.room_position_ms(now_ms)?.saturating_add(state.offset_ms).max(0);
+        Some(local_ms.saturating_mul(1_000_000))
+    }
+
+    pub(crate) fn leave(&mut self, tick: u32) {
+        if self.started() {
+            self.call(tick, Request::Leave);
+        }
     }
 
     pub(crate) fn route(&mut self, tick: u32, press: Press) -> bool {
@@ -355,7 +386,7 @@ impl WatchParty {
         if let Some(file) = file.as_ref().filter(|_| self.is_host()) {
             self.describe_if_new(file, player.observe().reads.duration_ms);
         }
-        if self.attached.is_none() {
+        if self.attached.is_none() && !self.suspended {
             if let (Some(file), Some(reference)) = (file, self.wanted_reference()) {
                 if file.is(&reference) {
                     self.players += 1;

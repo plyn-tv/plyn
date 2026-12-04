@@ -613,3 +613,74 @@ mod hosting {
         assert!(sent(&mut party, "setMedia").is_empty());
     }
 }
+
+mod lifecycle_rules {
+    use super::*;
+    use crate::app::watch_party_player::{Observed, PlayerPort, PlayingFile};
+    use crate::app::watch_party_tracker::{Expect, Progress};
+    use plx_owp::party::{HostError, PlayerAction, Reads};
+
+    struct Screen;
+
+    impl PlayerPort for Screen {
+        fn file(&self) -> Option<PlayingFile> {
+            Some(PlayingFile { machine: "m1".to_owned(), rating_key: "11".to_owned(), part_id: 1011 })
+        }
+
+        fn observe(&self) -> Observed {
+            Observed {
+                reads: Reads { position_ms: 1_000, paused: true, buffering: false, duration_ms: Some(888_000), first_frame_shown: true, seek_accuracy_ms: 0 },
+                progress: Progress { settled: true, paused: true, rate_permille: Some(1000) },
+            }
+        }
+
+        fn run(&mut self, _action: PlayerAction) -> Result<Option<Expect>, HostError> {
+            Ok(None)
+        }
+
+        fn can_set_rate(&self) -> bool {
+            false
+        }
+
+        fn in_player(&self) -> bool {
+            true
+        }
+    }
+
+    fn hosting_and_attached() -> WatchParty {
+        let mut party = rig(Some(BASE));
+        create_and_join(&mut party, 1000);
+        party.pump_with(1100, &mut Screen);
+        let (key, _) = fixture(&mut party).describes.last().expect("described").clone();
+        fixture(&mut party).arrive(Arrival::Described { key, described: Some((movie(), "m1:11:101".to_owned())) });
+        party.pump_with(1110, &mut Screen);
+        party.pump_with(1120, &mut Screen);
+        assert!(party.attached.is_some());
+        party
+    }
+
+    #[test]
+    fn the_background_detaches_and_nothing_attaches_until_the_return() {
+        let mut party = hosting_and_attached();
+        party.background(1200);
+        assert!(party.attached.is_none());
+        party.pump_with(1300, &mut Screen);
+        assert!(party.attached.is_none(), "a parked player is not attached again");
+        let _ = party.foreground(1400);
+        party.pump_with(1500, &mut Screen);
+        assert!(party.attached.is_some());
+        assert_eq!(party.foreground(1600), None, "a return with nothing attached before it rejoins nothing");
+    }
+
+    #[test]
+    fn leaving_a_profile_or_the_account_leaves_the_room() {
+        let mut party = rig(Some(BASE));
+        create_and_join(&mut party, 1000);
+        party.take_outcomes();
+        party.leave(1100);
+        assert_eq!(party.take_outcomes().len(), 1, "the room got the leave");
+        let mut idle = WatchParty::new(WatchPartyAdapter::fixture());
+        idle.leave(1100);
+        assert!(idle.take_outcomes().is_empty());
+    }
+}

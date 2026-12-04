@@ -3852,6 +3852,18 @@ impl Bridge<'_> {
         crate::dev::watch_party_log(self.watch_party);
     }
 
+    pub(crate) fn watch_party_background(&mut self, now: u32) {
+        self.watch_party.background(now);
+    }
+
+    pub(crate) fn watch_party_foreground(&mut self, now: u32) -> Option<i64> {
+        self.watch_party.foreground(now)
+    }
+
+    pub(crate) fn watch_party_leave(&mut self, now: u32) {
+        self.watch_party.leave(now);
+    }
+
     pub(crate) fn watch_party_seat(&self) -> super::watch_party::Seat {
         self.watch_party.seat()
     }

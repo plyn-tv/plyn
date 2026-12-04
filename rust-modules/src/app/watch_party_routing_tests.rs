@@ -166,3 +166,27 @@ fn a_guest_without_control_has_skip_intro_and_auto_skip_off() {
         assert_eq!(presses_the_room_got(&mut app), reaches_the_room, "{control}");
     }
 }
+
+#[test]
+fn the_return_rejoins_at_the_room_position_and_only_after_a_player_was_attached() {
+    let mut party = WatchParty::guest_for_test("host");
+    party.background(2000);
+    assert_eq!(party.foreground(3000), Some(60_000_000_000), "the room is paused at 60 s");
+    assert_eq!(party.foreground(3100), None, "once");
+    let mut unattached = WatchParty::guest_for_test("host");
+    unattached.detach_for_test();
+    unattached.background(2000);
+    assert_eq!(unattached.foreground(3000), None);
+}
+
+#[test]
+fn a_server_switch_stays_in_the_room() {
+    use crate::app::watch_party::Seat;
+    let _serial = plx_base::testlock::serial();
+    let mut app = app();
+    app.runtime.watch_party.driver = WatchParty::guest_for_test("host");
+    app.runtime.watch_party.driver.take_outcomes();
+    let _ = crate::app::boot::activate_server_owned(&mut app.runtime.bridge(&mut app.bridge));
+    assert_eq!(app.runtime.watch_party.driver.seat(), Seat::Guest { can_control: false });
+    assert!(app.runtime.watch_party.driver.take_outcomes().is_empty(), "no leave was sent");
+}

@@ -4372,6 +4372,7 @@ pub(in crate::app) mod lifecycle_regression_tests {
                 content_boot: Default::default(),
                 play_tried: Default::default(),
                 play_await: Default::default(),
+                play_resume_ns: None,
                 menu_tried: Default::default(),
                 menupick_tried: Default::default(),
                 menupick_target: Default::default(),

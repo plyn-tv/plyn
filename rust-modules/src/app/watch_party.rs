@@ -1,9 +1,12 @@
 use super::adapters::watch_party::{Arrival, WatchPartyAdapter};
 use super::watch_party_media as copies;
+use super::watch_party_player::{NoPlayer, PlayerPort, PlayingFile};
+use super::watch_party_tracker::{CommandTracker, TrackerEffect, TrackerEvent};
 #[cfg(any(test, feature = "devtriggers"))]
 use plx_owp::party::{PartyError, PartyState};
 use plx_owp::party::{
-    HostError, Moment, Outcome, Party, PartyEffect, PartyEvent, PartyInput, Relays, RelaysEffect, RelaysInput, Request,
+    HostError, Moment, Outcome, Party, PartyEffect, PartyEvent, PartyInput, PlayerAction, Reads, Relays, RelaysEffect,
+    RelaysInput, Request,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -39,6 +42,11 @@ pub(crate) fn client() -> String {
     format!("{}/{}", plx_plex::plex::identity::PRODUCT, plx_plex::plex::identity::version())
 }
 
+struct Attached {
+    player: u64,
+    file: PlayingFile,
+}
+
 pub(crate) struct WatchParty {
     adapter: WatchPartyAdapter,
     relays: Option<Relays>,
@@ -53,6 +61,11 @@ pub(crate) struct WatchParty {
     unanswerable: usize,
     cancelled_searches: BTreeSet<u64>,
     cancelled_probes: BTreeSet<u64>,
+    tracker: CommandTracker,
+    commands: Vec<(u64, u64, PlayerAction)>,
+    attached: Option<Attached>,
+    players: u64,
+    reads: Option<Reads>,
 }
 
 impl WatchParty {
@@ -71,6 +84,11 @@ impl WatchParty {
             unanswerable: 0,
             cancelled_searches: BTreeSet::new(),
             cancelled_probes: BTreeSet::new(),
+            tracker: CommandTracker::new(),
+            commands: Vec::new(),
+            attached: None,
+            players: 0,
+            reads: None,
         }
     }
 
@@ -91,13 +109,17 @@ impl WatchParty {
             Some(base) => Relays::at(base)?,
             None => Relays::public(),
         };
-        let party = Party::checked(name, &client(), false)?;
+        let party = Party::checked(name, &client(), true)?;
         self.relays = Some(relays);
         self.party = Some(party);
         self.generation += 1;
         self.refreshes.clear();
         self.cancelled_searches.clear();
         self.cancelled_probes.clear();
+        self.tracker = CommandTracker::new();
+        self.commands.clear();
+        self.attached = None;
+        self.reads = None;
         Ok(())
     }
 
@@ -181,10 +203,15 @@ impl WatchParty {
     }
 
     pub(crate) fn pump(&mut self, tick: u32) {
+        self.pump_with(tick, &mut NoPlayer);
+    }
+
+    pub(crate) fn pump_with(&mut self, tick: u32, player: &mut impl PlayerPort) {
         if self.party.is_none() {
             return;
         }
         self.now_ms = self.clock.at(tick);
+        self.follow(tick, player);
         while let Some(arrival) = self.adapter.poll() {
             match arrival {
                 Arrival::Net { key: (generation, conn), event } => {
@@ -219,6 +246,68 @@ impl WatchParty {
                 break;
             }
         }
+        self.execute(player);
+    }
+
+    fn follow(&mut self, tick: u32, player: &mut impl PlayerPort) {
+        let file = player.file();
+        if self.attached.as_ref().is_some_and(|attached| file.as_ref() != Some(&attached.file)) {
+            self.detach(tick);
+        }
+        if self.attached.is_none() {
+            if let (Some(file), Some(reference)) = (file, self.wanted_reference()) {
+                if file.is(&reference) {
+                    self.players += 1;
+                    let id = self.players;
+                    self.attached = Some(Attached { player: id, file });
+                    self.reads = Some(player.observe().reads);
+                    self.call(tick, Request::AttachPlayer { player: id, reference, can_set_rate: player.can_set_rate() });
+                }
+            }
+        }
+        if self.attached.is_some() {
+            let observed = player.observe();
+            self.reads = Some(observed.reads);
+            self.track(TrackerEvent::Observed { now_ms: self.now_ms, progress: observed.progress });
+        }
+    }
+
+    fn detach(&mut self, tick: u32) {
+        let Some(attached) = self.attached.take() else { return };
+        self.reads = None;
+        self.track(TrackerEvent::Detached);
+        self.call(tick, Request::DetachPlayer { player: Some(attached.player) });
+    }
+
+    fn wanted_reference(&self) -> Option<String> {
+        self.party.as_ref()?.state().choice.as_ref().map(|choice| choice.reference.clone())
+    }
+
+    fn track(&mut self, event: TrackerEvent) {
+        let mut effects = Vec::new();
+        self.tracker.step(event, &mut effects);
+        for TrackerEffect::Done { cmd } in effects {
+            self.run(PartyInput::CommandDone { at: self.moment(), cmd, result: Ok(()) });
+        }
+    }
+
+    fn execute(&mut self, player: &mut impl PlayerPort) {
+        while !self.commands.is_empty() {
+            for (cmd, target, action) in std::mem::take(&mut self.commands) {
+                let attached = self.attached.as_ref().is_some_and(|attached| attached.player == target);
+                let result = if attached {
+                    player.run(action)
+                } else {
+                    self.unanswerable += 1;
+                    Err(HostError::new("no player is attached"))
+                };
+                match result {
+                    Ok(Some(expect)) => self.track(TrackerEvent::Started { cmd, expect, now_ms: self.now_ms }),
+                    Ok(None) => self.run(PartyInput::CommandDone { at: self.moment(), cmd, result: Ok(()) }),
+                    Err(error) => self.run(PartyInput::CommandDone { at: self.moment(), cmd, result: Err(error) }),
+                }
+            }
+        }
     }
 
     fn answered(&mut self, arrival: Arrival) -> Option<PartyInput> {
@@ -243,7 +332,7 @@ impl WatchParty {
     }
 
     fn moment(&self) -> Moment {
-        Moment { now_ms: self.now_ms, player: None }
+        Moment { now_ms: self.now_ms, player: self.reads.clone() }
     }
 
     fn run(&mut self, input: PartyInput) {
@@ -275,10 +364,7 @@ impl WatchParty {
                 self.relays_step(RelaysInput::Refresh { now_ms: self.now_ms, call }, inputs);
             }
             PartyEffect::RefreshIfDue => self.relays_step(RelaysInput::RefreshIfDue { now_ms: self.now_ms }, inputs),
-            PartyEffect::Command { cmd, .. } => {
-                self.unanswerable += 1;
-                inputs.push_back(PartyInput::CommandDone { at, cmd, result: Err(HostError::new("no player is attached")) });
-            }
+            PartyEffect::Command { cmd, player, action } => self.commands.push((cmd, player, action)),
             PartyEffect::Resolve { search, media } => self.adapter.resolve((generation, search), media),
             PartyEffect::Probe { probe, candidate } => self.adapter.probe((generation, probe), candidate),
             PartyEffect::CancelResolve { search } => {

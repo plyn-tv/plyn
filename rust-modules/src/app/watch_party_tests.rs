@@ -266,3 +266,194 @@ fn a_resolve_and_a_probe_go_to_the_library_and_only_live_answers_come_back() {
     assert!(inputs.is_empty(), "{inputs:?}");
     assert_eq!(party.unanswerable(), 0);
 }
+
+mod room_player {
+    use super::*;
+    use crate::app::watch_party_media::{Resolution, Via};
+    use crate::app::watch_party_player::{nearest_rate, Observed, PlayerPort, PlayingFile};
+    use crate::app::watch_party_tracker::{Expect, Progress};
+    use plx_owp::matching::Candidate;
+    use plx_owp::message::PlayerState;
+    use plx_owp::party::{HostError, PlayerAction, Reads};
+
+    const CHOSEN: &str = "m1:11:101";
+    const OFFER: [i32; 7] = [500, 750, 1000, 1250, 1500, 1750, 2000];
+
+    fn joined_guest_text(code: &str, at_ms: i64) -> String {
+        format!(
+            r#"{{"type":"joined","code":"{code}","you":{{"peerId":"ann","token":"ann-ttttttttttttttttttttttttttttttttttttttt"}},"room":{{"rev":7,"code":"{code}","epoch":2,"phase":"paused","positionMs":60000,"atMs":{at_ms},"rate":1,"control":"host","locked":false,"waitingOn":[],"participants":[{{"peerId":"ben","name":"Ben","client":"Example/1.0","host":true,"connected":true,"player":"ready","match":{{"state":"matched","deltaMs":0}},"offsetMs":0}},{{"peerId":"ann","name":"Ann","client":"PlxNative/0.0.0-test","host":false,"connected":true,"player":"idle","match":null,"offsetMs":0}}]}},"media":{{"kind":"movie","title":"Sintel","year":2010,"durationMs":888000}},"serverTime":{at_ms}}}"#
+        )
+    }
+
+    fn guest_with_choice(party: &mut WatchParty, tick: u32) {
+        party.call(tick, Request::Join { code: "K7MQ2X".to_owned(), create: false }).expect("a started party takes calls");
+        let (key, url) = fixture(party).opened.last().expect("join opens a connection").clone();
+        fixture(party).arrive(Arrival::Net { key, event: NetEvent::Opened });
+        party.pump(tick);
+        fixture(party).arrive(Arrival::Net { key, event: NetEvent::Text(joined_guest_text(&code_on(&url), 1_000_000)) });
+        party.pump(tick);
+        let (search, _) = fixture(party).resolves.last().expect("a room with media is resolved").clone();
+        let candidate = Candidate { id: CHOSEN.to_owned(), reference: CHOSEN.to_owned(), duration_ms: Some(888_000), ..Candidate::default() };
+        let resolution = Resolution { answer: Ok(vec![candidate]), via: Some(Via::Guid), unanswered: 0 };
+        fixture(party).arrive(Arrival::Resolved { key: search, resolution });
+        party.pump(tick);
+        let choice = party.state().and_then(|state| state.choice.as_ref()).map(|choice| choice.reference.clone());
+        assert_eq!(choice.as_deref(), Some(CHOSEN));
+    }
+
+    struct FakePlayer {
+        file: Option<PlayingFile>,
+        progress: Progress,
+        position_ms: i64,
+        runs: Vec<PlayerAction>,
+        refuse: bool,
+    }
+
+    impl FakePlayer {
+        fn on(machine: &str, rating_key: &str) -> FakePlayer {
+            FakePlayer {
+                file: Some(PlayingFile { machine: machine.to_owned(), rating_key: rating_key.to_owned() }),
+                progress: Progress { settled: true, paused: false, rate_permille: Some(1000) },
+                position_ms: 60_000,
+                runs: Vec::new(),
+                refuse: false,
+            }
+        }
+    }
+
+    impl PlayerPort for FakePlayer {
+        fn file(&self) -> Option<PlayingFile> {
+            self.file.clone()
+        }
+
+        fn observe(&self) -> Observed {
+            Observed {
+                reads: Reads {
+                    position_ms: self.position_ms,
+                    paused: self.progress.paused,
+                    buffering: !self.progress.settled,
+                    duration_ms: Some(888_000),
+                    first_frame_shown: true,
+                    seek_accuracy_ms: 0,
+                },
+                progress: self.progress,
+            }
+        }
+
+        fn run(&mut self, action: PlayerAction) -> Result<Option<Expect>, HostError> {
+            self.runs.push(action);
+            if self.refuse {
+                return Err(HostError::new("refused"));
+            }
+            Ok(match action {
+                PlayerAction::Play => Some(Expect::Unpaused),
+                PlayerAction::Pause => Some(Expect::Paused),
+                PlayerAction::Seek { .. } => Some(Expect::Settled),
+                PlayerAction::SetRate { rate } => match nearest_rate(&OFFER, rate) {
+                    Some(permille) if Some(permille) == self.progress.rate_permille => None,
+                    Some(permille) => Some(Expect::Rate(permille)),
+                    None => return Err(HostError::new("no speed")),
+                },
+            })
+        }
+
+        fn can_set_rate(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn a_player_on_the_chosen_copy_is_attached_once_and_detached_when_it_closes() {
+        let mut party = rig(Some(BASE));
+        guest_with_choice(&mut party, 1000);
+        assert_eq!(party.moment().player, None);
+        let mut player = FakePlayer::on("m1", "11");
+        party.pump_with(1100, &mut player);
+        assert_eq!(party.attached.as_ref().map(|attached| attached.player), Some(1));
+        assert_eq!(party.moment().player.map(|reads| reads.position_ms), Some(60_000));
+        assert_ne!(party.state().map(|state| state.player), Some(PlayerState::Idle));
+        party.pump_with(1200, &mut player);
+        assert_eq!(party.players, 1, "a player still on its file is not attached again");
+        player.file = None;
+        party.pump_with(1300, &mut player);
+        assert!(party.attached.is_none());
+        assert_eq!(party.moment().player, None);
+        assert_eq!(party.state().map(|state| state.player), Some(PlayerState::Idle));
+    }
+
+    #[test]
+    fn a_player_on_another_file_or_in_a_room_without_a_choice_is_never_attached() {
+        let mut host = rig(Some(BASE));
+        create_and_join(&mut host, 1000);
+        host.pump_with(1100, &mut FakePlayer::on("m1", "11"));
+        assert!(host.attached.is_none(), "no media, no choice");
+
+        let mut party = rig(Some(BASE));
+        guest_with_choice(&mut party, 1000);
+        for (machine, rating_key) in [("m1", "12"), ("m2", "11")] {
+            party.pump_with(1100, &mut FakePlayer::on(machine, rating_key));
+            assert!(party.attached.is_none(), "{machine} {rating_key}");
+        }
+    }
+
+    #[test]
+    fn a_room_command_runs_on_the_attached_player_and_finishes_when_its_reads_confirm_it() {
+        let mut party = rig(Some(BASE));
+        guest_with_choice(&mut party, 1000);
+        let mut player = FakePlayer::on("m1", "11");
+        party.pump_with(1100, &mut player);
+        assert_eq!(player.runs.first(), Some(&PlayerAction::SetRate { rate: 1.0 }), "binding queues the room's rate");
+        let attached = party.attached.as_ref().map(|attached| attached.player).expect("attached");
+        party.commands.push((904, attached, PlayerAction::Pause));
+        party.pump_with(1140, &mut player);
+        assert_eq!(player.runs.last(), Some(&PlayerAction::Pause));
+        assert_eq!(party.tracker.running(), Some(904));
+        for tick in 1..=50 {
+            party.pump_with(1140 + tick * 40, &mut player);
+            assert_eq!(party.tracker.running(), Some(904), "no read confirms the pause yet");
+        }
+        player.progress.paused = true;
+        party.pump_with(3200, &mut player);
+        assert_ne!(party.tracker.running(), Some(904));
+    }
+
+    #[test]
+    fn a_command_for_no_attached_player_or_one_the_player_refuses_ends_at_once() {
+        let mut party = rig(Some(BASE));
+        guest_with_choice(&mut party, 1000);
+        party.commands.push((901, 99, PlayerAction::Pause));
+        let mut player = FakePlayer::on("m1", "12");
+        party.pump_with(1100, &mut player);
+        assert_eq!(party.unanswerable(), 1);
+        assert!(player.runs.is_empty());
+
+        let mut player = FakePlayer::on("m1", "11");
+        player.progress.paused = true;
+        party.pump_with(1200, &mut player);
+        player.refuse = true;
+        let attached = party.attached.as_ref().map(|attached| attached.player).expect("attached");
+        party.commands.push((902, attached, PlayerAction::Seek { position_ms: 1_000 }));
+        party.pump_with(1300, &mut player);
+        assert_eq!(player.runs.last(), Some(&PlayerAction::Seek { position_ms: 1_000 }));
+        assert_ne!(party.tracker.running(), Some(902), "a refusal is not tracked");
+    }
+
+    #[test]
+    fn a_speed_rounds_to_one_the_player_offers_and_the_current_one_needs_no_reload() {
+        for (rate, permille) in [(0.96, 1000), (1.04, 1000), (1.5, 1500), (1.44, 1500), (0.3, 500), (2.5, 2000), (1.0, 1000), (1.13, 1250), (0.63, 750)] {
+            assert_eq!(nearest_rate(&OFFER, rate), Some(permille), "{rate}");
+        }
+        assert_eq!(nearest_rate(&[], 1.5), None);
+
+        let mut party = rig(Some(BASE));
+        guest_with_choice(&mut party, 1000);
+        let mut player = FakePlayer::on("m1", "11");
+        player.progress.paused = true;
+        party.pump_with(1100, &mut player);
+        let attached = party.attached.as_ref().map(|attached| attached.player).expect("attached");
+        party.commands.push((903, attached, PlayerAction::SetRate { rate: 1.04 }));
+        party.pump_with(1200, &mut player);
+        assert_eq!(player.runs.last(), Some(&PlayerAction::SetRate { rate: 1.04 }));
+        assert_ne!(party.tracker.running(), Some(903), "no reload to wait for");
+    }
+}

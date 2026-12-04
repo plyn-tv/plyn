@@ -168,7 +168,7 @@ pub(crate) fn parse_reference(reference: &str) -> Option<(&str, &str, i64)> {
     Some((machine, rating_key, version))
 }
 
-pub(crate) fn resolve(media: &Json, library: &impl Library) -> Resolution {
+pub(crate) fn resolve(media: &Json, library: &(impl Library + ?Sized)) -> Resolution {
     let servers = library.servers();
     let mut found: Vec<Candidate> = Vec::new();
     let mut via = None;
@@ -204,7 +204,7 @@ pub(crate) fn resolve(media: &Json, library: &impl Library) -> Resolution {
     Resolution { answer, via, unanswered }
 }
 
-pub(crate) fn probe(reference: &str, library: &impl Library) -> Option<i64> {
+pub(crate) fn probe(reference: &str, library: &(impl Library + ?Sized)) -> Option<i64> {
     let (machine, rating_key, version) = parse_reference(reference)?;
     let item = library.item(machine, rating_key)?;
     let media = item.media.iter().find(|media| media.id.0 == version)?;
@@ -216,7 +216,7 @@ pub(crate) fn describe_playing(
     rating_key: &str,
     part_id: i64,
     player_duration_ms: Option<i64>,
-    library: &impl Library,
+    library: &(impl Library + ?Sized),
 ) -> Option<(Json, String)> {
     let item = library.item(machine, rating_key)?;
     let show = (item.kind == "episode" && is_key(&item.grandparent_rating_key))

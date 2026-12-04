@@ -32,6 +32,15 @@ impl CatalogIds {
         ids
     }
 
+    pub fn from_untrusted(plex: Option<&str>, imdb_id: Option<&str>, tmdb_id: Option<&str>, tvdb_id: Option<&str>) -> CatalogIds {
+        CatalogIds {
+            plex: plex.filter(|guid| is_plex_guid(guid)).map(str::to_owned),
+            imdb: imdb_id.and_then(imdb),
+            tmdb: tmdb_id.and_then(decimal),
+            tvdb: tvdb_id.and_then(decimal),
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.plex.is_none() && !self.has_catalogue_id()
     }
@@ -92,6 +101,13 @@ fn legacy_id(guid: &str) -> Option<(Namespace, String)> {
         "com.plexapp.agents.thetvdb" => decimal(value).map(|value| (Namespace::Tvdb, value)),
         _ => None,
     }
+}
+
+fn is_plex_guid(guid: &str) -> bool {
+    let Some((kind, hex)) = guid.strip_prefix("plex://").and_then(|rest| rest.split_once('/')) else {
+        return false;
+    };
+    matches!(kind, "movie" | "show" | "season" | "episode") && hex.len() == 24 && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 fn imdb(value: &str) -> Option<String> {

@@ -1,10 +1,11 @@
 use super::adapters::watch_party::{Arrival, WatchPartyAdapter};
+use super::watch_party_media as copies;
 #[cfg(any(test, feature = "devtriggers"))]
 use plx_owp::party::{PartyError, PartyState};
 use plx_owp::party::{
     HostError, Moment, Outcome, Party, PartyEffect, PartyEvent, PartyInput, Relays, RelaysEffect, RelaysInput, Request,
 };
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub(crate) const EXIT_WAIT_MS: u32 = 1000;
 
@@ -50,6 +51,8 @@ pub(crate) struct WatchParty {
     outcomes: Vec<(u64, Outcome)>,
     events: Vec<PartyEvent>,
     unanswerable: usize,
+    cancelled_searches: BTreeSet<u64>,
+    cancelled_probes: BTreeSet<u64>,
 }
 
 impl WatchParty {
@@ -66,6 +69,8 @@ impl WatchParty {
             outcomes: Vec::new(),
             events: Vec::new(),
             unanswerable: 0,
+            cancelled_searches: BTreeSet::new(),
+            cancelled_probes: BTreeSet::new(),
         }
     }
 
@@ -91,6 +96,8 @@ impl WatchParty {
         self.party = Some(party);
         self.generation += 1;
         self.refreshes.clear();
+        self.cancelled_searches.clear();
+        self.cancelled_probes.clear();
         Ok(())
     }
 
@@ -192,6 +199,11 @@ impl WatchParty {
                         self.run_all(inputs);
                     }
                 }
+                arrival @ (Arrival::Resolved { .. } | Arrival::Probed { .. }) => {
+                    if let Some(input) = self.answered(arrival) {
+                        self.run(input);
+                    }
+                }
             }
         }
         loop {
@@ -206,6 +218,27 @@ impl WatchParty {
             } else {
                 break;
             }
+        }
+    }
+
+    fn answered(&mut self, arrival: Arrival) -> Option<PartyInput> {
+        let at = self.moment();
+        match arrival {
+            Arrival::Resolved { key: (generation, search), resolution } => {
+                if generation != self.generation || self.cancelled_searches.remove(&search) {
+                    return None;
+                }
+                plx_base::eventlog::log(&copies::resolve_line(search, &resolution));
+                Some(PartyInput::Resolved { at, search, answer: resolution.answer })
+            }
+            Arrival::Probed { key: (generation, probe), duration_ms } => {
+                if generation != self.generation || self.cancelled_probes.remove(&probe) {
+                    return None;
+                }
+                plx_base::eventlog::log(&copies::probe_line(probe, duration_ms));
+                Some(PartyInput::Probed { at, probe, duration_ms })
+            }
+            Arrival::Net { .. } | Arrival::Got { .. } => None,
         }
     }
 
@@ -246,15 +279,14 @@ impl WatchParty {
                 self.unanswerable += 1;
                 inputs.push_back(PartyInput::CommandDone { at, cmd, result: Err(HostError::new("no player is attached")) });
             }
-            PartyEffect::Resolve { search, .. } => {
-                self.unanswerable += 1;
-                inputs.push_back(PartyInput::Resolved { at, search, answer: Err(HostError::new("no resolver")) });
+            PartyEffect::Resolve { search, media } => self.adapter.resolve((generation, search), media),
+            PartyEffect::Probe { probe, candidate } => self.adapter.probe((generation, probe), candidate),
+            PartyEffect::CancelResolve { search } => {
+                self.cancelled_searches.insert(search);
             }
-            PartyEffect::Probe { probe, .. } => {
-                self.unanswerable += 1;
-                inputs.push_back(PartyInput::Probed { at, probe, duration_ms: None });
+            PartyEffect::CancelProbe { probe } => {
+                self.cancelled_probes.insert(probe);
             }
-            PartyEffect::CancelResolve { .. } | PartyEffect::CancelProbe { .. } => {}
             PartyEffect::Done { call, outcome } => self.outcomes.push((call, outcome)),
             PartyEffect::Event(event) => self.events.push(event),
             PartyEffect::Draw => inputs.push_back(PartyInput::Drawn { at, u: self.adapter.draw() }),

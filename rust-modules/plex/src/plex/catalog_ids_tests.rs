@@ -93,6 +93,25 @@ fn ids_are_shared_or_contradicted_only_where_both_sides_hold_the_same_catalogue(
 }
 
 #[test]
+fn ids_from_outside_are_kept_only_in_the_shapes_plex_writes_them() {
+    assert_eq!(
+        CatalogIds::from_untrusted(Some("plex://show/00000000000000000000000a"), Some("TT0000001"), Some("10001"), Some("20001")),
+        ids(Some("plex://show/00000000000000000000000a"), Some("tt0000001"), Some("10001"), Some("20001"))
+    );
+    for guid in [
+        "plex://movie/00000000000000000000000",
+        "plex://movie/0000000000000000000000001,",
+        "plex://track/000000000000000000000001",
+        "plex://movie/00000000000000000000000g",
+        "com.plexapp.agents.imdb://tt0000001?lang=en",
+        "plex://movie/",
+    ] {
+        assert_eq!(CatalogIds::from_untrusted(Some(guid), None, None, None).plex, None, "{guid}");
+    }
+    assert!(CatalogIds::from_untrusted(None, Some("tt1,tt2"), Some("1?x=1"), Some("../2")).is_empty());
+}
+
+#[test]
 fn a_row_without_a_guid_array_or_with_a_null_one_has_no_catalogue_ids() {
     assert!(ids_of(r#"{"ratingKey":"401","type":"movie"}"#).is_empty());
     assert!(ids_of(r#"{"ratingKey":"402","type":"movie","Guid":null}"#).is_empty());

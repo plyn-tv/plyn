@@ -58,7 +58,7 @@ fn movie(title: &str, year: Option<i64>, ids: CatalogIds) -> TitleQuery {
     TitleQuery::Movie(TitleIdentity { title: title.to_owned(), year, ids })
 }
 
-fn search(query: &TitleQuery, route: impl Fn(&str) -> Option<String>) -> (Result<Vec<Metadata>, GuidLookupError>, Vec<String>) {
+fn search(query: &TitleQuery, route: impl Fn(&str) -> Option<String>) -> (Result<TitleCopies, GuidLookupError>, Vec<String>) {
     let seen = RefCell::new(Vec::new());
     let found = title_copies(query, |path| {
         seen.borrow_mut().push(path.to_owned());
@@ -67,8 +67,12 @@ fn search(query: &TitleQuery, route: impl Fn(&str) -> Option<String>) -> (Result
     (found, seen.into_inner())
 }
 
-fn keys(found: Result<Vec<Metadata>, GuidLookupError>) -> Result<Vec<String>, GuidLookupError> {
-    found.map(|rows| rows.into_iter().map(|row| row.rating_key).collect())
+fn keys(found: Result<TitleCopies, GuidLookupError>) -> Result<Vec<String>, GuidLookupError> {
+    found.map(|copies| copies.rows.into_iter().map(|row| row.rating_key).collect())
+}
+
+fn route(found: &Result<TitleCopies, GuidLookupError>) -> Option<CopyRoute> {
+    found.as_ref().ok().and_then(|copies| copies.route)
 }
 
 fn is_guid_lookup(path: &str, plex_type: i64) -> bool {
@@ -88,6 +92,7 @@ fn the_exact_plex_guid_comes_first_and_a_row_sharing_no_id_is_dropped() {
         }
         path.starts_with("/hubs/search?").then(|| hub("movie", &[]))
     });
+    assert_eq!(route(&found), Some(CopyRoute::Id));
     assert_eq!(keys(found), Ok(vec!["11".to_owned(), "12".to_owned()]));
     let lookup = seen.iter().find(|path| is_guid_lookup(path, 1)).expect("a guid lookup");
     assert!(lookup.contains("guid=plex%3A%2F%2Fmovie%2F000000000000000000000011,"), "{lookup}");
@@ -111,6 +116,7 @@ fn a_tv_search_takes_shows_only_from_the_show_hub() {
         }
         path.contains("show.id=41&").then(|| listing(&[episode("51", 1, 1, &[])]))
     });
+    assert_eq!(route(&found), Some(CopyRoute::Title));
     assert_eq!(keys(found), Ok(vec!["51".to_owned()]));
     assert!(seen.iter().all(|path| !path.contains("show.id=91&")), "{seen:?}");
 }
@@ -151,6 +157,7 @@ fn without_an_id_match_the_fallback_folds_the_title_and_allows_one_year_apart() 
             ])
         })
     });
+    assert_eq!(route(&found), Some(CopyRoute::Title));
     assert_eq!(keys(found), Ok(vec!["31".to_owned(), "35".to_owned()]));
     assert_eq!(seen.iter().filter(|path| path.starts_with("/hubs/search?")).count(), 1, "{seen:?}");
 }
@@ -199,6 +206,7 @@ fn an_episode_is_found_through_every_copy_of_its_show_and_a_contradicting_one_is
             ])
         })
     });
+    assert_eq!(route(&found), Some(CopyRoute::Id));
     assert_eq!(keys(found), Ok(vec!["61".to_owned(), "51".to_owned()]));
     assert!(seen.iter().any(|path| path == "/library/all?type=4&show.id=41&season.index=1&episode.index=2&includeGuids=1"), "{seen:?}");
 }
@@ -235,7 +243,7 @@ fn a_copy_that_came_without_versions_is_read_again_and_kept_when_the_read_fails(
         })
     });
     let read = read.expect("answered");
-    assert_eq!(read.iter().map(|row| row.media.len()).collect::<Vec<_>>(), vec![1]);
+    assert_eq!(read.rows.iter().map(|row| row.media.len()).collect::<Vec<_>>(), vec![1]);
     assert!(seen.iter().any(|path| path.starts_with("/library/metadata/71?") && path.contains("skipRefresh=1")), "{seen:?}");
     let (failed, _) = search(&query, lookup);
     assert_eq!(keys(failed), Ok(vec!["71".to_owned()]));
@@ -253,6 +261,20 @@ fn the_requests_carry_guids_types_and_search_kinds() {
     assert!(search.starts_with("/hubs/search?query=A%20%26%20B&"), "{search}");
     assert!(search.ends_with("&searchTypes=tv&includeGuids=1&limit=50"), "{search}");
     assert!(title_search_path(Kind::Movie, "A").contains("&searchTypes=movies&"));
+    assert_eq!(catalogue_item_path("7"), "/library/metadata/7?includeGuids=1&skipRefresh=1");
+}
+
+#[test]
+fn nothing_found_has_no_route() {
+    let query = movie("Example", None, ids(None, Some("tt0000001"), None, None));
+    let (found, _) = search(&query, |path| {
+        if is_guid_lookup(path, 1) {
+            return Some(listing(&[]));
+        }
+        path.starts_with("/hubs/search?").then(|| hub("movie", &[]))
+    });
+    assert_eq!(route(&found), None);
+    assert_eq!(keys(found), Ok(Vec::new()));
 }
 
 #[test]

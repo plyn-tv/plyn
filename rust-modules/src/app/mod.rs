@@ -79,6 +79,7 @@ pub(crate) mod deeplink;
 pub(crate) mod reread;
 pub(crate) mod theme_music;
 pub(crate) mod watch_party;
+pub(crate) mod watch_party_media;
 pub(crate) mod run;
 use self::boot::*;
 use self::events::*;

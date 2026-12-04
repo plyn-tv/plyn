@@ -232,3 +232,37 @@ fn leaving_at_exit_waits_for_the_close_and_gives_up_after_the_bound() {
     party.leave_for_exit(|| 1000, || panic!("the close had its answer already"));
     assert!(!fixture(&mut party).abandoned);
 }
+
+#[test]
+fn a_resolve_and_a_probe_go_to_the_library_and_only_live_answers_come_back() {
+    use super::copies::{Resolution, Via};
+    use plx_owp::matching::Candidate;
+    use plx_owp::party::{PartyEffect, PartyInput};
+    let mut party = rig(Some(BASE));
+    let mut inputs = VecDeque::new();
+    party.effect(PartyEffect::Resolve { search: 3, media: movie() }, &mut inputs);
+    party.effect(PartyEffect::Probe { probe: 4, candidate: "m1:11:101".to_owned() }, &mut inputs);
+    assert!(inputs.is_empty(), "{inputs:?}");
+    assert_eq!(fixture(&mut party).resolves, vec![((1, 3), movie())]);
+    assert_eq!(fixture(&mut party).probes, vec![((1, 4), "m1:11:101".to_owned())]);
+
+    let candidate = Candidate { id: "m1:11:101".to_owned(), reference: "m1:11:101".to_owned(), ..Candidate::default() };
+    let found = Resolution { answer: Ok(vec![candidate]), via: Some(Via::Guid), unanswered: 0 };
+    let at = party.moment();
+    assert_eq!(
+        party.answered(Arrival::Resolved { key: (1, 3), resolution: found.clone() }),
+        Some(PartyInput::Resolved { at: at.clone(), search: 3, answer: found.answer.clone() })
+    );
+    assert_eq!(party.answered(Arrival::Resolved { key: (0, 3), resolution: found.clone() }), None, "an earlier party's answer");
+    party.effect(PartyEffect::CancelResolve { search: 5 }, &mut inputs);
+    assert_eq!(party.answered(Arrival::Resolved { key: (1, 5), resolution: found }), None, "a cancelled search");
+
+    assert_eq!(
+        party.answered(Arrival::Probed { key: (1, 4), duration_ms: Some(5000) }),
+        Some(PartyInput::Probed { at, probe: 4, duration_ms: Some(5000) })
+    );
+    party.effect(PartyEffect::CancelProbe { probe: 6 }, &mut inputs);
+    assert_eq!(party.answered(Arrival::Probed { key: (1, 6), duration_ms: Some(1) }), None, "a cancelled probe");
+    assert!(inputs.is_empty(), "{inputs:?}");
+    assert_eq!(party.unanswerable(), 0);
+}

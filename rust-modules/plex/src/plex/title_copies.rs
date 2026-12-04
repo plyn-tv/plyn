@@ -19,6 +19,17 @@ pub enum TitleQuery {
     Episode { show: TitleIdentity, season: i64, episode: i64, ids: CatalogIds },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CopyRoute {
+    Id,
+    Title,
+}
+
+pub struct TitleCopies {
+    pub rows: Vec<Metadata>,
+    pub route: Option<CopyRoute>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Movie,
@@ -49,28 +60,34 @@ impl Kind {
 }
 
 impl Client {
-    pub fn find_title_copies(&self, query: &TitleQuery) -> Result<Vec<Metadata>, GuidLookupError> {
+    pub fn find_title_copies(&self, query: &TitleQuery) -> Result<TitleCopies, GuidLookupError> {
         title_copies(query, |path| self.get_json(path))
+    }
+
+    pub fn catalogue_item(&self, rating_key: &str) -> Option<Metadata> {
+        self.get_json(&catalogue_item_path(rating_key))?.metadata.into_iter().next()
     }
 }
 
 fn title_copies(
     query: &TitleQuery,
     mut fetch: impl FnMut(&str) -> Option<MediaContainer>,
-) -> Result<Vec<Metadata>, GuidLookupError> {
-    let found = match query {
+) -> Result<TitleCopies, GuidLookupError> {
+    let (found, route) = match query {
         TitleQuery::Movie(movie) => titled(Kind::Movie, movie, &mut fetch)?,
         TitleQuery::Episode { show, season, episode, ids } => {
+            let (shows, route) = titled(Kind::Show, show, &mut fetch)?;
             let mut episodes = Vec::new();
-            for show in titled(Kind::Show, show, &mut fetch)? {
+            for show in shows {
                 let rows = answer(&mut fetch, &episode_path(&show.rating_key, *season, *episode))?.metadata;
                 episodes.extend(rows.into_iter().filter(|row| is_episode(row, *season, *episode)));
             }
             episodes.retain(|row| !CatalogIds::of(row).contradicts(ids));
-            episodes
+            (episodes, route)
         }
     };
-    Ok(found.into_iter().map(|row| with_versions(row, &mut fetch)).collect())
+    let rows: Vec<Metadata> = found.into_iter().map(|row| with_versions(row, &mut fetch)).collect();
+    Ok(TitleCopies { route: route.filter(|_| !rows.is_empty()), rows })
 }
 
 fn answer(
@@ -84,7 +101,7 @@ fn titled(
     kind: Kind,
     wanted: &TitleIdentity,
     fetch: &mut impl FnMut(&str) -> Option<MediaContainer>,
-) -> Result<Vec<Metadata>, GuidLookupError> {
+) -> Result<(Vec<Metadata>, Option<CopyRoute>), GuidLookupError> {
     let title = wanted.title.trim();
     let mut searched = None;
     if wanted.ids.has_catalogue_id() || wanted.ids.plex.is_some() {
@@ -106,14 +123,14 @@ fn titled(
             first
         });
         if !rows.is_empty() {
-            return Ok(rows);
+            return Ok((rows, Some(CopyRoute::Id)));
         }
         if wanted.ids.has_catalogue_id() && !title.is_empty() {
             searched = Some(hits);
         }
     }
     if title.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     }
     let hits = match searched {
         Some(hits) => hits,
@@ -123,9 +140,10 @@ fn titled(
     let same =
         hits.into_iter().filter(|hit| fold_title(&hit.title) == folded && years_agree(wanted.year, year_of(hit)));
     if !wanted.ids.has_catalogue_id() {
-        return Ok(same.collect());
+        return Ok((same.collect(), Some(CopyRoute::Title)));
     }
-    Ok(same.take(TITLE_FALLBACK_CHECKS).filter(|hit| !CatalogIds::of(hit).contradicts(&wanted.ids)).collect())
+    let kept = same.take(TITLE_FALLBACK_CHECKS).filter(|hit| !CatalogIds::of(hit).contradicts(&wanted.ids)).collect();
+    Ok((kept, Some(CopyRoute::Title)))
 }
 
 fn is_exact(row: &Metadata, wanted: &CatalogIds) -> bool {
@@ -183,6 +201,10 @@ fn title_search_path(kind: Kind, title: &str) -> String {
         .int("includeGuids", 1)
         .int("limit", TITLE_SEARCH_LIMIT)
         .build()
+}
+
+fn catalogue_item_path(rating_key: &str) -> String {
+    QueryBuilder::new(format!("/library/metadata/{rating_key}")).int("includeGuids", 1).int("skipRefresh", 1).build()
 }
 
 fn episode_path(show_rating_key: &str, season: i64, episode: i64) -> String {

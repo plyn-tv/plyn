@@ -50,6 +50,13 @@ pub(crate) enum Press {
     Rate { permille: i32 },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Seat {
+    Alone,
+    Host,
+    Guest { can_control: bool },
+}
+
 fn request_of(press: Press) -> Request {
     match press {
         Press::Play => Request::Play,
@@ -214,6 +221,34 @@ impl WatchParty {
         let call = self.calls;
         self.run(PartyInput::Call { at: self.moment(), call, request });
         Some(call)
+    }
+
+    pub(crate) fn seat(&self) -> Seat {
+        let Some(state) = self.party.as_ref().map(Party::state).filter(|state| state.room.is_some()) else {
+            return Seat::Alone;
+        };
+        if state.is_host {
+            Seat::Host
+        } else {
+            Seat::Guest { can_control: state.can_control }
+        }
+    }
+
+    #[cfg(all(test, feature = "sim", feature = "play-feed"))]
+    pub(crate) fn guest_for_test(control: &str) -> WatchParty {
+        let mut party = WatchParty::new(WatchPartyAdapter::fixture());
+        party.start("Ann", Some("http://relay.test")).expect("Ann and this build's client pass the checks");
+        party.call(1000, Request::Join { code: "K7MQ2X".to_owned(), create: false });
+        let key = party.adapter.fixture_mut().opened.last().expect("a join opens a connection").0;
+        party.adapter.fixture_mut().arrive(Arrival::Net { key, event: plx_owp::party::NetEvent::Opened });
+        party.pump(1000);
+        let joined = format!(
+            r#"{{"type":"joined","code":"K7MQ2X","you":{{"peerId":"ann","token":"ann-ttttttttttttttttttttttttttttttttttttttt"}},"room":{{"rev":7,"code":"K7MQ2X","epoch":2,"phase":"paused","positionMs":60000,"atMs":1000000,"rate":1,"control":"{control}","locked":false,"waitingOn":[],"participants":[{{"peerId":"ben","name":"Ben","client":"Example/1.0","host":true,"connected":true,"player":"ready","match":{{"state":"matched","deltaMs":0}},"offsetMs":0}},{{"peerId":"ann","name":"Ann","client":"PlxNative/0.0.0-test","host":false,"connected":true,"player":"idle","match":null,"offsetMs":0}}]}},"media":{{"kind":"movie","title":"Sintel","year":2010,"durationMs":888000}},"serverTime":1000000}}"#
+        );
+        party.adapter.fixture_mut().arrive(Arrival::Net { key, event: plx_owp::party::NetEvent::Text(joined) });
+        party.pump(1000);
+        party.attached = Some(Attached { player: 1, file: PlayingFile { machine: "m1".to_owned(), rating_key: "11".to_owned(), part_id: 1011 } });
+        party
     }
 
     pub(crate) fn route(&mut self, tick: u32, press: Press) -> bool {

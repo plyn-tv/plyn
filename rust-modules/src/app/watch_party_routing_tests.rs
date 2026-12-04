@@ -118,3 +118,51 @@ fn a_transport_press_asks_the_room_for_the_state_the_player_would_take() {
         assert_eq!(transport_press(play, viewer_paused), press, "{play:?} {viewer_paused}");
     }
 }
+
+#[test]
+fn a_guest_never_steps_the_queue_and_skips_only_with_control() {
+    use crate::app::watch_party::Seat;
+    for (seat, queue, skip) in [
+        (Seat::Alone, true, true),
+        (Seat::Host, true, true),
+        (Seat::Guest { can_control: true }, false, true),
+        (Seat::Guest { can_control: false }, false, false),
+    ] {
+        assert_eq!(room_allows_queue(seat), queue, "{seat:?}");
+        assert_eq!(room_allows_skip(seat), skip, "{seat:?}");
+    }
+}
+
+#[test]
+fn a_joined_guest_is_seated_with_the_room_s_control() {
+    use crate::app::watch_party::Seat;
+    assert_eq!(WatchParty::guest_for_test("host").seat(), Seat::Guest { can_control: false });
+    assert_eq!(WatchParty::guest_for_test("everyone").seat(), Seat::Guest { can_control: true });
+    assert_eq!(WatchParty::in_room_for_test().seat(), Seat::Alone);
+}
+
+#[test]
+fn a_guest_without_control_has_skip_intro_and_auto_skip_off() {
+    let _serial = plx_base::testlock::serial();
+    for (control, reaches_the_room) in [("host", 0), ("everyone", 1)] {
+        let mut app = app();
+        app.runtime.watch_party.driver = WatchParty::guest_for_test(control);
+        app.runtime.watch_party.driver.take_outcomes();
+        let prompt = plx_appkit::skip_pill::Prompt {
+            kind: plx_data::metadata::MarkerKind::Intro,
+            marker: plx_data::metadata::Marker { kind: plx_data::metadata::MarkerKind::Intro, start_ms: 30_000, end_ms: 90_000, final_seg: false },
+            action: plx_appkit::skip_pill::SkipAction::Seek(90_000_000_000),
+            automatic: true,
+        };
+        perform_skip_prompt(
+            &mut app.player,
+            &mut app.adapters.player,
+            &mut app.repause_at,
+            prompt,
+            &mut app.refresh_hubs,
+            &mut app.pages,
+            &mut app.runtime.bridge(&mut app.bridge),
+        );
+        assert_eq!(presses_the_room_got(&mut app), reaches_the_room, "{control}");
+    }
+}

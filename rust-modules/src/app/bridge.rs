@@ -3852,6 +3852,10 @@ impl Bridge<'_> {
         crate::dev::watch_party_log(self.watch_party);
     }
 
+    pub(crate) fn watch_party_seat(&self) -> super::watch_party::Seat {
+        self.watch_party.seat()
+    }
+
     pub(crate) fn watch_party_route(&mut self, now: u32, press: super::watch_party::Press) -> bool {
         self.watch_party.route(now, press)
     }

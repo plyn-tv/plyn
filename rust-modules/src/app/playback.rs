@@ -1335,7 +1335,7 @@ pub(crate) fn play_up_next(
     pages: &mut plx_ui::dispatch::Dispatcher<super::bridge::AppHost>,
     bridge: &mut super::bridge::Bridge,
 ) -> bool {
-    if plx_media::player::server_stop_applies(ps) {
+    if plx_media::player::server_stop_applies(ps) || !room_allows_queue(bridge.watch_party_seat()) {
         return false;
     }
     // clone off the `&'static` store BEFORE anything can replace it (see `Countdown::take`)
@@ -1572,6 +1572,7 @@ pub(crate) fn perform_hud_command(
             super::bridge::send_player_message(pages,
                 plx_screens::registry::AppMsg::PlayerHudCommand { command, now });
         }
+        HudCommand::Previous | HudCommand::Next if !room_allows_queue(bridge.watch_party_seat()) => return,
         HudCommand::Previous => {
             queue_transport::step(&mut player.session, pa, QueueStep::Previous, pages, bridge);
             return;
@@ -1608,6 +1609,14 @@ pub(crate) fn perform_hud_command(
 /// Perform a [`PlayerReq::Transport`](plx_screens::registry::PlayerReq::Transport): the play/pause toggle (or a one-way PLAY or PAUSE), then keep the
 /// transport up. The one path the keys, OK on the picture, a panel's fall-through and the
 /// `toggle_play` command share.
+fn room_allows_queue(seat: super::watch_party::Seat) -> bool {
+    !matches!(seat, super::watch_party::Seat::Guest { .. })
+}
+
+fn room_allows_skip(seat: super::watch_party::Seat) -> bool {
+    !matches!(seat, super::watch_party::Seat::Guest { can_control: false })
+}
+
 fn transport_press(play: Option<bool>, viewer_paused: bool) -> super::watch_party::Press {
     if super::lifecycle::transport_target(play, viewer_paused) {
         super::watch_party::Press::Pause
@@ -2315,7 +2324,7 @@ fn perform_skip_prompt(player: &mut plx_media::player::machine::Player,
     pr: plx_appkit::skip_pill::Prompt, refresh_hubs: &mut bool,
     pages: &mut plx_ui::dispatch::Dispatcher<super::bridge::AppHost>, bridge: &mut super::bridge::Bridge) -> bool {
     use plx_appkit::skip_pill::SkipAction;
-    if plx_media::player::server_stop_applies(&player.session) {
+    if plx_media::player::server_stop_applies(&player.session) || !room_allows_skip(bridge.watch_party_seat()) {
         return false;
     }
     bridge.metadata_run(plx_data::stores::metadata::MetadataCmd::MarkSkipped(pr.marker));

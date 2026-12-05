@@ -202,6 +202,10 @@ whether the player page is up):
   `set_play_rate`), never through the keys. `CommandTracker` answers `CommandDone` when the reads confirm it,
   or after 10 s (`COMMAND_LIMIT_MS`, as Plezy's `landingTimeout`): a seek and a speed change are full
   reloads, 1.6 to 2.3 s on a webOS 7 set.
+- A seek is timed from the command to the reads that confirm it, and the room moves on while it reloads: a
+  seek run while the player plays aims ahead by the last landing time, less the SDK's 250 ms seek lead, and
+  never past the end margin. A paused player lands where it was asked; a seek closed by the 10 s limit or
+  by a detach is not a landing time.
 - A speed rounds to the nearest one the playback offers, and one that rounds to the current speed changes
   nothing: the SDK's drift nudges (×0.96, ×1.04) would otherwise reload the player each time. A viewer's speed
   pick reaches the room only when this playback offers that speed on the Feed backend; otherwise it changes

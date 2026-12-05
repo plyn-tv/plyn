@@ -507,6 +507,67 @@ mod room_player {
     }
 
     #[test]
+    fn a_seek_while_playing_lands_ahead_by_the_last_measured_landing() {
+        let mut party = rig(Some(BASE));
+        guest_with_choice(&mut party, 1000);
+        let mut player = FakePlayer::on("m1", "11");
+        party.pump_with(1100, &mut player);
+        let attached = party.attached.as_ref().map(|attached| attached.player).expect("attached");
+        party.commands.push((901, attached, PlayerAction::Seek { position_ms: 70_000 }));
+        player.progress.settled = false;
+        party.pump_with(1200, &mut player);
+        assert_eq!(player.runs.last(), Some(&PlayerAction::Seek { position_ms: 70_000 }), "nothing measured yet");
+        party.pump_with(2500, &mut player);
+        player.progress.settled = true;
+        party.pump_with(3200, &mut player);
+        assert_eq!(party.landing_ms, 2000);
+
+        party.commands.push((902, attached, PlayerAction::Seek { position_ms: 70_000 }));
+        party.pump_with(3300, &mut player);
+        assert_eq!(player.runs.last(), Some(&PlayerAction::Seek { position_ms: 71_750 }), "2000 ms less the SDK's 250 ms lead");
+    }
+
+    #[test]
+    fn a_seek_ahead_stops_at_the_end_margin_and_a_paused_player_is_not_led() {
+        let mut party = rig(Some(BASE));
+        guest_with_choice(&mut party, 1000);
+        let mut player = FakePlayer::on("m1", "11");
+        party.pump_with(1100, &mut player);
+        let attached = party.attached.as_ref().map(|attached| attached.player).expect("attached");
+        party.landing_ms = 2000;
+        party.commands.push((901, attached, PlayerAction::Seek { position_ms: 886_000 }));
+        party.pump_with(1200, &mut player);
+        assert_eq!(player.runs.last(), Some(&PlayerAction::Seek { position_ms: 887_000 }), "the 888 s file stops 1 s short");
+        party.pump_with(1300, &mut player);
+        party.landing_ms = 2000;
+        player.progress.paused = true;
+        party.pump_with(1400, &mut player);
+        party.commands.push((902, attached, PlayerAction::Seek { position_ms: 70_000 }));
+        party.pump_with(1500, &mut player);
+        assert_eq!(player.runs.last(), Some(&PlayerAction::Seek { position_ms: 70_000 }), "a paused player waits where it lands");
+    }
+
+    #[test]
+    fn a_seek_cut_short_or_out_of_time_is_not_a_landing() {
+        let mut party = rig(Some(BASE));
+        guest_with_choice(&mut party, 1000);
+        let mut player = FakePlayer::on("m1", "11");
+        party.pump_with(1100, &mut player);
+        let attached = party.attached.as_ref().map(|attached| attached.player).expect("attached");
+        party.commands.push((901, attached, PlayerAction::Seek { position_ms: 70_000 }));
+        player.progress.settled = false;
+        party.pump_with(1200, &mut player);
+        party.pump_with(11_300, &mut player);
+        assert_eq!(party.landing_ms, 0, "the 10 s limit closed it");
+
+        party.commands.push((902, attached, PlayerAction::Seek { position_ms: 70_000 }));
+        party.pump_with(11_400, &mut player);
+        player.file = None;
+        party.pump_with(13_400, &mut player);
+        assert_eq!(party.landing_ms, 0, "the file closed under it");
+    }
+
+    #[test]
     fn a_speed_rounds_to_one_the_player_offers_and_the_current_one_needs_no_reload() {
         for (rate, permille) in [(0.96, 1000), (1.04, 1000), (1.5, 1500), (1.44, 1500), (0.3, 500), (2.5, 2000), (1.0, 1000), (1.13, 1250), (0.63, 750)] {
             assert_eq!(nearest_rate(&OFFER, rate), Some(permille), "{rate}");

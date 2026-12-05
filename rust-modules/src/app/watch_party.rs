@@ -1,13 +1,14 @@
 use super::adapters::watch_party::{Arrival, WatchPartyAdapter};
 use super::watch_party_media as copies;
 use super::watch_party_player::{NoPlayer, PlayerPort, PlayingFile};
-use super::watch_party_tracker::{CommandTracker, TrackerEffect, TrackerEvent};
+use super::watch_party_tracker::{CommandTracker, TrackerEffect, TrackerEvent, COMMAND_LIMIT_MS};
 #[cfg(any(test, feature = "devtriggers"))]
 use plx_owp::party::{PartyError, PartyState};
 use plx_owp::party::{
     HostError, Moment, Outcome, Party, PartyEffect, PartyEvent, PartyInput, PlayerAction, Reads, Relays, RelaysEffect,
     RelaysInput, Request,
 };
+use plx_owp::reconcile::{END_MARGIN_MS, SEEK_LEAD_MS};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub(crate) const EXIT_WAIT_MS: u32 = 1000;
@@ -104,6 +105,8 @@ pub(crate) struct WatchParty {
     position_ms: Option<i64>,
     suspended: bool,
     rejoin: bool,
+    landing_ms: i64,
+    seek_started: Option<(u64, i64)>,
     #[cfg(any(test, feature = "devtriggers"))]
     watch_wanted: bool,
 }
@@ -137,6 +140,8 @@ impl WatchParty {
             position_ms: None,
             suspended: false,
             rejoin: false,
+            landing_ms: 0,
+            seek_started: None,
             #[cfg(any(test, feature = "devtriggers"))]
             watch_wanted: false,
         }
@@ -175,6 +180,8 @@ impl WatchParty {
         self.unshared = None;
         self.last_seat = Seat::Alone;
         self.rejoin = false;
+        self.landing_ms = 0;
+        self.seek_started = None;
         Ok(())
     }
 
@@ -459,6 +466,7 @@ impl WatchParty {
     fn detach(&mut self, tick: u32) {
         let Some(attached) = self.attached.take() else { return };
         self.reads = None;
+        self.seek_started = None;
         self.track(TrackerEvent::Detached);
         self.call(tick, Request::DetachPlayer { player: Some(attached.player) });
     }
@@ -490,14 +498,33 @@ impl WatchParty {
         let mut effects = Vec::new();
         self.tracker.step(event, &mut effects);
         for TrackerEffect::Done { cmd } in effects {
+            self.landed();
             self.run(PartyInput::CommandDone { at: self.moment(), cmd, result: Ok(()) });
         }
+    }
+
+    fn landed(&mut self) {
+        let Some((seek, since_ms)) = self.seek_started.take() else { return };
+        let took_ms = self.now_ms - since_ms;
+        if took_ms < COMMAND_LIMIT_MS {
+            self.landing_ms = took_ms;
+            plx_base::eventlog::log(&format!("watchparty: seek {seek} landed in {took_ms} ms"));
+        }
+    }
+
+    fn ahead_of_landing(&self, action: PlayerAction) -> PlayerAction {
+        let PlayerAction::Seek { position_ms } = action else { return action };
+        let Some(reads) = self.reads.as_ref().filter(|reads| !reads.paused) else { return action };
+        let ahead_ms = position_ms.saturating_add((self.landing_ms - SEEK_LEAD_MS).max(0));
+        let end_ms = reads.duration_ms.filter(|ms| *ms > 0).map(|ms| (ms - END_MARGIN_MS).max(position_ms));
+        PlayerAction::Seek { position_ms: end_ms.map_or(ahead_ms, |end_ms| ahead_ms.min(end_ms)) }
     }
 
     fn execute(&mut self, player: &mut impl PlayerPort) {
         while !self.commands.is_empty() {
             for (cmd, target, action) in std::mem::take(&mut self.commands) {
                 let attached = self.attached.as_ref().is_some_and(|attached| attached.player == target);
+                let action = self.ahead_of_landing(action);
                 let result = if attached {
                     player.run(action)
                 } else {
@@ -505,7 +532,12 @@ impl WatchParty {
                     Err(HostError::new("no player is attached"))
                 };
                 match result {
-                    Ok(Some(expect)) => self.track(TrackerEvent::Started { cmd, expect, now_ms: self.now_ms }),
+                    Ok(Some(expect)) => {
+                        self.track(TrackerEvent::Started { cmd, expect, now_ms: self.now_ms });
+                        if matches!(action, PlayerAction::Seek { .. }) {
+                            self.seek_started = Some((cmd, self.now_ms));
+                        }
+                    }
                     Ok(None) => self.run(PartyInput::CommandDone { at: self.moment(), cmd, result: Ok(()) }),
                     Err(error) => self.run(PartyInput::CommandDone { at: self.moment(), cmd, result: Err(error) }),
                 }

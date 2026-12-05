@@ -202,15 +202,17 @@ whether the player page is up):
   `set_play_rate`), never through the keys. `CommandTracker` answers `CommandDone` when the reads confirm it,
   or after 10 s (`COMMAND_LIMIT_MS`, as Plezy's `landingTimeout`): a seek and a speed change are full
   reloads, 1.6 to 2.3 s on a webOS 7 set.
-- A seek is timed from the command to the reads that confirm it, and the room moves on while it reloads: a
-  seek run while the player plays aims ahead by the last landing time, less the SDK's 250 ms seek lead, and
-  never past the end margin. A paused player lands where it was asked; a seek closed by the 10 s limit or
-  by a detach is not a landing time.
+- A seek is timed from the command to the reads that confirm it. A seek the SDK runs while the room's
+  timeline is running aims ahead by the last landing time at the room's speed, less the SDK's 250 ms seek
+  lead, and never past the end margin: the room moves on while this player reloads. The viewer's own seek,
+  and any seek while the room is paused or waiting, lands where it was asked, since the room waits there
+  (SPEC.md §7.8). A seek closed by the 10 s limit or by a detach is not a landing time.
 - The player attaches without rate control (`canSetRate` false), so the SDK follows drift by seeking alone,
   past 1 s (SDK.md §11.2), and never nudges the speed: a speed change here is a reload, and the playback offers
   only the 0.25 steps of `PLAY_RATES`. The runtime sets the room's speed on the player itself when it changes,
   never while a command runs, rounded to the nearest one the playback offers; one that rounds to the current
-  speed changes nothing. A viewer's speed
+  speed changes nothing. While the room plays, the speed reload goes straight to the room's position with
+  the same lead, so the change costs one reload. A viewer's speed
   pick reaches the room only when this playback offers that speed on the Feed backend; otherwise it changes
   nothing.
 - With a player attached, the viewer's PLAY, PAUSE, scrub, chapters, Skip Intro and speed ask the room

@@ -67,6 +67,13 @@ fn request_of(press: Press) -> Request {
     }
 }
 
+fn ahead_ms(position_ms: i64, landing_ms: i64, rate: f64, duration_ms: Option<i64>) -> i64 {
+    let lead_ms = ((landing_ms as f64 * rate).round() as i64 - SEEK_LEAD_MS).max(0);
+    let ahead_ms = position_ms.saturating_add(lead_ms);
+    let end_ms = duration_ms.filter(|ms| *ms > 0).map(|ms| (ms - END_MARGIN_MS).max(position_ms));
+    end_ms.map_or(ahead_ms, |end_ms| ahead_ms.min(end_ms))
+}
+
 struct Attached {
     player: u64,
     file: PlayingFile,
@@ -108,6 +115,7 @@ pub(crate) struct WatchParty {
     landing_ms: i64,
     seek_started: Option<(u64, i64)>,
     room_rate_set: Option<f64>,
+    pressed: BTreeSet<u64>,
     #[cfg(any(test, feature = "devtriggers"))]
     watch_wanted: bool,
 }
@@ -144,6 +152,7 @@ impl WatchParty {
             landing_ms: 0,
             seek_started: None,
             room_rate_set: None,
+            pressed: BTreeSet::new(),
             #[cfg(any(test, feature = "devtriggers"))]
             watch_wanted: false,
         }
@@ -185,6 +194,7 @@ impl WatchParty {
         self.landing_ms = 0;
         self.seek_started = None;
         self.room_rate_set = None;
+        self.pressed.clear();
         Ok(())
     }
 
@@ -328,7 +338,10 @@ impl WatchParty {
         if !self.takes_presses() {
             return false;
         }
+        let queued = self.commands.len();
         self.call(tick, request_of(press));
+        let pressed: Vec<u64> = self.commands[queued..].iter().map(|(cmd, _, _)| *cmd).collect();
+        self.pressed.extend(pressed);
         true
     }
 
@@ -466,8 +479,20 @@ impl WatchParty {
             return;
         }
         self.room_rate_set = Some(rate);
-        if player.run(PlayerAction::SetRate { rate }).is_err() {
-            plx_base::eventlog::log("watchparty: this playback cannot play the room's speed");
+        match player.run(PlayerAction::SetRate { rate }) {
+            Ok(Some(_)) => self.join_the_room(player),
+            Ok(None) => {}
+            Err(_) => plx_base::eventlog::log("watchparty: this playback cannot play the room's speed"),
+        }
+    }
+
+    fn join_the_room(&mut self, player: &mut impl PlayerPort) {
+        let Some(state) = self.party.as_ref().map(Party::state).filter(|_| self.room_running()) else { return };
+        let Some(room_ms) = state.room_position_ms(self.now_ms) else { return };
+        let target_ms = room_ms.saturating_add(state.offset_ms).saturating_add(SEEK_LEAD_MS).max(0);
+        let seek = self.ahead_of_landing(PlayerAction::Seek { position_ms: target_ms });
+        if player.run(seek).is_err() {
+            plx_base::eventlog::log("watchparty: the speed reload could not move to the room position");
         }
     }
 
@@ -534,17 +559,20 @@ impl WatchParty {
 
     fn ahead_of_landing(&self, action: PlayerAction) -> PlayerAction {
         let PlayerAction::Seek { position_ms } = action else { return action };
-        let Some(reads) = self.reads.as_ref().filter(|reads| !reads.paused) else { return action };
-        let ahead_ms = position_ms.saturating_add((self.landing_ms - SEEK_LEAD_MS).max(0));
-        let end_ms = reads.duration_ms.filter(|ms| *ms > 0).map(|ms| (ms - END_MARGIN_MS).max(position_ms));
-        PlayerAction::Seek { position_ms: end_ms.map_or(ahead_ms, |end_ms| ahead_ms.min(end_ms)) }
+        let duration_ms = self.reads.as_ref().and_then(|reads| reads.duration_ms);
+        PlayerAction::Seek { position_ms: ahead_ms(position_ms, self.landing_ms, self.room_rate().unwrap_or(1.0), duration_ms) }
+    }
+
+    fn room_running(&self) -> bool {
+        self.party.as_ref().is_some_and(|party| party.state().room_running(self.now_ms))
     }
 
     fn execute(&mut self, player: &mut impl PlayerPort) {
         while !self.commands.is_empty() {
             for (cmd, target, action) in std::mem::take(&mut self.commands) {
                 let attached = self.attached.as_ref().is_some_and(|attached| attached.player == target);
-                let action = self.ahead_of_landing(action);
+                let led = !self.pressed.remove(&cmd) && self.room_running();
+                let action = if led { self.ahead_of_landing(action) } else { action };
                 let result = if attached {
                     player.run(action)
                 } else {

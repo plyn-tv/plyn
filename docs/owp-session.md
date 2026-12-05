@@ -61,7 +61,8 @@ attached. The reads ride on every input, so a step or a status always sees the p
 | `Event(..)` | Tell the app (SDK.md §15). |
 | `Draw` | Draw a random number and send `Drawn`. |
 
-`state()` is the published state after the last input, and `room_position_ms(now)` the room's position.
+`state()` is the published state after the last input, `room_position_ms(now)` the room's position, and
+`room_running(now)` whether its timeline is running.
 `state().room` and an `Action`'s `room` hold only the room fields of SDK.md §16.6, with each participant and
 its match cut the same way: no `type`, `media`, `action` or unknown member.
 
@@ -203,10 +204,12 @@ whether the player page is up):
   or after 10 s (`COMMAND_LIMIT_MS`, as Plezy's `landingTimeout`): a seek and a speed change are full
   reloads, 1.6 to 2.3 s on a webOS 7 set.
 - A seek is timed from the command to the reads that confirm it. A seek the SDK runs while the room's
-  timeline is running aims ahead by the last landing time at the room's speed, less the SDK's 250 ms seek
-  lead, and never past the end margin: the room moves on while this player reloads. The viewer's own seek,
-  and any seek while the room is paused or waiting, lands where it was asked, since the room waits there
-  (SPEC.md §7.8). A seek closed by the 10 s limit or by a detach is not a landing time.
+  timeline is running, once the viewer's offset no longer holds this player before its file's start, aims
+  ahead by the last landing time at the room's speed, less the SDK's 250 ms seek lead, and never past the
+  end margin: the room moves on while this player reloads. The viewer's own seek, known by its position
+  also when it waits behind another command, and any seek while the room is paused or waiting, lands where
+  it was asked, since the room waits there (SPEC.md §7.8). A seek closed by the 10 s limit or by a detach
+  is not a landing time.
 - The player attaches without rate control (`canSetRate` false), so the SDK follows drift by seeking alone,
   past 1 s (SDK.md §11.2), and never nudges the speed: a speed change here is a reload, and the playback offers
   only the 0.25 steps of `PLAY_RATES`. The runtime sets the room's speed on the player itself when it changes,

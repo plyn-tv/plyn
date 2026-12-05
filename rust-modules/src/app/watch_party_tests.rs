@@ -606,11 +606,36 @@ mod room_player {
         party.pump_with(1100, &mut player);
         party.landing_ms = 2000;
         playing_from(&mut party, &mut player, 8, "1");
+        assert!(party.route(1220, Press::Seek { position_ns: 70_000_000_000 }), "pressed while the play runs");
         player.progress.paused = false;
         party.pump_with(1250, &mut player);
-        assert!(party.route(1300, Press::Seek { position_ns: 70_000_000_000 }));
+        assert_eq!(last_seek(&player), Some(70_000), "queued behind the play: {:?}", player.runs);
         party.pump_with(1300, &mut player);
-        assert_eq!(player.runs.last(), Some(&PlayerAction::Seek { position_ms: 70_000 }), "{:?}", player.runs);
+        assert!(party.route(1350, Press::Seek { position_ns: 80_000_000_000 }));
+        party.pump_with(1350, &mut player);
+        assert_eq!(player.runs.last(), Some(&PlayerAction::Seek { position_ms: 80_000 }), "{:?}", player.runs);
+    }
+
+    #[test]
+    fn a_seek_while_the_viewer_s_offset_still_holds_the_player_is_not_led() {
+        let mut party = rig(Some(BASE));
+        guest_with_choice(&mut party, 1000);
+        clocked(&mut party, 1000);
+        party.call(1050, Request::SetOffset { offset_ms: -70_000 });
+        let mut player = FakePlayer::on("m1", "11");
+        player.progress.paused = true;
+        player.position_ms = 5_000;
+        party.pump_with(1100, &mut player);
+        playing_from(&mut party, &mut player, 8, "1");
+        party.landing_ms = 2000;
+        for tick in (1300..=3600).step_by(100) {
+            party.pump_with(tick, &mut player);
+        }
+        let seeks: Vec<i64> = player.runs.iter().filter_map(|action| match action {
+            PlayerAction::Seek { position_ms } => Some(*position_ms),
+            PlayerAction::Play | PlayerAction::Pause | PlayerAction::SetRate { .. } => None,
+        }).collect();
+        assert_eq!(seeks, [0, 0], "the room is 10 s before this file starts");
     }
 
     #[test]

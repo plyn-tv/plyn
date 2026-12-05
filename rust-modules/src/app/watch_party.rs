@@ -115,7 +115,7 @@ pub(crate) struct WatchParty {
     landing_ms: i64,
     seek_started: Option<(u64, i64)>,
     room_rate_set: Option<f64>,
-    pressed: BTreeSet<u64>,
+    pressed: VecDeque<i64>,
     #[cfg(any(test, feature = "devtriggers"))]
     watch_wanted: bool,
 }
@@ -152,7 +152,7 @@ impl WatchParty {
             landing_ms: 0,
             seek_started: None,
             room_rate_set: None,
-            pressed: BTreeSet::new(),
+            pressed: VecDeque::new(),
             #[cfg(any(test, feature = "devtriggers"))]
             watch_wanted: false,
         }
@@ -338,10 +338,11 @@ impl WatchParty {
         if !self.takes_presses() {
             return false;
         }
-        let queued = self.commands.len();
-        self.call(tick, request_of(press));
-        let pressed: Vec<u64> = self.commands[queued..].iter().map(|(cmd, _, _)| *cmd).collect();
-        self.pressed.extend(pressed);
+        let request = request_of(press);
+        if let Request::Seek { position_ms } = &request {
+            self.pressed.push_back(*position_ms);
+        }
+        self.call(tick, request);
         true
     }
 
@@ -487,7 +488,7 @@ impl WatchParty {
     }
 
     fn join_the_room(&mut self, player: &mut impl PlayerPort) {
-        let Some(state) = self.party.as_ref().map(Party::state).filter(|_| self.room_running()) else { return };
+        let Some(state) = self.party.as_ref().map(Party::state).filter(|_| self.room_moves()) else { return };
         let Some(room_ms) = state.room_position_ms(self.now_ms) else { return };
         let target_ms = room_ms.saturating_add(state.offset_ms).saturating_add(SEEK_LEAD_MS).max(0);
         let seek = self.ahead_of_landing(PlayerAction::Seek { position_ms: target_ms });
@@ -512,6 +513,7 @@ impl WatchParty {
         let Some(attached) = self.attached.take() else { return };
         self.reads = None;
         self.seek_started = None;
+        self.pressed.clear();
         self.track(TrackerEvent::Detached);
         self.call(tick, Request::DetachPlayer { player: Some(attached.player) });
     }
@@ -563,15 +565,24 @@ impl WatchParty {
         PlayerAction::Seek { position_ms: ahead_ms(position_ms, self.landing_ms, self.room_rate().unwrap_or(1.0), duration_ms) }
     }
 
-    fn room_running(&self) -> bool {
-        self.party.as_ref().is_some_and(|party| party.state().room_running(self.now_ms))
+    fn room_moves(&self) -> bool {
+        let Some(state) = self.party.as_ref().map(Party::state) else { return false };
+        state.room_running(self.now_ms)
+            && state.room_position_ms(self.now_ms).is_some_and(|room_ms| room_ms.saturating_add(state.offset_ms) >= 0)
+    }
+
+    fn was_pressed(&mut self, action: PlayerAction) -> bool {
+        let PlayerAction::Seek { position_ms } = action else { return false };
+        let Some(index) = self.pressed.iter().position(|pressed| *pressed == position_ms) else { return false };
+        self.pressed.remove(index);
+        true
     }
 
     fn execute(&mut self, player: &mut impl PlayerPort) {
         while !self.commands.is_empty() {
             for (cmd, target, action) in std::mem::take(&mut self.commands) {
                 let attached = self.attached.as_ref().is_some_and(|attached| attached.player == target);
-                let led = !self.pressed.remove(&cmd) && self.room_running();
+                let led = !self.was_pressed(action) && self.room_moves();
                 let action = if led { self.ahead_of_landing(action) } else { action };
                 let result = if attached {
                     player.run(action)

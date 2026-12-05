@@ -206,8 +206,11 @@ whether the player page is up):
   seek run while the player plays aims ahead by the last landing time, less the SDK's 250 ms seek lead, and
   never past the end margin. A paused player lands where it was asked; a seek closed by the 10 s limit or
   by a detach is not a landing time.
-- A speed rounds to the nearest one the playback offers, and one that rounds to the current speed changes
-  nothing: the SDK's drift nudges (×0.96, ×1.04) would otherwise reload the player each time. A viewer's speed
+- The player attaches without rate control (`canSetRate` false), so the SDK follows drift by seeking alone,
+  past 1 s (SDK.md §11.2), and never nudges the speed: a speed change here is a reload, and the playback offers
+  only the 0.25 steps of `PLAY_RATES`. The runtime sets the room's speed on the player itself when it changes,
+  never while a command runs, rounded to the nearest one the playback offers; one that rounds to the current
+  speed changes nothing. A viewer's speed
   pick reaches the room only when this playback offers that speed on the Feed backend; otherwise it changes
   nothing.
 - With a player attached, the viewer's PLAY, PAUSE, scrub, chapters, Skip Intro and speed ask the room

@@ -312,6 +312,19 @@ mod room_player {
         assert_eq!(party.seat(), Seat::Host);
     }
 
+    fn room_update(party: &mut WatchParty, rev: u32, phase: &str, rate: &str) {
+        let (key, url) = fixture(party).opened.last().expect("joined").clone();
+        let code = code_on(&url);
+        let room = format!(
+            r#"{{"type":"room","rev":{rev},"code":"{code}","epoch":2,"phase":"{phase}","positionMs":60000,"atMs":1000000,"rate":{rate},"control":"host","locked":false,"waitingOn":[],"participants":[{{"peerId":"ben","name":"Ben","client":"Example/1.0","host":true,"connected":true,"player":"ready","match":{{"state":"matched","deltaMs":0}},"offsetMs":0}},{{"peerId":"ann","name":"Ann","client":"PlxNative/0.0.0-test","host":false,"connected":true,"player":"idle","match":null,"offsetMs":0}}]}}"#
+        );
+        fixture(party).arrive(Arrival::Net { key, event: NetEvent::Text(room) });
+    }
+
+    fn sped(player: &FakePlayer, rate: f64) -> usize {
+        player.runs.iter().filter(|action| **action == PlayerAction::SetRate { rate }).count()
+    }
+
     struct FakePlayer {
         file: Option<PlayingFile>,
         progress: Progress,
@@ -319,6 +332,7 @@ mod room_player {
         runs: Vec<PlayerAction>,
         refuse: bool,
         in_player: bool,
+        speeds: bool,
     }
 
     impl FakePlayer {
@@ -330,6 +344,7 @@ mod room_player {
                 position_ms: 60_000,
                 runs: Vec::new(),
                 refuse: false,
+                speeds: true,
             }
         }
     }
@@ -371,7 +386,7 @@ mod room_player {
         }
 
         fn can_set_rate(&self) -> bool {
-            true
+            self.speeds
         }
 
         fn in_player(&self) -> bool {
@@ -565,6 +580,70 @@ mod room_player {
         player.file = None;
         party.pump_with(13_400, &mut player);
         assert_eq!(party.landing_ms, 0, "the file closed under it");
+    }
+
+    #[test]
+    fn the_room_speed_is_set_once_when_it_changes_and_never_under_a_running_command() {
+        let mut party = rig(Some(BASE));
+        guest_with_choice(&mut party, 1000);
+        let mut player = FakePlayer::on("m1", "11");
+        party.pump_with(1100, &mut player);
+        let attached = party.attached.as_ref().map(|attached| attached.player).expect("attached");
+        party.commands.push((901, attached, PlayerAction::Seek { position_ms: 70_000 }));
+        player.progress.settled = false;
+        party.pump_with(1200, &mut player);
+        room_update(&mut party, 8, "paused", "1.5");
+        party.pump_with(1300, &mut player);
+        party.pump_with(1400, &mut player);
+        assert_eq!(sped(&player, 1.5), 0, "a seek is reloading");
+        player.progress.settled = true;
+        party.pump_with(1500, &mut player);
+        party.pump_with(1600, &mut player);
+        assert_eq!(sped(&player, 1.5), 1);
+        room_update(&mut party, 9, "paused", "1");
+        party.pump_with(1700, &mut player);
+        party.pump_with(1800, &mut player);
+        assert_eq!(sped(&player, 1.0), 2, "once on attaching and once on the change back");
+        room_update(&mut party, 10, "paused", "1.5");
+        party.pump_with(1900, &mut player);
+        party.pump_with(2000, &mut player);
+        let file = player.file.take();
+        party.pump_with(2100, &mut player);
+        player.file = file;
+        party.pump_with(2200, &mut player);
+        assert_eq!(sped(&player, 1.5), 3, "a new attachment sets the room speed again");
+
+        let mut fixed = rig(Some(BASE));
+        guest_with_choice(&mut fixed, 1000);
+        let mut plain = FakePlayer::on("m1", "11");
+        plain.speeds = false;
+        fixed.pump_with(1100, &mut plain);
+        room_update(&mut fixed, 8, "paused", "1.5");
+        fixed.pump_with(1200, &mut plain);
+        fixed.pump_with(1300, &mut plain);
+        assert!(plain.runs.is_empty(), "a playback with no speeds is not asked: {:?}", plain.runs);
+    }
+
+    #[test]
+    fn drift_is_followed_by_seeking_and_never_by_nudging_the_speed() {
+        let mut party = rig(Some(BASE));
+        guest_with_choice(&mut party, 1000);
+        let mut player = FakePlayer::on("m1", "11");
+        player.position_ms = 58_500;
+        player.progress.paused = true;
+        party.pump_with(1100, &mut player);
+        let (key, _) = fixture(&mut party).opened.last().expect("joined").clone();
+        let pong = r#"{"type":"pong","id":1,"serverTime":1000000}"#.to_owned();
+        fixture(&mut party).arrive(Arrival::Net { key, event: NetEvent::Text(pong) });
+        party.pump_with(1150, &mut player);
+        party.pump_with(1200, &mut player);
+        room_update(&mut party, 8, "playing", "1");
+        for tick in [1300, 1400, 1500] {
+            party.pump_with(tick, &mut player);
+        }
+        assert!(player.runs.iter().any(|action| matches!(action, PlayerAction::Seek { .. })), "{:?}", player.runs);
+        let nudged = player.runs.iter().any(|action| matches!(action, PlayerAction::SetRate { rate } if (rate - 1.0).abs() > 0.001));
+        assert!(!nudged, "{:?}", player.runs);
     }
 
     #[test]

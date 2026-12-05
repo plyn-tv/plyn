@@ -107,6 +107,7 @@ pub(crate) struct WatchParty {
     rejoin: bool,
     landing_ms: i64,
     seek_started: Option<(u64, i64)>,
+    room_rate_set: Option<f64>,
     #[cfg(any(test, feature = "devtriggers"))]
     watch_wanted: bool,
 }
@@ -142,6 +143,7 @@ impl WatchParty {
             rejoin: false,
             landing_ms: 0,
             seek_started: None,
+            room_rate_set: None,
             #[cfg(any(test, feature = "devtriggers"))]
             watch_wanted: false,
         }
@@ -182,6 +184,7 @@ impl WatchParty {
         self.rejoin = false;
         self.landing_ms = 0;
         self.seek_started = None;
+        self.room_rate_set = None;
         Ok(())
     }
 
@@ -444,7 +447,8 @@ impl WatchParty {
                     let id = self.players;
                     self.attached = Some(Attached { player: id, file, reference: reference.clone() });
                     self.reads = Some(player.observe().reads);
-                    self.call(tick, Request::AttachPlayer { player: id, reference, can_set_rate: player.can_set_rate() });
+                    self.room_rate_set = None;
+                    self.call(tick, Request::AttachPlayer { player: id, reference, can_set_rate: false });
                 }
             }
         }
@@ -452,7 +456,23 @@ impl WatchParty {
             let observed = player.observe();
             self.reads = Some(observed.reads);
             self.track(TrackerEvent::Observed { now_ms: self.now_ms, progress: observed.progress });
+            self.follow_room_rate(player);
         }
+    }
+
+    fn follow_room_rate(&mut self, player: &mut impl PlayerPort) {
+        let Some(rate) = self.room_rate() else { return };
+        if self.room_rate_set == Some(rate) || self.tracker.running().is_some() || !player.can_set_rate() {
+            return;
+        }
+        self.room_rate_set = Some(rate);
+        if player.run(PlayerAction::SetRate { rate }).is_err() {
+            plx_base::eventlog::log("watchparty: this playback cannot play the room's speed");
+        }
+    }
+
+    fn room_rate(&self) -> Option<f64> {
+        self.party.as_ref()?.state().room.as_ref()?.get("rate")?.as_number()
     }
 
     fn promoted(&mut self, file: Option<&PlayingFile>) {

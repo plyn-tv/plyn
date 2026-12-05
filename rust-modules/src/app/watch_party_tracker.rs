@@ -49,7 +49,6 @@ impl CommandTracker {
         self.transition(event, effects);
     }
 
-    #[cfg(test)]
     pub(crate) fn running(&self) -> Option<u64> {
         match self.state {
             TrackerState::Running { cmd, .. } => Some(cmd),

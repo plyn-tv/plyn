@@ -8,7 +8,7 @@
 //! and `FeedCommand::DvStandDown`. `reload_at` has no route in a unit rig, so each call is read off
 //! `engine::RELOAD_AT_LOG`.
 //!
-//! The last group is the guard beside the native surround-audio watchdog (`native_stall`): both read the
+//! The last group is the guard beside the native audio watchdog (`native_stall`): both read the
 //! same silence (a pipeline that accepts nothing and shows no picture), and only the Dolby Vision guard
 //! may act on it once the prime has released Play, so a declared play with native 5.1 Opus withdraws the
 //! node and never writes the install-wide learned Opus refusal.
@@ -388,7 +388,7 @@ fn rpus_on_a_set_without_confirmed_support_change_nothing() {
     assert!(!is_declared(&rig));
 }
 
-// -- beside the native surround-audio watchdog -------------------------------------------------------
+// -- beside the native audio watchdog ----------------------------------------------------------------
 
 /// One audio access unit's duration in these rigs.
 const A_STEP_NS: i64 = 20_000_000;

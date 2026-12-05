@@ -1,6 +1,6 @@
 use super::catalog_ids::CatalogIds;
-use super::client::{urlenc_str, Client, QueryBuilder};
-use super::library::{metadata_path, GuidLookupError};
+use super::client::{Client, QueryBuilder};
+use super::library::{guid_filter_path, metadata_path, GuidKind, GuidLookupError};
 use super::models::{MediaContainer, Metadata};
 
 pub const TITLE_SEARCH_LIMIT: i64 = 50;
@@ -30,32 +30,17 @@ pub struct TitleCopies {
     pub route: Option<FoundBy>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    Movie,
-    Show,
+fn hub_type(kind: GuidKind) -> &'static str {
+    match kind {
+        GuidKind::Movie => "movie",
+        GuidKind::Show => "show",
+    }
 }
 
-impl Kind {
-    fn plex_type(self) -> i64 {
-        match self {
-            Kind::Movie => 1,
-            Kind::Show => 2,
-        }
-    }
-
-    fn name(self) -> &'static str {
-        match self {
-            Kind::Movie => "movie",
-            Kind::Show => "show",
-        }
-    }
-
-    fn search_types(self) -> &'static str {
-        match self {
-            Kind::Movie => "movies",
-            Kind::Show => "tv",
-        }
+fn search_types(kind: GuidKind) -> &'static str {
+    match kind {
+        GuidKind::Movie => "movies",
+        GuidKind::Show => "tv",
     }
 }
 
@@ -74,9 +59,9 @@ fn title_copies(
     mut fetch: impl FnMut(&str) -> Option<MediaContainer>,
 ) -> Result<TitleCopies, GuidLookupError> {
     let (found, route) = match query {
-        TitleQuery::Movie(movie) => titled(Kind::Movie, movie, &mut fetch)?,
+        TitleQuery::Movie(movie) => titled(GuidKind::Movie, movie, &mut fetch)?,
         TitleQuery::Episode { show, season, episode, ids } => {
-            let (shows, route) = titled(Kind::Show, show, &mut fetch)?;
+            let (shows, route) = titled(GuidKind::Show, show, &mut fetch)?;
             let mut episodes = Vec::new();
             for show in shows {
                 let rows = answer(&mut fetch, &episode_path(&show.rating_key, *season, *episode))?.metadata;
@@ -98,7 +83,7 @@ fn answer(
 }
 
 fn titled(
-    kind: Kind,
+    kind: GuidKind,
     wanted: &TitleIdentity,
     fetch: &mut impl FnMut(&str) -> Option<MediaContainer>,
 ) -> Result<(Vec<Metadata>, Option<FoundBy>), GuidLookupError> {
@@ -155,12 +140,12 @@ fn verified(row: &Metadata, wanted: &CatalogIds) -> bool {
 }
 
 fn search(
-    kind: Kind,
+    kind: GuidKind,
     title: &str,
     fetch: &mut impl FnMut(&str) -> Option<MediaContainer>,
 ) -> Result<Vec<Metadata>, GuidLookupError> {
     let container = answer(fetch, &title_search_path(kind, title))?;
-    Ok(container.hub.into_iter().filter(|hub| hub.kind == kind.name()).flat_map(|hub| hub.metadata).collect())
+    Ok(container.hub.into_iter().filter(|hub| hub.kind == hub_type(kind)).flat_map(|hub| hub.metadata).collect())
 }
 
 fn with_versions(row: Metadata, fetch: &mut impl FnMut(&str) -> Option<MediaContainer>) -> Metadata {
@@ -189,15 +174,14 @@ fn fold_title(title: &str) -> String {
     title.chars().flat_map(char::to_lowercase).filter(|c| c.is_alphanumeric()).collect()
 }
 
-fn guid_copies_path(kind: Kind, guids: &[String]) -> String {
-    let joined = guids.iter().map(|guid| urlenc_str(guid)).collect::<Vec<_>>().join(",");
-    format!("/library/all?type={}&guid={joined}&includeGuids=1", kind.plex_type())
+fn guid_copies_path(kind: GuidKind, guids: &[String]) -> String {
+    format!("{}&includeGuids=1", guid_filter_path(kind, guids))
 }
 
-fn title_search_path(kind: Kind, title: &str) -> String {
+fn title_search_path(kind: GuidKind, title: &str) -> String {
     QueryBuilder::new("/hubs/search")
         .str("query", title)
-        .str("searchTypes", kind.search_types())
+        .str("searchTypes", search_types(kind))
         .int("includeGuids", 1)
         .int("limit", TITLE_SEARCH_LIMIT)
         .build()

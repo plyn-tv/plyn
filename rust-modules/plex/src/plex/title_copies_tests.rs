@@ -253,14 +253,14 @@ fn a_copy_that_came_without_versions_is_read_again_and_kept_when_the_read_fails(
 fn the_requests_carry_guids_types_and_search_kinds() {
     let guids = vec![PLEX_MOVIE.to_owned(), "com.plexapp.agents.imdb://tt0000001?".to_owned()];
     assert_eq!(
-        guid_copies_path(Kind::Movie, &guids),
+        guid_copies_path(GuidKind::Movie, &guids),
         "/library/all?type=1&guid=plex%3A%2F%2Fmovie%2F000000000000000000000011,com.plexapp.agents.imdb%3A%2F%2Ftt0000001%3F&includeGuids=1"
     );
-    assert!(guid_copies_path(Kind::Show, &guids).starts_with("/library/all?type=2&"));
-    let search = title_search_path(Kind::Show, "A & B");
+    assert!(guid_copies_path(GuidKind::Show, &guids).starts_with("/library/all?type=2&"));
+    let search = title_search_path(GuidKind::Show, "A & B");
     assert!(search.starts_with("/hubs/search?query=A%20%26%20B&"), "{search}");
     assert!(search.ends_with("&searchTypes=tv&includeGuids=1&limit=50"), "{search}");
-    assert!(title_search_path(Kind::Movie, "A").contains("&searchTypes=movies&"));
+    assert!(title_search_path(GuidKind::Movie, "A").contains("&searchTypes=movies&"));
     assert_eq!(catalogue_item_path("7"), "/library/metadata/7?includeGuids=1&skipRefresh=1");
 }
 

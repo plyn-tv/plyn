@@ -301,6 +301,17 @@ mod room_player {
         assert_eq!(choice.as_deref(), Some(CHOSEN));
     }
 
+    fn promote(party: &mut WatchParty, tick: u32, player: &mut FakePlayer) {
+        let (key, url) = fixture(party).opened.last().expect("joined").clone();
+        let code = code_on(&url);
+        let room = format!(
+            r#"{{"type":"room","rev":8,"code":"{code}","epoch":2,"phase":"paused","positionMs":60000,"atMs":1000000,"rate":1,"control":"host","locked":false,"waitingOn":[],"participants":[{{"peerId":"ben","name":"Ben","client":"Example/1.0","host":false,"connected":true,"player":"ready","match":{{"state":"matched","deltaMs":0}},"offsetMs":0}},{{"peerId":"ann","name":"Ann","client":"PlxNative/0.0.0-test","host":true,"connected":true,"player":"idle","match":null,"offsetMs":0}}]}}"#
+        );
+        fixture(party).arrive(Arrival::Net { key, event: NetEvent::Text(room) });
+        party.pump_with(tick, player);
+        assert_eq!(party.seat(), Seat::Host);
+    }
+
     struct FakePlayer {
         file: Option<PlayingFile>,
         progress: Progress,
@@ -400,6 +411,29 @@ mod room_player {
             assert!(party.attached.is_none(), "{tick}");
         }
         assert_eq!(party.moment().player, None);
+    }
+
+    #[test]
+    fn a_guest_made_host_keeps_the_room_s_media_and_shares_only_what_it_opens_next() {
+        let mut party = rig(Some(BASE));
+        guest_with_choice(&mut party, 1000);
+        let mut player = FakePlayer::on("m1", "11");
+        party.pump_with(1100, &mut player);
+        promote(&mut party, 1200, &mut player);
+        party.pump_with(1300, &mut player);
+        assert!(fixture(&mut party).describes.is_empty(), "the room's own copy is not shared again");
+        assert_eq!(party.hosting.as_ref().map(|hosting| hosting.reference.as_str()), Some(CHOSEN));
+        assert!(party.attached.is_some());
+
+        let mut elsewhere = rig(Some(BASE));
+        guest_with_choice(&mut elsewhere, 1000);
+        let mut other = FakePlayer::on("m1", "12");
+        elsewhere.pump_with(1100, &mut other);
+        promote(&mut elsewhere, 1200, &mut other);
+        elsewhere.pump_with(1300, &mut other);
+        assert!(fixture(&mut elsewhere).describes.is_empty(), "a file on screen when made host is not shared");
+        elsewhere.pump_with(1400, &mut FakePlayer::on("m1", "13"));
+        assert_eq!(fixture(&mut elsewhere).describes.len(), 1, "the next file it opens is");
     }
 
     #[test]

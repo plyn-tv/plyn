@@ -187,7 +187,9 @@ checked (`CatalogIds::from_untrusted`) before they reach a request.
 As host, each file the player opens in a room is read off the frame (`describe_playing`, the item and its
 show with `includeGuids=1`) and shared with `setMedia` at the player's position. The next file in the same
 player (auto-advance, Up Next, Previous, Next) gets a new `setMedia`; leaving the player sends `clearMedia`;
-a file that fails to open only detaches. `app.plezy` is read, never written.
+a file that fails to open only detaches. A guest made host keeps the room's media: its attached copy becomes
+the shared file, a file on screen at that moment is not shared, and the next file it opens is. `app.plezy` is
+read, never written.
 
 ## The player
 

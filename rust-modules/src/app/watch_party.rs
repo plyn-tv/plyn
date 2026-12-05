@@ -69,6 +69,7 @@ fn request_of(press: Press) -> Request {
 struct Attached {
     player: u64,
     file: PlayingFile,
+    reference: String,
 }
 
 struct Hosting {
@@ -97,7 +98,8 @@ pub(crate) struct WatchParty {
     reads: Option<Reads>,
     hosting: Option<Hosting>,
     describing: Option<PlayingFile>,
-    refused: Option<PlayingFile>,
+    unshared: Option<PlayingFile>,
+    last_seat: Seat,
     describes: u64,
     position_ms: Option<i64>,
     suspended: bool,
@@ -129,7 +131,8 @@ impl WatchParty {
             reads: None,
             hosting: None,
             describing: None,
-            refused: None,
+            unshared: None,
+            last_seat: Seat::Alone,
             describes: 0,
             position_ms: None,
             suspended: false,
@@ -169,7 +172,8 @@ impl WatchParty {
         self.reads = None;
         self.hosting = None;
         self.describing = None;
-        self.refused = None;
+        self.unshared = None;
+        self.last_seat = Seat::Alone;
         self.rejoin = false;
         Ok(())
     }
@@ -259,7 +263,11 @@ impl WatchParty {
         let pong = r#"{"type":"pong","id":1,"serverTime":1000000}"#.to_owned();
         party.adapter.fixture_mut().arrive(Arrival::Net { key, event: plx_owp::party::NetEvent::Text(pong) });
         party.pump(1000);
-        party.attached = Some(Attached { player: 1, file: PlayingFile { machine: "m1".to_owned(), rating_key: "11".to_owned(), part_id: 1011 } });
+        party.attached = Some(Attached {
+            player: 1,
+            file: PlayingFile { machine: "m1".to_owned(), rating_key: "11".to_owned(), part_id: 1011 },
+            reference: "m1:11:101".to_owned(),
+        });
         party
     }
 
@@ -406,6 +414,10 @@ impl WatchParty {
             self.hosting = None;
             self.describing = None;
         }
+        if matches!(self.last_seat, Seat::Guest { .. }) && seat == Seat::Host {
+            self.promoted(file.as_ref());
+        }
+        self.last_seat = seat;
         if self.attached.as_ref().is_some_and(|attached| seat == Seat::Alone || file.as_ref() != Some(&attached.file)) {
             self.detach(tick);
         }
@@ -423,7 +435,7 @@ impl WatchParty {
                 if file.is(&reference) {
                     self.players += 1;
                     let id = self.players;
-                    self.attached = Some(Attached { player: id, file });
+                    self.attached = Some(Attached { player: id, file, reference: reference.clone() });
                     self.reads = Some(player.observe().reads);
                     self.call(tick, Request::AttachPlayer { player: id, reference, can_set_rate: player.can_set_rate() });
                 }
@@ -433,6 +445,14 @@ impl WatchParty {
             let observed = player.observe();
             self.reads = Some(observed.reads);
             self.track(TrackerEvent::Observed { now_ms: self.now_ms, progress: observed.progress });
+        }
+    }
+
+    fn promoted(&mut self, file: Option<&PlayingFile>) {
+        let Some(file) = file else { return };
+        match self.attached.as_ref().filter(|attached| &attached.file == file) {
+            Some(attached) => self.hosting = Some(Hosting { file: file.clone(), reference: attached.reference.clone() }),
+            None => self.unshared = Some(file.clone()),
         }
     }
 
@@ -457,7 +477,7 @@ impl WatchParty {
     fn describe_if_new(&mut self, file: &PlayingFile, duration_ms: Option<i64>) {
         let known = self.hosting.as_ref().is_some_and(|hosting| &hosting.file == file)
             || self.describing.as_ref() == Some(file)
-            || self.refused.as_ref() == Some(file);
+            || self.unshared.as_ref() == Some(file);
         if known {
             return;
         }
@@ -517,7 +537,7 @@ impl WatchParty {
                 let file = self.describing.take()?;
                 plx_base::eventlog::log(&copies::describe_line(describe, described.is_some()));
                 let Some((media, reference)) = described else {
-                    self.refused = Some(file);
+                    self.unshared = Some(file);
                     return None;
                 };
                 self.hosting = Some(Hosting { file, reference: reference.clone() });

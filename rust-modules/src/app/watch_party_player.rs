@@ -137,13 +137,23 @@ impl PlayerPort for LivePlayer<'_> {
     }
 
     fn can_set_rate(&self) -> bool {
-        self.session.attempt_view().backend() != Some(plx_media::player::attempt_view::Backend::Uri)
-            && !plx_media::player::speed_offer(self.session).is_empty()
+        !feed_offer(self.session).is_empty()
     }
 
     fn in_player(&self) -> bool {
         self.in_player
     }
+}
+
+pub(crate) fn applies_rate(ps: &PlaybackSession, permille: i32) -> bool {
+    feed_offer(ps).contains(&permille)
+}
+
+fn feed_offer(ps: &PlaybackSession) -> Vec<i32> {
+    if ps.attempt_view().backend() == Some(plx_media::player::attempt_view::Backend::Uri) {
+        return Vec::new();
+    }
+    plx_media::player::speed_offer(ps)
 }
 
 pub(crate) fn nearest_rate(offer: &[i32], rate: f64) -> Option<i32> {

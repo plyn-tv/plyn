@@ -99,6 +99,41 @@ fn a_hud_pause_goes_to_the_room_alone_while_a_player_is_attached() {
 }
 
 #[test]
+fn a_speed_pick_goes_to_the_room_only_when_this_player_can_play_it() {
+    let _serial = plx_base::testlock::serial();
+    let _paused = TransportPaused::keep();
+    struct RestoreDecoder;
+    impl Drop for RestoreDecoder {
+        fn drop(&mut self) {
+            plx_media_codecs::ffi::force_speed_decoder_for_test(false);
+        }
+    }
+    let _decoder = RestoreDecoder;
+    plx_media_codecs::ffi::force_speed_decoder_for_test(true);
+    let Some(mut rig) = film(true) else {
+        eprintln!("SKIPPED a_speed_pick_goes_to_the_room_only_when_this_player_can_play_it: fixture worker refused");
+        return;
+    };
+    assert!(crate::app::watch_party_player::applies_rate(&rig.app.player.session, 1500), "premise: the film plays 1.5x on Feed");
+    rig.app.runtime.watch_party.driver = WatchParty::in_room_for_test();
+    for (permille, presses) in [(1500, 1), (1100, 0)] {
+        let before = rig.app.player.session.requested_rate_permille();
+        crate::app::playback::player_requests(
+            &mut rig.app.player,
+            &mut rig.app.adapters.player,
+            &mut rig.app.repause_at,
+            vec![PlayerReq::More(plx_appkit::more_menu::Action::SetSpeed(permille))],
+            0,
+            &mut rig.app.refresh_hubs,
+            &mut rig.app.pages,
+            &mut rig.app.runtime.bridge(&mut rig.app.bridge),
+        );
+        assert_eq!(presses_the_room_got(&mut rig), presses, "{permille}");
+        assert_eq!(rig.app.player.session.requested_rate_permille(), before, "the room's command, not the pick, sets the speed");
+    }
+}
+
+#[test]
 fn the_remote_pause_key_asks_the_room_while_a_player_is_attached() {
     let _serial = plx_base::testlock::serial();
     let _paused = TransportPaused::keep();

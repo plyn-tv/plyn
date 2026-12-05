@@ -32,8 +32,22 @@ fn every_route() -> Vec<(&'static str, PlayerReq)> {
         ("hud play/pause", PlayerReq::Transport(None)),
         ("seek to, chapters", PlayerReq::SeekTo(61_000_000_000)),
         ("commit seek", PlayerReq::CommitSeek(62_000_000_000)),
-        ("speed", PlayerReq::More(plx_appkit::more_menu::Action::SetSpeed(1500))),
     ]
+}
+
+#[test]
+fn a_speed_pick_reaches_no_room_without_a_player_that_plays_it() {
+    let _serial = plx_base::testlock::serial();
+    for attached in [true, false] {
+        let mut app = app();
+        let mut party = WatchParty::in_room_for_test();
+        if !attached {
+            party.detach_for_test();
+        }
+        app.runtime.watch_party.driver = party;
+        press(&mut app, PlayerReq::More(plx_appkit::more_menu::Action::SetSpeed(1500)));
+        assert_eq!(presses_the_room_got(&mut app), 0, "attached: {attached}");
+    }
 }
 
 #[test]

@@ -204,8 +204,9 @@ whether the player page is up):
   or after 10 s (`COMMAND_LIMIT_MS`, as Plezy's `landingTimeout`): a seek and a speed change are full
   reloads, 1.6 to 2.3 s on a webOS 7 set.
 - A speed rounds to the nearest one the playback offers, and one that rounds to the current speed changes
-  nothing: the SDK's drift nudges (×0.96, ×1.04) would otherwise reload the player each time. Speed is offered
-  only on the Feed backend.
+  nothing: the SDK's drift nudges (×0.96, ×1.04) would otherwise reload the player each time. A viewer's speed
+  pick reaches the room only when this playback offers that speed on the Feed backend; otherwise it changes
+  nothing.
 - With a player attached, the viewer's PLAY, PAUSE, scrub, chapters, Skip Intro and speed ask the room
   (`WatchParty::route`); a refusal leaves the player as it is.
 

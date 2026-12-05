@@ -116,8 +116,11 @@ pub(crate) fn apply_more_action(ps: &mut plx_media::route::PlaybackSession, pa: 
         plx_appkit::more_menu::Action::SetQuality(q) => {
             apply_quality(ps, pa, bridge, q, present);
         }
-        plx_appkit::more_menu::Action::SetSpeed(r)
-            if bridge.watch_party_route(super::clock::now(), super::watch_party::Press::Rate { permille: r }) => {}
+        plx_appkit::more_menu::Action::SetSpeed(r) if bridge.watch_party_takes_presses() => {
+            if super::watch_party_player::applies_rate(ps, r) {
+                bridge.watch_party_route(super::clock::now(), super::watch_party::Press::Rate { permille: r });
+            }
+        }
         // A URI speed pick re-resolves the same source for a Feed-capable executor. The common
         // route request owns its new bounded episode; missing clock or pause evidence refuses
         // the edit before replacing anything. Feed keeps its in-place rate-reload path.

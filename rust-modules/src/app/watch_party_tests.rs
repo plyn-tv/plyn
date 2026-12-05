@@ -617,6 +617,22 @@ mod room_player {
     }
 
     #[test]
+    fn a_detach_forgets_a_viewer_seek_the_lane_dropped() {
+        let mut party = rig(Some(BASE));
+        guest_with_choice(&mut party, 1000);
+        clocked(&mut party, 1000);
+        let mut player = FakePlayer::on("m1", "11");
+        player.progress.paused = true;
+        party.pump_with(1100, &mut player);
+        playing_from(&mut party, &mut player, 8, "1");
+        assert!(party.route(1220, Press::Pause), "queued behind the play");
+        assert!(party.route(1230, Press::Seek { position_ns: 70_000_000_000 }), "queued behind the pause");
+        player.file = None;
+        party.pump_with(1250, &mut player);
+        assert!(party.pressed.is_empty(), "the release dropped the seek: {:?}", party.pressed);
+    }
+
+    #[test]
     fn a_seek_while_the_viewer_s_offset_still_holds_the_player_is_not_led() {
         let mut party = rig(Some(BASE));
         guest_with_choice(&mut party, 1000);

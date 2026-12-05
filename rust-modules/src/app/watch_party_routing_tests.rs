@@ -45,7 +45,7 @@ fn a_speed_pick_reaches_no_room_without_a_player_that_plays_it() {
             party.detach_for_test();
         }
         app.runtime.watch_party.driver = party;
-        press(&mut app, PlayerReq::More(plx_appkit::more_menu::Action::SetSpeed(1500)));
+        press(&mut app, PlayerReq::More(plx_appkit::more_menu::Action::SetSpeed(1100)));
         assert_eq!(presses_the_room_got(&mut app), 0, "attached: {attached}");
     }
 }

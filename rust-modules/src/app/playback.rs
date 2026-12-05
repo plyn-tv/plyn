@@ -116,11 +116,11 @@ pub(crate) fn apply_more_action(ps: &mut plx_media::route::PlaybackSession, pa: 
         plx_appkit::more_menu::Action::SetQuality(q) => {
             apply_quality(ps, pa, bridge, q, present);
         }
+        plx_appkit::more_menu::Action::SetSpeed(r)
+            if bridge.watch_party_route(super::clock::now(), super::watch_party::Press::Rate { permille: r }) => {}
         // A URI speed pick re-resolves the same source for a Feed-capable executor. The common
         // route request owns its new bounded episode; missing clock or pause evidence refuses
         // the edit before replacing anything. Feed keeps its in-place rate-reload path.
-        plx_appkit::more_menu::Action::SetSpeed(r)
-            if bridge.watch_party_route(super::clock::now(), super::watch_party::Press::Rate { permille: r }) => {}
         plx_appkit::more_menu::Action::SetSpeed(r) => {
             if ps.attempt_view().backend() == Some(plx_media::player::attempt_view::Backend::Uri) {
                 if plx_media::player::speed_offer(ps).contains(&r) {
@@ -1606,9 +1606,6 @@ pub(crate) fn perform_hud_command(
         plx_screens::registry::AppMsg::PlayerExtendHud { now, duration_ms: HUD_LINGER_MS });
 }
 
-/// Perform a [`PlayerReq::Transport`](plx_screens::registry::PlayerReq::Transport): the play/pause toggle (or a one-way PLAY or PAUSE), then keep the
-/// transport up. The one path the keys, OK on the picture, a panel's fall-through and the
-/// `toggle_play` command share.
 fn room_allows_queue(seat: super::watch_party::Seat) -> bool {
     !matches!(seat, super::watch_party::Seat::Guest { .. })
 }
@@ -1647,6 +1644,9 @@ pub(crate) fn room_takes_transport(app: &mut super::App, play: Option<bool>) -> 
             app.last_input, &mut app.pages, play)
 }
 
+/// Perform a [`PlayerReq::Transport`](plx_screens::registry::PlayerReq::Transport): the play/pause toggle (or a one-way PLAY or PAUSE), then keep the
+/// transport up. The one path the keys, OK on the picture, a panel's fall-through and the
+/// `toggle_play` command share.
 pub(super) fn apply_transport(
     ps: &mut plx_media::route::PlaybackSession,
     pa: &mut plx_media::player::adapter::PlayerAdapter,

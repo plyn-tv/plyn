@@ -1586,7 +1586,6 @@ fn play_arm(app: &mut App, fr: &mut Frame) -> bool {
     true
 }
 
-/// The landing half of [`play_arm`], run every frame while a request is outstanding.
 #[cfg(feature = "devtriggers")]
 fn watch_party_watch_arm(app: &mut App, fr: &mut Frame) {
     let Some((machine, rk, resume_ns)) = app.runtime.bridge(&mut app.bridge).watch_party_take_watch(fr.now) else { return };
@@ -1600,6 +1599,7 @@ fn watch_party_watch_arm(app: &mut App, fr: &mut Frame) {
     plx_base::eventlog::log(&format!("watchparty: watch opens the chosen copy{}", if resume_ns.is_some() { " at the room position" } else { "" }));
 }
 
+/// The landing half of [`play_arm`], run every frame while a request is outstanding.
 fn play_await_tick(app: &mut App, fr: &mut Frame) {
     use plx_screens::player::input::HUD_LINGER_MS;
     let Some((sid, rk, deadline)) = app.scenarios.play_await.clone() else { return };

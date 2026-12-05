@@ -138,7 +138,9 @@ fn a_joined_guest_is_seated_with_the_room_s_control() {
     use crate::app::watch_party::Seat;
     assert_eq!(WatchParty::guest_for_test("host").seat(), Seat::Guest { can_control: false });
     assert_eq!(WatchParty::guest_for_test("everyone").seat(), Seat::Guest { can_control: true });
-    assert_eq!(WatchParty::in_room_for_test().seat(), Seat::Alone);
+    let mut left = WatchParty::guest_for_test("host");
+    left.leave(1100);
+    assert_eq!(left.seat(), Seat::Alone);
 }
 
 #[test]

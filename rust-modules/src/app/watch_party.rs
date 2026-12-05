@@ -243,7 +243,7 @@ impl WatchParty {
         }
     }
 
-    #[cfg(all(test, feature = "sim", feature = "play-feed"))]
+    #[cfg(test)]
     pub(crate) fn guest_for_test(control: &str) -> WatchParty {
         let mut party = WatchParty::new(WatchPartyAdapter::fixture());
         party.start("Ann", Some("http://relay.test")).expect("Ann and this build's client pass the checks");
@@ -307,18 +307,21 @@ impl WatchParty {
     }
 
     pub(crate) fn route(&mut self, tick: u32, press: Press) -> bool {
-        if self.attached.is_none() {
+        if !self.takes_presses() {
             return false;
         }
         self.call(tick, request_of(press));
         true
     }
 
+    pub(crate) fn takes_presses(&self) -> bool {
+        self.attached.is_some() && self.seat() != Seat::Alone
+    }
+
     #[cfg(test)]
     pub(crate) fn in_room_for_test() -> WatchParty {
-        let mut party = WatchParty::new(WatchPartyAdapter::fixture());
-        party.start("Ann", Some("http://relay.test")).expect("Ann and this build's client pass the checks");
-        party.attached = Some(Attached { player: 1, file: PlayingFile { machine: "m1".to_owned(), rating_key: "11".to_owned(), part_id: 1011 } });
+        let mut party = WatchParty::guest_for_test("everyone");
+        party.take_outcomes();
         party
     }
 
@@ -398,7 +401,12 @@ impl WatchParty {
     fn follow(&mut self, tick: u32, player: &mut impl PlayerPort) {
         let file = player.file();
         self.position_ms = file.as_ref().map(|_| player.observe().reads.position_ms);
-        if self.attached.as_ref().is_some_and(|attached| file.as_ref() != Some(&attached.file)) {
+        let seat = self.seat();
+        if seat == Seat::Alone {
+            self.hosting = None;
+            self.describing = None;
+        }
+        if self.attached.as_ref().is_some_and(|attached| seat == Seat::Alone || file.as_ref() != Some(&attached.file)) {
             self.detach(tick);
         }
         if file.is_none() && !player.in_player() {

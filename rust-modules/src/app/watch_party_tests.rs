@@ -388,6 +388,21 @@ mod room_player {
     }
 
     #[test]
+    fn the_end_of_the_room_detaches_the_player_and_nothing_attaches_again() {
+        let mut party = rig(Some(BASE));
+        guest_with_choice(&mut party, 1000);
+        let mut player = FakePlayer::on("m1", "11");
+        party.pump_with(1100, &mut player);
+        assert!(party.attached.is_some());
+        party.leave(1200);
+        for tick in [1300, 1400] {
+            party.pump_with(tick, &mut player);
+            assert!(party.attached.is_none(), "{tick}");
+        }
+        assert_eq!(party.moment().player, None);
+    }
+
+    #[test]
     fn a_player_on_another_file_or_in_a_room_without_a_choice_is_never_attached() {
         let mut host = rig(Some(BASE));
         create_and_join(&mut host, 1000);
@@ -481,14 +496,23 @@ mod room_presses {
     use super::*;
 
     #[test]
-    fn a_press_goes_to_the_room_only_while_a_player_is_attached_and_a_refusal_is_kept() {
+    fn a_press_goes_to_the_room_only_while_a_player_is_attached_in_a_room_and_a_refusal_is_kept() {
         let mut party = WatchParty::in_room_for_test();
         for press in [Press::Play, Press::Pause, Press::Seek { position_ns: 61_500_000_000 }, Press::Rate { permille: 1500 }] {
             assert!(party.route(1000, press), "{press:?}");
         }
         let outcomes = party.take_outcomes();
         assert_eq!(outcomes.len(), 4, "{outcomes:?}");
-        assert!(outcomes.iter().all(|(_, outcome)| matches!(outcome, Outcome::Failed(error) if error.code == "not_in_room")), "{outcomes:?}");
+
+        let mut guest = WatchParty::guest_for_test("host");
+        guest.take_outcomes();
+        assert!(guest.route(1000, Press::Pause));
+        let outcomes = guest.take_outcomes();
+        assert!(matches!(outcomes.as_slice(), [(_, Outcome::Failed(_))]), "{outcomes:?}");
+        guest.leave(1100);
+        guest.take_outcomes();
+        assert!(!guest.route(1200, Press::Pause), "the room is gone");
+        assert!(guest.take_outcomes().is_empty());
 
         let mut free = rig(Some(BASE));
         assert!(!free.route(1000, Press::Pause));
@@ -596,6 +620,21 @@ mod hosting {
     }
 
     #[test]
+    fn a_description_that_lands_after_the_room_ended_shares_nothing() {
+        let mut party = rig(Some(BASE));
+        create_and_join(&mut party, 1000);
+        let mut player = on("11", 1011);
+        party.pump_with(1100, &mut player);
+        let (key, _) = fixture(&mut party).describes.last().expect("described").clone();
+        party.leave(1200);
+        party.pump_with(1300, &mut player);
+        fixture(&mut party).arrive(Arrival::Described { key, described: Some((movie(), "m1:11:101".to_owned())) });
+        party.pump_with(1400, &mut player);
+        assert!(party.hosting.is_none());
+        assert!(party.attached.is_none());
+    }
+
+    #[test]
     fn a_failed_file_detaches_but_the_room_keeps_its_media() {
         let mut party = rig(Some(BASE));
         create_and_join(&mut party, 1000);
@@ -683,6 +722,17 @@ mod lifecycle_rules {
         party.pump_with(1500, &mut Screen);
         assert!(party.attached.is_some());
         assert_eq!(party.foreground(1600), None, "a return with nothing attached before it rejoins nothing");
+    }
+
+    #[test]
+    fn the_end_of_the_room_detaches_the_host_and_forgets_its_shared_file() {
+        let mut party = hosting_and_attached();
+        party.leave(1200);
+        for tick in [1300, 1400] {
+            party.pump_with(tick, &mut Screen);
+            assert!(party.attached.is_none(), "{tick}");
+            assert!(party.hosting.is_none(), "{tick}");
+        }
     }
 
     #[test]

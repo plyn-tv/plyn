@@ -195,7 +195,8 @@ a file that fails to open only detaches. `app.plezy` is read, never written.
 whether the player page is up):
 
 - It attaches when the file on screen is the copy of `state.choice`, or the host's shared file, and detaches
-  when that file closes. Live TV, previews and music never attach.
+  when that file closes or the room ends; the end of the room also forgets the shared file. Live TV,
+  previews and music never attach.
 - A room command runs through the player's own doors (the transport pause, `request_seek`,
   `set_play_rate`), never through the keys. `CommandTracker` answers `CommandDone` when the reads confirm it,
   or after 10 s (`COMMAND_LIMIT_MS`, as Plezy's `landingTimeout`): a seek and a speed change are full

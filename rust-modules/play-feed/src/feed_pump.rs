@@ -643,7 +643,7 @@ pub fn native_audio_stall_fired(feed: &mut FeedResources, now: u32) -> bool {
         now,
         fed,
         load_returned: FEED_SHARED.native_load_returned(eng.native_epoch),
-        feed_open: FEED_TX.feed_allowed(),
+        feed_open: eng.stage >= Stage::Playing && FEED_TX.feed_allowed(),
         seek_holding: FEED_TX.seek_to_ns.load(Relaxed) >= 0 || eng.rebase_pending,
         frames: FEED_SHARED.frames.load(Relaxed),
         accepted,

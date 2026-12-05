@@ -3988,15 +3988,16 @@ mod flight_tests {
         plx_play_feed::native_audio::publish_fed(plx_play_feed::native_audio::Kind::Dts, channels);
         let epoch = engine_epoch(rig).expect("the rig's Engine");
         assert!(
-            FEED_SHARED.mark_native_load_returned(epoch, None).is_some(),
+            FEED_SHARED.native_load_returned(epoch),
             "the Load returned: the watchdog's precondition"
         );
+        FEED_SHARED.pres_fed.store(0, Relaxed);
         let mut guard = rig.pa.engine().expect("the rig's Engine");
         let eng = &mut *guard;
-        eng.stage = Stage::Loading;
+        eng.prime_play = false;
         for (queue, es, later) in [
             (eng.aq_video.as_mut(), 1, [6_000_000_000, 6_100_000_000]),
-            (eng.aq_audio.as_mut(), 0, [5_000_000_000, 5_100_000_000]),
+            (eng.aq_audio.as_mut(), 2, [5_000_000_000, 5_100_000_000]),
         ] {
             let q = &mut **queue.expect("the Engine's AU queues") as *mut plx_play_feed::aq::AuQueue;
             for pts in [1_000_000_000, later[0], later[1]] {
@@ -4156,6 +4157,59 @@ mod flight_tests {
             !start.forced_feeds_audio_track("dca", 6),
             "next Forced 5.1 DTS play must refuse up-front before Load"
         );
+    }
+
+    /// **Slow `loadCompleted` guard**: while `eng.stage == Stage::Loading`, `tick_presentation` does
+    /// not call `feed_both_lanes`, so waiting >= 4 s for `loadCompleted` on a healthy DTS start
+    /// must neither arm nor fire `native_stall` with 0 AUs fed.
+    #[test]
+    fn a_slow_load_completed_while_loading_does_not_false_fire_native_dts_stall() {
+        let mut rig = Rig::new(40);
+        let _watch = StallWatchGuard::enter();
+        let _set = plx_os::devcaps::firmware_on_this_thread_for_test(
+            "ponytail-paparoa",
+            "10.2.1-5205",
+            (*measured_dts_start()).clone(),
+        );
+        let _session = plx_plex::plex::session::TempSession::new("dts-loading-no-false-fire");
+        rig.flight.begin_attempt(&rig.ps);
+        FlightRig::plan_on(&mut rig.ps, plx_os::devcaps::caps());
+        FlightRig::declare_audio(&mut rig.ps, "dca", 6);
+
+        plx_play_feed::native_audio::publish_fed(plx_play_feed::native_audio::Kind::Dts, 6);
+        plx_play_feed::ffi_host::force_loaded_for_test(false);
+        FEED_SHARED.load_completed.store(false, Relaxed);
+        let epoch = engine_epoch(&mut rig).expect("the rig's Engine");
+        assert!(FEED_SHARED.native_load_returned(epoch));
+        assert!(!FEED_SHARED.load_completed.load(Relaxed));
+        assert_eq!(
+            unsafe { crate::player::test_physical::sink().is_load_completed(&MainThread::assume()) },
+            0
+        );
+        {
+            let mut guard = rig.pa.engine().expect("the rig's Engine");
+            let eng = &mut *guard;
+            eng.stage = Stage::Loading;
+            for (queue, es, later) in [
+                (eng.aq_video.as_mut(), 1, [6_000_000_000, 6_100_000_000]),
+                (eng.aq_audio.as_mut(), 2, [5_000_000_000, 5_100_000_000]),
+            ] {
+                let q = &mut **queue.expect("the Engine's AU queues") as *mut plx_play_feed::aq::AuQueue;
+                for pts in [1_000_000_000, later[0], later[1]] {
+                    assert_eq!(plx_play_feed::aq::aq_push(q, [0u8; 64].as_ptr(), 64, pts, 1, es), 0);
+                }
+            }
+        }
+        let log = drive_native_stall(&mut rig);
+        assert_eq!(
+            rig.pa.engine().expect("engine").stage,
+            Stage::Loading,
+            "must remain in Loading while loadCompleted is absent"
+        );
+        assert!(!log.contains("native audio: watching"), "{log}");
+        assert!(!log.contains("native audio: STALL"), "{log}");
+        assert!(!crate::route::flight_outstanding(), "loading wait must not start recovery");
+        assert_eq!(FEED_SHARED.native_audio_refusals.load(Relaxed), 0);
     }
 
     // ---- S1a: a pipeline refusal of a stream the attempt can do without --------------------------

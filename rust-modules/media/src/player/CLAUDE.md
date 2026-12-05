@@ -732,9 +732,8 @@ something.
   lifecycle behind it and stays the ladder's. A
   silent stall is learned too (`play-feed/src/native_stall.rs`, checked in the pump): for surround native Opus
   (`channels > 2`) and any-width native DTS (`channels > 0`), with Load returned, feeding open
-  (`feed_open && !seek_holding && !landing_held`), no picture, both AU queues holding data and no
-  audio AU accepted for `NATIVE_AUDIO_STALL_MS` (4 s; a slow server has empty queues, and paused
-  startup/seek holding keeps `feed_open` or `!seek_holding` false so healthy DTS sets never false-fire),
+  (`feed_open && !seek_holding && !landing_held`, where `feed_open` requires `eng.stage >= Stage::Playing && FEED_TX.feed_allowed()`), no picture, both AU queues holding data and no
+  audio AU accepted for `NATIVE_AUDIO_STALL_MS` (4 s; a slow server has empty queues, and waiting for `loadCompleted` in `Loading` or paused startup/seek holding keeps `feed_open` or `!seek_holding` false so healthy DTS sets never false-fire),
   the stall is learned and recovered like `type=18` (`LoadRefusal::Stalled`), and never after the first
   picture. A stall of a combination the attempt already lacks takes the next rung (for a manual Original
   the both-facets encode while the source's video is still fed and not yet excluded, else the read-out);

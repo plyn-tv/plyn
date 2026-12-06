@@ -1,12 +1,14 @@
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, SocketAddrV4, SocketAddrV6, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use super::super::companion::machine::MAX_COMPANION_SUBSCRIBERS;
+use super::super::companion::wire::parse_http_head;
 use super::super::companion::{
     find_http_head_end, is_allowed_origin, parse_content_length, preferred_http_port,
     CompanionEffect, CompanionEvent, CompanionIdentity, CompanionMachine, HttpResponse, LanIp,
@@ -14,12 +16,14 @@ use super::super::companion::{
 };
 
 pub(crate) const MAX_COMPANION_HTTP_CONNS: usize = 32;
+pub(crate) const MAX_COMPANION_HTTP_ACCEPTS_PER_PASS: usize = 16;
 pub(crate) const MAX_SUBSCRIBER_INFLIGHT: usize = 8;
 pub(crate) const MAX_GDM_PACKETS_PER_DRAIN: usize = 32;
+pub(crate) const MAX_GDM_ARRIVALS: usize = 64;
 
 const HTTP_POLL_MS: libc::c_int = 250;
 const HTTP_TEARDOWN_POLL_MS: libc::c_int = 25;
-const HTTP_IDLE_TIMEOUT_POLLS: u32 = 40;
+const HTTP_IDLE_TIMEOUT_MS: u64 = 2_500;
 const HTTP_TEARDOWN_FLUSH_POLLS: u32 = 10;
 const GDM_POLL_MS: libc::c_int = 250;
 const GDM_MULTICAST_RETRY_POLLS: u32 = 20;
@@ -115,14 +119,29 @@ impl CompanionNetConfig {
 
 pub(crate) struct CompanionPumpOut {
     pub(crate) effects: Vec<CompanionEffect>,
-    pub(crate) pq_update: Option<(String, i64, Vec<plx_plex::plex::QueueRow>)>,
+    pub(crate) pq_update: Option<(plx_plex::plex::ServerId, String, i64, Vec<plx_plex::plex::QueueRow>)>,
     pub(crate) active: bool,
 }
 
 struct PqRefreshResult {
     gen: u64,
+    source_sid: plx_plex::plex::ServerId,
     pq_id: String,
     update: Option<(i64, Vec<plx_plex::plex::QueueRow>)>,
+}
+
+struct PendingPlayQueueRefresh {
+    gen: u64,
+    #[allow(dead_code)]
+    source_sid: plx_plex::plex::ServerId,
+    rx: Receiver<PqRefreshResult>,
+}
+
+struct PendingSubTimeline {
+    client_id: String,
+    url: String,
+    xml: String,
+    client_identifier: String,
 }
 
 pub(crate) struct CompanionOwner {
@@ -133,8 +152,11 @@ pub(crate) struct CompanionOwner {
     last_policy: Option<(bool, bool, bool)>,
     last_foreground: bool,
     pq_refresh_gen: u64,
-    pending_pq_refresh: Option<(u64, Receiver<PqRefreshResult>)>,
+    pq_inflight: bool,
+    pq_coalesced: Option<(plx_plex::plex::ServerId, String, i64)>,
+    pending_pq_refresh: Option<PendingPlayQueueRefresh>,
     subscriber_inflight: Arc<AtomicUsize>,
+    pending_sub_timelines: Vec<PendingSubTimeline>,
 }
 
 enum Resources {
@@ -165,8 +187,11 @@ impl CompanionOwner {
             last_policy: None,
             last_foreground: false,
             pq_refresh_gen: 0,
+            pq_inflight: false,
+            pq_coalesced: None,
             pending_pq_refresh: None,
             subscriber_inflight: Arc::new(AtomicUsize::new(0)),
+            pending_sub_timelines: Vec::new(),
         }
     }
 
@@ -244,10 +269,19 @@ impl CompanionOwner {
                     );
                 }
                 ArrivalKind::HttpRequest { conn_id, peer_ip, raw_head, body } => {
+                    let unsub_client_id = parse_http_head(&raw_head)
+                        .ok()
+                        .filter(|h| h.path == "/player/timeline/unsubscribe")
+                        .and_then(|h| h.client_id);
                     self.machine.step_into(
                         CompanionEvent::HttpRequest { now_ms, conn_id, peer_ip, raw_head, body },
                         &mut fx,
                     );
+                    if self.machine.subscriber_count() == 0 {
+                        self.pending_sub_timelines.clear();
+                    } else if let Some(cid) = unsub_client_id {
+                        self.pending_sub_timelines.retain(|entry| entry.client_id != cid);
+                    }
                 }
                 ArrivalKind::HttpWaiterClosed { conn_id } => {
                     self.machine
@@ -266,26 +300,9 @@ impl CompanionOwner {
         }
 
         app_effects.extend(self.execute_io_effects(&mut fx));
+        self.drain_pending_sub_timelines();
 
-        let mut pq_update = None;
-        let finished_pq = match &self.pending_pq_refresh {
-            Some((gen, rx)) => match rx.try_recv() {
-                Ok(res) => Some(Some((*gen, res))),
-                Err(TryRecvError::Disconnected) => Some(None),
-                Err(TryRecvError::Empty) => None,
-            },
-            None => None,
-        };
-        if let Some(maybe_res) = finished_pq {
-            self.pending_pq_refresh = None;
-            if let Some((expected_gen, res)) = maybe_res {
-                if res.gen == expected_gen && self.machine.is_enabled() {
-                    if let Some((version, rows)) = res.update {
-                        pq_update = Some((res.pq_id, version, rows));
-                    }
-                }
-            }
-        }
+        let pq_update = self.drain_pq_update();
 
         CompanionPumpOut {
             effects: app_effects,
@@ -344,30 +361,91 @@ impl CompanionOwner {
         {
             return;
         }
+        if self.pq_inflight {
+            self.pq_coalesced = Some((sid, pq_id, center_item_id));
+            return;
+        }
+        self.spawn_pq_worker(sid, pq_id, center_item_id);
+    }
+
+    fn spawn_pq_worker(
+        &mut self,
+        sid: plx_plex::plex::ServerId,
+        pq_id: String,
+        center_item_id: i64,
+    ) {
         self.pq_refresh_gen = self.pq_refresh_gen.wrapping_add(1);
         let gen = self.pq_refresh_gen;
         let (tx, rx) = mpsc::channel();
-        self.pending_pq_refresh = Some((gen, rx));
-        let pq_id_for_worker = pq_id.clone();
+        self.pq_inflight = true;
+        self.pending_pq_refresh = Some(PendingPlayQueueRefresh {
+            gen,
+            source_sid: sid,
+            rx,
+        });
+        let pq_id_for_worker = pq_id;
         let spawned = plx_base::task::spawn_off_frame("comp-pq", move |_off| {
             let update = plx_plex::plex::client_for(sid)
                 .and_then(|c| c.play_queue_window_with_version(&pq_id_for_worker, center_item_id));
             let _ = tx.send(PqRefreshResult {
                 gen,
+                source_sid: sid,
                 pq_id: pq_id_for_worker,
                 update,
             });
             plx_machine::present::wake_from_worker();
         });
         if !spawned {
+            self.pq_inflight = false;
             self.pending_pq_refresh = None;
         }
+    }
+
+    pub(crate) fn drain_pq_update(
+        &mut self,
+    ) -> Option<(plx_plex::plex::ServerId, String, i64, Vec<plx_plex::plex::QueueRow>)> {
+        let finished = match &self.pending_pq_refresh {
+            Some(pending) => match pending.rx.try_recv() {
+                Ok(res) => Some(Some((pending.gen, res))),
+                Err(TryRecvError::Disconnected) => Some(None),
+                Err(TryRecvError::Empty) => None,
+            },
+            None => {
+                if !self.pq_inflight && self.machine.is_enabled() {
+                    if let Some((sid, pq_id, center)) = self.pq_coalesced.take() {
+                        self.spawn_pq_worker(sid, pq_id, center);
+                    }
+                }
+                return None;
+            }
+        };
+        let maybe_res = finished?;
+        self.pending_pq_refresh = None;
+        self.pq_inflight = false;
+        let out = maybe_res.and_then(|(expected_gen, res)| {
+            if res.gen == expected_gen && self.machine.is_enabled() {
+                res.update
+                    .map(|(version, rows)| (res.source_sid, res.pq_id, version, rows))
+            } else {
+                None
+            }
+        });
+        if self.machine.is_enabled() {
+            if let Some((sid, pq_id, center)) = self.pq_coalesced.take() {
+                self.spawn_pq_worker(sid, pq_id, center);
+            }
+        }
+        out
     }
 
     pub(crate) fn shutdown(&mut self, tick_ms: u32) {
         let now_ms = self.clock.at(tick_ms);
         self.last_policy = Some((false, false, false));
         self.last_foreground = false;
+        self.pq_inflight = false;
+        self.pq_coalesced = None;
+        self.pending_pq_refresh = None;
+        self.pending_sub_timelines.clear();
         let mut fx = self.machine.step(CompanionEvent::Shutdown { now_ms });
         let _ = self.execute_io_effects(&mut fx);
     }
@@ -397,6 +475,45 @@ impl CompanionOwner {
         self.machine.controller_command_id(client_id)
     }
 
+    fn enqueue_pending_sub_timeline(&mut self, item: PendingSubTimeline) {
+        if let Some(existing) = self
+            .pending_sub_timelines
+            .iter_mut()
+            .find(|entry| entry.client_id == item.client_id)
+        {
+            *existing = item;
+            return;
+        }
+        if self.pending_sub_timelines.len() >= MAX_COMPANION_SUBSCRIBERS {
+            self.pending_sub_timelines.remove(0);
+        }
+        self.pending_sub_timelines.push(item);
+    }
+
+    fn drain_pending_sub_timelines(&mut self) {
+        let Resources::Live(live) = &self.resources else {
+            return;
+        };
+        if !self.machine.is_enabled() {
+            return;
+        }
+        let cancel = Arc::clone(&live.sub_cancel);
+        while !self.pending_sub_timelines.is_empty() {
+            let entry = &self.pending_sub_timelines[0];
+            if try_spawn_subscriber_post(
+                Arc::clone(&self.subscriber_inflight),
+                Arc::clone(&cancel),
+                &entry.url,
+                &entry.xml,
+                &entry.client_identifier,
+            ) {
+                self.pending_sub_timelines.remove(0);
+            } else {
+                break;
+            }
+        }
+    }
+
     fn execute_io_effects(&mut self, fx: &mut Vec<CompanionEffect>) -> Vec<CompanionEffect> {
         let mut app_effects = Vec::new();
         for effect in fx.drain(..) {
@@ -408,6 +525,9 @@ impl CompanionOwner {
                 }
                 CompanionEffect::StopListeners => {
                     self.pending_pq_refresh = None;
+                    self.pq_inflight = false;
+                    self.pq_coalesced = None;
+                    self.pending_sub_timelines.clear();
                     if let Resources::Live(live) = &mut self.resources {
                         live.stop_listeners();
                     }
@@ -428,18 +548,27 @@ impl CompanionOwner {
                     }
                 }
                 CompanionEffect::PostSubscriberTimeline {
-                    client_id: _,
+                    client_id,
                     url,
                     xml,
                     client_identifier,
                 } => {
-                    if matches!(self.resources, Resources::Live(_)) {
-                        spawn_subscriber_post(
+                    if let Resources::Live(live) = &self.resources {
+                        let cancel = Arc::clone(&live.sub_cancel);
+                        if !try_spawn_subscriber_post(
                             Arc::clone(&self.subscriber_inflight),
-                            url,
-                            xml,
-                            client_identifier,
-                        );
+                            cancel,
+                            &url,
+                            &xml,
+                            &client_identifier,
+                        ) {
+                            self.enqueue_pending_sub_timeline(PendingSubTimeline {
+                                client_id,
+                                url,
+                                xml,
+                                client_identifier,
+                            });
+                        }
                     }
                 }
                 CompanionEffect::ProxyReply { .. } => {}
@@ -498,6 +627,9 @@ struct LiveNet {
     bound_http_port: u16,
     arrival_tx: Sender<Arrival>,
     arrival_rx: Receiver<Arrival>,
+    gdm_tx: SyncSender<Arrival>,
+    gdm_rx: Receiver<Arrival>,
+    sub_cancel: Arc<AtomicBool>,
     gdm: Option<GdmWorker>,
     http: Option<HttpWorker>,
 }
@@ -505,12 +637,16 @@ struct LiveNet {
 impl LiveNet {
     fn new(cfg: CompanionNetConfig) -> Self {
         let (arrival_tx, arrival_rx) = mpsc::channel();
+        let (gdm_tx, gdm_rx) = mpsc::sync_channel(MAX_GDM_ARRIVALS);
         Self {
             cfg,
             generation: 0,
             bound_http_port: 0,
             arrival_tx,
             arrival_rx,
+            gdm_tx,
+            gdm_rx,
+            sub_cancel: Arc::new(AtomicBool::new(false)),
             gdm: None,
             http: None,
         }
@@ -522,15 +658,17 @@ impl LiveNet {
         }
         self.generation = self.generation.wrapping_add(1);
         let gen = self.generation;
+        self.sub_cancel.store(true, Ordering::Release);
+        self.sub_cancel = Arc::new(AtomicBool::new(false));
 
         if let Some(wake) = WakePipe::new() {
             let wake = Arc::new(wake);
             let wake_worker = Arc::clone(&wake);
             let (cmd_tx, cmd_rx) = mpsc::channel();
-            let arrival_tx = self.arrival_tx.clone();
+            let gdm_tx = self.gdm_tx.clone();
             let cfg = self.cfg.clone();
             if let Some(handle) = plx_base::task::spawn_small_keeping("comp-gdm", move || {
-                run_gdm_worker(gen, cfg, cmd_rx, arrival_tx, wake_worker);
+                run_gdm_worker(gen, cfg, cmd_rx, gdm_tx, wake_worker);
             }) {
                 self.gdm = Some(GdmWorker { cmd_tx, wake, handle });
             }
@@ -555,6 +693,8 @@ impl LiveNet {
     }
 
     fn stop_listeners(&mut self) {
+        self.sub_cancel.store(true, Ordering::Release);
+        self.sub_cancel = Arc::new(AtomicBool::new(false));
         if let Some(gdm) = self.gdm.take() {
             let _ = gdm.cmd_tx.send(GdmCmd::Stop);
             gdm.wake.wake();
@@ -566,6 +706,7 @@ impl LiveNet {
             plx_base::task::join("comp-http", http.handle);
         }
         while self.arrival_rx.try_recv().is_ok() {}
+        while self.gdm_rx.try_recv().is_ok() {}
         self.generation = self.generation.wrapping_add(1);
         self.bound_http_port = 0;
     }
@@ -613,6 +754,21 @@ impl LiveNet {
             if arrival.generation == self.generation {
                 out.push(arrival.kind);
             }
+        }
+        let mut gdm_drained = 0usize;
+        while gdm_drained < MAX_GDM_PACKETS_PER_DRAIN {
+            match self.gdm_rx.try_recv() {
+                Ok(arrival) => {
+                    if arrival.generation == self.generation {
+                        out.push(arrival.kind);
+                        gdm_drained += 1;
+                    }
+                }
+                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+            }
+        }
+        if gdm_drained == MAX_GDM_PACKETS_PER_DRAIN {
+            plx_machine::present::wake_from_worker();
         }
         out
     }
@@ -886,7 +1042,7 @@ fn try_join_gdm_multicast(
 fn drain_udp_socket(
     generation: u64,
     sock: &UdpSocket,
-    arrival_tx: &Sender<Arrival>,
+    gdm_tx: &SyncSender<Arrival>,
 ) -> bool {
     let mut woke = false;
     let mut buf = [0u8; MAX_GDM_PACKET_BYTES + 1];
@@ -902,18 +1058,17 @@ fn drain_udp_socket(
                         .to_ipv4_mapped()
                         .map_or_else(|| v6.to_string(), |v4| v4.to_string()),
                 };
-                if arrival_tx
-                    .send(Arrival {
-                        generation,
-                        kind: ArrivalKind::GdmDatagram {
-                            peer_ip,
-                            peer_port: addr.port(),
-                            bytes: buf[..n].to_vec(),
-                        },
-                    })
-                    .is_ok()
-                {
-                    woke = true;
+                match gdm_tx.try_send(Arrival {
+                    generation,
+                    kind: ArrivalKind::GdmDatagram {
+                        peer_ip,
+                        peer_port: addr.port(),
+                        bytes: buf[..n].to_vec(),
+                    },
+                }) {
+                    Ok(()) => woke = true,
+                    Err(mpsc::TrySendError::Full(_)) => {}
+                    Err(mpsc::TrySendError::Disconnected(_)) => break,
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -927,7 +1082,7 @@ fn run_gdm_worker(
     generation: u64,
     cfg: CompanionNetConfig,
     cmd_rx: Receiver<GdmCmd>,
-    arrival_tx: Sender<Arrival>,
+    gdm_tx: SyncSender<Arrival>,
     wake: Arc<WakePipe>,
 ) {
     let disc_sock = bind_udp_reuse(cfg.gdm_bind_ip, cfg.gdm_discovery_port);
@@ -1050,14 +1205,14 @@ fn run_gdm_worker(
         let mut woke_main = false;
         if let (Some(idx), Some(sock)) = (disc_idx, disc_sock.as_ref()) {
             if fds[idx].revents & libc::POLLIN != 0
-                && drain_udp_socket(generation, sock, &arrival_tx)
+                && drain_udp_socket(generation, sock, &gdm_tx)
             {
                 woke_main = true;
             }
         }
         if let (Some(idx), Some(sock)) = (srv_idx, srv_sock.as_ref()) {
             if fds[idx].revents & libc::POLLIN != 0
-                && drain_udp_socket(generation, sock, &arrival_tx)
+                && drain_udp_socket(generation, sock, &gdm_tx)
             {
                 woke_main = true;
             }
@@ -1157,19 +1312,18 @@ struct HttpConn {
     id: u64,
     stream: TcpStream,
     peer_ip: Option<LanIp>,
+    last_progress_ms: u64,
     state: ConnState,
 }
 
 enum ConnState {
     ReadingHead {
         buf: Vec<u8>,
-        idle_polls: u32,
     },
     ReadingBody {
         raw_head: Vec<u8>,
         body: Vec<u8>,
         content_length: usize,
-        idle_polls: u32,
     },
     WaitingReply {
         peer_eof: bool,
@@ -1177,7 +1331,6 @@ enum ConnState {
     WritingReply {
         buf: Vec<u8>,
         written: usize,
-        idle_polls: u32,
     },
 }
 
@@ -1216,11 +1369,20 @@ fn build_early_413(cors_origin: Option<String>) -> Vec<u8> {
     out.into_bytes()
 }
 
-fn try_write_reply(stream: &mut TcpStream, buf: &[u8], written: &mut usize) -> Option<bool> {
+fn try_write_reply(
+    stream: &mut TcpStream,
+    buf: &[u8],
+    written: &mut usize,
+    last_progress_ms: &mut u64,
+    now_ms: u64,
+) -> Option<bool> {
     while *written < buf.len() {
         match stream.write(&buf[*written..]) {
             Ok(0) => return None,
-            Ok(n) => *written += n,
+            Ok(n) => {
+                *written += n;
+                *last_progress_ms = now_ms;
+            }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Some(false),
             Err(_) => return None,
@@ -1230,13 +1392,23 @@ fn try_write_reply(stream: &mut TcpStream, buf: &[u8], written: &mut usize) -> O
     Some(true)
 }
 
-fn apply_http_cmd(cmd: HttpCmd, conns: &mut Vec<HttpConn>, stopping: &mut bool) {
+fn apply_http_cmd(cmd: HttpCmd, conns: &mut Vec<HttpConn>, stopping: &mut bool, now_ms: u64) {
     match cmd {
         HttpCmd::Reply { conn_id, bytes } => {
             if let Some(pos) = conns.iter().position(|c| c.id == conn_id) {
                 if matches!(conns[pos].state, ConnState::WaitingReply { .. }) {
+                    conns[pos].last_progress_ms = now_ms;
                     let mut written = 0usize;
-                    match try_write_reply(&mut conns[pos].stream, &bytes, &mut written) {
+                    let mut last_progress = now_ms;
+                    let result = try_write_reply(
+                        &mut conns[pos].stream,
+                        &bytes,
+                        &mut written,
+                        &mut last_progress,
+                        now_ms,
+                    );
+                    conns[pos].last_progress_ms = last_progress;
+                    match result {
                         Some(true) | None => {
                             conns.swap_remove(pos);
                         }
@@ -1244,7 +1416,6 @@ fn apply_http_cmd(cmd: HttpCmd, conns: &mut Vec<HttpConn>, stopping: &mut bool) 
                             conns[pos].state = ConnState::WritingReply {
                                 buf: bytes,
                                 written,
-                                idle_polls: 0,
                             };
                         }
                     }
@@ -1261,10 +1432,11 @@ fn drain_http_cmds(
     cmd_rx: &Receiver<HttpCmd>,
     conns: &mut Vec<HttpConn>,
     stopping: &mut bool,
+    now_ms: u64,
 ) {
     loop {
         match cmd_rx.try_recv() {
-            Ok(cmd) => apply_http_cmd(cmd, conns, stopping),
+            Ok(cmd) => apply_http_cmd(cmd, conns, stopping, now_ms),
             Err(TryRecvError::Empty) => break,
             Err(TryRecvError::Disconnected) => {
                 *stopping = true;
@@ -1274,15 +1446,26 @@ fn drain_http_cmds(
     }
 }
 
-fn accept_http_conns(listener: &TcpListener, conns: &mut Vec<HttpConn>, next_conn_id: &mut u64) {
-    loop {
+fn accept_http_conns(
+    listener: &TcpListener,
+    conns: &mut Vec<HttpConn>,
+    next_conn_id: &mut u64,
+    now_ms: u64,
+) {
+    for _ in 0..MAX_COMPANION_HTTP_ACCEPTS_PER_PASS {
         match listener.accept() {
             Ok((mut stream, addr)) => {
                 if !set_fd_cloexec_nonblock(stream.as_raw_fd()) {
                     continue;
                 }
+                let Some(lan_ip) = LanIp::from_ip(addr.ip()) else {
+                    let _ = stream.write(
+                        b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    continue;
+                };
                 if conns.len() >= MAX_COMPANION_HTTP_CONNS {
-                    let _ = stream.write_all(
+                    let _ = stream.write(
                         b"HTTP/1.1 503 Service Unavailable\r\n\
                           Content-Type: text/plain; charset=utf-8\r\n\
                           Content-Length: 0\r\n\
@@ -1294,11 +1477,9 @@ fn accept_http_conns(listener: &TcpListener, conns: &mut Vec<HttpConn>, next_con
                 conns.push(HttpConn {
                     id: *next_conn_id,
                     stream,
-                    peer_ip: LanIp::from_ip(addr.ip()),
-                    state: ConnState::ReadingHead {
-                        buf: Vec::new(),
-                        idle_polls: 0,
-                    },
+                    peer_ip: Some(lan_ip),
+                    last_progress_ms: now_ms,
+                    state: ConnState::ReadingHead { buf: Vec::new() },
                 });
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -1314,6 +1495,7 @@ fn run_http_worker(
     arrival_tx: Sender<Arrival>,
     wake: Arc<WakePipe>,
 ) {
+    let clock = plx_media::player::adapter::MonotonicMs::start();
     let Some((listener, bound_port)) = bind_http_listener(&cfg) else {
         let _ = arrival_tx.send(Arrival {
             generation,
@@ -1323,7 +1505,7 @@ fn run_http_worker(
         let mut conns = Vec::new();
         let mut stopping = false;
         loop {
-            drain_http_cmds(&cmd_rx, &mut conns, &mut stopping);
+            drain_http_cmds(&cmd_rx, &mut conns, &mut stopping, clock.now_ms());
             if stopping {
                 return;
             }
@@ -1352,7 +1534,7 @@ fn run_http_worker(
     let mut teardown_polls: u32 = 0;
 
     loop {
-        drain_http_cmds(&cmd_rx, &mut conns, &mut stopping);
+        drain_http_cmds(&cmd_rx, &mut conns, &mut stopping, clock.now_ms());
         if stopping {
             listener_opt = None;
             conns.retain(|c| matches!(c.state, ConnState::WritingReply { .. }));
@@ -1360,7 +1542,7 @@ fn run_http_worker(
                 break;
             }
         } else if let Some(ref listener) = listener_opt {
-            accept_http_conns(listener, &mut conns, &mut next_conn_id);
+            accept_http_conns(listener, &mut conns, &mut next_conn_id, clock.now_ms());
         }
 
         let mut fds = Vec::with_capacity(2 + conns.len());
@@ -1414,7 +1596,7 @@ fn run_http_worker(
         if fds[wake_idx].revents & libc::POLLIN != 0 {
             wake.drain();
         }
-        let timed_out = poll_rc == 0;
+        let now_ms = clock.now_ms();
         let conn_fd_offset = 1 + usize::from(listener_idx.is_some());
         let woke_main = step_polled_http_conns(
             generation,
@@ -1422,7 +1604,7 @@ fn run_http_worker(
             &fds,
             conn_fd_offset,
             conn_poll_count,
-            timed_out,
+            now_ms,
             &arrival_tx,
         );
 
@@ -1432,7 +1614,7 @@ fn run_http_worker(
         if !stopping {
             if let Some(ref listener) = listener_opt {
                 if listener_idx.is_some_and(|i| fds[i].revents & libc::POLLIN != 0) {
-                    accept_http_conns(listener, &mut conns, &mut next_conn_id);
+                    accept_http_conns(listener, &mut conns, &mut next_conn_id, clock.now_ms());
                 }
             }
         }
@@ -1445,7 +1627,7 @@ fn step_polled_http_conns(
     fds: &[libc::pollfd],
     conn_fd_offset: usize,
     conn_poll_count: usize,
-    timed_out: bool,
+    now_ms: u64,
     arrival_tx: &Sender<Arrival>,
 ) -> bool {
     let mut woke_main = false;
@@ -1460,7 +1642,7 @@ fn step_polled_http_conns(
 
         let conn = &mut conns[idx];
         match &mut conn.state {
-            ConnState::ReadingHead { buf, idle_polls } => {
+            ConnState::ReadingHead { buf } => {
                 if (revents & libc::POLLERR) != 0
                     || ((revents & libc::POLLHUP) != 0 && socket_error(raw_fd) != 0)
                 {
@@ -1475,7 +1657,7 @@ fn step_polled_http_conns(
                                 break;
                             }
                             Ok(n) => {
-                                *idle_polls = 0;
+                                conn.last_progress_ms = now_ms;
                                 buf.extend_from_slice(&chunk[..n]);
                                 if find_http_head_end(buf).is_some()
                                     || buf.len() >= MAX_HTTP_HEAD_BYTES
@@ -1499,14 +1681,20 @@ fn step_polled_http_conns(
                                 Err(super::super::companion::wire::WireError::TooLarge) => {
                                     let origin = extract_single_allowed_origin(&raw_head);
                                     let resp = build_early_413(origin);
+                                    conn.last_progress_ms = now_ms;
                                     let mut written = 0usize;
-                                    match try_write_reply(&mut conn.stream, &resp, &mut written) {
+                                    match try_write_reply(
+                                        &mut conn.stream,
+                                        &resp,
+                                        &mut written,
+                                        &mut conn.last_progress_ms,
+                                        now_ms,
+                                    ) {
                                         Some(true) | None => remove = true,
                                         Some(false) => {
                                             transition = Some(ConnState::WritingReply {
                                                 buf: resp,
                                                 written,
-                                                idle_polls: 0,
                                             });
                                         }
                                     }
@@ -1559,21 +1747,26 @@ fn step_polled_http_conns(
                                             raw_head,
                                             body,
                                             content_length,
-                                            idle_polls: 0,
                                         });
                                     }
                                 }
                             }
                         } else if buf.len() >= MAX_HTTP_HEAD_BYTES {
                             let resp = build_early_413(None);
+                            conn.last_progress_ms = now_ms;
                             let mut written = 0usize;
-                            match try_write_reply(&mut conn.stream, &resp, &mut written) {
+                            match try_write_reply(
+                                &mut conn.stream,
+                                &resp,
+                                &mut written,
+                                &mut conn.last_progress_ms,
+                                now_ms,
+                            ) {
                                 Some(true) | None => remove = true,
                                 Some(false) => {
                                     transition = Some(ConnState::WritingReply {
                                         buf: resp,
                                         written,
-                                        idle_polls: 0,
                                     });
                                 }
                             }
@@ -1581,18 +1774,18 @@ fn step_polled_http_conns(
                             remove = true;
                         }
                     }
-                } else if timed_out {
-                    *idle_polls = idle_polls.saturating_add(1);
-                    if *idle_polls >= HTTP_IDLE_TIMEOUT_POLLS {
-                        remove = true;
-                    }
+                }
+                if !remove
+                    && transition.is_none()
+                    && now_ms.saturating_sub(conn.last_progress_ms) >= HTTP_IDLE_TIMEOUT_MS
+                {
+                    remove = true;
                 }
             }
             ConnState::ReadingBody {
                 raw_head,
                 body,
                 content_length,
-                idle_polls,
             } => {
                 if (revents & libc::POLLERR) != 0
                     || ((revents & libc::POLLHUP) != 0 && socket_error(raw_fd) != 0)
@@ -1610,7 +1803,7 @@ fn step_polled_http_conns(
                                 break;
                             }
                             Ok(n) => {
-                                *idle_polls = 0;
+                                conn.last_progress_ms = now_ms;
                                 body.extend_from_slice(&chunk[..n]);
                             }
                             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -1646,11 +1839,12 @@ fn step_polled_http_conns(
                             remove = true;
                         }
                     }
-                } else if timed_out {
-                    *idle_polls = idle_polls.saturating_add(1);
-                    if *idle_polls >= HTTP_IDLE_TIMEOUT_POLLS {
-                        remove = true;
-                    }
+                }
+                if !remove
+                    && transition.is_none()
+                    && now_ms.saturating_sub(conn.last_progress_ms) >= HTTP_IDLE_TIMEOUT_MS
+                {
+                    remove = true;
                 }
             }
             ConnState::WaitingReply { peer_eof } => {
@@ -1688,26 +1882,25 @@ fn step_polled_http_conns(
                     woke_main = true;
                 }
             }
-            ConnState::WritingReply {
-                buf,
-                written,
-                idle_polls,
-            } => {
+            ConnState::WritingReply { buf, written } => {
                 if (revents & libc::POLLERR) != 0
                     || ((revents & libc::POLLHUP) != 0 && socket_error(raw_fd) != 0)
                 {
                     remove = true;
                 } else if (revents & libc::POLLOUT) != 0 {
-                    *idle_polls = 0;
-                    match try_write_reply(&mut conn.stream, buf, written) {
+                    match try_write_reply(
+                        &mut conn.stream,
+                        buf,
+                        written,
+                        &mut conn.last_progress_ms,
+                        now_ms,
+                    ) {
                         Some(true) | None => remove = true,
                         Some(false) => {}
                     }
-                } else if timed_out {
-                    *idle_polls = idle_polls.saturating_add(1);
-                    if *idle_polls >= HTTP_IDLE_TIMEOUT_POLLS {
-                        remove = true;
-                    }
+                }
+                if !remove && now_ms.saturating_sub(conn.last_progress_ms) >= HTTP_IDLE_TIMEOUT_MS {
+                    remove = true;
                 }
             }
         }
@@ -1781,59 +1974,74 @@ fn sanitize_header_value(raw: &str) -> String {
         .collect()
 }
 
-fn spawn_subscriber_post(
+fn try_spawn_subscriber_post(
     inflight: Arc<AtomicUsize>,
-    url: String,
-    xml: String,
-    client_identifier: String,
-) {
-    let Some((addr, authority)) = parse_subscriber_target(&url) else {
-        return;
+    cancel: Arc<AtomicBool>,
+    url: &str,
+    xml: &str,
+    client_identifier: &str,
+) -> bool {
+    let Some((addr, authority)) = parse_subscriber_target(url) else {
+        return true;
     };
+    if cancel.load(Ordering::Acquire) {
+        return true;
+    }
     let Some(guard) = InflightGuard::try_acquire(&inflight) else {
-        return;
+        return false;
     };
-    let safe_cid = sanitize_header_value(&client_identifier);
-    let _ = plx_base::task::spawn_off_frame("comp-sub", move |_off| {
-        let _guard = guard;
-        let Ok(mut stream) =
-            TcpStream::connect_timeout(&addr, Duration::from_millis(SUBSCRIBER_CONNECT_TIMEOUT_MS))
-        else {
-            return;
-        };
-        let timeout = Some(Duration::from_millis(SUBSCRIBER_IO_TIMEOUT_MS));
-        let _ = stream.set_read_timeout(timeout);
-        let _ = stream.set_write_timeout(timeout);
-        let ua = plx_net::net::user_agent_header_line();
-        let head = format!(
-            "POST /:/timeline HTTP/1.1\r\n\
-             Host: {authority}\r\n\
-             {ua}\
-             Content-Type: application/xml; charset=utf-8\r\n\
-             Content-Length: {}\r\n\
-             X-Plex-Client-Identifier: {safe_cid}\r\n\
-             Connection: close\r\n\
-             \r\n",
-            xml.len()
-        );
-        if stream.write_all(head.as_bytes()).is_err() {
-            return;
-        }
-        if stream.write_all(xml.as_bytes()).is_err() {
-            return;
-        }
-        let _ = stream.flush();
-        let mut drain = [0u8; 64];
-        let mut total_read = 0usize;
-        while total_read < SUBSCRIBER_DRAIN_BYTES {
-            match stream.read(&mut drain) {
-                Ok(0) => break,
-                Ok(n) => total_read = total_read.saturating_add(n),
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
+    let safe_cid = sanitize_header_value(client_identifier);
+    let xml = xml.to_owned();
+    let spawned = plx_base::task::spawn_off_frame("comp-sub", move |_off| {
+        {
+            let _guard = guard;
+            if cancel.load(Ordering::Acquire) {
+                return;
+            }
+            let Ok(mut stream) =
+                TcpStream::connect_timeout(&addr, Duration::from_millis(SUBSCRIBER_CONNECT_TIMEOUT_MS))
+            else {
+                return;
+            };
+            if cancel.load(Ordering::Acquire) {
+                return;
+            }
+            let timeout = Some(Duration::from_millis(SUBSCRIBER_IO_TIMEOUT_MS));
+            let _ = stream.set_read_timeout(timeout);
+            let _ = stream.set_write_timeout(timeout);
+            let ua = plx_net::net::user_agent_header_line();
+            let head = format!(
+                "POST /:/timeline HTTP/1.1\r\n\
+                 Host: {authority}\r\n\
+                 {ua}\
+                 Content-Type: application/xml; charset=utf-8\r\n\
+                 Content-Length: {}\r\n\
+                 X-Plex-Client-Identifier: {safe_cid}\r\n\
+                 Connection: close\r\n\
+                 \r\n",
+                xml.len()
+            );
+            if stream.write_all(head.as_bytes()).is_err() {
+                return;
+            }
+            if stream.write_all(xml.as_bytes()).is_err() {
+                return;
+            }
+            let _ = stream.flush();
+            let mut drain = [0u8; 64];
+            let mut total_read = 0usize;
+            while total_read < SUBSCRIBER_DRAIN_BYTES {
+                match stream.read(&mut drain) {
+                    Ok(0) => break,
+                    Ok(n) => total_read = total_read.saturating_add(n),
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
             }
         }
+        plx_machine::present::wake_from_worker();
     });
+    spawned
 }
 
 #[cfg(test)]
@@ -1862,13 +2070,15 @@ mod poll_index_tests {
                 id: 1,
                 stream: srv0,
                 peer_ip: None,
-                state: ConnState::ReadingHead { buf: Vec::new(), idle_polls: 0 },
+                last_progress_ms: 0,
+                state: ConnState::ReadingHead { buf: Vec::new() },
             },
             HttpConn {
                 id: 2,
                 stream: srv1,
                 peer_ip: None,
-                state: ConnState::ReadingHead { buf: Vec::new(), idle_polls: 0 },
+                last_progress_ms: 0,
+                state: ConnState::ReadingHead { buf: Vec::new() },
             },
         ];
         let fds = vec![
@@ -1878,12 +2088,62 @@ mod poll_index_tests {
             libc::pollfd { fd: conns[1].stream.as_raw_fd(), events: libc::POLLIN, revents: libc::POLLIN },
         ];
         let (tx, rx) = mpsc::channel();
-        let woke = step_polled_http_conns(1, &mut conns, &fds, 2, 2, false, &tx);
+        let woke = step_polled_http_conns(1, &mut conns, &fds, 2, 2, 10, &tx);
         assert!(woke, "healthy trailing connection must emit HttpRequest");
         assert_eq!(conns.len(), 1, "only errored conn 1 should be removed; conn 2 stays WaitingReply");
         assert_eq!(conns[0].id, 2);
         let arrival = rx.try_recv().expect("arrival for conn 2");
         assert!(matches!(arrival.kind, ArrivalKind::HttpRequest { conn_id: 2, .. }));
+    }
+
+    #[test]
+    fn http_idle_timeout_prunes_stalled_reading_but_keeps_waiting_reply() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind loopback");
+        let addr = listener.local_addr().expect("local_addr");
+
+        let _c0 = TcpStream::connect(addr).expect("connect 0");
+        let (srv0, _) = listener.accept().expect("accept 0");
+        srv0.set_nonblocking(true).expect("nonblocking 0");
+
+        let _c1 = TcpStream::connect(addr).expect("connect 1");
+        let (srv1, _) = listener.accept().expect("accept 1");
+        srv1.set_nonblocking(true).expect("nonblocking 1");
+
+        let mut conns = vec![
+            HttpConn {
+                id: 1,
+                stream: srv0,
+                peer_ip: None,
+                last_progress_ms: 100,
+                state: ConnState::ReadingHead { buf: Vec::new() },
+            },
+            HttpConn {
+                id: 2,
+                stream: srv1,
+                peer_ip: None,
+                last_progress_ms: 100,
+                state: ConnState::WaitingReply { peer_eof: false },
+            },
+        ];
+        let fds = vec![
+            libc::pollfd { fd: -1, events: 0, revents: 0 },
+            libc::pollfd { fd: -1, events: 0, revents: 0 },
+            libc::pollfd { fd: conns[0].stream.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: conns[1].stream.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+        ];
+        let (tx, _rx) = mpsc::channel();
+        let woke = step_polled_http_conns(
+            1,
+            &mut conns,
+            &fds,
+            2,
+            2,
+            100 + HTTP_IDLE_TIMEOUT_MS,
+            &tx,
+        );
+        assert!(!woke);
+        assert_eq!(conns.len(), 1);
+        assert_eq!(conns[0].id, 2);
     }
 }
 

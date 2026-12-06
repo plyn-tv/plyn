@@ -210,6 +210,7 @@ pub(crate) struct App {
     /// already finished by then). See `input::menu_play_tick`, driven every frame beside
     /// `pump_detail()` (`app/run.rs`).
     pub(crate) menu_play_await: Option<MenuPlayAwait>,
+    pub(super) companion_resolve_gen: Option<u32>,
     /// Socket replies owned by the frame loop until their command settles.
     #[cfg(feature = "devtriggers")]
     api_waiting: std::collections::VecDeque<api::InFlight>,

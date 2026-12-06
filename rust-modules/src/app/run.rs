@@ -2813,16 +2813,50 @@ fn companion_identity() -> super::companion::CompanionIdentity {
     }
 }
 
-fn cancel_pending_companion_launches(app: &mut App) {
-    app.deeplink.cancel_companion();
-    app.deeplink_preflight.clear_companion_links();
-    if app
-        .menu_play_await
+#[allow(clippy::too_many_arguments)]
+fn cancel_pending_companion_parts(
+    deeplink: &mut super::deeplink::DeepLink,
+    deeplink_preflight: &mut super::adapters::deeplink_preflight::DeeplinkPreflightDriver,
+    menu_play_await: &mut Option<super::input::MenuPlayAwait>,
+    companion_resolve_gen: &mut Option<u32>,
+    player: &mut plx_media::player::machine::Player,
+    pa: &mut plx_media::player::adapter::PlayerAdapter,
+    repause_at: &mut i64,
+    refresh_hubs: &mut bool,
+    pages: &mut plx_ui::dispatch::Dispatcher<AppHost>,
+) {
+    deeplink.cancel_companion();
+    deeplink_preflight.clear_companion_links();
+    if menu_play_await
         .as_ref()
         .is_some_and(super::input::MenuPlayAwait::is_companion)
     {
-        super::input::retire_menu_play_await(&mut app.menu_play_await);
+        super::input::retire_menu_play_await(menu_play_await);
     }
+    if let Some(comp_gen) = companion_resolve_gen.take() {
+        if plx_media::route::resolve_gen() == comp_gen
+            && plx_media::route::is_resolving_unstarted(&player.session)
+        {
+            plx_media::route::cancel_play(&mut player.session);
+            if super::bridge::player(pages).is_some() {
+                super::playback::exit_player(player, pa, repause_at, refresh_hubs, pages);
+            }
+        }
+    }
+}
+
+fn cancel_pending_companion_launches(app: &mut App) {
+    cancel_pending_companion_parts(
+        &mut app.deeplink,
+        &mut app.deeplink_preflight,
+        &mut app.menu_play_await,
+        &mut app.companion_resolve_gen,
+        &mut app.player,
+        &mut app.adapters.player,
+        &mut app.repause_at,
+        &mut app.refresh_hubs,
+        &mut app.pages,
+    );
 }
 
 fn companion_is_seated(st: plx_media::player::PlaybackState) -> bool {
@@ -2836,6 +2870,9 @@ fn companion_is_seated(st: plx_media::player::PlaybackState) -> bool {
 }
 
 unsafe fn pump_companion(app: &mut App, fr: &Frame) {
+    if !plx_media::route::play_pending() {
+        app.companion_resolve_gen = None;
+    }
     let policy = companion_policy(app);
     if policy.1 {
         app.runtime
@@ -2855,8 +2892,14 @@ unsafe fn pump_companion(app: &mut App, fr: &Frame) {
     if !out.active {
         cancel_pending_companion_launches(app);
     }
-    if let Some((pq_id, version, rows)) = out.pq_update {
-        plx_media::route::apply_refreshed_queue(&mut app.player.session, &pq_id, version, rows);
+    if let Some((source_sid, pq_id, version, rows)) = out.pq_update {
+        plx_media::route::apply_refreshed_queue(
+            &mut app.player.session,
+            source_sid,
+            &pq_id,
+            version,
+            rows,
+        );
     }
     if !out.effects.is_empty() {
         execute_companion_effects(app, fr, out.effects);
@@ -3782,8 +3825,15 @@ pub(crate) unsafe fn update(app: &mut App, fr: &mut Frame) {
             let api_wait = app.menu_play_await.as_ref().is_some_and(super::input::MenuPlayAwait::is_api);
             #[cfg(feature = "devtriggers")]
             let request_before = app.player.session.metric_request();
-            menu_play_tick(&mut app.player.session, &mut app.adapters.player,
-                &mut app.pages, &mut app.runtime.bridge(&mut app.bridge), &mut app.menu_play_await, fr.now);
+            menu_play_tick_with(
+                &mut app.player.session,
+                &mut app.adapters.player,
+                &mut app.pages,
+                &mut app.runtime.bridge(&mut app.bridge),
+                &mut app.menu_play_await,
+                &mut app.companion_resolve_gen,
+                fr.now,
+            );
             #[cfg(feature = "devtriggers")]
             if api_wait && app.menu_play_await.is_none() {
                 super::api::play_wait_finished(&mut app.api_waiting, request_before, app.player.session.metric_request(),
@@ -4906,6 +4956,7 @@ pub(in crate::app) mod lifecycle_regression_tests {
             last_route_reported: Default::default(),
             ptr: Pointer::IDLE,
             menu_play_await: Default::default(),
+            companion_resolve_gen: None,
             #[cfg(feature = "devtriggers")]
             api_waiting: Default::default(),
             deeplink: Default::default(),
@@ -14045,5 +14096,131 @@ mod companion_nav_tests {
             companion_nav_home(&mut player, &mut pa, &mut repause_at, &mut refresh_hubs, &mut pages),
             None,
         );
+    }
+
+    #[test]
+    fn companion_cancel_pending_launches_handles_unstarted_local_and_started_resolves() {
+        let _serial = plx_base::testlock::serial();
+        let mt = unsafe { plx_base::task::MainThread::assume() };
+        plx_plex::plex::reset_servers_for_test();
+        let sid = plx_plex::plex::register_for_test("comp-cancel", "127.0.0.1", 1, "tok", "cid");
+
+        let mut harness = crate::app::runtime_owners::Harness::new(|| 0);
+        let mut pages = plx_ui::dispatch::Dispatcher::<AppHost>::new();
+        pages.nav.tabs.stack.transition = Box::new(plx_ui::containers::transition::Immediate);
+        bridge::nav_root(&mut pages, AppArg::Home);
+        bridge::frame(&mut pages, &mut harness.bridge(), Tick { ms: 16, dt_us: 16_000 }, vec![]);
+
+        let mut player = plx_media::player::machine::Player::new();
+        let mut pa = plx_media::player::adapter::PlayerAdapter::new(mt);
+        let mut repause_at = -1i64;
+        let mut refresh_hubs = false;
+        let mut deeplink = crate::app::deeplink::DeepLink::default();
+        let mut deeplink_preflight = crate::app::adapters::deeplink_preflight::DeeplinkPreflightDriver::fixture();
+        let mut menu_play_await = None;
+
+        // (a) Active unstarted Companion resolve (matching resolve_gen + is_resolving_unstarted) is cancelled.
+        assert!(plx_media::route::request_play(
+            &mut player.session,
+            harness.metadata_mut(),
+            crate::app::playback::start_caps(),
+            sid,
+            "101",
+            "/library/parts/101/file.mkv",
+            "h264",
+            "aac",
+            "Companion Item",
+            "",
+            None,
+            "",
+        ));
+        assert!(plx_media::route::is_resolving_unstarted(&player.session));
+        let mut companion_resolve_gen = Some(plx_media::route::resolve_gen());
+        super::cancel_pending_companion_parts(
+            &mut deeplink,
+            &mut deeplink_preflight,
+            &mut menu_play_await,
+            &mut companion_resolve_gen,
+            &mut player,
+            &mut pa,
+            &mut repause_at,
+            &mut refresh_hubs,
+            &mut pages,
+        );
+        assert!(!plx_media::route::play_pending(), "matching unstarted Companion resolve must be cancelled");
+        assert_eq!(companion_resolve_gen, None);
+
+        // (b) Local resolve (resolve_gen mismatch) is left untouched.
+        let stale_gen = plx_media::route::resolve_gen();
+        assert!(plx_media::route::request_play(
+            &mut player.session,
+            harness.metadata_mut(),
+            crate::app::playback::start_caps(),
+            sid,
+            "102",
+            "/library/parts/102/file.mkv",
+            "h264",
+            "aac",
+            "Local Item",
+            "",
+            None,
+            "",
+        ));
+        assert_ne!(plx_media::route::resolve_gen(), stale_gen);
+        let mut companion_resolve_gen = Some(stale_gen);
+        super::cancel_pending_companion_parts(
+            &mut deeplink,
+            &mut deeplink_preflight,
+            &mut menu_play_await,
+            &mut companion_resolve_gen,
+            &mut player,
+            &mut pa,
+            &mut repause_at,
+            &mut refresh_hubs,
+            &mut pages,
+        );
+        assert!(plx_media::route::play_pending(), "mismatched local resolve must remain pending");
+        assert_eq!(companion_resolve_gen, None);
+        plx_media::route::cancel_play(&mut player.session);
+
+        // (c) Already-started movie (is_resolving_unstarted == false) is NOT stopped.
+        assert!(plx_media::route::request_play(
+            &mut player.session,
+            harness.metadata_mut(),
+            crate::app::playback::start_caps(),
+            sid,
+            "103",
+            "/library/parts/103/file.mkv",
+            "h264",
+            "aac",
+            "Started Item",
+            "",
+            None,
+            "",
+        ));
+        let started_gen = plx_media::route::resolve_gen();
+        player.session.begin_attempt_view(
+            plx_media::route::RouteStartAttempt::fixture(),
+            plx_media::player::attempt_view::Backend::Uri,
+        );
+        assert!(!plx_media::route::is_resolving_unstarted(&player.session));
+        let mut companion_resolve_gen = Some(started_gen);
+        super::cancel_pending_companion_parts(
+            &mut deeplink,
+            &mut deeplink_preflight,
+            &mut menu_play_await,
+            &mut companion_resolve_gen,
+            &mut player,
+            &mut pa,
+            &mut repause_at,
+            &mut refresh_hubs,
+            &mut pages,
+        );
+        assert_eq!(plx_media::route::resolve_gen(), started_gen, "started attempt must not be cancelled");
+        assert!(player.session.attempt_view().attempt().is_some());
+        assert_eq!(companion_resolve_gen, None);
+
+        plx_media::route::cancel_play(&mut player.session);
+        plx_plex::plex::reset_servers_for_test();
     }
 }

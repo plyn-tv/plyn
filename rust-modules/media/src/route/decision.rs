@@ -7971,15 +7971,16 @@ pub fn pq_version(ps: &PlaybackSession) -> i64 {
 }
 
 /// Apply an off-frame `GET /playQueues/{id}` refresh to the live session without perturbing active
-/// playback. Requires `expected_pq_id` to match `ps.pq_id` and the currently playing row to appear
-/// in `rows`.
+/// playback. Requires `expected_sid` to match `ps.cur_sid`, `expected_pq_id` to match `ps.pq_id`,
+/// and the currently playing row to appear in `rows`.
 pub fn apply_refreshed_queue(
     ps: &mut PlaybackSession,
+    expected_sid: ServerId,
     expected_pq_id: &str,
     version: i64,
     rows: Vec<plx_plex::plex::QueueRow>,
 ) -> bool {
-    if expected_pq_id.is_empty() || ps.pq_id != expected_pq_id {
+    if ps.cur_sid != expected_sid || expected_pq_id.is_empty() || ps.pq_id != expected_pq_id {
         return false;
     }
     if ps.pq_version > 0 && (version <= 0 || version < ps.pq_version) {
@@ -11716,6 +11717,18 @@ pub fn playback_trace_generation() -> u32 {
 /// `player::state()`, not this, whether a start is still owed.
 pub fn play_pending() -> bool {
     PLAY_BUSY.load(Ordering::SeqCst)
+}
+
+/// Current resolve generation counter; bumped on every new resolve and [`cancel_play`].
+pub fn resolve_gen() -> u32 {
+    PLAY_GEN.load(Ordering::SeqCst)
+}
+
+/// True only while a resolve is still in flight before any playback URL or physical attempt has
+/// begun. Cancelling an unstarted resolve in this window will not disturb a playing or buffering
+/// title.
+pub fn is_resolving_unstarted(ps: &PlaybackSession) -> bool {
+    play_pending() && !has_url(ps) && ps.attempt_view().attempt().is_none()
 }
 
 /// This session is a hero preview. The route backstop must not steal it onto the player.
@@ -16249,3 +16262,74 @@ mod refused_start_tests;
 #[cfg(test)]
 #[path = "decision_write_back_tests.rs"]
 mod write_back_tests;
+
+#[cfg(test)]
+mod companion_coderabbit_tests {
+    use super::*;
+
+    #[test]
+    fn apply_refreshed_queue_refuses_when_server_mismatches_even_if_pq_version_and_item_match() {
+        let mut ps = PlaybackSession::IDLE;
+        let sid_a = ServerId::from_raw(1);
+        let sid_b = ServerId::from_raw(2);
+        ps.cur_sid = sid_a;
+        ps.cur_rk = "102".into();
+        ps.pq_id = "88".into();
+        ps.pq_item_id = "7002".into();
+        ps.pq_version = 1;
+        let initial = vec![plx_plex::plex::QueueRow {
+            item_id: 7002,
+            sid: sid_a,
+            rk: "102".into(),
+            kind: "episode".into(),
+            ..Default::default()
+        }];
+        ps.queue = initial.clone();
+
+        let incoming = vec![
+            plx_plex::plex::QueueRow {
+                item_id: 7002,
+                sid: sid_b,
+                rk: "102".into(),
+                kind: "episode".into(),
+                ..Default::default()
+            },
+            plx_plex::plex::QueueRow {
+                item_id: 7003,
+                sid: sid_b,
+                rk: "103".into(),
+                kind: "episode".into(),
+                ..Default::default()
+            },
+        ];
+
+        assert!(!apply_refreshed_queue(&mut ps, sid_b, "88", 4, incoming));
+        assert_eq!(ps.pq_version, 1);
+        assert_eq!(ps.queue.len(), 1);
+        assert!(up_next(&ps).is_none());
+    }
+
+    #[test]
+    fn is_resolving_unstarted_false_when_url_or_active_attempt_present() {
+        let _serial = plx_base::testlock::serial();
+        PLAY_BUSY.store(true, Ordering::SeqCst);
+
+        let mut ps = PlaybackSession::IDLE;
+        assert!(is_resolving_unstarted(&ps));
+
+        ps.url = "https://example.invalid/start.m3u8".into();
+        assert!(!is_resolving_unstarted(&ps));
+
+        ps.url.clear();
+        ps.begin_attempt_view(
+            RouteStartAttempt::fixture(),
+            crate::player::attempt_view::Backend::Uri,
+        );
+        assert!(!is_resolving_unstarted(&ps));
+
+        PLAY_BUSY.store(false, Ordering::SeqCst);
+        let before = resolve_gen();
+        cancel_play(&mut ps);
+        assert!(resolve_gen() > before);
+    }
+}

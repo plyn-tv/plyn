@@ -925,7 +925,7 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Machine<H> for PlayerScreen 
             ScreenEvent::App(AppMsg::PlayerToggleHud { now, duration_ms }) => {
                 let ps = H::session(cx);
                 if !self.hud.sections.any() && !self.scrub.is_live() && self.hud.visible(ps, *now, self.model.paused) {
-                    self.hud.hide(plx_media::player::loading(ps));
+                    self.hud.hide(false);
                     self.scrub.cancel();
                     self.back_cursor(crate::registry::BackCursorChange::Hide, fx);
                 } else {
@@ -7021,13 +7021,13 @@ mod toggle_hud_tests {
         assert!(page.hud.visible(&ps, 3_100, true));
         assert!(reqs.is_empty());
 
-        // Busy pipeline sets exit_armed on hide.
+        // Busy pipeline dismisses HUD without arming exit (only BACK arms exit).
         derive_state(&mut ps, PlaybackState::Buffering);
         page.model.paused = false;
         page.hud.extend(4_000, 4_500);
         let (_, reqs) = deliver_toggle(&ps, &mut page, 4_100, 4_500);
         assert!(page.hud.dismissed);
-        assert!(page.hud.exit_armed);
+        assert!(!page.hud.exit_armed);
         assert_eq!(reqs.len(), 1);
     }
 

@@ -245,6 +245,53 @@ fn connect_http(port: u16) -> TcpStream {
     stream
 }
 
+fn connect_http_with_rcvbuf(port: u16, rcvbuf_bytes: libc::c_int) -> TcpStream {
+    use std::os::fd::FromRawFd;
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+    assert!(fd >= 0, "socket failed: {}", io::Error::last_os_error());
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            (&rcvbuf_bytes as *const libc::c_int).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    assert_eq!(
+        rc,
+        0,
+        "setsockopt SO_RCVBUF failed: {}",
+        io::Error::last_os_error()
+    );
+    let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    sa.sin_family = libc::AF_INET as libc::sa_family_t;
+    sa.sin_port = port.to_be();
+    sa.sin_addr = libc::in_addr {
+        s_addr: u32::from_ne_bytes([127, 0, 0, 1]),
+    };
+    let rc = unsafe {
+        libc::connect(
+            fd,
+            (&sa as *const libc::sockaddr_in).cast::<libc::sockaddr>(),
+            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        let err = io::Error::last_os_error();
+        unsafe { libc::close(fd) };
+        panic!("connect failed: {err}");
+    }
+    let stream = unsafe { TcpStream::from_raw_fd(fd) };
+    stream
+        .set_read_timeout(Some(Duration::from_millis(20)))
+        .expect("set read timeout");
+    stream
+        .set_write_timeout(Some(Duration::from_secs(2)))
+        .expect("set write timeout");
+    stream
+}
+
 fn read_http_response_with_rig(stream: &mut TcpStream, rig: &mut LoopbackRig) -> (HttpResp, Vec<CompanionEffect>) {
     stream
         .set_nonblocking(true)
@@ -357,6 +404,7 @@ impl CapturedSubscriberServer {
             while !stop_flag.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((mut conn, _)) => {
+                        let _ = conn.set_nonblocking(false);
                         let _ = conn.set_read_timeout(Some(Duration::from_secs(2)));
                         let _ = conn.set_write_timeout(Some(Duration::from_secs(2)));
                         let mut buf = Vec::new();
@@ -561,7 +609,11 @@ fn suite2_http_options_cors_dedup_framing_and_partial_writes() {
         .expect("write parked poll");
     rig.pump_until(16, 200, |o| o.active_waiter_count() == 1);
 
-    let (dup_resp, _) = send_http_request(
+    // Stateless repeat/stale commandIDs still execute playback while leaving timeline watermark/waiter untouched.
+    let _ = parked_poll.set_nonblocking(true);
+    let mut probe = [0u8; 1];
+
+    let (dup_resp, dup_fx) = send_http_request(
         &mut rig,
         b"GET /player/playback/pause?commandID=10 HTTP/1.1\r\n\
           X-Plex-Client-Identifier: ctrl-dup\r\n\r\n",
@@ -569,10 +621,18 @@ fn suite2_http_options_cors_dedup_framing_and_partial_writes() {
     );
     assert_eq!(dup_resp.status, 200);
     assert!(dup_resp.body_str().contains("commandID=\"10\""));
+    assert!(dup_fx
+        .iter()
+        .any(|e| matches!(e, CompanionEffect::Playback(PlaybackCommand::Pause))));
+    assert!(!dup_fx.iter().any(|e| matches!(e, CompanionEffect::HttpReply { .. })));
+    assert!(matches!(
+        parked_poll.read(&mut probe),
+        Err(ref e) if e.kind() == ErrorKind::WouldBlock
+    ));
     assert_eq!(rig.owner.controller_command_id("ctrl-dup"), Some(10));
     assert_eq!(rig.owner.active_waiter_count(), 1);
 
-    let (stale_resp, _) = send_http_request(
+    let (stale_resp, stale_fx) = send_http_request(
         &mut rig,
         b"GET /player/playback/pause?commandID=5 HTTP/1.1\r\n\
           X-Plex-Client-Identifier: ctrl-dup\r\n\r\n",
@@ -580,6 +640,14 @@ fn suite2_http_options_cors_dedup_framing_and_partial_writes() {
     );
     assert_eq!(stale_resp.status, 200);
     assert!(stale_resp.body_str().contains("commandID=\"10\""));
+    assert!(stale_fx
+        .iter()
+        .any(|e| matches!(e, CompanionEffect::Playback(PlaybackCommand::Pause))));
+    assert!(!stale_fx.iter().any(|e| matches!(e, CompanionEffect::HttpReply { .. })));
+    assert!(matches!(
+        parked_poll.read(&mut probe),
+        Err(ref e) if e.kind() == ErrorKind::WouldBlock
+    ));
     assert_eq!(rig.owner.controller_command_id("ctrl-dup"), Some(10));
     assert_eq!(rig.owner.active_waiter_count(), 1);
 
@@ -660,16 +728,23 @@ fn suite2_http_options_cors_dedup_framing_and_partial_writes() {
         Some("tv-http-2")
     );
 
-    // 6. Multi-segment WritingReply across POLLOUT (large /resources payload > socket buffer).
+    // 6. Multi-segment WritingReply across POLLOUT (tiny SO_RCVBUF + backpressure before draining).
     let large_name = "L".repeat(1024 * 1024);
     rig.tick = rig.tick.wrapping_add(16);
     rig.owner
         .set_identity(rig.tick, test_identity("tv-http-2", &large_name));
-    let (large_resp, _) = send_http_request(
-        &mut rig,
-        b"GET /resources HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
-        true,
-    );
+    let mut large_stream = connect_http_with_rcvbuf(rig.http_port(), 4096);
+    large_stream
+        .write_all(b"GET /resources HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        .expect("write large /resources request");
+    large_stream
+        .shutdown(Shutdown::Write)
+        .expect("half-close large request");
+    for _ in 0..10 {
+        let _ = rig.pump(16, true, true, true, None);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let (large_resp, _) = read_http_response_with_rig(&mut large_stream, &mut rig);
     assert_eq!(large_resp.status, 200);
     let expected_len: usize = large_resp
         .header_value("Content-Length")
@@ -1068,7 +1143,8 @@ fn suite4_playback_playmedia_streams_volume_noop_and_refresh_playqueue() {
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    let (pq_id, version, rows) = pq_update.expect("pq_update from loopback PMS");
+    let (source_sid, pq_id, version, rows) = pq_update.expect("pq_update from loopback PMS");
+    assert_eq!(source_sid, sid);
     assert_eq!(pq_id, "11");
     assert_eq!(version, 3);
     assert_eq!(rows.len(), 2);
@@ -1077,6 +1153,7 @@ fn suite4_playback_playmedia_streams_volume_noop_and_refresh_playqueue() {
 
     assert!(plx_media::route::apply_refreshed_queue(
         &mut ps,
+        source_sid,
         &pq_id,
         version,
         rows,

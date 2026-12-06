@@ -609,6 +609,7 @@ fn collection_content_arg(mm: &plx_data::pms::PmsMovie) -> plx_screens::registry
 /// from (right beside `plx_data::stores::metadata::pump_detail()`): a landing must never depend on
 /// which screen is mounted, since the press that started the wait may have come from Home while a
 /// different page is up by the time it settles.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn menu_play_tick(
     ps: &mut plx_media::route::PlaybackSession,
@@ -618,9 +619,24 @@ pub(crate) unsafe fn menu_play_tick(
     menu_play_await: &mut Option<MenuPlayAwait>,
     now: u32,
 ) {
+    let mut ignored = None;
+    menu_play_tick_with(ps, pa, pages, bridge, menu_play_await, &mut ignored, now);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn menu_play_tick_with(
+    ps: &mut plx_media::route::PlaybackSession,
+    pa: &mut plx_media::player::adapter::PlayerAdapter,
+    pages: &mut plx_ui::dispatch::Dispatcher<super::bridge::AppHost>,
+    bridge: &mut super::bridge::Bridge,
+    menu_play_await: &mut Option<MenuPlayAwait>,
+    companion_resolve_gen: &mut Option<u32>,
+    now: u32,
+) {
     let Some(wait) = menu_play_await.clone() else {
         return;
     };
+    let is_companion = wait.is_companion();
     let MenuPlayAwait {
         sid,
         ref expect,
@@ -693,6 +709,8 @@ pub(crate) unsafe fn menu_play_tick(
         }
         *menu_play_await = None;
         play_loaded_hero(ps, pa, pages, bridge, sid, expect, hud_ms, suppress_unplayable_detail, offset_ns, play_queue_id);
+        *companion_resolve_gen = (is_companion && plx_media::route::play_pending())
+            .then(plx_media::route::resolve_gen);
         return;
     }
     let landed = bridge.metadata_view().current()
@@ -757,6 +775,8 @@ pub(crate) unsafe fn menu_play_tick(
     }
     *menu_play_await = None;
     play_loaded_hero(ps, pa, pages, bridge, sid, expect, hud_ms, suppress_unplayable_detail, offset_ns, play_queue_id);
+    *companion_resolve_gen = (is_companion && plx_media::route::play_pending())
+        .then(plx_media::route::resolve_gen);
 }
 
 /// **The play door of a [`MenuPlayAwait`]:** the landing may play only through the one door every

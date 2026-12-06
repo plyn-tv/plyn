@@ -1519,10 +1519,8 @@ pub struct ResolveEnv {
     /// plex.tv call a unit test cannot make.
     #[cfg(any(test, feature = "test-support"))]
     pub(super) account_subtitles: Option<(Option<String>, i64, i64)>,
-    /// Captured on the main thread when the resolve starts, so an ephemeral slot retired mid-resolve
-    /// still hands a live [`Client`] and [`TeardownTokenHold`] to [`Plan`] and
-    /// [`AbandonedPlanResources`].
-    pub client: Option<&'static plx_plex::plex::Client>,
+    /// Captured on the main thread when the resolve starts for an ephemeral guest slot, keeping
+    /// its token alive until [`build_stream`] acquires the plan's own hold or returns.
     pub token_hold: Option<plx_plex::plex::TeardownTokenHold>,
 }
 
@@ -1899,6 +1897,10 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
     // (`plx_base::task::beside`). The scope joins it on EVERY exit of the body, the early returns
     // included, and `land_queue` is the one place its answer joins the plan.
     std::thread::scope(|s| {
+        // The server's client is read once, ahead of the Live TV branch: both resolves make their
+        // PMS calls through it, and a server that is gone ends either one the same way.
+        let client = plx_plex::plex::client_for(env.sid);
+        let plan_token_hold = client.map(|c| c.hold_token_for_teardown());
         // The caller's Part and codecs are the default candidate. Replace all of them together
         // for a picked version, including the Part used for track selection requests.
         let base_plan = || Plan {
@@ -1909,13 +1911,10 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
             src_acodec: acodec.to_string(),
             // Early failures carry no negative claim about the decoder.
             source_decodable: true,
-            client: env.client,
-            token_hold: env.token_hold.clone(),
+            client,
+            token_hold: plan_token_hold.clone(),
             ..Default::default()
         };
-        // The server's client is read once, ahead of the Live TV branch: both resolves make their
-        // PMS calls through it, and a server that is gone ends either one the same way.
-        let client = env.client.or_else(|| plx_plex::plex::client_for(env.sid));
         if let Some(tune) = &env.live {
             let mut plan = base_plan();
             if let Some(client) = client {

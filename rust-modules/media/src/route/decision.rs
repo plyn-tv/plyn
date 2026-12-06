@@ -11315,7 +11315,11 @@ impl ResolveEnv {
     /// than whichever server happens to be current when the worker gets around to asking.
     pub(in crate::route) fn snapshot(ps: &PlaybackSession, meta: plx_data::metadata::MetadataView<'_>, sid: ServerId, rk: &str) -> ResolveEnv {
         let s = ps;
-        let client = plx_plex::plex::client_for(sid);
+        let token_hold = if plx_plex::plex::is_ephemeral_server(sid) {
+            plx_plex::plex::client_for(sid).map(|c| c.hold_token_for_teardown())
+        } else {
+            None
+        };
         ResolveEnv {
             sid,
             // the cache only counts when it was learned from the server this play is against
@@ -11366,8 +11370,7 @@ impl ResolveEnv {
             live: None,
             #[cfg(any(test, feature = "test-support"))]
             account_subtitles: None,
-            client,
-            token_hold: client.map(|c| c.hold_token_for_teardown()),
+            token_hold,
         }
     }
 }
@@ -11570,15 +11573,20 @@ static PLAY_SLOT: Mutex<Option<PlayLanding>> = Mutex::new(None);
 static PLAY_RESUME: Mutex<Option<(u32, i64)>> = Mutex::new(None);
 
 fn retire_plan_resources(resources: AbandonedPlanResources) {
-    let Some(client) = resources
-        .client
-        .or_else(|| plx_plex::plex::client_for(resources.sid))
-    else {
+    let current = plx_plex::plex::client_for(resources.sid);
+    let Some(client) = current.or(resources.client) else {
         return;
     };
-    let _token_hold = resources
-        .token_hold
-        .unwrap_or_else(|| client.hold_token_for_teardown());
+    let _token_hold = match current {
+        Some(live_client) => {
+            let hold = live_client.hold_token_for_teardown();
+            drop(resources.token_hold);
+            hold
+        }
+        None => resources
+            .token_hold
+            .unwrap_or_else(|| client.hold_token_for_teardown()),
+    };
     // Transfer live retirement into the resolve fence before the abandoning worker can exit.
     let worker = resources.live.as_ref().map(|_| ResolveWorker::enter());
     // Thread creation failure is rarer than cancellation and must not turn into a permanent

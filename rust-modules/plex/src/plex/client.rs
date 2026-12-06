@@ -160,8 +160,12 @@ pub struct Client {
     /// an HTTPS origin is normally a `plex.direct` hostname, while the winning candidate still
     /// knows whether the address behind that certificate name was v4 or v6.
     ip_version: AtomicU8,
-    teardown_holds: std::sync::atomic::AtomicUsize,
-    wipe_token_on_release: std::sync::atomic::AtomicBool,
+    teardown: std::sync::Mutex<TeardownState>,
+}
+
+struct TeardownState {
+    holds: usize,
+    wipe_on_release: bool,
 }
 
 /// Keeps a transient Companion client's token alive across off-frame teardown requests
@@ -182,22 +186,14 @@ impl std::fmt::Debug for TeardownTokenHold {
 
 impl Drop for TeardownTokenHold {
     fn drop(&mut self) {
-        if self
+        let mut state = self
             .0
-            .teardown_holds
-            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst)
-            == 1
-            && self
-                .0
-                .wipe_token_on_release
-                .load(std::sync::atomic::Ordering::SeqCst)
-            && self
-                .0
-                .teardown_holds
-                .load(std::sync::atomic::Ordering::SeqCst)
-                == 0
-        {
-            self.0.set_token("");
+            .teardown
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        state.holds = state.holds.saturating_sub(1);
+        if state.holds == 0 && state.wipe_on_release {
+            self.0.write_token_locked("");
         }
     }
 }
@@ -321,8 +317,10 @@ impl Client {
             denied_data_requests: AtomicU32::new(0),
             link: AtomicU8::new(LINK_UNKNOWN),
             ip_version: AtomicU8::new(IP_UNKNOWN),
-            teardown_holds: std::sync::atomic::AtomicUsize::new(0),
-            wipe_token_on_release: std::sync::atomic::AtomicBool::new(false),
+            teardown: std::sync::Mutex::new(TeardownState {
+                holds: 0,
+                wipe_on_release: false,
+            }),
         }
     }
 
@@ -414,20 +412,16 @@ impl Client {
     /// generation so token-baked caches (the poster key memo) invalidate, and — only across a
     /// revocation edge (live → blank, blank → live) — the [`Client::grant_epoch`].
     pub fn hold_token_for_teardown(&'static self) -> TeardownTokenHold {
-        self.teardown_holds
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut state = self.teardown.lock().unwrap_or_else(|e| e.into_inner());
+        state.holds += 1;
         TeardownTokenHold(self)
     }
 
     pub(super) fn request_token_wipe_on_release(&self) {
-        self.wipe_token_on_release
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        if self
-            .teardown_holds
-            .load(std::sync::atomic::Ordering::SeqCst)
-            == 0
-        {
-            self.set_token("");
+        let mut state = self.teardown.lock().unwrap_or_else(|e| e.into_inner());
+        state.wipe_on_release = true;
+        if state.holds == 0 {
+            self.write_token_locked("");
         }
     }
 
@@ -439,18 +433,22 @@ impl Client {
             .unwrap_or_default()
     }
 
-    pub fn set_token(&self, token: &str) {
+    fn write_token_locked(&self, token: &str) {
         if let Ok(mut g) = self.token.write() {
-            if !token.is_empty() {
-                self.wipe_token_on_release
-                    .store(false, std::sync::atomic::Ordering::SeqCst);
-            }
             if g.is_empty() != token.is_empty() {
                 self.grant_epoch.store(next_gen(), Relaxed);
             }
             *g = token.to_owned();
             self.token_gen.store(next_gen(), Relaxed);
         }
+    }
+
+    pub fn set_token(&self, token: &str) {
+        let mut state = self.teardown.lock().unwrap_or_else(|e| e.into_inner());
+        if !token.is_empty() {
+            state.wipe_on_release = false;
+        }
+        self.write_token_locked(token);
     }
     /// **Revoke a live token that `token` would replace**, when the caller cannot prove the two
     /// speak for one identity: the live one is blanked, so the replacement lands across a
@@ -1456,6 +1454,40 @@ mod tests {
             StreamUrl::parse("http://192.0.2.10:8020/f.mkv").port(),
             8020
         );
+    }
+
+    #[test]
+    fn concurrent_teardown_hold_and_wipe_never_blank_a_held_token() {
+        let client: &'static Client = Box::leak(Box::new(a_client("m-race", "tok-race")));
+        for _ in 0..200 {
+            client.set_token("tok-race");
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let b_hold = std::sync::Arc::clone(&barrier);
+            let h = std::thread::spawn(move || {
+                b_hold.wait();
+                let hold = client.hold_token_for_teardown();
+                // If wipe won the lock first, the token was already wiped before `hold` existed;
+                // if hold won first, the token MUST remain intact for the entire lifetime of `hold`.
+                let observed_on_acquire = client.token_for_test();
+                std::thread::yield_now();
+                let observed_before_drop = client.token_for_test();
+                if !observed_on_acquire.is_empty() {
+                    assert_eq!(
+                        observed_before_drop, "tok-race",
+                        "token must stay intact until the live TeardownTokenHold drops"
+                    );
+                }
+                drop(hold);
+            });
+            barrier.wait();
+            client.request_token_wipe_on_release();
+            h.join().unwrap();
+            assert_eq!(
+                client.token_for_test(),
+                "",
+                "token must be wiped once both request_token_wipe_on_release and hold finish"
+            );
+        }
     }
 }
 

@@ -2626,7 +2626,7 @@ fn ephemeral_guest_teardown_keeps_token_for_off_frame_stop_and_wipes_on_settle()
         sid: sid2,
         sess: "abandoned-sess".into(),
         tsession: "abandoned-tsess".into(),
-        client: env.client,
+        client: Some(guest2_client),
         token_hold: env.token_hold.clone(),
         ..Default::default()
     };
@@ -2670,4 +2670,137 @@ fn ephemeral_guest_teardown_keeps_token_for_off_frame_stop_and_wipes_on_settle()
             "abandon-stop must still carry the transient token: {line}"
         );
     }
+}
+
+#[test]
+fn repointed_permanent_server_after_snapshot_uses_new_client_in_build_stream_and_retire() {
+    use std::time::{Duration, Instant};
+    let mut ps = PlaybackSession::IDLE;
+    let _g = fresh_registry(&mut ps);
+    if !plx_net::net::curl_ready() {
+        return;
+    }
+
+    let cert = std::sync::Arc::new(plx_net::net::mint_cert(&["127.0.0.1"]));
+    let _ca = plx_net::net::TestCaGuard::install(&cert.pem, "repoint-perm");
+    let obs1 = plx_net::net::spawn_observed(std::sync::Arc::clone(&cert), MDE_DIRECTPLAY.to_vec());
+    let obs2 = plx_net::net::spawn_observed(std::sync::Arc::clone(&cert), MDE_DIRECTPLAY.to_vec());
+
+    let origin1 = plx_plex::plex::Origin::parse(&format!("https://127.0.0.1:{}", obs1.port)).unwrap();
+    let origin2 = plx_plex::plex::Origin::parse(&format!("https://127.0.0.1:{}", obs2.port)).unwrap();
+
+    let sid = plx_plex::plex::register_pinned_with_client_id_and_policy(
+        "m-repoint-route",
+        &origin1,
+        "tok-old",
+        None,
+        "cid",
+        plx_plex::plex::ConnectionFacts::default(),
+        plx_plex::plex::CredentialPolicy::HttpsOnly,
+    );
+    let old_client = plx_plex::plex::client_for(sid).expect("initial permanent client");
+    old_client.set_link(plx_plex::plex::probe::Location::Local);
+
+    let meta = plx_data::stores::metadata::MetadataStore::default();
+    let mut env = ResolveEnv::snapshot(&ps, meta.view(), sid, "rk-repoint");
+    assert!(env.token_hold.is_none(), "permanent snapshot holds no teardown hold");
+
+    // Re-point the permanent server between ResolveEnv::snapshot and build_stream.
+    let sid2 = plx_plex::plex::register_pinned_with_client_id_and_policy(
+        "m-repoint-route",
+        &origin2,
+        "tok-new",
+        None,
+        "cid",
+        plx_plex::plex::ConnectionFacts::default(),
+        plx_plex::plex::CredentialPolicy::HttpsOnly,
+    );
+    assert_eq!(sid2, sid);
+    let new_client = plx_plex::plex::client_for(sid).expect("re-pointed permanent client");
+    new_client.set_link(plx_plex::plex::probe::Location::Local);
+    assert_ne!(new_client.instance_gen(), old_client.instance_gen());
+    assert_eq!(old_client.token_for_test(), "");
+
+    let part_path = "/library/parts/9001/1/file.mp4";
+    env.set_preview(true);
+    env.quality = Quality::Original;
+    env.direct_play_mode = DirectPlayMode::Forced;
+    let mut item = fourk_item(
+        sid,
+        vec![plx_data::metadata::Stream {
+            id: 2,
+            index: 1,
+            lang_code: "eng".into(),
+            codec: "aac".into(),
+            channels: 2,
+            default: true,
+            selected: true,
+            ..Default::default()
+        }],
+    );
+    item.rk = "rk-repoint".into();
+    env.cached_item = Some(item);
+
+    let plan = super::super::plan::build_stream(
+        &plx_base::task::OffFrame::for_test(),
+        "rk-repoint",
+        part_path,
+        "h264",
+        "aac",
+        &env,
+    );
+    assert!(
+        plan.url.starts_with(&format!("https://127.0.0.1:{}{part_path}", obs2.port)),
+        "build_stream must target the re-pointed origin: {}",
+        plan.url
+    );
+    assert_eq!(
+        query_param(&plan.url, "X-Plex-Token"),
+        Some("tok-new"),
+        "build_stream must carry the newly published token: {}",
+        plan.url
+    );
+    assert_eq!(
+        plan.client.map(|c| c.instance_gen()),
+        Some(new_client.instance_gen()),
+        "Plan must capture the newly published Client"
+    );
+
+    // Also verify retire_plan_resources prefers the current published Client even if handed a stale one.
+    retire_plan_resources(AbandonedPlanResources {
+        sid,
+        client: Some(old_client),
+        token_hold: None,
+        identities: vec!["stale-sess".into()],
+        live: None,
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !obs2
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|raw| raw.starts_with(b"GET /video/:/transcode/universal/stop?"))
+        && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let reqs2: Vec<String> = obs2
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|raw| String::from_utf8_lossy(raw).into_owned())
+        .collect();
+    assert!(
+        reqs2.iter().any(|r| {
+            r.starts_with("GET /video/:/transcode/universal/stop?")
+                && query_param(r, "X-Plex-Token") == Some("tok-new")
+        }),
+        "retire_plan_resources must dial the current published Client: {reqs2:?}"
+    );
+    assert!(
+        obs1.requests.lock().unwrap().is_empty(),
+        "superseded old_client origin must receive no requests"
+    );
 }

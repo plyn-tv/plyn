@@ -1512,6 +1512,10 @@ class ParkPass(Repo):
         os.utime(lane, (NOW_REAL - hours * HOUR,) * 2)
         return lane
 
+    def collect(self, probes=None, root=None):
+        return db.collect(root or self.main, self.env, probes or QuietProbes(), NOW_REAL,
+                          size_foreign=True, cold=cold)
+
     def candidates(self, probes=None):
         return db.park_candidates(self.collect(probes), PARK_TH, NOW_REAL)
 
@@ -1540,6 +1544,16 @@ class ParkPass(Repo):
         self.assertEqual(done.stopped, "")
         self.assertGreater(done.parked_bytes, 0)
         self.assertEqual(len([l for l in self.lines if l.startswith("  parked")]), 3, self.lines)
+
+    def test_a_different_directory_after_inventory_stays_in_place(self):
+        cands = self.candidates()
+        path = self.target(self.lanes[0])
+        os.rename(path, path + "-original")
+        cargo_tree(path, size=256 * 1024, hours=9)
+        done = self.run_pass(cands=cands, dry_run=True)
+        self.assertEqual({c.owner: o.status for c, o in done.outcomes},
+                         {"p0": cold.REFUSED, "p1": cold.DRY_RUN, "p2": cold.DRY_RUN})
+        self.assertTrue(os.path.isdir(path))
 
     def test_a_tree_that_turned_live_since_the_inventory_stays_and_the_others_go(self):
         cands = self.candidates()

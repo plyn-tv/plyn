@@ -611,6 +611,27 @@ class Claims(Rig):
 
 
 class ParkGuards(Rig):
+    def test_a_shared_nonsticky_ancestor_is_refused(self):
+        path = self.tree()
+        os.chmod(os.path.dirname(os.path.dirname(path)), 0o777)
+        out = self.park(self.store(), path)
+        self.assertEqual(out.status, cold.REFUSED, out)
+        self.assertTrue(os.path.isdir(path))
+
+    def test_a_source_replaced_during_the_live_check_is_refused(self):
+        path = self.tree()
+        parked_store = self.store()
+
+        def changed(_):
+            os.rename(path, path + "-original")
+            make_tree(path, 1)
+
+        out = self.park(parked_store, path, live=changed)
+        self.assertEqual(out.status, cold.REFUSED, out)
+        self.assertTrue(os.path.isdir(path))
+        self.assertEqual(parked_store.records(), [])
+
+
     def test_a_live_tree_is_refused_and_untouched(self):
         path = self.tree()
         before = snap(path)
@@ -997,6 +1018,25 @@ class Prune(Rig):
         left = sorted(os.path.basename(os.path.dirname(os.path.dirname(r["origin"]))) for r in store.records())
         self.assertEqual(left, ["fresh", "older"])
         self.assertEqual(len(os.listdir(os.path.join(self.root, "trees"))), 4)    # 2 copies + 2 records
+
+    def test_a_newer_origin_in_an_untrusted_namespace_does_not_prune(self):
+        store = self.store()
+        path = self.parked(store, "lane", 50.0)
+        os.makedirs(path)
+        os.chmod(os.path.dirname(path), 0o777)
+        os.utime(path, (55, 55))
+        self.assertEqual(store.prune(now=60.0, facts=cold.PruneFacts(built={path: 55.0})), [])
+        self.assertTrue(os.path.isdir(store.trees_path(cold.escape(path))))
+
+    def test_a_new_parent_is_not_evidence_of_a_rebuild(self):
+        store = self.store()
+        path = self.parked(store, "lane", 50.0)
+        parent = os.path.dirname(path)
+        os.rename(parent, parent + "-original")
+        os.makedirs(path)
+        os.utime(path, (55, 55))
+        self.assertEqual(store.prune(now=60.0), [])
+        self.assertTrue(os.path.isdir(store.trees_path(cold.escape(path))))
 
     def test_built_facts_override_the_directory_mtime(self):
         store = self.store()

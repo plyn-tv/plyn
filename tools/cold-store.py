@@ -71,9 +71,11 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 GIB = 1 << 30
@@ -140,6 +142,82 @@ def norm(path: str) -> str:
     """The key a tree is known by: its parent resolved, its own name kept (a symlinked tree is never parked)."""
     path = os.path.abspath(path)
     return os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path))
+
+
+def directory_id(st):
+    return st.st_dev, st.st_ino
+
+
+def trusted(st, *, sticky=False):
+    """Root and the store's user are trusted; sticky shared directories protect entries they own."""
+    return st.st_uid in (0, os.geteuid()) and (
+        not st.st_mode & 0o022 or (sticky and st.st_mode & stat.S_ISVTX))
+
+
+@contextmanager
+def trusted_dir(path):
+    """Open from / one component at a time. Resolve only links protected by a trusted parent
+    and owner, including macOS's /tmp and /var aliases."""
+    pending = os.path.abspath(path).split(os.sep)[1:]
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(os.sep, flags)
+    resolved = []
+    links = 0
+    try:
+        if not trusted(os.fstat(fd), sticky=True):
+            raise PermissionError("untrusted filesystem root")
+        while pending:
+            name = pending.pop(0)
+            if name in ("", "."):
+                continue
+            if name == "..":
+                if resolved:
+                    resolved.pop()
+                child = os.open("..", flags, dir_fd=fd)
+            else:
+                st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                if st.st_uid not in (0, os.geteuid()):
+                    raise PermissionError("directory path is owned by another user: %s" % path)
+                if stat.S_ISLNK(st.st_mode):
+                    links += 1
+                    if links > 40:
+                        raise OSError(errno.ELOOP, "too many symbolic links", path)
+                    target = os.readlink(name, dir_fd=fd)
+                    if os.path.isabs(target):
+                        child = os.open(os.sep, flags)
+                        os.close(fd)
+                        fd = child
+                        resolved.clear()
+                    pending = target.split(os.sep) + pending
+                    continue
+                child = os.open(name, flags, dir_fd=fd)
+                resolved.append(name)
+            os.close(fd)
+            fd = child
+            if not trusted(os.fstat(fd), sticky=True):
+                raise PermissionError("directory path is writable by other users: %s" % path)
+        yield os.sep + os.sep.join(resolved), fd
+    finally:
+        os.close(fd)
+
+
+def trusted_root(path):
+    with trusted_dir(path) as (resolved, _fd):
+        return resolved
+
+
+def source_stat(parent_fd, name):
+    st = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or not trusted(st):
+        raise PermissionError("not a directory owned and controlled by this user: %s" % name)
+    return st
+
+
+def park_source(path):
+    parent, name = os.path.split(os.path.abspath(path))
+    with trusted_dir(parent) as (resolved, fd):
+        st = source_stat(fd, name)
+        return os.path.join(resolved, name), (directory_id(os.fstat(fd)), directory_id(st))
 
 
 def nearest_existing(path: str) -> str:
@@ -363,10 +441,12 @@ class PruneFacts:
     """What prune is told about the world (the caller knows the lanes; this module does no git). `gone` and
     `merged` are checkout paths; `built` maps an origin that exists to when it was last built."""
 
-    def __init__(self, gone: Iterable[str] = (), merged: Iterable[str] = (), built: Optional[Dict[str, float]] = None):
+    def __init__(self, gone: Iterable[str] = (), merged: Iterable[str] = (), built: Optional[Dict[str, float]] = None,
+                 read_built: Optional[Callable[[str], float]] = None):
         self.gone: Set[str] = set(gone)
         self.merged: Set[str] = set(merged)
         self.built: Dict[str, float] = dict(built or {})
+        self.read_built = read_built
 
     @classmethod
     def from_disk(cls, records: Iterable[dict]) -> "PruneFacts":
@@ -574,7 +654,7 @@ class ColdStore:
     # --- park ---
     def park(self, tree: str, *, kind: str, checkout: str = "", head: str = "",
              live: Optional[Callable[[str], Optional[str]]] = None, private_bytes: Optional[int] = None,
-             now: Optional[float] = None, dry_run: bool = False) -> Outcome:
+             now: Optional[float] = None, dry_run: bool = False, expected_source=None) -> Outcome:
         """Move an idle derived tree to the cold volume. `live(path)` returns a reason the tree must stay (the caller
         wires disk-budget's probe) or None; it is asked once more right before the rename. The tree is back in
         place when anything fails before the cold copy is complete."""
@@ -583,12 +663,15 @@ class ColdStore:
         refusal = refuse_test_env(self.env)
         if refusal:
             return Outcome(REFUSED, refusal)
-        origin = norm(tree)
+        try:
+            origin, observed = park_source(tree)
+            if expected_source is not None and (origin != tree or expected_source != observed):
+                return Outcome(REFUSED, "the source changed since inventory")
+        except OSError as exc:
+            return Outcome(REFUSED, str(exc))
         holder = self.claimed_by(origin)
         if holder:                               # a restore is copying this origin's record back: its tree is not ours to move
             return Outcome(REFUSED, "being restored by pid %d" % holder)
-        if not os.path.isdir(origin) or os.path.islink(origin):
-            return Outcome(REFUSED, "not a directory (or a symlink): %s" % origin)
         build_dev = device_of(origin)
         why = self.available(build_dev, write_probe=not dry_run)
         if why:
@@ -610,7 +693,7 @@ class ColdStore:
         files, apparent = tree_stats(origin)
         parked_at = now if now is not None else clock(self.env)
         record = {"schema": SCHEMA, "id": ident, "origin": origin, "kind": kind, "checkout": checkout, "head": head,
-                  "parked_at": parked_at, "files": files, "apparent_bytes": apparent,
+                  "origin_parent": list(observed[0]), "parked_at": parked_at, "files": files, "apparent_bytes": apparent,
                   "private_bytes_freed": private_bytes if private_bytes is not None else private_size(origin),
                   "park_rate": 0.0, "root": self.cfg.root}
         if dry_run:
@@ -623,7 +706,12 @@ class ColdStore:
         with open(parked + ".pid", "w") as fh:
             fh.write("%d\n" % os.getpid())
         try:
-            os.rename(origin, parked)
+            parent, name = os.path.split(origin)
+            with trusted_dir(parent) as (resolved, fd):
+                current = directory_id(os.fstat(fd)), directory_id(source_stat(fd, name))
+                if resolved != parent or current != observed:
+                    raise OSError("the source changed before parking")
+                os.rename(name, parked, src_dir_fd=fd)
         except OSError as exc:
             self._drop_parking_files(ident)
             return Outcome(REFUSED, "cannot move the tree out of its checkout: %s" % exc)
@@ -949,6 +1037,24 @@ class ColdStore:
         except OSError:
             pass                                 # the next park of this origin sets the stale copy aside itself
 
+    @staticmethod
+    def _rebuilt(rec, facts) -> bool:
+        # Legacy records do not identify the parent that was approved for parking.
+        parent, name = os.path.split(rec["origin"])
+        try:
+            with trusted_dir(parent) as (resolved, fd):
+                if resolved != parent or rec.get("origin_parent") != list(directory_id(os.fstat(fd))):
+                    return False
+                st = source_stat(fd, name)
+                origin = rec["origin"]
+                if origin in facts.built:
+                    built = facts.built[origin]
+                else:
+                    built = facts.read_built(origin) if facts.read_built else st.st_mtime
+                return built > rec.get("parked_at", 0)
+        except OSError:
+            return False
+
     # --- prune ---
     def prune(self, now: Optional[float] = None, facts: Optional[PruneFacts] = None, *,
               dry_run: bool = False, stop: Optional[Callable[[], bool]] = None) -> List[Tuple[str, str, int]]:
@@ -965,13 +1071,7 @@ class ColdStore:
         keep: List[dict] = []
         for rec in self.records():
             origin, why = rec["origin"], ""
-            built = facts.built.get(origin)
-            if built is None and os.path.lexists(origin):
-                try:
-                    built = os.lstat(origin).st_mtime
-                except OSError:
-                    built = None
-            if built is not None and os.path.lexists(origin) and built > rec.get("parked_at", 0):
+            if self._rebuilt(rec, facts):
                 why = "the tree was rebuilt since it was parked"
             elif rec.get("checkout") in facts.gone:
                 why = "its lane is gone"
@@ -1112,11 +1212,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         out = store.unpark(args.path, dry_run=args.dry_run)
         print("%s%s" % (out.status, ": " + out.reason if out.reason else ""))
         return 0 if out.status in (UNPARKED, DRY_RUN, SKIPPED, DECLINED) else 1
-    tree = norm(args.path)
+    try:
+        tree, expected_source = park_source(args.path)
+    except OSError as exc:
+        print("%s: %s" % (REFUSED, exc))
+        return 1
     kind = args.kind or tree_kind(tree, store.env)
     checkout = checkout_of(tree)
     live = None if args.dry_run else disk_budget_probe(store, kind, checkout)
-    out = store.park(tree, kind=kind, checkout=checkout, head=head_of(checkout), live=live, dry_run=args.dry_run)
+    out = store.park(tree, kind=kind, checkout=checkout, head=head_of(checkout), live=live, dry_run=args.dry_run,
+                     expected_source=expected_source)
     print("%s%s" % (out.status, ": " + out.reason if out.reason else ""))
     return 0 if out.ok else 1
 

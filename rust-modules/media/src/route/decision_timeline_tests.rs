@@ -2421,6 +2421,88 @@ fn external_player_readout_maps_idle_preview_resolving_playing_paused_and_stoppe
 }
 
 #[test]
+fn external_player_readout_uses_recovery_flight_offset_and_guards_early_uri_position() {
+    let mut ps = PlaybackSession::IDLE;
+    let _g = fresh_registry(&mut ps);
+    reset_player_control_for_test(&ps);
+    PLAY_BUSY.store(false, Ordering::SeqCst);
+
+    let reg_sid = plx_plex::plex::register_for_test("mach-flight", "127.0.0.1", 32400, "tok", "cid");
+    ps.cur_sid = reg_sid;
+    ps.cur_rk = "42".into();
+    ps.requested_resume_ns = 0;
+    ps.request = Some(PlaybackRequest {
+        sid: reg_sid,
+        rk: "42".into(),
+        part: String::new(),
+        vcodec: String::new(),
+        acodec: String::new(),
+        title: String::new(),
+        ctx: String::new(),
+        preview: false,
+        live: None,
+        version: None,
+        show_rk: String::new(),
+        adopted_play_queue: None,
+    });
+
+    // Cold-resume transcode rebuild flight: requested_resume_ns is 0, play_pending() is false,
+    // and (cur_sid, cur_rk) matches req, so recovery_flight_offset_ns supplies the resume offset.
+    let ticket = begin_route_start().expect("route start ticket");
+    begin_engineless_flight(ticket.serial, 180_000_000_000);
+    let flight_readout = external_player_readout(&ps);
+    assert_eq!(flight_readout.state, ExternalPlaybackState::Buffering);
+    assert!(flight_readout.continuing);
+    assert_eq!(flight_readout.time_ms, 180_000);
+
+    reset_player_control_for_test(&ps);
+
+    // Early URI Position(0) before Playing with requested_resume_ns > 0 and seek_display_ns == None
+    // must not overwrite requested_resume_ns until Playing is observed.
+    ps.install_backends(plx_playback_contract::BackendSet::URI);
+    ps.requested_resume_ns = 120_000_000_000;
+    let attempt = RouteStartAttempt::fixture();
+    ps.begin_attempt_view(attempt, crate::player::attempt_view::Backend::Uri);
+    assert!(ps.ingest_attempt_facts(
+        attempt,
+        crate::player::attempt_view::Backend::Uri,
+        crate::player::attempt_view::AttemptFacts {
+            status: Some(crate::player::PlaybackState::Buffering),
+            position_ns: Some(0),
+            duration_ns: Some(600_000_000_000),
+            seek_display_ns: None,
+            ..Default::default()
+        }
+    ));
+    let pre_playing = external_player_readout(&ps);
+    assert_eq!(pre_playing.state, ExternalPlaybackState::Buffering);
+    assert_eq!(
+        pre_playing.time_ms, 120_000,
+        "early URI Position(0) before Playing must not shadow requested_resume_ns"
+    );
+
+    // Once Playing is observed, the reported URI clock takes over.
+    assert!(ps.ingest_attempt_facts(
+        attempt,
+        crate::player::attempt_view::Backend::Uri,
+        crate::player::attempt_view::AttemptFacts {
+            status: Some(crate::player::PlaybackState::Playing),
+            position_ns: Some(120_500_000_000),
+            duration_ns: Some(600_000_000_000),
+            playing_observed: Some(true),
+            seek_display_ns: None,
+            ..Default::default()
+        }
+    ));
+    let playing = external_player_readout(&ps);
+    assert_eq!(playing.state, ExternalPlaybackState::Playing);
+    assert_eq!(playing.time_ms, 120_500);
+
+    reset_player_control_for_test(&ps);
+    plx_plex::plex::reset_servers_for_test();
+}
+
+#[test]
 fn queue_row_by_id_or_rk_prefers_exact_item_id_and_falls_back_by_rk() {
     let mut ps = PlaybackSession::IDLE;
     let sid = ServerId::from_raw(1);

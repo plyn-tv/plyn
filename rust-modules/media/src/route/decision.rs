@@ -8082,8 +8082,19 @@ pub fn external_player_readout(ps: &PlaybackSession) -> ExternalPlayerReadout {
     } else {
         ps.readout().unconfirmed_seek_target()
     };
+    let observed_pos_ns = if uri_backend {
+        let facts = ps.attempt_view().facts();
+        (ps.requested_resume_ns <= 0
+            || facts.playing_observed == Some(true)
+            || facts.status == Some(crate::player::PlaybackState::Playing))
+        .then(|| crate::player::observed_position_ns(ps))
+        .flatten()
+    } else {
+        crate::player::observed_position_ns(ps)
+    };
     let time_ms = active_seek_ns
-        .or_else(|| crate::player::observed_position_ns(ps))
+        .or_else(crate::route::recovery_flight_offset_ns)
+        .or(observed_pos_ns)
         .unwrap_or(ps.requested_resume_ns)
         .max(0)
         / 1_000_000;

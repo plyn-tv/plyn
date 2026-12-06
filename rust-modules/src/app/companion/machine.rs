@@ -640,7 +640,7 @@ impl CompanionMachine {
                 mut identity,
             } => {
                 identity.http_port = self.bound_port;
-                self.identity = identity;
+                let teardown_identity = std::mem::replace(&mut self.identity, identity);
                 let active_desired = want_active(self.policy, &self.identity);
                 match (self.state, active_desired) {
                     (State::Disabled, true) => {
@@ -666,7 +666,7 @@ impl CompanionMachine {
                                 200,
                                 "OK",
                                 "application/xml; charset=utf-8",
-                                &self.identity.client_id,
+                                &teardown_identity.client_id,
                                 waiter.cors_origin,
                                 false,
                                 format_disconnected_xml(cmd_id).into_bytes(),
@@ -675,7 +675,7 @@ impl CompanionMachine {
                         }
                         if self.bound_port > 0 {
                             fx.push(CompanionEffect::SendGdmMulticast {
-                                packet: format_gdm_bye(&self.identity),
+                                packet: format_gdm_bye(&teardown_identity),
                             });
                         }
                         self.state = State::Disabled;
@@ -2295,5 +2295,59 @@ mod tests {
                 reply: HttpResponse { status: 400, .. }
             }]
         ));
+    }
+
+    #[test]
+    fn set_identity_empty_client_id_teardown_uses_previous_identity() {
+        let mut m = boot_active_machine();
+        assert_eq!(m.http_port(), 32501);
+
+        let fx = http_get(
+            &mut m,
+            200,
+            77,
+            None,
+            "/player/timeline/poll?wait=1&commandID=19",
+            "X-Plex-Client-Identifier: ctrl-prev\r\n",
+        );
+        assert!(fx.is_empty());
+        assert_eq!(m.active_waiter_count(), 1);
+
+        let mut cleared = sample_identity();
+        cleared.client_id.clear();
+        let fx = m.step(CompanionEvent::SetIdentity {
+            now_ms: 250,
+            identity: cleared,
+        });
+
+        assert_eq!(m.state(), State::Disabled);
+        assert_eq!(m.http_port(), 0);
+        assert_eq!(m.active_waiter_count(), 0);
+        assert_eq!(m.next_wake_ms(), None);
+
+        assert!(fx.iter().any(|e| {
+            if let CompanionEffect::HttpReply { conn_id: 77, reply } = e {
+                let body = String::from_utf8_lossy(&reply.body);
+                reply.status == 200
+                    && reply.client_identifier == "tv-1"
+                    && body.contains("commandID=\"19\"")
+                    && body.contains("disconnected=\"1\"")
+            } else {
+                false
+            }
+        }));
+        assert!(fx.iter().any(|e| {
+            if let CompanionEffect::SendGdmMulticast { packet } = e {
+                let s = String::from_utf8_lossy(packet);
+                s.starts_with("BYE * HTTP/1.1")
+                    && s.contains("Resource-Identifier: tv-1\r\n")
+                    && s.contains("Port: 32501\r\n")
+            } else {
+                false
+            }
+        }));
+        assert!(fx
+            .iter()
+            .any(|e| matches!(e, CompanionEffect::StopListeners)));
     }
 }

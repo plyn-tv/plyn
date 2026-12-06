@@ -330,6 +330,14 @@ impl WaiterBook {
             ReplyTarget::Proxy { .. } => true,
         });
     }
+
+    fn update_command_id(&mut self, client_id: &str, command_id: i64) {
+        for w in &mut self.entries {
+            if w.client_id == client_id && command_id > w.command_id {
+                w.command_id = command_id;
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -739,12 +747,18 @@ impl CompanionMachine {
                         self.subscribers.clear();
                         if !self.policy.session_ready {
                             self.controllers.clear();
+                            self.timeline = TimelineState::stopped();
+                            self.timeline_rev = 0;
+                            self.last_readout_ms = now_ms;
                         }
                         fx.push(CompanionEffect::StopListeners);
                     }
                     (State::Disabled, false) => {
                         if !self.policy.session_ready {
                             self.controllers.clear();
+                            self.timeline = TimelineState::stopped();
+                            self.timeline_rev = 0;
+                            self.last_readout_ms = now_ms;
                         }
                     }
                     (State::Active, true) => {}
@@ -1153,26 +1167,33 @@ impl CompanionMachine {
             let (cmd_id, bumped) =
                 self.controllers
                     .record(&client_id, incoming_cmd_id, dispatch_now_ms);
-            if bumped && !matches!(endpoint, CompanionEndpoint::TimelinePoll { .. }) {
-                let superseded = self.waiters.take_for_client(&client_id);
-                for waiter in superseded {
-                    let xml = format_timeline_xml(
-                        cmd_id,
-                        &self.timeline,
-                        waiter.filter_type.as_deref(),
-                        waiter.include_metadata,
-                    );
-                    emit_reply(
-                        waiter.target,
-                        200,
-                        "OK",
-                        "application/xml; charset=utf-8",
-                        &self.identity.client_id,
-                        waiter.cors_origin,
-                        false,
-                        xml.into_bytes(),
-                        fx,
-                    );
+            if bumped {
+                if matches!(
+                    endpoint,
+                    CompanionEndpoint::TimelinePoll { wait: false, .. }
+                ) {
+                    self.waiters.update_command_id(&client_id, cmd_id);
+                } else if !matches!(endpoint, CompanionEndpoint::TimelinePoll { .. }) {
+                    let superseded = self.waiters.take_for_client(&client_id);
+                    for waiter in superseded {
+                        let xml = format_timeline_xml(
+                            cmd_id,
+                            &self.timeline,
+                            waiter.filter_type.as_deref(),
+                            waiter.include_metadata,
+                        );
+                        emit_reply(
+                            waiter.target,
+                            200,
+                            "OK",
+                            "application/xml; charset=utf-8",
+                            &self.identity.client_id,
+                            waiter.cors_origin,
+                            false,
+                            xml.into_bytes(),
+                            fx,
+                        );
+                    }
                 }
             }
 
@@ -2527,5 +2548,108 @@ mod tests {
                 .any(|e| matches!(e, CompanionEffect::PostSubscriberTimeline { .. })));
         }
         assert_eq!(m.subscriber_count(), 3);
+    }
+
+    #[test]
+    fn wait_zero_poll_updates_parked_waiter_command_id() {
+        let mut m = boot_active_machine();
+
+        // Park wait=1 at commandID=7
+        let fx = http_get(
+            &mut m,
+            100,
+            1001,
+            None,
+            "/player/timeline/poll?wait=1&commandID=7",
+            "X-Plex-Client-Identifier: ctrl-a\r\n",
+        );
+        assert!(fx.is_empty());
+        assert_eq!(m.active_waiter_count(), 1);
+
+        // Send wait=0 poll with commandID=9 (advances watermark without flushing wait=1)
+        let fx = http_get(
+            &mut m,
+            200,
+            1002,
+            None,
+            "/player/timeline/poll?wait=0&commandID=9",
+            "X-Plex-Client-Identifier: ctrl-a\r\n",
+        );
+        assert!(fx.iter().any(|e| {
+            if let CompanionEffect::HttpReply { conn_id: 1002, reply } = e {
+                String::from_utf8_lossy(&reply.body).contains("commandID=\"9\"")
+            } else {
+                false
+            }
+        }));
+        assert_eq!(m.active_waiter_count(), 1);
+
+        // When parked waiter later flushes on timeout, it uses commandID="9"
+        let fx = m.step(CompanionEvent::Wake {
+            now_ms: 100 + POLL_HOLD_MS,
+        });
+        assert!(fx.iter().any(|e| {
+            if let CompanionEffect::HttpReply { conn_id: 1001, reply } = e {
+                String::from_utf8_lossy(&reply.body).contains("commandID=\"9\"")
+            } else {
+                false
+            }
+        }));
+    }
+
+    #[test]
+    fn session_not_ready_clears_cached_timeline_before_reactivation() {
+        let mut m = boot_active_machine();
+
+        let mut playing = TimelineState::stopped();
+        playing.state = TimelinePlaybackState::Playing;
+        playing.machine_id = "prev-server".to_owned();
+        playing.rk = "98765".to_owned();
+        playing.key = "/library/metadata/98765".to_owned();
+        playing.time_ms = 45_000;
+        playing.duration_ms = 120_000;
+        m.step(CompanionEvent::PlayerReadout {
+            now_ms: 200,
+            timeline: playing,
+        });
+
+        // Sign out / profile switch (!session_ready)
+        m.step(CompanionEvent::SetPolicy {
+            now_ms: 300,
+            remote_control_on: true,
+            session_ready: false,
+            foreground: true,
+        });
+        assert_eq!(m.state(), State::Disabled);
+        assert_eq!(m.timeline_rev(), 0);
+
+        // Reactivate before any new PlayerReadout arrives
+        m.step(CompanionEvent::SetPolicy {
+            now_ms: 400,
+            remote_control_on: true,
+            session_ready: true,
+            foreground: true,
+        });
+        assert_eq!(m.state(), State::Active);
+
+        let fx = http_get(
+            &mut m,
+            500,
+            1100,
+            None,
+            "/player/timeline/poll?wait=0&type=video&commandID=1",
+            "X-Plex-Client-Identifier: new-ctrl\r\n",
+        );
+        assert!(fx.iter().any(|e| {
+            if let CompanionEffect::HttpReply { conn_id: 1100, reply } = e {
+                let body = String::from_utf8_lossy(&reply.body);
+                reply.status == 200
+                    && body.contains("state=\"stopped\"")
+                    && !body.contains("98765")
+                    && !body.contains("prev-server")
+            } else {
+                false
+            }
+        }));
     }
 }

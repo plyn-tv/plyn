@@ -1804,9 +1804,11 @@ fn spawn_subscriber_post(
         let timeout = Some(Duration::from_millis(SUBSCRIBER_IO_TIMEOUT_MS));
         let _ = stream.set_read_timeout(timeout);
         let _ = stream.set_write_timeout(timeout);
+        let ua = plx_net::net::user_agent_header_line();
         let head = format!(
             "POST /:/timeline HTTP/1.1\r\n\
              Host: {authority}\r\n\
+             {ua}\
              Content-Type: application/xml; charset=utf-8\r\n\
              Content-Length: {}\r\n\
              X-Plex-Client-Identifier: {safe_cid}\r\n\

@@ -1174,6 +1174,87 @@ mod backend_offer_session_tests {
         }
     }
 
+    #[test]
+    fn source_tracks_viewer_reconfigure_accepts_subtitle_off_and_forced_only_to_off() {
+        let mut session = PlaybackSession::IDLE;
+        let _g = test_support::fresh_registry(&mut session);
+        session.install_backends(plx_playback_contract::BackendSet::BOTH);
+        let request = PlaybackRequest {
+            sid: ServerId::UNSET, rk: "42".into(), part: "/library/parts/7".into(),
+            vcodec: "h264".into(), acodec: "ac3".into(), title: "Film".into(),
+            ctx: String::new(), preview: false, live: None, version: None, show_rk: String::new(),
+            adopted_play_queue: None,
+        };
+        let stream = |id: i64| plx_data::metadata::Stream { id, ..Default::default() };
+        let mut meta = plx_data::stores::metadata::MetadataStore::default();
+        let install_playing = |meta: &mut plx_data::stores::metadata::MetadataStore| {
+            assert!(meta.run(plx_data::stores::metadata::MetadataCmd::InstallPlaying(Some(
+                plx_data::metadata::PlayingItem {
+                    audio: vec![stream(71), stream(72)], subs: vec![stream(81)],
+                    ..plx_data::metadata::PlayingItem::with_subs(Vec::new())
+                }))));
+        };
+
+        // 1. subtitle_sid == 0 transitions to SubMode::Off with updated audio track.
+        install_playing(&mut meta);
+        session.request = Some(request.clone());
+        session.begin_attempt_view(RouteStartAttempt::fixture(), crate::player::attempt_view::Backend::Uri);
+        session.bind_source_selection(SourceSelection {
+            server: ServerId::UNSET, part_id: 7, audio_sid: 71, subtitle_sid: 81,
+            audio_contract: plx_plex::plex::AudioEnhancements::NONE,
+        });
+        session.sub_mode = SubMode::Track;
+        assert!(request_viewer_reconfigure(
+            &mut session,
+            &mut meta,
+            ViewerReconfigure::SourceTracks { audio_sid: 72, subtitle_sid: 0 },
+            Some(42_000_000_000),
+            Some(false),
+        ));
+        assert_eq!(session.sub_mode, SubMode::Off);
+        assert_eq!(session.carried_selection, Some(HeldSelection { part_id: 7, audio_sid: 72, sub_sid: 0 }));
+        assert!(wait_resolve_workers_for_test(std::time::Duration::from_secs(15)));
+        let _ = pump_play(&mut session, &mut meta);
+
+        // 2. ForcedOnly with source.subtitle_sid == 0 transitions to SubMode::Off even when audio_sid is unchanged.
+        install_playing(&mut meta);
+        session.request = Some(request.clone());
+        session.begin_attempt_view(RouteStartAttempt::fixture(), crate::player::attempt_view::Backend::Uri);
+        session.bind_source_selection(SourceSelection {
+            server: ServerId::UNSET, part_id: 7, audio_sid: 71, subtitle_sid: 0,
+            audio_contract: plx_plex::plex::AudioEnhancements::NONE,
+        });
+        session.sub_mode = SubMode::ForcedOnly;
+        assert!(request_viewer_reconfigure(
+            &mut session,
+            &mut meta,
+            ViewerReconfigure::SourceTracks { audio_sid: 71, subtitle_sid: 0 },
+            Some(42_000_000_000),
+            Some(false),
+        ));
+        assert_eq!(session.sub_mode, SubMode::Off);
+        assert_eq!(session.carried_selection, Some(HeldSelection { part_id: 7, audio_sid: 71, sub_sid: 0 }));
+        assert!(wait_resolve_workers_for_test(std::time::Duration::from_secs(15)));
+        let _ = pump_play(&mut session, &mut meta);
+
+        // 3. Same (audio_sid, subtitle_sid=0, SubMode::Off) is a no-op.
+        install_playing(&mut meta);
+        session.request = Some(request);
+        session.begin_attempt_view(RouteStartAttempt::fixture(), crate::player::attempt_view::Backend::Uri);
+        session.bind_source_selection(SourceSelection {
+            server: ServerId::UNSET, part_id: 7, audio_sid: 71, subtitle_sid: 0,
+            audio_contract: plx_plex::plex::AudioEnhancements::NONE,
+        });
+        session.sub_mode = SubMode::Off;
+        assert!(!request_viewer_reconfigure(
+            &mut session,
+            &mut meta,
+            ViewerReconfigure::SourceTracks { audio_sid: 71, subtitle_sid: 0 },
+            Some(42_000_000_000),
+            Some(false),
+        ));
+    }
+
     /// **A Quality rung no composed backend can carry is refused, not applied to a title nothing can convert.** A rung is
     /// a request for the server to convert. With no Feed and a URI provider that certifies no converted output, the live pick
     /// on a playing URI original used to persist the rung, move the session's route contract and queue a Retranscode that only
@@ -12108,17 +12189,20 @@ pub fn request_viewer_reconfigure(ps: &mut PlaybackSession,
         }
         ViewerReconfigure::SourceTracks { audio_sid, subtitle_sid } => {
             let Some(source) = ps.source_selection else { return false };
+            let target_sub_mode = if *subtitle_sid == 0 { SubMode::Off } else { SubMode::Track };
             if ps.attempt_view().backend() != Some(crate::player::attempt_view::Backend::Uri)
-                || *audio_sid <= 0 || *subtitle_sid <= 0
-                || (*audio_sid == source.audio_sid && *subtitle_sid == source.subtitle_sid)
+                || *audio_sid <= 0 || *subtitle_sid < 0
+                || (*audio_sid == source.audio_sid
+                    && *subtitle_sid == source.subtitle_sid
+                    && target_sub_mode == ps.sub_mode)
                 || !meta.view().playing().is_some_and(|item|
                     item.audio.iter().any(|track| track.id == *audio_sid)
-                    && item.subs.iter().any(|track| track.id == *subtitle_sid)) {
+                    && (*subtitle_sid == 0 || item.subs.iter().any(|track| track.id == *subtitle_sid))) {
                 return false;
             }
             retry.selection = Some(HeldSelection {
                 part_id: source.part_id, audio_sid: *audio_sid, sub_sid: *subtitle_sid });
-            retry.sub_mode = SubMode::Track;
+            retry.sub_mode = target_sub_mode;
         }
     }
     retry.candidate_purpose = CandidatePurpose::NewCandidate;

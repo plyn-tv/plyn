@@ -131,9 +131,8 @@ impl PreferenceRequest {
         let url = if query.is_empty() { format!("{base}{path}") }
             else { format!("{base}{path}?{query}") };
         let client = AccountClient::new(&self.client_id, Some(&self.credential));
-        let response = plx_net::net::request_evidence(&url, &client.headers(&url), method,
-            (method == "PUT").then_some(b"".as_slice()), plx_net::net::API, false, None, None);
-        super::note_response_contact(&url, &response);
+        let response = client.send_account_request(&url, method,
+            (method == "PUT").then_some(b"".as_slice()), plx_net::net::API);
         response.map_err(preference_failure).and_then(accepted)
     }
 

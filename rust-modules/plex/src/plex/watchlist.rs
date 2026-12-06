@@ -247,12 +247,12 @@ fn call_if_none_match(req: WatchTransport, method: &'static str, url: String, if
 }
 
 /// Account identity and destination-scoped token, plus the page-0 validator when present.
-fn request_headers(client: &AccountClient, req: &WatchRequest) -> Vec<String> {
-    let mut headers = client.headers(&req.url);
+fn request_headers(client: &AccountClient, req: &WatchRequest) -> Option<Vec<String>> {
+    let mut headers = client.headers_for(&req.url)?;
     if let Some(tag) = &req.if_none_match {
         headers.push(format!("If-None-Match: {tag}"));
     }
-    headers
+    Some(headers)
 }
 
 fn parse(response: &WatchResponse) -> Result<Value, WatchlistError> {
@@ -362,7 +362,12 @@ impl AccountClient {
                 LAST_WRITE_REFUSED.store(true, std::sync::atomic::Ordering::Relaxed);
                 return Err(e);
             }
-            let headers = request_headers(self, req);
+            let Some(headers) = request_headers(self, req) else {
+                if req.method == "PUT" {
+                    LAST_WRITE_REFUSED.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                return Err(WatchlistError::Refused);
+            };
             let write = req.method == "PUT";
             let body = write.then_some(b"".as_slice());
             let response = plx_net::net::request_evidence(&req.url, &headers, req.method, body,
@@ -572,10 +577,14 @@ mod tests {
     #[test]
     fn the_live_transport_puts_the_validator_in_the_headers_it_hands_to_net() {
         let c = client();
-        let req = WatchRequest { method: "GET", url: "u".into(), if_none_match: Some("W/\"v1\"".into()) };
-        assert!(request_headers(&c, &req).contains(&"If-None-Match: W/\"v1\"".to_string()));
+        let url = format!("{DISCOVER}/library/sections/watchlist/all");
+        let req = WatchRequest { method: "GET", url, if_none_match: Some("W/\"v1\"".into()) };
+        assert!(request_headers(&c, &req).expect("approved origin").contains(&"If-None-Match: W/\"v1\"".to_string()));
         let req = WatchRequest { if_none_match: None, ..req };
-        assert!(!request_headers(&c, &req).iter().any(|h| h.to_ascii_lowercase().starts_with("if-none-match")));
+        assert!(!request_headers(&c, &req).expect("approved origin").iter().any(|h| h.to_ascii_lowercase().starts_with("if-none-match")));
+        let bad = WatchRequest { method: "GET", url: "https://evil.example/watchlist".into(), if_none_match: None };
+        assert_eq!(request_headers(&c, &bad), None);
+        assert_eq!(c.watchlist_transport()(&bad), Err(WatchlistError::Refused));
     }
 
     #[test]
@@ -910,12 +919,18 @@ mod tests {
         for base in ["http://127.0.0.1:41999", "http://localhost:41999", DISCOVER] {
             let req = WatchRequest { method: "GET", url: format!("{base}/library/sections/watchlist/all"),
                 if_none_match: Some("validator".to_string()) };
-            let headers = request_headers(&client, &req);
+            let headers = request_headers(&client, &req).expect("approved or loopback base");
             let expected = if base == DISCOVER { "TOKEN-SECRET-123" } else { "mock-account-token" };
             assert!(headers.contains(&format!("X-Plex-Token: {expected}")));
             assert_eq!(headers.iter().filter(|h| h.starts_with("X-Plex-Token:")).count(), 1);
             assert!(headers.iter().any(|h| h == "If-None-Match: validator"));
         }
+        let disallowed = WatchRequest {
+            method: "GET",
+            url: "https://evil.example/library/sections/watchlist/all".into(),
+            if_none_match: None,
+        };
+        assert_eq!(request_headers(&client, &disallowed), None);
     }
 
     #[test]
@@ -938,7 +953,7 @@ mod tests {
             if_none_match: None };
         assert!(!format!("{req:?}").contains("TOKEN-SECRET-123"));
         // The token lives in the client's headers, which the log lines never format.
-        assert!(client.headers(&req.url).iter().any(|h| h.contains("TOKEN-SECRET-123")));
+        assert!(client.headers_for(&req.url).expect("approved origin").iter().any(|h| h.contains("TOKEN-SECRET-123")));
         for line in [failure_line(req.method, &req.url, Ok(401)), failure_line(req.method, &req.url, Err(()))] {
             assert!(!line.contains("TOKEN-SECRET-123"), "{line}");
             assert!(!line.contains(HEX), "{line}");

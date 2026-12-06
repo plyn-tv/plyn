@@ -234,6 +234,7 @@ enum ReplyTarget {
         proxy_cmd_id: Option<String>,
         client_id: Option<String>,
     },
+    None,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -329,7 +330,7 @@ impl WaiterBook {
     fn remove_http(&mut self, conn_id: u64) {
         self.entries.retain(|w| match w.target {
             ReplyTarget::Http { conn_id: id } => id != conn_id,
-            ReplyTarget::Proxy { .. } => true,
+            ReplyTarget::Proxy { .. } | ReplyTarget::None => true,
         });
     }
 
@@ -380,9 +381,10 @@ pub(crate) enum CompanionEvent {
     },
     /// TCP connection closed while a `wait=1` poll was parked.
     HttpWaiterClosed { conn_id: u64 },
-    /// Incoming PMS `/player/proxy/poll` or PubSub XML command envelope (PR 5).
-    #[allow(dead_code)]
+    /// Incoming PMS `/player/proxy/poll` XML command envelope.
     ProxyEnvelope { now_ms: u64, xml_bytes: Vec<u8> },
+    /// Incoming Cloud PubSub XML command envelope (one-way push).
+    PubsubEnvelope { now_ms: u64, xml_bytes: Vec<u8> },
     /// Monotonic wake timer expired (`next_wake_ms()`).
     Wake { now_ms: u64 },
     /// Clean app shutdown teardown (emits BYE + disconnected="1" + StopListeners).
@@ -513,6 +515,7 @@ fn emit_reply(
                 reply,
             });
         }
+        ReplyTarget::None => {}
     }
 }
 
@@ -938,11 +941,31 @@ impl CompanionMachine {
                 if let Ok(cmds) = parse_proxy_envelope(&xml_bytes) {
                     dispatch_now_ms = now_ms;
                     for cmd in cmds {
+                        let proxy_cmd_id =
+                            cmd.proxy_id.or_else(|| Some(cmd.command_id.to_string()));
                         dispatch_queue.push(DispatchRequest {
                             target: ReplyTarget::Proxy {
-                                proxy_cmd_id: cmd.proxy_id,
+                                proxy_cmd_id,
                                 client_id: cmd.client_id.clone(),
                             },
+                            method: Method::Get,
+                            path: cmd.path,
+                            params: cmd.params,
+                            cors_origin: None,
+                            client_id: cmd.client_id,
+                            target_client_id: cmd.target_client_id,
+                            peer_ip: None,
+                            proxy_cmd_id_attr: Some(cmd.command_id),
+                        });
+                    }
+                }
+            }
+            CompanionEvent::PubsubEnvelope { now_ms, xml_bytes } => {
+                if let Ok(cmds) = parse_proxy_envelope(&xml_bytes) {
+                    dispatch_now_ms = now_ms;
+                    for cmd in cmds {
+                        dispatch_queue.push(DispatchRequest {
+                            target: ReplyTarget::None,
                             method: Method::Get,
                             path: cmd.path,
                             params: cmd.params,
@@ -1244,7 +1267,10 @@ impl CompanionMachine {
                             xml.into_bytes(),
                             fx,
                         );
-                    } else {
+                    } else if match req.target {
+                        ReplyTarget::Http { .. } | ReplyTarget::Proxy { .. } => true,
+                        ReplyTarget::None => false,
+                    } {
                         let replaced = self.waiters.take_for_client(&client_id);
                         for old in replaced {
                             let xml = format_timeline_xml(
@@ -2660,5 +2686,80 @@ mod tests {
                 false
             }
         }));
+    }
+
+    #[test]
+    fn pms_proxy_command_id_correlates_without_id_attr_and_preserves_inner_query_command_id() {
+        let mut m = boot_active_machine();
+
+        // Real PMS <Command commandID="42" path="/player/timeline/poll" query="wait=1&commandID=7" clientIdentifier="ctrl-1"/>
+        let poll = br#"<MediaContainer><Command commandID="42" path="/player/timeline/poll" query="wait=1&amp;commandID=7" clientIdentifier="ctrl-1"/></MediaContainer>"#;
+        let fx = m.step(CompanionEvent::ProxyEnvelope {
+            now_ms: 500,
+            xml_bytes: poll.to_vec(),
+        });
+        assert!(fx.is_empty());
+        assert_eq!(m.active_waiter_count(), 1);
+        assert_eq!(m.controller_command_id("ctrl-1"), Some(7));
+
+        let mut playing = TimelineState::stopped();
+        playing.state = TimelinePlaybackState::Playing;
+        let fx = m.step(CompanionEvent::PlayerReadout {
+            now_ms: 600,
+            timeline: playing,
+        });
+        assert!(fx.iter().any(|e| {
+            if let CompanionEffect::ProxyReply {
+                proxy_cmd_id: Some(pid),
+                client_id: Some(cid),
+                reply,
+            } = e
+            {
+                let body = String::from_utf8_lossy(&reply.body);
+                pid == "42" && cid == "ctrl-1" && reply.status == 200 && body.contains("commandID=\"7\"")
+            } else {
+                false
+            }
+        }));
+
+        // Real PMS playback command without id="..." correlates ProxyReply via Some("99")
+        let play = br#"<MediaContainer><Command commandID="99" path="/player/playback/play" clientIdentifier="ctrl-1"/></MediaContainer>"#;
+        let fx = m.step(CompanionEvent::ProxyEnvelope {
+            now_ms: 700,
+            xml_bytes: play.to_vec(),
+        });
+        assert_eq!(m.controller_command_id("ctrl-1"), Some(99));
+        assert!(fx.iter().any(|e| matches!(e, CompanionEffect::Playback(PlaybackCommand::Play))));
+        assert!(fx.iter().any(|e| matches!(
+            e,
+            CompanionEffect::ProxyReply {
+                proxy_cmd_id: Some(pid),
+                client_id: Some(cid),
+                reply: HttpResponse { status: 200, .. },
+            } if pid == "99" && cid == "ctrl-1"
+        )));
+    }
+
+    #[test]
+    fn pubsub_envelope_executes_commands_and_never_emits_proxy_reply_or_parks_waiter() {
+        let mut m = boot_active_machine();
+
+        let xml = br#"<MediaContainer commandID="77"><Command commandID="77" clientIdentifier="ctrl-ps" type="playback" command="pause"/></MediaContainer>"#;
+        let fx = m.step(CompanionEvent::PubsubEnvelope {
+            now_ms: 500,
+            xml_bytes: xml.to_vec(),
+        });
+        assert_eq!(m.controller_command_id("ctrl-ps"), Some(77));
+        assert!(fx.iter().any(|e| matches!(e, CompanionEffect::Playback(PlaybackCommand::Pause))));
+        assert!(!fx.iter().any(|e| matches!(e, CompanionEffect::ProxyReply { .. })));
+
+        // Even a wait=1 timeline/poll delivered over PubSub neither emits ProxyReply nor parks a waiter.
+        let poll = br#"<MediaContainer commandID="78"><Command commandID="78" clientIdentifier="ctrl-ps" type="timeline" command="poll" wait="1"/></MediaContainer>"#;
+        let fx = m.step(CompanionEvent::PubsubEnvelope {
+            now_ms: 600,
+            xml_bytes: poll.to_vec(),
+        });
+        assert!(fx.is_empty());
+        assert_eq!(m.active_waiter_count(), 0);
     }
 }

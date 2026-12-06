@@ -151,3 +151,159 @@ fn a_block_naming_a_header_the_transport_writes_or_breaking_the_head_is_refused_
         assert!(refused_without_dialling(extra), "{extra:?}");
     }
 }
+
+#[test]
+fn http_open_with_body_writes_content_length_and_payload_bytes() {
+    use std::io::{Read, Write};
+    install_wire_user_agent();
+    let srv = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = srv.local_addr().unwrap().port();
+    let body = b"<MediaContainer size=\"1\"/>";
+    let expected_len = body.len();
+    let server = std::thread::spawn(move || {
+        let (mut sock, _) = srv.accept().expect("accept");
+        sock.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+        let mut req = Vec::new();
+        let mut b = [0u8; 1];
+        while !req.ends_with(b"\r\n\r\n") {
+            assert_eq!(sock.read(&mut b).unwrap(), 1);
+            req.push(b[0]);
+        }
+        let head = String::from_utf8_lossy(&req).into_owned();
+        assert!(head.contains(&format!("Content-Length: {expected_len}\r\n")), "{head:?}");
+        let mut rx_body = vec![0u8; expected_len];
+        sock.read_exact(&mut rx_body).expect("read exact body");
+        sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .unwrap();
+        (head, rx_body)
+    });
+
+    let host = std::ffi::CString::new("127.0.0.1").unwrap();
+    let path = std::ffi::CString::new("/player/proxy/response?commandID=42").unwrap();
+    let extra = std::ffi::CString::new("Connection: close\r\nContent-Type: text/xml; charset=utf-8\r\n").unwrap();
+    let mut hs = http_stream_boxed();
+    let rv = http_open_with_body(
+        &mut *hs,
+        host.as_ptr(),
+        port as c_int,
+        path.as_ptr(),
+        extra.as_ptr(),
+        "POST",
+        body,
+    );
+    assert_eq!(rv, 0);
+    assert_eq!(hs_status(&*hs), 200);
+    let mut rx = [0u8; 8];
+    let n = http_read(&mut *hs, rx.as_mut_ptr(), rx.len() as c_int);
+    assert_eq!(n, 2);
+    assert_eq!(&rx[..2], b"ok");
+    http_close(&mut *hs);
+
+    let (head, rx_body) = server.join().unwrap();
+    assert!(head.starts_with("POST /player/proxy/response?commandID=42 HTTP/1.1\r\n"), "{head:?}");
+    assert!(head.contains("Content-Type: text/xml; charset=utf-8\r\n"), "{head:?}");
+    assert_eq!(rx_body, body);
+}
+
+#[test]
+fn http_stream_plain_completes_keepalive_204_immediately_without_idle_wait() {
+    use std::io::{Read, Write};
+    let srv = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = srv.local_addr().unwrap().port();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let (mut sock, _) = srv.accept().expect("accept");
+        sock.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+        let mut req = Vec::new();
+        let mut b = [0u8; 1];
+        while !req.ends_with(b"\r\n\r\n") {
+            assert_eq!(sock.read(&mut b).unwrap(), 1);
+            req.push(b[0]);
+        }
+        // 204 No Content without Content-Length and WITHOUT closing the TCP socket (keep-alive).
+        sock.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").unwrap();
+        sock.flush().unwrap();
+        let _ = done_rx.recv_timeout(std::time::Duration::from_secs(5));
+    });
+
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let started = std::time::Instant::now();
+    let mut bytes = Vec::new();
+    let end = http_stream_plain(
+        "127.0.0.1",
+        port as c_int,
+        "/player/proxy/poll",
+        &[],
+        std::time::Duration::from_secs(10),
+        &cancel,
+        &mut |chunk| {
+            bytes.extend_from_slice(chunk);
+            true
+        },
+    );
+    let elapsed = started.elapsed();
+    let _ = done_tx.send(());
+    server.join().unwrap();
+    assert_eq!(end, crate::net::StreamEnd::Closed);
+    assert!(bytes.is_empty());
+    assert!(elapsed < std::time::Duration::from_secs(2), "204 must complete immediately, took {elapsed:?}");
+}
+
+#[test]
+fn http_stream_plain_completes_connection_close_unframed_eof_and_rejects_keepalive_eof() {
+    use std::io::{Read, Write};
+    // 1. Connection: close without Content-Length finishes cleanly at EOF -> StreamEnd::Closed.
+    let srv = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = srv.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (mut sock, _) = srv.accept().expect("accept");
+        let mut req = [0u8; 1024];
+        let _ = sock.read(&mut req);
+        sock.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n<MediaContainer/>")
+            .unwrap();
+        sock.shutdown(std::net::Shutdown::Write).unwrap();
+    });
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let mut got = Vec::new();
+    let end = http_stream_plain(
+        "127.0.0.1",
+        port as c_int,
+        "/player/proxy/poll",
+        &[],
+        std::time::Duration::from_secs(5),
+        &cancel,
+        &mut |chunk| {
+            got.extend_from_slice(chunk);
+            true
+        },
+    );
+    server.join().unwrap();
+    assert_eq!(end, crate::net::StreamEnd::Closed);
+    assert_eq!(got, b"<MediaContainer/>");
+
+    // 2. HTTP/1.1 keep-alive without Content-Length or chunked fails closed on EOF -> Transport.
+    let srv2 = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port2 = srv2.local_addr().unwrap().port();
+    let server2 = std::thread::spawn(move || {
+        let (mut sock, _) = srv2.accept().expect("accept");
+        let mut req = [0u8; 1024];
+        let _ = sock.read(&mut req);
+        sock.write_all(b"HTTP/1.1 200 OK\r\n\r\n<Partial/>").unwrap();
+        sock.shutdown(std::net::Shutdown::Write).unwrap();
+    });
+    let mut got2 = Vec::new();
+    let end2 = http_stream_plain(
+        "127.0.0.1",
+        port2 as c_int,
+        "/player/proxy/poll",
+        &[],
+        std::time::Duration::from_secs(5),
+        &cancel,
+        &mut |chunk| {
+            got2.extend_from_slice(chunk);
+            true
+        },
+    );
+    server2.join().unwrap();
+    assert!(matches!(end2, crate::net::StreamEnd::Transport(_)), "{end2:?}");
+}

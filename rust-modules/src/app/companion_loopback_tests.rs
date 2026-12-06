@@ -75,6 +75,22 @@ struct LoopbackRig {
 
 impl LoopbackRig {
     fn start(client_id: &str, device_name: &str) -> (Self, String) {
+        Self::start_with_cfg(client_id, device_name, None)
+    }
+
+    fn start_with_remote(
+        client_id: &str,
+        device_name: &str,
+        pubsub_override_url: Option<String>,
+    ) -> (Self, String) {
+        Self::start_with_cfg(client_id, device_name, Some(pubsub_override_url))
+    }
+
+    fn start_with_cfg(
+        client_id: &str,
+        device_name: &str,
+        remote: Option<Option<String>>,
+    ) -> (Self, String) {
         let announce_rx = UdpSocket::bind("127.0.0.1:0").expect("bind announce rx");
         announce_rx
             .set_read_timeout(Some(Duration::from_millis(40)))
@@ -82,7 +98,12 @@ impl LoopbackRig {
         let announce_port = announce_rx.local_addr().expect("announce local_addr").port();
         let (disc_port, srv_port) = allocate_two_free_udp_ports();
 
-        let cfg = CompanionNetConfig::loopback(disc_port, srv_port, announce_port);
+        let cfg = match remote {
+            None => CompanionNetConfig::loopback(disc_port, srv_port, announce_port),
+            Some(pubsub_url) => {
+                CompanionNetConfig::loopback_with_remote(disc_port, srv_port, announce_port, pubsub_url)
+            }
+        };
         let mut owner = CompanionOwner::with_config(cfg);
         assert_eq!(owner.machine.state(), State::Disabled);
         assert!(!owner.is_enabled());
@@ -1353,4 +1374,724 @@ fn suite6_remote_control_off_live_teardown_and_reenable() {
     assert!(signout_bye.contains("Resource-Identifier: tv-off-6\r\n"));
 
     rig.shutdown_and_drop();
+}
+
+// =============================================================================
+// Suite 7: Owned-PMS /player/proxy/poll, /player/proxy/response & Eligibility
+// =============================================================================
+#[derive(Clone, Debug)]
+struct RecordedHttpRequest {
+    method: String,
+    path: String,
+    head: String,
+    body: String,
+}
+
+enum MockProxyAction {
+    Reply {
+        status: u16,
+        reason: &'static str,
+        content_type: &'static str,
+        body: Vec<u8>,
+    },
+    HoldUntilRelease {
+        release: Receiver<()>,
+    },
+}
+
+struct MockProxyServer {
+    port: u16,
+    poll_tx: std::sync::mpsc::Sender<MockProxyAction>,
+    polls: Receiver<RecordedHttpRequest>,
+    responses: Receiver<RecordedHttpRequest>,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl MockProxyServer {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock proxy server");
+        listener
+            .set_nonblocking(true)
+            .expect("set mock proxy nonblocking");
+        let port = listener.local_addr().expect("mock proxy local_addr").port();
+        let (poll_action_tx, poll_action_rx) = mpsc::channel::<MockProxyAction>();
+        let (polls_tx, polls_rx) = mpsc::channel::<RecordedHttpRequest>();
+        let (responses_tx, responses_rx) = mpsc::channel::<RecordedHttpRequest>();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_w = Arc::clone(&stop);
+        let poll_action_rx = Arc::new(std::sync::Mutex::new(poll_action_rx));
+
+        let handle = std::thread::spawn(move || {
+            let mut conns: Vec<JoinHandle<()>> = Vec::new();
+            while !stop_w.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let poll_rx = Arc::clone(&poll_action_rx);
+                        let polls_tx = polls_tx.clone();
+                        let responses_tx = responses_tx.clone();
+                        let stop_c = Arc::clone(&stop_w);
+                        conns.push(std::thread::spawn(move || {
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                            let req = read_mock_http_request(&mut stream);
+                            if req.path.starts_with("/player/proxy/poll") {
+                                let _ = polls_tx.send(req);
+                                let action = loop {
+                                    if stop_c.load(Ordering::Acquire) {
+                                        break None;
+                                    }
+                                    let rx = poll_rx.lock().unwrap();
+                                    match rx.recv_timeout(Duration::from_millis(20)) {
+                                        Ok(act) => break Some(act),
+                                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                                            drop(rx);
+                                            std::thread::sleep(Duration::from_millis(5));
+                                            continue;
+                                        }
+                                        Err(mpsc::RecvTimeoutError::Disconnected) => break None,
+                                    }
+                                };
+                                match action {
+                                    Some(MockProxyAction::Reply {
+                                        status,
+                                        reason,
+                                        content_type,
+                                        body,
+                                    }) => {
+                                        let head = if status == 204 {
+                                            "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_owned()
+                                        } else {
+                                            format!(
+                                                "HTTP/1.1 {status} {reason}\r\n\
+                                                 Content-Type: {content_type}\r\n\
+                                                 Content-Length: {}\r\n\
+                                                 Connection: close\r\n\r\n",
+                                                body.len()
+                                            )
+                                        };
+                                        let _ = stream.write_all(head.as_bytes());
+                                        if status != 204 && !body.is_empty() {
+                                            let _ = stream.write_all(&body);
+                                        }
+                                        let _ = stream.flush();
+                                    }
+                                    Some(MockProxyAction::HoldUntilRelease { release }) => {
+                                        let _ = release.recv_timeout(Duration::from_secs(5));
+                                        let _ = stream.write_all(
+                                            b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n",
+                                        );
+                                        let _ = stream.flush();
+                                    }
+                                    None => {}
+                                }
+                            } else if req.path.starts_with("/player/proxy/response") {
+                                let _ = responses_tx.send(req);
+                                let _ = stream.write_all(
+                                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                );
+                                let _ = stream.flush();
+                            } else {
+                                let _ = stream.write_all(
+                                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                );
+                                let _ = stream.flush();
+                            }
+                        }));
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for h in conns {
+                let _ = h.join();
+            }
+        });
+
+        Self {
+            port,
+            poll_tx: poll_action_tx,
+            polls: polls_rx,
+            responses: responses_rx,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn queue_poll_xml(&self, xml: &str) {
+        let _ = self.poll_tx.send(MockProxyAction::Reply {
+            status: 200,
+            reason: "OK",
+            content_type: "text/xml; charset=utf-8",
+            body: xml.as_bytes().to_vec(),
+        });
+    }
+
+    fn queue_poll_204(&self) {
+        let _ = self.poll_tx.send(MockProxyAction::Reply {
+            status: 204,
+            reason: "No Content",
+            content_type: "text/plain",
+            body: Vec::new(),
+        });
+    }
+
+    fn queue_poll_hold(&self) -> std::sync::mpsc::Sender<()> {
+        let (tx, rx) = mpsc::channel();
+        let _ = self.poll_tx.send(MockProxyAction::HoldUntilRelease { release: rx });
+        tx
+    }
+
+    fn recv_poll(&self) -> RecordedHttpRequest {
+        self.polls
+            .recv_timeout(Duration::from_secs(3))
+            .expect("mock proxy /player/proxy/poll request")
+    }
+
+    fn assert_no_poll(&self, wait: Duration) {
+        assert!(
+            matches!(self.polls.recv_timeout(wait), Err(mpsc::RecvTimeoutError::Timeout)),
+            "expected no /player/proxy/poll request"
+        );
+    }
+
+    fn recv_response(&self) -> RecordedHttpRequest {
+        self.responses
+            .recv_timeout(Duration::from_secs(3))
+            .expect("mock proxy /player/proxy/response request")
+    }
+
+    fn assert_no_response(&self, wait: Duration) {
+        assert!(
+            matches!(
+                self.responses.recv_timeout(wait),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ),
+            "expected no /player/proxy/response request"
+        );
+    }
+}
+
+impl Drop for MockProxyServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn read_mock_http_request(stream: &mut TcpStream) -> RecordedHttpRequest {
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 2048];
+    let head_end = loop {
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        match stream.read(&mut buf) {
+            Ok(0) => break raw.len(),
+            Ok(n) => raw.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => break raw.len(),
+        }
+    };
+    let head = String::from_utf8_lossy(&raw[..head_end]).into_owned();
+    let mut content_length = 0usize;
+    for line in head.split("\r\n").skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("Content-Length") {
+                content_length = v.trim().parse::<usize>().unwrap_or(0);
+            }
+        }
+    }
+    let mut body = raw[head_end..].to_vec();
+    while body.len() < content_length {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => body.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    body.truncate(content_length);
+    let first_line = head.split("\r\n").next().unwrap_or("");
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_owned();
+    let path = parts.next().unwrap_or("").to_owned();
+    RecordedHttpRequest {
+        method,
+        path,
+        head,
+        body: String::from_utf8_lossy(&body).into_owned(),
+    }
+}
+
+fn read_ws_head(stream: &mut TcpStream) -> String {
+    let mut head = Vec::new();
+    let mut b = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        assert_eq!(stream.read(&mut b).expect("read ws handshake"), 1);
+        head.push(b[0]);
+    }
+    String::from_utf8(head).expect("utf8 ws handshake")
+}
+
+fn next_ws_frame(stream: &mut TcpStream, parser: &mut plx_net::ws::FrameParser) -> Option<plx_net::ws::Frame> {
+    loop {
+        if let Some(frame) = parser.next_frame() {
+            return Some(frame.expect("valid ws frame"));
+        }
+        let mut buf = [0u8; 4096];
+        match stream.read(&mut buf) {
+            Ok(0) | Err(_) => return None,
+            Ok(n) => parser.push(&buf[..n]),
+        }
+    }
+}
+
+fn spawn_ws_mock(
+    script: impl FnOnce(TcpStream, plx_net::ws::FrameParser) + Send + 'static,
+) -> (String, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ws mock");
+    let port = listener.local_addr().expect("ws mock local_addr").port();
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept ws client");
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        let head = read_ws_head(&mut stream);
+        let key = head
+            .lines()
+            .find_map(|l| {
+                l.split_once(':')
+                    .filter(|(n, _)| n.eq_ignore_ascii_case("sec-websocket-key"))
+            })
+            .map(|(_, v)| v.trim().to_owned())
+            .expect("sec-websocket-key");
+        let resp = format!(
+            "HTTP/1.1 101 Switching Protocols\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Accept: {}\r\n\r\n",
+            plx_net::ws::accept_key(&key)
+        );
+        stream.write_all(resp.as_bytes()).expect("write 101");
+        stream.flush().expect("flush 101");
+        script(
+            stream,
+            plx_net::ws::FrameParser::new(plx_net::ws::Sender::Client, 1 << 20),
+        );
+    });
+    (format!("ws://127.0.0.1:{port}/sub/websockets/1/tv-ws"), handle)
+}
+
+#[test]
+fn suite7_pms_proxy_poll_response_and_shared_ephemeral_skip() {
+    let _serial = plx_base::testlock::serial();
+    plx_plex::plex::reset_servers_for_test();
+
+    let ineligible_srv = MockProxyServer::start();
+    let shared_sid = plx_plex::plex::register_for_test(
+        "m-shared-7",
+        "127.0.0.1",
+        i32::from(ineligible_srv.port),
+        "tok-shared",
+        "cid-7",
+    );
+    plx_plex::plex::describe_server(
+        shared_sid,
+        "Friend",
+        "friend",
+        plx_plex::plex::GrantEvidence::outside(),
+    );
+    plx_plex::plex::set_current(shared_sid);
+
+    let eph_sid = plx_plex::plex::register_ephemeral_companion_with_client_id(
+        "m-eph-7",
+        &plx_plex::plex::Origin::http("127.0.0.1", ineligible_srv.port as i32),
+        "tok-eph",
+        None,
+        "cid-7",
+    );
+    plx_plex::plex::describe_server(
+        eph_sid,
+        "Guest",
+        "guest",
+        plx_plex::plex::GrantEvidence::ours(),
+    );
+
+    let (mut rig, _) = LoopbackRig::start_with_remote("tv-proxy-7", "Living Room TV", None);
+    for _ in 0..8 {
+        let _ = rig.pump(16, true, true, true, None);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    ineligible_srv.assert_no_poll(Duration::from_millis(80));
+
+    // Register owned, non-ephemeral server and verify /player/proxy/poll + /player/proxy/response.
+    let owned_srv = MockProxyServer::start();
+    let owned_sid = plx_plex::plex::register_for_test(
+        "m-owned-7",
+        "127.0.0.1",
+        i32::from(owned_srv.port),
+        "tok-owned",
+        "cid-7",
+    );
+    plx_plex::plex::describe_server(
+        owned_sid,
+        "Home",
+        "home",
+        plx_plex::plex::GrantEvidence::ours(),
+    );
+    plx_plex::plex::client_for(owned_sid)
+        .expect("owned client")
+        .set_link(plx_plex::plex::probe::Location::Local);
+    plx_plex::plex::set_current(owned_sid);
+
+    // 1. Poll 0 delivers parked wait=1 timeline request (PMS format: commandID="41", no id attr).
+    owned_srv.queue_poll_xml(
+        r#"<MediaContainer><Command commandID="41" path="/player/timeline/poll" query="wait=1&amp;commandID=10" clientIdentifier="ctrl-proxy"/></MediaContainer>"#,
+    );
+    let _ = rig.pump(16, true, true, true, None);
+    let p0 = owned_srv.recv_poll();
+    assert!(p0.path.starts_with("/player/proxy/poll?"), "{}", p0.path);
+    assert!(p0.path.contains("wait=1"), "{}", p0.path);
+    assert!(p0.path.contains("commandID=0"), "{}", p0.path);
+    assert!(p0.path.contains("deviceClass=tv"), "{}", p0.path);
+    assert!(p0.path.contains("protocolVersion=3"), "{}", p0.path);
+    assert!(p0.path.contains("protocolCapabilities="), "{}", p0.path);
+    assert!(p0.head.contains("X-Plex-Client-Identifier: cid-7"), "{}", p0.head);
+    assert!(p0.head.contains("X-Plex-Product:"), "{}", p0.head);
+    rig.pump_until(16, 200, |o| o.active_waiter_count() == 1);
+
+    // 2. Poll 1 returns 204 No Content cleanly, advancing to commandID=2 without error backoff.
+    owned_srv.queue_poll_204();
+    let p1 = owned_srv.recv_poll();
+    assert!(p1.path.contains("commandID=1"), "{}", p1.path);
+
+    // 3. Poll 2 delivers playMedia (commandID=11 > 10) -> CompanionEffect::PlayMedia,
+    //    POST /player/proxy/response?commandID=42, AND wakes parked waiter 41 with commandID=11.
+    owned_srv.queue_poll_xml(
+        r#"<MediaContainer><Command commandID="42" path="/player/playback/playMedia" query="key=%2Flibrary%2Fmetadata%2F99&amp;machineIdentifier=m-owned-7&amp;commandID=11" clientIdentifier="ctrl-proxy"/></MediaContainer>"#,
+    );
+    let p2 = owned_srv.recv_poll();
+    assert!(p2.path.contains("commandID=2"), "{}", p2.path);
+
+    let mut saw_play_media = None;
+    for _ in 0..200 {
+        let out = rig.pump(16, true, true, true, None);
+        for fx in out.effects {
+            if let CompanionEffect::PlayMedia(cmd) = fx {
+                saw_play_media = Some(cmd);
+            }
+        }
+        if saw_play_media.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let pm = saw_play_media.expect("PlayMedia from PMS proxy poll");
+    assert_eq!(pm.rk, "99");
+
+    let ra = owned_srv.recv_response();
+    let rb = owned_srv.recv_response();
+    let (resp_41, r42) = if ra.path.contains("commandID=41") {
+        (ra, rb)
+    } else {
+        (rb, ra)
+    };
+    assert_eq!(r42.method, "POST");
+    assert!(r42.path.starts_with("/player/proxy/response?"), "{}", r42.path);
+    assert!(r42.path.contains("commandID=42"), "{}", r42.path);
+    assert!(
+        r42.path.contains("X-Plex-Target-Client-Identifier=ctrl-proxy"),
+        "{}",
+        r42.path
+    );
+    assert!(r42.body.contains("<MediaContainer commandID=\"11\"/>"), "{}", r42.body);
+    assert!(!r42.body.starts_with("HTTP/1.1"), "{}", r42.body);
+    assert!(resp_41.path.contains("commandID=41"), "{}", resp_41.path);
+    assert!(resp_41.body.contains("<MediaContainer commandID=\"11\""), "{}", resp_41.body);
+
+    // 4. Poll 3 parks wait=1 timeline (commandID=43), playback edge wakes it with <Timeline type="video"/>,
+    //    and Poll 4 delivers pause (commandID=44) -> PlaybackCommand::Pause + POST /player/proxy/response?commandID=44.
+    owned_srv.queue_poll_xml(
+        r#"<MediaContainer><Command commandID="43" path="/player/timeline/poll" query="wait=1&amp;commandID=12" clientIdentifier="ctrl-proxy"/></MediaContainer>"#,
+    );
+    let _ = owned_srv.recv_poll();
+    rig.pump_until(16, 200, |o| o.active_waiter_count() == 1);
+    let _ = rig.pump(16, true, true, true, Some(playing_timeline("99", 5_000)));
+    let resp_43 = owned_srv.recv_response();
+    assert!(resp_43.path.contains("commandID=43"), "{}", resp_43.path);
+    assert!(resp_43.body.contains("<MediaContainer commandID=\"12\""), "{}", resp_43.body);
+    assert!(resp_43.body.contains("<Timeline type=\"video\""), "{}", resp_43.body);
+
+    owned_srv.queue_poll_xml(
+        r#"<MediaContainer><Command commandID="44" path="/player/playback/pause" query="commandID=13" clientIdentifier="ctrl-proxy"/></MediaContainer>"#,
+    );
+    let _ = owned_srv.recv_poll();
+
+    let mut saw_pause = false;
+    for _ in 0..200 {
+        let out = rig.pump(16, true, true, true, None);
+        if out
+            .effects
+            .iter()
+            .any(|e| matches!(e, CompanionEffect::Playback(PlaybackCommand::Pause)))
+        {
+            saw_pause = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(saw_pause, "expected Pause from PMS proxy poll");
+    let resp_44 = owned_srv.recv_response();
+    assert!(resp_44.path.contains("commandID=44"), "{}", resp_44.path);
+    assert!(resp_44.body.contains("<MediaContainer commandID=\"13\"/>"), "{}", resp_44.body);
+
+    let hold_rel = owned_srv.queue_poll_hold();
+    let _ = owned_srv.recv_poll();
+    rig.tick = rig.tick.wrapping_add(16);
+    rig.owner.shutdown(rig.tick);
+    let _ = hold_rel.send(());
+    assert!(rig.owner.join_remote_for_test(Duration::from_secs(2)));
+    drop(rig.owner);
+    plx_plex::plex::reset_servers_for_test();
+}
+
+#[test]
+fn suite8_pms_proxy_origin_pinned_across_server_switch() {
+    let _serial = plx_base::testlock::serial();
+    plx_plex::plex::reset_servers_for_test();
+
+    let srv_a = MockProxyServer::start();
+    let srv_b = MockProxyServer::start();
+    let sid_a = plx_plex::plex::register_for_test("m-a-8", "127.0.0.1", i32::from(srv_a.port), "tok-a", "cid-8");
+    plx_plex::plex::describe_server(sid_a, "Server A", "a", plx_plex::plex::GrantEvidence::ours());
+    plx_plex::plex::client_for(sid_a)
+        .unwrap()
+        .set_link(plx_plex::plex::probe::Location::Local);
+
+    let sid_b = plx_plex::plex::register_for_test("m-b-8", "127.0.0.1", i32::from(srv_b.port), "tok-b", "cid-8");
+    plx_plex::plex::describe_server(sid_b, "Server B", "b", plx_plex::plex::GrantEvidence::ours());
+    plx_plex::plex::client_for(sid_b)
+        .unwrap()
+        .set_link(plx_plex::plex::probe::Location::Local);
+    plx_plex::plex::set_current(sid_a);
+
+    let (mut rig, _) = LoopbackRig::start_with_remote("tv-pin-8", "Studio TV", None);
+
+    // Server A delivers parked wait=1 timeline poll (commandID=71).
+    srv_a.queue_poll_xml(
+        r#"<MediaContainer><Command commandID="71" path="/player/timeline/poll" query="wait=1&amp;commandID=1" clientIdentifier="ctrl-pin"/></MediaContainer>"#,
+    );
+    let _ = rig.pump(16, true, true, true, None);
+    let _ = srv_a.recv_poll();
+    let hold_a = srv_a.queue_poll_hold();
+    rig.pump_until(16, 200, |o| o.active_waiter_count() == 1);
+
+    // Switch active server to B: comp-proxy rotates to srv_b.
+    plx_plex::plex::set_current(sid_b);
+    let hold_b = srv_b.queue_poll_hold();
+    let _ = rig.pump(16, true, true, true, None);
+    let _ = srv_b.recv_poll();
+
+    // Wake the parked waiter via playback edge -> reply MUST route back to sid_a, never sid_b.
+    let _ = rig.pump(16, true, true, true, Some(playing_timeline("55", 1_000)));
+    let reply_a = srv_a.recv_response();
+    assert!(reply_a.path.contains("commandID=71"), "{}", reply_a.path);
+    assert!(reply_a.body.contains("<Timeline type=\"video\""), "{}", reply_a.body);
+    srv_b.assert_no_response(Duration::from_millis(80));
+
+    let _ = hold_a.send(());
+    let _ = hold_b.send(());
+    rig.tick = rig.tick.wrapping_add(16);
+    rig.owner.shutdown(rig.tick);
+    assert!(rig.owner.join_remote_for_test(Duration::from_secs(2)));
+    drop(rig.owner);
+    plx_plex::plex::reset_servers_for_test();
+}
+
+#[test]
+fn suite9_cloud_pubsub_ws_filtering_and_command_dispatch() {
+    let _serial = plx_base::testlock::serial();
+    if !plx_net::net::global_init() || !plx_net::net::curl_ready() {
+        return;
+    }
+    plx_plex::plex::reset_servers_for_test();
+
+    // Owned PMS mock verifies PubSub pushes NEVER emit /player/proxy/response.
+    let owned_srv = MockProxyServer::start();
+    let owned_sid = plx_plex::plex::register_for_test(
+        "m-owned-9",
+        "127.0.0.1",
+        i32::from(owned_srv.port),
+        "tok-9",
+        "cid-9",
+    );
+    plx_plex::plex::describe_server(
+        owned_sid,
+        "Home 9",
+        "home-9",
+        plx_plex::plex::GrantEvidence::ours(),
+    );
+    plx_plex::plex::client_for(owned_sid)
+        .unwrap()
+        .set_link(plx_plex::plex::probe::Location::Local);
+    plx_plex::plex::set_current(owned_sid);
+    let hold_poll = owned_srv.queue_poll_hold();
+
+    let (send_now_tx, send_now_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    let (ws_url, ws_handle) = spawn_ws_mock(move |mut stream, mut parser| {
+        let _ = send_now_rx.recv_timeout(Duration::from_secs(3));
+        let send_text = |s: &mut TcpStream, txt: &str| {
+            let mut raw = Vec::new();
+            plx_net::ws::encode(plx_net::ws::Opcode::Text, true, txt.as_bytes(), None, &mut raw);
+            s.write_all(&raw).expect("ws send text");
+            s.flush().expect("ws flush text");
+        };
+        send_text(&mut stream, "hello");
+        let large_pad = "x".repeat(70 * 1024);
+        let non_comp = format!(r#"{{"NotificationContainer":{{"type":"playing","data":"{large_pad}"}}}}"#);
+        send_text(&mut stream, &non_comp);
+        send_text(
+            &mut stream,
+            r#"{"NotificationContainer":{"type":"companion","Command":{"path":"/player/playback/play","commandID":5,"clientIdentifier":"ctrl-ws"}}}"#,
+        );
+        send_text(
+            &mut stream,
+            r#"{"NotificationContainer":{"type":"companion","CompanionNotification":[{"type":"navigation","command":"moveDown","commandID":6,"clientIdentifier":"ctrl-ws"}]}}"#,
+        );
+        let _ = done_rx.recv_timeout(Duration::from_secs(5));
+        while let Some(frame) = next_ws_frame(&mut stream, &mut parser) {
+            if frame.opcode == plx_net::ws::Opcode::Close {
+                break;
+            }
+        }
+    });
+
+    let (mut rig, _) = LoopbackRig::start_with_remote("tv-ws-9", "PubSub TV", Some(ws_url));
+    let _ = send_now_tx.send(());
+    let mut saw_play = false;
+    let mut saw_down = false;
+    for _ in 0..300 {
+        let out = rig.pump(16, true, true, true, None);
+        for fx in out.effects {
+            match fx {
+                CompanionEffect::Playback(PlaybackCommand::Play) => saw_play = true,
+                CompanionEffect::Navigation(super::super::super::companion::NavAction::MoveDown) => {
+                    saw_down = true
+                }
+                _ => {}
+            }
+        }
+        if saw_play && saw_down {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(saw_play, "expected Play from NotificationContainer Command");
+    assert!(saw_down, "expected MoveDown from direct CompanionNotification");
+    owned_srv.assert_no_response(Duration::from_millis(80));
+
+    let _ = done_tx.send(());
+    let _ = hold_poll.send(());
+    rig.tick = rig.tick.wrapping_add(16);
+    rig.owner.shutdown(rig.tick);
+    assert!(rig.owner.join_remote_for_test(Duration::from_secs(2)));
+    ws_handle.join().expect("ws server join");
+    drop(rig.owner);
+    plx_plex::plex::reset_servers_for_test();
+}
+
+#[test]
+fn suite10_remote_control_off_sends_proxy_disconnected_and_wakes_pubsub_immediately() {
+    let _serial = plx_base::testlock::serial();
+    if !plx_net::net::global_init() || !plx_net::net::curl_ready() {
+        return;
+    }
+    plx_plex::plex::reset_servers_for_test();
+
+    let owned_srv = MockProxyServer::start();
+    let owned_sid = plx_plex::plex::register_for_test(
+        "m-off-10",
+        "127.0.0.1",
+        i32::from(owned_srv.port),
+        "tok-10",
+        "cid-10",
+    );
+    plx_plex::plex::describe_server(
+        owned_sid,
+        "Home 10",
+        "home-10",
+        plx_plex::plex::GrantEvidence::ours(),
+    );
+    plx_plex::plex::client_for(owned_sid)
+        .unwrap()
+        .set_link(plx_plex::plex::probe::Location::Local);
+    plx_plex::plex::set_current(owned_sid);
+
+    let (ws_connected_tx, ws_connected_rx) = mpsc::channel();
+    let (ws_close_tx, ws_close_rx) = mpsc::channel();
+    let (ws_url, ws_handle) = spawn_ws_mock(move |mut stream, mut parser| {
+        let _ = ws_connected_tx.send(());
+        while let Some(frame) = next_ws_frame(&mut stream, &mut parser) {
+            if frame.opcode == plx_net::ws::Opcode::Close {
+                let code = if frame.payload.len() >= 2 {
+                    u16::from_be_bytes([frame.payload[0], frame.payload[1]])
+                } else {
+                    0
+                };
+                let _ = ws_close_tx.send((code, std::time::Instant::now()));
+                break;
+            }
+        }
+    });
+
+    let (mut rig, _) = LoopbackRig::start_with_remote("tv-off-10", "Teardown TV", Some(ws_url));
+    owned_srv.queue_poll_xml(
+        r#"<MediaContainer><Command commandID="91" path="/player/timeline/poll" query="wait=1&amp;commandID=3" clientIdentifier="ctrl-off-10"/></MediaContainer>"#,
+    );
+    let _ = rig.pump(16, true, true, true, None);
+    let _ = owned_srv.recv_poll();
+    // Park the next proxy poll so we prove RemoteControl::Off does not block the main thread.
+    let hold_poll = owned_srv.queue_poll_hold();
+    let _ = owned_srv.recv_poll();
+
+    rig.pump_until(16, 200, |o| o.active_waiter_count() == 1);
+    ws_connected_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("ws connected");
+    // Give Session::drive a moment to park in wait(...) with 30s keepalive / 65s idle.
+    std::thread::sleep(Duration::from_millis(30));
+
+    let t0 = std::time::Instant::now();
+    let off_out = rig.pump(16, false, true, true, None);
+    let pump_elapsed = t0.elapsed();
+    assert!(!off_out.active);
+    assert!(
+        pump_elapsed < Duration::from_millis(250),
+        "RemoteControl::Off must not block on stalled WAN poll ({pump_elapsed:?})"
+    );
+
+    let (close_code, close_at) = ws_close_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("ws Going Away close");
+    assert_eq!(close_code, 1001);
+    let wake_latency = close_at.saturating_duration_since(t0);
+    assert!(
+        wake_latency < Duration::from_millis(50),
+        "expected immediate outbox.wake() (<50ms), took {wake_latency:?}"
+    );
+
+    let disc = owned_srv.recv_response();
+    assert!(disc.path.contains("commandID=91"), "{}", disc.path);
+    assert!(disc.body.contains("disconnected=\"1\""), "{}", disc.body);
+
+    let _ = hold_poll.send(());
+    assert!(rig.owner.join_remote_for_test(Duration::from_secs(2)));
+    ws_handle.join().expect("ws join");
+    drop(rig.owner);
+    plx_plex::plex::reset_servers_for_test();
 }

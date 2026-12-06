@@ -1,0 +1,379 @@
+//! Outbound Plex Media Server Companion long-poll (`/player/proxy/poll`) and reply
+//! (`/player/proxy/response`) client for owned, non-ephemeral servers.
+//!
+//! Against Plex Media Server `1.43.5`:
+//! * `GET /player/proxy/poll` expects the five `X-Plex-*` identity headers (`client.pms_headers`)
+//!   plus `wait=1`, `commandID`, `deviceClass=tv`, `protocolVersion=3`, and
+//!   `protocolCapabilities=timeline,playback,navigation,mirror,playqueues`.
+//! * `POST /player/proxy/response` correlates by `?commandID=<id>` (and optional
+//!   `X-Plex-Target-Client-Identifier`) and carries the raw XML response body (`&[]` on `204`).
+
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
+
+/// Long-poll idle timeout (above PMS's ~30 s hold so quiet polls return cleanly rather than
+/// tripping spurious transport backoff).
+pub const PROXY_POLL_IDLE: Duration = Duration::from_secs(75);
+
+/// Maximum XML bytes accepted from one `/player/proxy/poll` response.
+pub const MAX_PROXY_POLL_BYTES: usize = 256 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProxyPollOutcome {
+    Ok { xml_bytes: Vec<u8> },
+    Status(u16),
+    Cancelled,
+    Transport,
+}
+
+/// Select the owned, non-ephemeral, authenticated PMS slot for `/player/proxy/poll`,
+/// preferring `servers::current()` when eligible, else the first matching slot in `servers::ids()`.
+pub fn select_proxy_server() -> Option<super::ServerId> {
+    let eligible = |sid: super::ServerId| -> bool {
+        super::servers::facts(sid).is_some_and(|f| f.owned)
+            && !super::servers::is_ephemeral(sid)
+            && super::servers::client_for(sid).is_some_and(|c| c.has_token())
+    };
+    let current = super::servers::current();
+    if current != super::ServerId::UNSET && eligible(current) {
+        return Some(current);
+    }
+    super::servers::ids().find(|&sid| eligible(sid))
+}
+
+/// Perform one blocking `GET /player/proxy/poll?wait=1...` turn against `client`.
+pub fn poll_once(
+    client: &super::Client,
+    command_id: u64,
+    cancel: &AtomicBool,
+) -> ProxyPollOutcome {
+    if client.data_io_disabled() || !client.has_token() {
+        return ProxyPollOutcome::Transport;
+    }
+    let q = super::client::QueryBuilder::new("/player/proxy/poll")
+        .int("wait", 1)
+        .int("commandID", i64::try_from(command_id).unwrap_or(i64::MAX))
+        .str("deviceClass", "tv")
+        .int("protocolVersion", 3)
+        .str(
+            "protocolCapabilities",
+            "timeline,playback,navigation,mirror,playqueues",
+        );
+    let path = client.with_token(&q.build());
+    let hdrs = client.pms_headers(&["Accept: application/xml", "Connection: close"]);
+    let hdr_refs: Vec<&str> = hdrs.iter().map(String::as_str).collect();
+    let mut buf = Vec::new();
+    let mut overflowed = false;
+    let end = crate::http::stream(
+        client.origin(),
+        &path,
+        &hdr_refs,
+        client.resolve_pin(),
+        PROXY_POLL_IDLE,
+        cancel,
+        &mut |chunk| {
+            if buf.len().saturating_add(chunk.len()) > MAX_PROXY_POLL_BYTES {
+                overflowed = true;
+                return false;
+            }
+            buf.extend_from_slice(chunk);
+            true
+        },
+    );
+    if overflowed {
+        return ProxyPollOutcome::Transport;
+    }
+    match end {
+        crate::http::StreamEnd::Closed => ProxyPollOutcome::Ok { xml_bytes: buf },
+        crate::http::StreamEnd::Status(204) => ProxyPollOutcome::Ok {
+            xml_bytes: Vec::new(),
+        },
+        crate::http::StreamEnd::Status(s) => ProxyPollOutcome::Status(s),
+        crate::http::StreamEnd::Cancelled => ProxyPollOutcome::Cancelled,
+        crate::http::StreamEnd::Consumer
+        | crate::http::StreamEnd::Idle
+        | crate::http::StreamEnd::Refused
+        | crate::http::StreamEnd::Unsupported
+        | crate::http::StreamEnd::Transport(_) => ProxyPollOutcome::Transport,
+    }
+}
+
+/// Post a Companion command reply back to PMS via `POST /player/proxy/response?commandID=<id>`.
+pub fn send_proxy_response(
+    client: &super::Client,
+    proxy_cmd_id: &str,
+    target_client_id: Option<&str>,
+    reply_status: u16,
+    content_type: &str,
+    body: &[u8],
+) -> bool {
+    if proxy_cmd_id.is_empty() || !client.has_token() {
+        return false;
+    }
+    let path = super::client::QueryBuilder::new("/player/proxy/response")
+        .str("commandID", proxy_cmd_id)
+        .opt_str(
+            "X-Plex-Target-Client-Identifier",
+            target_client_id.unwrap_or(""),
+        )
+        .build();
+    let ct = content_type.trim();
+    let is_xml = reply_status != 204
+        && (ct.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("text/xml"))
+            || ct
+                .get(..15)
+                .is_some_and(|p| p.eq_ignore_ascii_case("application/xml")));
+    let hdrs: &[&str] = if is_xml {
+        &["Content-Type: text/xml; charset=utf-8"]
+    } else {
+        &[]
+    };
+    let payload = if reply_status == 204 { &[][..] } else { body };
+    client
+        .post_body(&path, hdrs, payload)
+        .is_some_and(|status| (200..300).contains(&status))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::origin::Origin;
+    use super::super::servers::{
+        describe, register_ephemeral_companion_with_client_id, register_with_client_id,
+        reset_for_test, set_current, GrantEvidence, ServerId,
+    };
+    use super::super::Client;
+    use super::*;
+    use plx_base::testnet::{self, CLIENT_WAIT};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    #[test]
+    fn select_proxy_server_skips_shared_ephemeral_and_tokenless_slots() {
+        let _serial = plx_base::testlock::serial();
+        let _session = crate::plex::session::TempSession::new("proxy-select");
+        reset_for_test();
+
+        assert_eq!(select_proxy_server(), None);
+
+        let shared = register_with_client_id("shared-m", "127.0.0.1", 32401, "tok-shared", "cid-test");
+        describe(
+            shared,
+            "Friend",
+            "friend",
+            GrantEvidence::outside(),
+        );
+        set_current(shared);
+        assert_eq!(select_proxy_server(), None, "shared server must never run proxy poll");
+
+        let eph = register_ephemeral_companion_with_client_id(
+            "eph-m",
+            &Origin::http("127.0.0.1", 32402),
+            "tok-eph",
+            None,
+            "cid-test",
+        );
+        describe(
+            eph,
+            "Guest",
+            "guest",
+            GrantEvidence::ours(),
+        );
+        set_current(eph);
+        assert_eq!(
+            select_proxy_server(),
+            None,
+            "ephemeral companion slot must never run proxy poll even when marked owned"
+        );
+
+        let owned_a = register_with_client_id("owned-a", "127.0.0.1", 32403, "tok-a", "cid-test");
+        describe(
+            owned_a,
+            "Home A",
+            "home-a",
+            GrantEvidence::ours(),
+        );
+        assert_eq!(
+            select_proxy_server(),
+            Some(owned_a),
+            "falls back to first owned non-ephemeral slot when current is ineligible"
+        );
+
+        let owned_b = register_with_client_id("owned-b", "127.0.0.1", 32404, "tok-b", "cid-test");
+        describe(
+            owned_b,
+            "Home B",
+            "home-b",
+            GrantEvidence::ours(),
+        );
+        set_current(owned_b);
+        assert_eq!(select_proxy_server(), Some(owned_b), "prefers current owned slot");
+
+        crate::plex::client_for(owned_b).unwrap().set_token("");
+        assert_eq!(
+            select_proxy_server(),
+            Some(owned_a),
+            "tokenless current slot falls back to authenticated owned slot"
+        );
+
+        reset_for_test();
+    }
+
+    #[test]
+    fn poll_once_sends_pms_query_and_identity_headers_and_handles_200_204_and_overflow() {
+        let _serial = plx_base::testlock::serial();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let client = Client::new(
+            ServerId::from_raw(1),
+            "m-poll",
+            Origin::http("127.0.0.1", port as i32),
+            "tok-poll",
+            "cid-poll",
+        );
+        let cancel = AtomicBool::new(false);
+
+        // 1. 200 XML response
+        let xml = b"<MediaContainer><Command commandID=\"42\" path=\"/player/playback/play\"/></MediaContainer>";
+        let server = testnet::serve_once(listener.try_clone().unwrap(), CLIENT_WAIT, move |mut sock| {
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).unwrap();
+            let head = String::from_utf8_lossy(&buf[..n]);
+            assert!(head.starts_with("GET /player/proxy/poll?"), "{head}");
+            assert!(head.contains("wait=1"), "{head}");
+            assert!(head.contains("commandID=7"), "{head}");
+            assert!(head.contains("deviceClass=tv"), "{head}");
+            assert!(head.contains("protocolVersion=3"), "{head}");
+            assert!(
+                head.contains("protocolCapabilities=timeline%2Cplayback%2Cnavigation%2Cmirror%2Cplayqueues"),
+                "{head}"
+            );
+            assert!(head.contains("X-Plex-Token=tok-poll"), "{head}");
+            assert!(head.to_ascii_lowercase().contains("accept: application/xml"), "{head}");
+            assert!(head.contains("X-Plex-Client-Identifier: cid-poll"), "{head}");
+            assert!(head.contains("X-Plex-Product:"), "{head}");
+            assert!(head.contains("X-Plex-Device-Name:"), "{head}");
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                xml.len(),
+                std::str::from_utf8(xml).unwrap()
+            );
+            sock.write_all(reply.as_bytes()).unwrap();
+        });
+        let out = poll_once(&client, 7, &cancel);
+        server.join().unwrap();
+        assert_eq!(out, ProxyPollOutcome::Ok { xml_bytes: xml.to_vec() });
+
+        // 2. 204 No Content (HTTP/1.1 keep-alive)
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let listener2 = listener.try_clone().unwrap();
+        let server2 = std::thread::spawn(move || {
+            let (mut sock, _) = testnet::accept_client(&listener2, CLIENT_WAIT);
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf);
+            sock.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").unwrap();
+            let _ = done_rx.recv_timeout(Duration::from_secs(5));
+        });
+        let out2 = poll_once(&client, 8, &cancel);
+        let _ = done_tx.send(());
+        server2.join().unwrap();
+        assert_eq!(out2, ProxyPollOutcome::Ok { xml_bytes: Vec::new() });
+
+        // 3. Overflow past MAX_PROXY_POLL_BYTES -> Transport
+        let server3 = testnet::serve_once(listener, CLIENT_WAIT, move |mut sock| {
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf);
+            let big = vec![b'a'; MAX_PROXY_POLL_BYTES + 32];
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                big.len()
+            );
+            let _ = sock.write_all(head.as_bytes());
+            let _ = sock.write_all(&big);
+        });
+        let out3 = poll_once(&client, 9, &cancel);
+        server3.join().unwrap();
+        assert_eq!(out3, ProxyPollOutcome::Transport);
+    }
+
+    #[test]
+    fn poll_once_and_send_proxy_response_work_over_https_and_raw_body() {
+        let _serial = plx_base::testlock::serial();
+        if !plx_net::net::global_init() {
+            return;
+        }
+        let cert = std::sync::Arc::new(plx_net::net::mint_ca_issued_cert(
+            &["127-0-0-1.test.plex.direct"],
+            plx_net::net::ymd_from_now(-1),
+            plx_net::net::ymd_from_now(30),
+        ));
+        let _roots = plx_net::net::keypin::test_roots::Guard::install(&cert.pem, "companion-proxy-tls");
+        let _ca = plx_net::net::TestCaGuard::install(&cert.pem, "companion-proxy-tls-ca");
+        let poll_xml = b"<MediaContainer><Command commandID=\"42\"/></MediaContainer>".to_vec();
+        let obs = plx_net::net::spawn_scripted(
+            cert,
+            [
+                ("/player/proxy/poll", plx_net::net::Reply::ok(poll_xml.clone())),
+                ("/player/proxy/response", plx_net::net::Reply::status(200)),
+            ],
+        );
+        let key = format!("127-0-0-1.test.plex.direct:{}", obs.port);
+        let _scoped = plx_net::net::keypin::Scoped::watch(&key);
+        let pin = super::super::origin::ResolvePin::for_test(
+            "127-0-0-1.test.plex.direct",
+            obs.port as i32,
+            "127.0.0.1".parse().unwrap(),
+        );
+        let client = Client::new(
+            ServerId::from_raw(2),
+            "m-tls",
+            Origin::parse(&format!("https://127-0-0-1.test.plex.direct:{}", obs.port)).unwrap(),
+            "tok-tls",
+            "cid-tls",
+        )
+        .with_resolve_pin(Some(pin));
+        let cancel = AtomicBool::new(false);
+        assert_eq!(
+            poll_once(&client, 1, &cancel),
+            ProxyPollOutcome::Ok {
+                xml_bytes: poll_xml
+            }
+        );
+
+        let reply_xml = b"<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<Response code=\"200\" status=\"OK\"/>";
+        assert!(send_proxy_response(
+            &client,
+            "42",
+            Some("ctrl-9"),
+            200,
+            "text/xml; charset=utf-8",
+            reply_xml,
+        ));
+        assert!(send_proxy_response(
+            &client,
+            "43",
+            None,
+            204,
+            "text/xml; charset=utf-8",
+            b"ignored",
+        ));
+
+        let reqs = obs.requests.lock().unwrap();
+        let resp_xml_req = String::from_utf8_lossy(&reqs[1]);
+        assert!(
+            resp_xml_req.starts_with(
+                "POST /player/proxy/response?commandID=42&X-Plex-Target-Client-Identifier=ctrl-9&X-Plex-Token=tok-tls HTTP/1.1\r\n"
+            ),
+            "{resp_xml_req}"
+        );
+        assert!(
+            resp_xml_req.ends_with(std::str::from_utf8(reply_xml).unwrap()),
+            "must send raw XML body without HTTP status/header lines: {resp_xml_req}"
+        );
+        let resp_204_req = String::from_utf8_lossy(&reqs[2]);
+        assert!(
+            resp_204_req.starts_with("POST /player/proxy/response?commandID=43&X-Plex-Token=tok-tls HTTP/1.1\r\n"),
+            "{resp_204_req}"
+        );
+        assert!(!resp_204_req.contains("ignored"), "204 reply must send empty body: {resp_204_req}");
+    }
+}

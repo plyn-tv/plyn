@@ -1137,6 +1137,34 @@ pub fn http_open(
     ))
 }
 
+/// Open a plaintext HTTP request with an explicit request body (`Content-Length` is written
+/// from `body.len()`; caller headers must not include `Content-Length` or `Transfer-Encoding`).
+pub fn http_open_with_body(
+    hs: *mut HttpStream,
+    host: *const c_char,
+    port: c_int,
+    path: *const c_char,
+    extra: *const c_char,
+    method: &str,
+    body: &[u8],
+) -> c_int {
+    legacy_open_result(http_open_with_timeouts_and_body(
+        hs,
+        host,
+        port,
+        path,
+        extra,
+        method,
+        CONNECT_TIMEOUT_MS,
+        MEDIA_RECV_TIMEOUT_MS,
+        MEDIA_SEND_TIMEOUT_MS,
+        None,
+        false,
+        &mut NoCheckpoint,
+        Some(body),
+    ))
+}
+
 /// [`http_open`] with the whole-chain connect and stalled-I/O ceiling selected by the caller.
 /// Candidate discovery is the one caller that knows whether a connection is local or remote; the
 /// ordinary request path keeps [`CONNECT_TIMEOUT_MS`] and never infers a tier from an address.
@@ -1346,6 +1374,38 @@ fn http_open_with_timeouts(
     restore_media_timeouts: bool,
     checkpoint: &mut dyn Checkpoint,
 ) -> Result<(), HttpOpenError> {
+    http_open_with_timeouts_and_body(
+        hs,
+        host,
+        port,
+        path,
+        extra,
+        method,
+        connect_timeout_ms,
+        recv_timeout_ms,
+        send_timeout_ms,
+        open_deadline,
+        restore_media_timeouts,
+        checkpoint,
+        None,
+    )
+}
+
+fn http_open_with_timeouts_and_body(
+    hs: *mut HttpStream,
+    host: *const c_char,
+    port: c_int,
+    path: *const c_char,
+    extra: *const c_char,
+    method: &str,
+    connect_timeout_ms: c_int,
+    recv_timeout_ms: c_int,
+    send_timeout_ms: c_int,
+    open_deadline: Option<Instant>,
+    restore_media_timeouts: bool,
+    checkpoint: &mut dyn Checkpoint,
+    body: Option<&[u8]>,
+) -> Result<(), HttpOpenError> {
     if hs.is_null() || host.is_null() || path.is_null() {
         return Err(HttpOpenError::Transport);
     }
@@ -1408,6 +1468,7 @@ fn http_open_with_timeouts(
                 extra,
                 caller_accept,
                 method,
+                body,
                 open_deadline,
                 restore_media_timeouts,
                 pacer,
@@ -1540,6 +1601,7 @@ fn http_open_with_timeouts(
             extra,
             caller_accept,
             method,
+            body,
             open_deadline,
             restore_media_timeouts,
             pacer,
@@ -1556,6 +1618,7 @@ unsafe fn perform_http_request(
     extra_s: &str,
     caller_accept: bool,
     method: &str,
+    body: Option<&[u8]>,
     open_deadline: Option<Instant>,
     restore_media_timeouts: bool,
     pacer: &mut Pacer,
@@ -1572,10 +1635,14 @@ unsafe fn perform_http_request(
     let host_hdr = host_header(host_s, port);
     // The process's one name, as the curl paths send it (`net::apply_user_agent`); none before boot.
     let ua = crate::net::user_agent_header_line();
+    let cl_hdr = match body {
+        Some(payload) => format!("Content-Length: {}\r\n", payload.len()),
+        None => String::new(),
+    };
     // HTTP/1.1 keep-alive is the default; omitting Connection lets the server reuse this
     // socket for the next HLS segment instead of forcing a fresh TCP handshake each time.
     let req = format!(
-        "{method} {path_s} HTTP/1.1\r\nHost: {host_hdr}\r\n{ua}{accept}{extra_s}\r\n"
+        "{method} {path_s} HTTP/1.1\r\nHost: {host_hdr}\r\n{ua}{accept}{cl_hdr}{extra_s}\r\n"
     );
     let bytes = req.as_bytes();
     let mut off = 0usize;
@@ -1601,6 +1668,32 @@ unsafe fn perform_http_request(
             return Err(error);
         }
         off += w as usize;
+    }
+    if let Some(payload) = body {
+        let mut body_off = 0usize;
+        while body_off < payload.len() {
+            let w = send_until(
+                fd,
+                payload[body_off..].as_ptr() as *const c_void,
+                payload.len() - body_off,
+                open_deadline,
+                pacer,
+            );
+            if w <= 0 {
+                let error = if hs.interrupted() {
+                    HttpOpenError::Aborted
+                } else if w == HTTP_READ_DEADLINE as isize {
+                    HttpOpenError::Deadline
+                } else if w == HTTP_READ_STOPPED as isize {
+                    HttpOpenError::Stopped
+                } else {
+                    HttpOpenError::Transport
+                };
+                close_owned(hs);
+                return Err(error);
+            }
+            body_off += w as usize;
+        }
     }
 
     // read until end of headers (\r\n\r\n), keeping any body bytes that follow
@@ -1743,7 +1836,11 @@ unsafe fn perform_http_request(
         close_owned(hs);
         return Err(error);
     }
-    if hs.content_length == 0 && hs.chunked == 0 {
+    let bodyless_status = (100..200).contains(&hs.status) || hs.status == 204 || hs.status == 304;
+    if bodyless_status
+        || method.eq_ignore_ascii_case("HEAD")
+        || (hs.content_length == 0 && hs.chunked == 0)
+    {
         finish_body(hs);
     }
     if restore_media_timeouts {
@@ -1962,6 +2059,11 @@ pub fn http_read_until(
                 return r as c_int;
             }
             if r == 0 {
+                if hs.chunked == 0 && hs.content_length < 0 && hs.keep_alive == 0 {
+                    finish_body(hs);
+                    close_owned(hs);
+                    return 0;
+                }
                 let short = hs.content_length >= 0 && hs.consumed < hs.content_length;
                 close_owned(hs);
                 return if short { -1 } else { 0 };

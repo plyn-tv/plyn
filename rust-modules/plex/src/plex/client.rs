@@ -268,7 +268,7 @@ pub fn decode_ip(c: u8) -> Option<IpVersion> {
 
 /// The device facts of the playback identity. Shared with the plex.tv transport — see
 /// [`identity`](super::identity) for why these stopped being literals in this file.
-use super::identity::{device_name, DEVICE, MODEL, PROVIDES};
+use super::identity::{device_name, provides, DEVICE, MODEL};
 
 impl Client {
     #[cfg(any(test, feature = "test-support"))]
@@ -404,7 +404,7 @@ impl Client {
             q = q.str(name, value);
         }
         q.str("X-Plex-Model", MODEL)
-            .str("X-Plex-Provides", PROVIDES)
+            .str("X-Plex-Provides", provides())
     }
 
     /// Swap the `X-Plex-Token` at runtime (Plex Home profile switch — same server, new per-user
@@ -932,6 +932,23 @@ impl Client {
     /// be a method with no callers.
     pub(super) fn post_ok(&self, path_no_token: &str) -> bool {
         self.body_2xx(path_no_token, Method::Post, &[]).is_some()
+    }
+
+    #[track_caller]
+    pub(super) fn post_body(&self, path_no_token: &str, headers: &[&str], body: &[u8]) -> Option<i32> {
+        if !self.may_send() {
+            return None;
+        }
+        let owned = self.pms_headers(headers);
+        let headers: Vec<&str> = owned.iter().map(String::as_str).collect();
+        http::post_body(
+            &self.origin,
+            &self.with_token(path_no_token),
+            &headers,
+            body,
+            self.resolve_pin.as_ref(),
+        )
+        .map(|reply| reply.status)
     }
 
     pub(super) fn post_accepting_json(&self, path_no_token: &str) -> Option<Vec<u8>> {
@@ -1488,6 +1505,69 @@ mod tests {
                 "token must be wiped once both request_token_wipe_on_release and hold finish"
             );
         }
+    }
+
+    #[test]
+    fn playback_identity_tracks_provides_and_pms_headers_omit_it() {
+        let _serial = plx_base::testlock::serial();
+        let client = a_client("m-prov", "tok-prov");
+
+        let _on = super::super::identity::ProvidesGuard::set(true);
+        let q_on = client.playback_identity(QueryBuilder::new("/:/timeline")).build();
+        assert!(q_on.contains("X-Plex-Provides=player%2Cpubsub-player"), "{q_on}");
+
+        let _off = super::super::identity::ProvidesGuard::set(false);
+        let q_off = client.playback_identity(QueryBuilder::new("/:/timeline")).build();
+        assert!(q_off.contains("X-Plex-Provides=player"), "{q_off}");
+        assert!(!q_off.contains("pubsub-player"), "{q_off}");
+
+        let hdrs = client.pms_headers(&["Accept: application/xml"]);
+        assert!(
+            !hdrs.iter().any(|h| h.to_ascii_lowercase().starts_with("x-plex-provides:")),
+            "pms_headers must never carry X-Plex-Provides: {hdrs:?}"
+        );
+    }
+
+    #[test]
+    fn has_token_reflects_non_empty_token_and_post_body_sends_payload_with_token() {
+        use std::io::{Read, Write};
+        let client_empty = a_client("m-tok", "");
+        assert!(!client_empty.has_token());
+        let srv = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = srv.local_addr().unwrap().port();
+        let client = Client::new(
+            ServerId::from_raw(9),
+            "m-post",
+            Origin::http("127.0.0.1", port as i32),
+            "tok-body",
+            "cid-9",
+        );
+        assert!(client.has_token());
+
+        let xml = b"<Response code=\"200\" status=\"OK\"/>";
+        let expected_len = xml.len();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = plx_base::testnet::accept_client(&srv, plx_base::testnet::CLIENT_WAIT);
+            let mut head = Vec::new();
+            let mut b = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                assert_eq!(sock.read(&mut b).unwrap(), 1);
+                head.push(b[0]);
+            }
+            let mut body = vec![0u8; expected_len];
+            sock.read_exact(&mut body).unwrap();
+            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            (String::from_utf8_lossy(&head).into_owned(), body)
+        });
+        let status = client.post_body(
+            "/player/proxy/response?commandID=7",
+            &["Content-Type: text/xml; charset=utf-8"],
+            xml,
+        );
+        assert_eq!(status, Some(200));
+        let (head, rx_body) = server.join().unwrap();
+        assert!(head.contains("POST /player/proxy/response?commandID=7&X-Plex-Token=tok-body HTTP/1.1\r\n"), "{head}");
+        assert_eq!(rx_body, xml);
     }
 }
 

@@ -191,7 +191,20 @@ pub fn request(
     headers: &[&str],
     pin: Option<&ResolvePin>,
 ) -> Option<Reply> {
-    request_with(origin, path, method, headers, BodyPolicy::Api, pin).response()
+    request_with(origin, path, method, headers, BodyPolicy::Api, None, pin).response()
+}
+
+/// POST with an explicit request body (`Content-Length` is written from `body.len()`; caller
+/// headers must not include `Content-Length` or `Transfer-Encoding`).
+#[track_caller]
+pub fn post_body(
+    origin: &Origin,
+    path: &str,
+    headers: &[&str],
+    body: &[u8],
+    pin: Option<&ResolvePin>,
+) -> Option<Reply> {
+    request_with(origin, path, Method::Post, headers, BodyPolicy::Api, Some(body), pin).response()
 }
 
 /// A PMS request whose response size is content-dependent. Only the TLS arm differs from
@@ -204,7 +217,7 @@ pub fn request_bulk(
     headers: &[&str],
     pin: Option<&ResolvePin>,
 ) -> Option<Reply> {
-    request_with(origin, path, method, headers, BodyPolicy::Bulk, pin).response()
+    request_with(origin, path, method, headers, BodyPolicy::Bulk, None, pin).response()
 }
 
 /// A small control-plane request inside an already-running transaction reserve. Plaintext composes
@@ -228,6 +241,7 @@ pub fn request_until_outcome(
         method,
         headers,
         BodyPolicy::Deadline { at: deadline },
+        None,
         pin,
     )
 }
@@ -301,6 +315,7 @@ fn probe(
             timeout_s,
             learn_pin,
         },
+        None,
         pin,
     ) {
         RequestOutcome::Response(reply) => Ok(reply),
@@ -318,6 +333,7 @@ fn request_with(
     method: Method,
     headers: &[&str],
     body_policy: BodyPolicy,
+    req_body: Option<&[u8]>,
     pin: Option<&ResolvePin>,
 ) -> RequestOutcome {
     // This is the single dispatch chokepoint for every PMS/plex.tv REST call, plaintext or TLS
@@ -341,8 +357,8 @@ fn request_with(
     }
     match origin.scheme() {
         // The plaintext arm dials the literal it is given; a pin belongs to a TLS NAME only.
-        Scheme::Http => plaintext(origin, path, method, headers, body_policy),
-        Scheme::Https => tls(origin, path, method, headers, body_policy, pin),
+        Scheme::Http => plaintext(origin, path, method, headers, body_policy, req_body),
+        Scheme::Https => tls(origin, path, method, headers, body_policy, req_body, pin),
     }
 }
 
@@ -498,6 +514,7 @@ fn plaintext(
     method: Method,
     headers: &[&str],
     body_policy: BodyPolicy,
+    req_body: Option<&[u8]>,
 ) -> RequestOutcome {
     // The raw socket takes ONE `extra` blob, CRLF-terminated per line and CRLF-terminated at the
     // end — it is spliced straight into the request head, after `net::headers` has checked it. Control-plane is one-shot: send
@@ -584,14 +601,25 @@ fn plaintext(
                 }
             }
         }
-        _ => plx_net::stream::http_open(
-            &mut *hs,
-            host_c.as_ptr(),
-            origin.port(),
-            path_c.as_ptr(),
-            extra_ptr,
-            method.as_str(),
-        ),
+        _ => match req_body {
+            Some(payload) => plx_net::stream::http_open_with_body(
+                &mut *hs,
+                host_c.as_ptr(),
+                origin.port(),
+                path_c.as_ptr(),
+                extra_ptr,
+                method.as_str(),
+                payload,
+            ),
+            None => plx_net::stream::http_open(
+                &mut *hs,
+                host_c.as_ptr(),
+                origin.port(),
+                path_c.as_ptr(),
+                extra_ptr,
+                method.as_str(),
+            ),
+        },
     };
     if opened == 0 && matches!(body_policy, BodyPolicy::Deadline { .. }) {
         // A complete response head is transport progress. Preserve the caller's reserve instant,
@@ -735,6 +763,7 @@ fn tls(
     method: Method,
     headers: &[&str],
     body_policy: BodyPolicy,
+    req_body: Option<&[u8]>,
     pin: Option<&ResolvePin>,
 ) -> RequestOutcome {
     let (url, resolve) = url_and_resolve(origin, path, pin);
@@ -742,7 +771,7 @@ fn tls(
     // A POST carries a body even when that body is empty — the Plex control plane's POSTs put
     // their params in the query string — while GET and the body-less PUT carry none. `net` turns
     // the second shape into `CURLOPT_CUSTOMREQUEST`.
-    let body: Option<&[u8]> = matches!(method, Method::Post).then_some(&[][..]);
+    let body: Option<&[u8]> = req_body.or_else(|| matches!(method, Method::Post).then_some(&[][..]));
     let (timeouts, max_body, caller_owns_timeout) = match body_policy {
         BodyPolicy::Api => (plx_net::net::API, None, false),
         BodyPolicy::Bulk => (plx_net::net::BULK, None, false),
@@ -1535,5 +1564,157 @@ mod tests {
             let _ = stream(&origin, "/s", &[], None, std::time::Duration::from_secs(1), &cancel, &mut |_: &[u8]| true);
         });
         assert!(message.starts_with("main-thread block: PMS HTTP at "), "{message}");
+    }
+
+    #[test]
+    fn post_body_writes_raw_payload_and_content_length_over_http_and_https() {
+        use std::io::{Read, Write};
+        let xml = b"<MediaContainer size=\"1\"/>";
+        let expected_len = xml.len();
+
+        // 1. Plaintext HTTP
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = testnet::accept_client(&listener, CLIENT_WAIT);
+            sock.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+            let mut head = Vec::new();
+            let mut b = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                assert_eq!(sock.read(&mut b).unwrap(), 1);
+                head.push(b[0]);
+            }
+            let head_str = String::from_utf8_lossy(&head).into_owned();
+            assert!(head_str.contains(&format!("Content-Length: {expected_len}\r\n")), "{head_str:?}");
+            let mut body = vec![0u8; expected_len];
+            sock.read_exact(&mut body).unwrap();
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            (head_str, body)
+        });
+        let origin = Origin::http("127.0.0.1", port as i32);
+        let reply = post_body(
+            &origin,
+            "/player/proxy/response?commandID=42",
+            &["Content-Type: text/xml; charset=utf-8"],
+            xml,
+            None,
+        )
+        .expect("plaintext post_body reply");
+        assert_eq!(reply.status, 200);
+        let (head, rx_body) = server.join().unwrap();
+        assert!(head.starts_with("POST /player/proxy/response?commandID=42 HTTP/1.1\r\n"), "{head:?}");
+        assert!(head.contains("Content-Type: text/xml; charset=utf-8\r\n"), "{head:?}");
+        assert_eq!(rx_body, xml);
+
+        // 2. HTTPS via libcurl
+        let _serial = plx_base::testlock::serial();
+        if !plx_net::net::global_init() {
+            return;
+        }
+        let cert = std::sync::Arc::new(plx_net::net::mint_cert(&["127.0.0.1"]));
+        let _ca = plx_net::net::TestCaGuard::install(&cert.pem, "http-post-body");
+        let obs = plx_net::net::spawn_scripted(
+            cert,
+            [("/player/proxy/response", plx_net::net::Reply::status(200))],
+        );
+        let https = Origin::parse(&format!("https://127.0.0.1:{}", obs.port)).unwrap();
+        let reply = post_body(
+            &https,
+            "/player/proxy/response?commandID=99",
+            &["Content-Type: text/xml; charset=utf-8"],
+            xml,
+            None,
+        )
+        .expect("https post_body reply");
+        assert_eq!(reply.status, 200);
+        let recorded = obs.requests.lock().unwrap();
+        let raw = String::from_utf8_lossy(&recorded[0]);
+        assert!(raw.starts_with("POST /player/proxy/response?commandID=99 HTTP/1.1\r\n"), "{raw:?}");
+        assert!(raw.to_ascii_lowercase().contains("content-type: text/xml; charset=utf-8"), "{raw:?}");
+        assert!(raw.ends_with(std::str::from_utf8(xml).unwrap()), "{raw:?}");
+    }
+
+    #[test]
+    fn stream_completes_204_no_content_cleanly_on_both_http_and_https() {
+        use std::io::{Read, Write};
+        // 1. Plaintext keep-alive 204
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = testnet::accept_client(&listener, CLIENT_WAIT);
+            let mut head = Vec::new();
+            let mut b = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                if sock.read(&mut b).unwrap_or(0) == 0 { break; }
+                head.push(b[0]);
+            }
+            let _ = sock.write_all(b"HTTP/1.1 204 No Content\r\n\r\n");
+            let _ = sock.flush();
+            let _ = done_rx.recv_timeout(std::time::Duration::from_secs(5));
+        });
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let origin = Origin::http("127.0.0.1", port as i32);
+        let mut got = Vec::new();
+        let started = std::time::Instant::now();
+        let end = stream_under(
+            CredentialPolicy::HttpsOnly,
+            &origin,
+            "/player/proxy/poll",
+            &[],
+            None,
+            std::time::Duration::from_secs(10),
+            &cancel,
+            &mut |chunk| {
+                got.extend_from_slice(chunk);
+                true
+            },
+        );
+        let _ = done_tx.send(());
+        server.join().unwrap();
+        assert_eq!(end, StreamEnd::Closed);
+        assert!(got.is_empty());
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+
+        // 2. HTTPS 204
+        let _serial = plx_base::testlock::serial();
+        if !plx_net::net::global_init() {
+            return;
+        }
+        let cert = std::sync::Arc::new(plx_net::net::mint_ca_issued_cert(
+            &["127-0-0-1.test.plex.direct"],
+            plx_net::net::ymd_from_now(-1),
+            plx_net::net::ymd_from_now(30),
+        ));
+        let _roots = plx_net::net::keypin::test_roots::Guard::install(&cert.pem, "http-stream-204");
+        let obs = plx_net::net::spawn_scripted(
+            cert,
+            [("/player/proxy/poll", plx_net::net::Reply::status(204))],
+        );
+        let key = format!("127-0-0-1.test.plex.direct:{}", obs.port);
+        let _scoped = plx_net::net::keypin::Scoped::watch(&key);
+        let pin = ResolvePin::for_test(
+            "127-0-0-1.test.plex.direct",
+            obs.port as i32,
+            "127.0.0.1".parse().unwrap(),
+        );
+        let https = Origin::parse(&format!("https://127-0-0-1.test.plex.direct:{}", obs.port)).unwrap();
+        let mut got_tls = Vec::new();
+        let end_tls = stream_under(
+            CredentialPolicy::HttpsOnly,
+            &https,
+            "/player/proxy/poll",
+            &[],
+            Some(&pin),
+            std::time::Duration::from_secs(10),
+            &cancel,
+            &mut |chunk| {
+                got_tls.extend_from_slice(chunk);
+                true
+            },
+        );
+        assert_eq!(end_tls, StreamEnd::Closed);
+        assert!(got_tls.is_empty());
     }
 }

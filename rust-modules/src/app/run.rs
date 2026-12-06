@@ -12945,7 +12945,7 @@ pub(in crate::app) mod lifecycle_regression_tests {
         let mut app = app();
         crate::app::bridge::nav_root_if_unsettled(&mut app.pages, AppArg::Profiles);
         frame(&mut app, 0);
-        assert_eq!(app.route(), AppArg::Profiles);
+        assert!(matches!(app.route(), AppArg::Profiles));
 
         app.scenarios.dev.modal_osc = true;
         app.scenarios.settings_tried = true;
@@ -12964,7 +12964,7 @@ pub(in crate::app) mod lifecycle_regression_tests {
             scenarios::hold_bench_tick(&mut app, now);
         }
 
-        assert_eq!(app.route(), AppArg::Profiles);
+        assert!(matches!(app.route(), AppArg::Profiles));
         assert!(!crate::app::bridge::settings_up(&app.pages));
         assert!(!crate::app::bridge::account_menu_up(&app.pages));
         assert!(!crate::app::bridge::item_menu_up(&app.pages));

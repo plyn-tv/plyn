@@ -2151,10 +2151,9 @@ fn apply_refreshed_queue_updates_version_and_up_next_and_refuses_mismatch() {
 
 #[test]
 fn external_player_readout_maps_idle_preview_resolving_playing_paused_and_stopped() {
-    let _serial = plx_base::testlock::serial();
-    plx_plex::plex::reset_servers_for_test();
     let mut ps = PlaybackSession::IDLE;
-    reset_session(&mut ps);
+    let _g = fresh_registry(&mut ps);
+    PLAY_BUSY.store(false, Ordering::SeqCst);
     assert_eq!(external_player_readout(&ps).state, ExternalPlaybackState::Stopped);
 
     let reg_sid = plx_plex::plex::register_for_test("mach-reg", "127.0.0.1", 32400, "tok", "cid");

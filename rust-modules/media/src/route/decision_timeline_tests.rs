@@ -2251,6 +2251,27 @@ fn external_player_readout_maps_idle_preview_resolving_playing_paused_and_stoppe
     assert!(!resolving.first_frame_shown);
     assert!(!resolving.has_prev && !resolving.has_next && !resolving.live);
 
+    // Post-plan Resolving (same item already landed, waiting on release queue) keeps session queue/duration/tracks.
+    ps.cur_rk = "99".into();
+    ps.cur_live = None;
+    let post_plan_attempt = RouteStartAttempt::fixture_n(2);
+    ps.begin_attempt_view(post_plan_attempt, crate::player::attempt_view::Backend::Feed);
+    assert!(ps.ingest_attempt_facts(
+        post_plan_attempt,
+        crate::player::attempt_view::Backend::Feed,
+        crate::player::attempt_view::AttemptFacts {
+            position_ns: Some(33_000_000_000),
+            duration_ns: Some(90_000_000_000),
+            ..Default::default()
+        }
+    ));
+    let post_plan = external_player_readout(&ps);
+    assert_eq!(post_plan.state, ExternalPlaybackState::Buffering);
+    assert!(post_plan.continuing);
+    assert_eq!((post_plan.pq_id.as_str(), post_plan.pq_item_id.as_str(), post_plan.pq_version), ("88", "7002", 6));
+    assert_eq!((post_plan.time_ms, post_plan.duration_ms), (33_000, 90_000));
+    assert_eq!((post_plan.audio_stream_id, post_plan.subtitle_stream_id), (201, 301));
+
     ps.preview = true;
     assert_eq!(external_player_readout(&ps).state, ExternalPlaybackState::Stopped);
     plx_plex::plex::reset_servers_for_test();

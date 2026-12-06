@@ -1434,7 +1434,7 @@ pub(super) fn teardown(ps: &mut crate::route::PlaybackSession, pa: &mut PlayerAd
     pa.stop_begin(ps, server_stopped);
     let final_report = final_report(ps, for_reload);
     pa.stop_side_reader(for_reload);
-    let mut report_th = stop_feed_timeline(pa, route_attempt);
+    let mut report_th = stop_feed_timeline(pa, route_attempt, for_reload);
     let unblocked = pa.stop_unblock();
     // The adaptive worker is joined: take its last report in (the carried link estimate a reload
     // hands on, the Original failure its probe noted, and the two members the terminal facts
@@ -1649,8 +1649,9 @@ pub(super) fn begin_feed_teardown(for_reload: bool) {
 pub(super) fn stop_feed_timeline(
     pa: &mut PlayerAdapter,
     attempt: crate::route::RouteStartAttempt,
+    for_reload: bool,
 ) -> Option<std::thread::JoinHandle<()>> {
-    pa.stop_timeline(attempt)
+    pa.stop_timeline_for(attempt, for_reload)
 }
 
 /// Finish route ownership only after physical release and the shared facts have reset.

@@ -569,6 +569,8 @@ pub struct PlayerAdapter {
     abr_inbox: Option<(crate::route::RouteStartAttempt, crate::adaptive::AbrInbox)>,
     /// Backend-independent periodic reporting resource for the current physical attempt.
     timeline: Option<timeline::TimelineRunner>,
+    /// Preserves an armed urgent timeline wakeup across `Teardown::Reload` (reload-based seeks).
+    timeline_urgent_carry: bool,
     repair: Option<(u64, std::sync::mpsc::Receiver<Result<(), plx_os::tv::native_video::Failure>>)>,
     release: super::release::NativeRelease,
     /// Effects produced by an addressed URI release while the backend poll has no session
@@ -652,6 +654,7 @@ impl PlayerAdapter {
             feed_attempt: None,
             abr_inbox: None,
             timeline: None,
+            timeline_urgent_carry: false,
             repair: None,
             release: super::release::NativeRelease::new(),
             release_fx: Vec::new(),
@@ -2315,8 +2318,14 @@ impl PlayerAdapter {
         attempt: crate::route::RouteStartAttempt) {
         debug_assert!(self.timeline.is_none(), "one reporter per player adapter");
         if self.timeline.is_some() { return; }
+        let carry_urgent = std::mem::take(&mut self.timeline_urgent_carry);
         if let Some(lease) = crate::route::begin_timeline_reporting(ps) {
             self.timeline = timeline::TimelineRunner::start(attempt, lease);
+            if carry_urgent {
+                if let Some(runner) = self.timeline.as_ref() {
+                    runner.nudge_after_seek();
+                }
+            }
         }
     }
 
@@ -2330,17 +2339,36 @@ impl PlayerAdapter {
         if let Some(runner) = self.timeline.as_ref() { runner.nudge_active(); }
     }
 
-    pub fn nudge_timeline_after_seek(&self) {
-        if let Some(runner) = self.timeline.as_ref() { runner.nudge_after_seek(); }
+    pub fn nudge_timeline_after_seek(&mut self) {
+        if let Some(runner) = self.timeline.as_ref() {
+            runner.nudge_after_seek();
+        } else {
+            self.timeline_urgent_carry = true;
+        }
     }
 
     /// Stop and detach without joining on the main thread. Real stop passes this handle to
-    /// route::scrobble_stop; reload simply drops it after the stop signal became sticky.
+    /// route::scrobble_stop; reload keeps any pending urgent wakeup for the replacement runner.
     pub(super) fn stop_timeline(&mut self, attempt: crate::route::RouteStartAttempt)
         -> Option<std::thread::JoinHandle<()>> {
-        let runner = self.timeline.take()?;
+        self.stop_timeline_for(attempt, false)
+    }
+
+    pub(super) fn stop_timeline_for(
+        &mut self,
+        attempt: crate::route::RouteStartAttempt,
+        for_reload: bool,
+    ) -> Option<std::thread::JoinHandle<()>> {
+        let Some(runner) = self.timeline.take() else {
+            if !for_reload {
+                self.timeline_urgent_carry = false;
+            }
+            return None;
+        };
         debug_assert_eq!(runner.attempt(), attempt, "reporter must belong to the Engine being torn down");
-        Some(runner.stop())
+        let (handle, urgent) = runner.stop();
+        self.timeline_urgent_carry = for_reload && (self.timeline_urgent_carry || urgent);
+        Some(handle)
     }
 
     /// Install the freshly-built session. Overwriting a live slot would DROP an Engine whose

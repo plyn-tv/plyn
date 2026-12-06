@@ -106,10 +106,12 @@ impl ReportStop {
         }
     }
 
-    fn stop(&self) {
+    fn stop(&self) -> bool {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let urgent = state.urgent;
         state.stopped = true;
         self.changed.notify_all();
+        urgent
     }
 
     /// Consume the latest sample on `interval` or earlier when a state transition / explicit nudge
@@ -132,9 +134,9 @@ impl ReportStop {
             }
             let now = Instant::now();
             if now >= periodic_deadline {
-                state.urgent = false;
                 let sample = state.latest.take();
                 if let Some(s) = sample {
+                    state.urgent = false;
                     state.last_reported_state = Some(s.state);
                     state.last_sent_at = Some(now);
                 }
@@ -205,9 +207,10 @@ impl TimelineRunner {
 
     /// The handle goes to route::scrobble_stop on a real stop so final `stopped` is ordered
     /// after a possibly in-flight periodic POST, without joining on the frame thread.
-    pub fn stop(self) -> JoinHandle<()> {
-        self.stop.stop();
-        self.thread
+    /// Returns whether an unconfirmed urgent wake (e.g. a reload-based seek) was still pending.
+    pub fn stop(self) -> (JoinHandle<()>, bool) {
+        let urgent = self.stop.stop();
+        (self.thread, urgent)
     }
 }
 
@@ -364,5 +367,29 @@ mod tests {
         mail.publish(Some(post_seek));
         assert!(handle.join().unwrap() == Some(Some(post_seek)));
         assert!(started.elapsed() < Duration::from_millis(500), "confirmed post-seek sample wakes immediately without leaking pre-seek sample");
+    }
+
+    #[test]
+    fn periodic_deadline_with_empty_sample_preserves_urgent_for_post_seek_sample() {
+        let mail = ReportStop::new();
+        let initial = TimelineSnapshot::from_content_ns(1_000_000_000, 40_000_000_000, false).unwrap();
+        let post_seek = TimelineSnapshot::from_content_ns(30_000_000_000, 40_000_000_000, false).unwrap();
+
+        mail.publish(Some(initial));
+        assert!(mail.wait_sample_with(Duration::ZERO, Duration::from_millis(5)) == Some(Some(initial)));
+
+        mail.clear_and_nudge();
+        // Periodic deadline expires while the seek is still settling (`latest == None`).
+        assert!(mail.wait_sample_with(Duration::ZERO, Duration::from_millis(5)) == Some(None));
+
+        let mail_worker = mail.clone();
+        let started = Instant::now();
+        let handle = std::thread::spawn(move || {
+            mail_worker.wait_sample_with(Duration::from_secs(10), Duration::from_millis(5))
+        });
+        std::thread::sleep(Duration::from_millis(15));
+        mail.publish(Some(post_seek));
+        assert!(handle.join().unwrap() == Some(Some(post_seek)));
+        assert!(started.elapsed() < Duration::from_millis(500), "same-state post-seek sample must still wake urgently after an empty periodic tick");
     }
 }

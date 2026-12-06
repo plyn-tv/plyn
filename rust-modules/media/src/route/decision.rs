@@ -8010,37 +8010,41 @@ pub fn external_player_readout(ps: &PlaybackSession) -> ExternalPlayerReadout {
     }
     if raw == crate::player::PlaybackState::Resolving {
         if let Some(req) = ps.request.as_ref() {
-            let sid = req.sid;
-            let rk = req.rk.clone();
-            let key = if rk.is_empty() {
-                String::new()
-            } else {
-                format!("/library/metadata/{rk}")
-            };
-            return ExternalPlayerReadout {
-                state,
-                continuing: true,
-                sid,
-                machine_id: resolved_machine_id(ps, sid),
-                rk,
-                key,
-                time_ms: ps.requested_resume_ns.max(0) / 1_000_000,
-                duration_ms: 0,
-                first_frame_shown: false,
-                pq_id: req
-                    .adopted_play_queue
-                    .filter(|&id| id > 0)
-                    .map(|id| id.to_string())
-                    .unwrap_or_default(),
-                pq_item_id: String::new(),
-                pq_version: 0,
-                audio_stream_id: 0,
-                subtitle_stream_id: 0,
-                has_prev: false,
-                has_next: false,
-                live: req.live.is_some(),
-                rate_permille: ps.requested_rate_permille,
-            };
+            if crate::route::play_pending()
+                || (ps.cur_sid, ps.cur_rk.as_str()) != (req.sid, req.rk.as_str())
+            {
+                let sid = req.sid;
+                let rk = req.rk.clone();
+                let key = if rk.is_empty() {
+                    String::new()
+                } else {
+                    format!("/library/metadata/{rk}")
+                };
+                return ExternalPlayerReadout {
+                    state,
+                    continuing: true,
+                    sid,
+                    machine_id: resolved_machine_id(ps, sid),
+                    rk,
+                    key,
+                    time_ms: ps.requested_resume_ns.max(0) / 1_000_000,
+                    duration_ms: 0,
+                    first_frame_shown: false,
+                    pq_id: req
+                        .adopted_play_queue
+                        .filter(|&id| id > 0)
+                        .map(|id| id.to_string())
+                        .unwrap_or_default(),
+                    pq_item_id: String::new(),
+                    pq_version: 0,
+                    audio_stream_id: 0,
+                    subtitle_stream_id: 0,
+                    has_prev: false,
+                    has_next: false,
+                    live: req.live.is_some(),
+                    rate_permille: ps.requested_rate_permille,
+                };
+            }
         }
     }
     let sid = if ps.cur_sid.is_set() {

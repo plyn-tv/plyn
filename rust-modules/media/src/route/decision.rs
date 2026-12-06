@@ -9199,6 +9199,7 @@ pub fn ctxline_cptr(ps: &PlaybackSession) -> *const c_char {
 }
 struct ScrobbleWork {
     client: Option<&'static plx_plex::plex::Client>,
+    _token_hold: Option<plx_plex::plex::TeardownTokenHold>,
     final_report: Option<(String, i64, i64)>,
     report_th: Option<std::thread::JoinHandle<()>>,
     session: String,
@@ -9439,7 +9440,14 @@ pub fn scrobble_stop(
         // `drain_scrobble`: a trailer's retirement must not wait for a film's stop worker.
         let logical = sess(ps);
         if !logical.is_empty() {
-            retire_plan_resources(AbandonedPlanResources { sid: cur_sid(ps), identities: vec![logical], live: None });
+            let client = cur_client(ps);
+            retire_plan_resources(AbandonedPlanResources {
+                sid: cur_sid(ps),
+                client,
+                token_hold: client.map(|c| c.hold_token_for_teardown()),
+                identities: vec![logical],
+                live: None,
+            });
         }
         return;
     }
@@ -9512,6 +9520,7 @@ pub fn scrobble_stop(
         (final_report.is_some() || report_th.is_some()).then(|| TIMELINE_STOP_FENCE.announce());
     let work = std::sync::Arc::new(std::sync::Mutex::new(Some(ScrobbleWork {
         client,
+        _token_hold: client.map(|c| c.hold_token_for_teardown()),
         final_report,
         report_th,
         session,
@@ -11306,6 +11315,7 @@ impl ResolveEnv {
     /// than whichever server happens to be current when the worker gets around to asking.
     pub(in crate::route) fn snapshot(ps: &PlaybackSession, meta: plx_data::metadata::MetadataView<'_>, sid: ServerId, rk: &str) -> ResolveEnv {
         let s = ps;
+        let client = plx_plex::plex::client_for(sid);
         ResolveEnv {
             sid,
             // the cache only counts when it was learned from the server this play is against
@@ -11356,6 +11366,8 @@ impl ResolveEnv {
             live: None,
             #[cfg(any(test, feature = "test-support"))]
             account_subtitles: None,
+            client,
+            token_hold: client.map(|c| c.hold_token_for_teardown()),
         }
     }
 }
@@ -11558,9 +11570,15 @@ static PLAY_SLOT: Mutex<Option<PlayLanding>> = Mutex::new(None);
 static PLAY_RESUME: Mutex<Option<(u32, i64)>> = Mutex::new(None);
 
 fn retire_plan_resources(resources: AbandonedPlanResources) {
-    let Some(client) = plx_plex::plex::client_for(resources.sid) else {
+    let Some(client) = resources
+        .client
+        .or_else(|| plx_plex::plex::client_for(resources.sid))
+    else {
         return;
     };
+    let _token_hold = resources
+        .token_hold
+        .unwrap_or_else(|| client.hold_token_for_teardown());
     // Transfer live retirement into the resolve fence before the abandoning worker can exit.
     let worker = resources.live.as_ref().map(|_| ResolveWorker::enter());
     // Thread creation failure is rarer than cancellation and must not turn into a permanent
@@ -11570,6 +11588,7 @@ fn retire_plan_resources(resources: AbandonedPlanResources) {
         "abandon-stop",
         const { &plx_base::task::BlockingLabel::new("abandoned plan stop (worker thread refused)") },
         move || {
+            let _token_hold = _token_hold;
             let _worker = worker;
             // The recording first: it holds a tuner, which nothing else here would give back.
             if let Some((live, session)) = &resources.live {
@@ -12502,8 +12521,11 @@ pub fn retry_declined_uri_source(ps: &mut PlaybackSession,
         || replace_active_encoder_for(&active, "").is_none() { return false; }
     let mut identities = vec![owned.to_owned()];
     if !ps.sess.is_empty() && ps.sess != owned { identities.push(ps.sess.clone()); }
+    let client = cur_client(ps);
     retire_plan_resources(AbandonedPlanResources {
         sid: cur_sid(ps),
+        client,
+        token_hold: client.map(|c| c.hold_token_for_teardown()),
         identities,
         live: ps.cur_live.clone().map(|live| (live, ps.sess.clone())),
     });
@@ -12556,7 +12578,14 @@ pub fn restore_uri_original(ps: &mut PlaybackSession,
     } else if !owned.is_empty() && active.encoder() == owned && replace_active_encoder_for(&active, "").is_some() {
         let mut identities = vec![owned.clone()];
         if !ps.sess.is_empty() && ps.sess != owned { identities.push(ps.sess.clone()); }
-        retire_plan_resources(AbandonedPlanResources { sid: cur_sid(ps), identities, live: None });
+        let client = cur_client(ps);
+        retire_plan_resources(AbandonedPlanResources {
+            sid: cur_sid(ps),
+            client,
+            token_hold: client.map(|c| c.hold_token_for_teardown()),
+            identities,
+            live: None,
+        });
         ps.tsession.clear();
     }
     let mut retry = current_retry_context(ps, resume_ns.max(0));

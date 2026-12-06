@@ -1519,6 +1519,11 @@ pub struct ResolveEnv {
     /// plex.tv call a unit test cannot make.
     #[cfg(any(test, feature = "test-support"))]
     pub(super) account_subtitles: Option<(Option<String>, i64, i64)>,
+    /// Captured on the main thread when the resolve starts, so an ephemeral slot retired mid-resolve
+    /// still hands a live [`Client`] and [`TeardownTokenHold`] to [`Plan`] and
+    /// [`AbandonedPlanResources`].
+    pub client: Option<&'static plx_plex::plex::Client>,
+    pub token_hold: Option<plx_plex::plex::TeardownTokenHold>,
 }
 
 #[derive(Clone)]
@@ -1831,6 +1836,8 @@ pub struct Plan {
     /// What the audio follow and the first-frame names re-match need of the playing item (they
     /// cannot read the store), with the re-match owed on a direct play. `None` without an item.
     pub track_ctx: Option<TrackContext>,
+    pub client: Option<&'static plx_plex::plex::Client>,
+    pub token_hold: Option<plx_plex::plex::TeardownTokenHold>,
 }
 
 /// What a remembered choice would write to the server (`PUT /library/parts`): an audio stream id
@@ -1902,11 +1909,13 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
             src_acodec: acodec.to_string(),
             // Early failures carry no negative claim about the decoder.
             source_decodable: true,
+            client: env.client,
+            token_hold: env.token_hold.clone(),
             ..Default::default()
         };
         // The server's client is read once, ahead of the Live TV branch: both resolves make their
         // PMS calls through it, and a server that is gone ends either one the same way.
-        let client = plx_plex::plex::client_for(env.sid);
+        let client = env.client.or_else(|| plx_plex::plex::client_for(env.sid));
         if let Some(tune) = &env.live {
             let mut plan = base_plan();
             if let Some(client) = client {
@@ -5087,6 +5096,8 @@ pub(super) use plx_plex::plex::part_id_of;
 
 pub(super) struct AbandonedPlanResources {
     pub(super) sid: ServerId,
+    pub(super) client: Option<&'static plx_plex::plex::Client>,
+    pub(super) token_hold: Option<plx_plex::plex::TeardownTokenHold>,
     pub(super) identities: Vec<String>,
     /// A tuned Live TV session (and the playback session it was decided under) whose recording
     /// must be stopped before anything else: it holds one of the server's tuners.
@@ -5107,6 +5118,8 @@ pub(super) fn abandoned_plan_resources(plan: &Plan) -> Option<AbandonedPlanResou
     } else {
         Some(AbandonedPlanResources {
             sid: plan.sid,
+            client: plan.client,
+            token_hold: plan.token_hold.clone(),
             identities,
             live,
         })

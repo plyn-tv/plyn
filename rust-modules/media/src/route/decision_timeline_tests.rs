@@ -2529,3 +2529,145 @@ fn queue_row_by_id_or_rk_prefers_exact_item_id_and_falls_back_by_rk() {
     );
     assert!(crate::route::queue_row_by_id_or_rk(&ps, 0, "").is_none());
 }
+
+#[test]
+fn ephemeral_guest_teardown_keeps_token_for_off_frame_stop_and_wipes_on_settle() {
+    use std::time::{Duration, Instant};
+    let mut ps = PlaybackSession::IDLE;
+    let _g = fresh_registry(&mut ps);
+    if !plx_net::net::curl_ready() {
+        return;
+    }
+
+    let cert = std::sync::Arc::new(plx_net::net::mint_cert(&["127.0.0.1"]));
+    let _ca = plx_net::net::TestCaGuard::install(&cert.pem, "ephem-teardown");
+    let obs = plx_net::net::spawn_observed(std::sync::Arc::clone(&cert), b"{}".to_vec());
+    let origin = plx_plex::plex::Origin::parse(&format!("https://127.0.0.1:{}", obs.port)).unwrap();
+
+    let sid = plx_plex::plex::register_ephemeral_companion_with_client_id(
+        "m-guest-scrobble",
+        &origin,
+        "transient-guest-tok",
+        None,
+        "cid",
+    );
+    assert!(sid.is_set());
+    let guest_client = plx_plex::plex::client_for(sid).expect("ephemeral client resolves");
+
+    apply_plan(
+        &mut ps,
+        Plan {
+            sid,
+            sess: "guest-sess-1".into(),
+            ..Default::default()
+        },
+        "101",
+    );
+
+    let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+    let report_th = std::thread::spawn(move || {
+        let _ = gate_rx.recv();
+    });
+    scrobble_stop(&mut ps, Some(("101".into(), 5_000, 60_000)), Some(report_th));
+
+    // Retire the ephemeral slot on the main thread while ScrobbleWork is still waiting on report_th.
+    plx_plex::plex::retire_ephemeral_server(sid);
+    assert!(plx_plex::plex::client_for(sid).is_none());
+    assert!(!plx_plex::plex::is_ephemeral_server(sid));
+    assert_eq!(
+        guest_client.token_for_test(),
+        "transient-guest-tok",
+        "live ScrobbleWork hold preserves the transient token across main-thread retirement"
+    );
+
+    let _ = gate_tx.send(());
+    drain_scrobble();
+    assert_eq!(
+        guest_client.token_for_test(),
+        "",
+        "dropping ScrobbleWork after stop settles wipes the retired token"
+    );
+
+    let reqs: Vec<String> = obs
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|raw| String::from_utf8_lossy(raw).into_owned())
+        .collect();
+    let stop_req = reqs
+        .iter()
+        .find(|r| r.starts_with("POST /:/timeline?"))
+        .expect("PMS received stopped timeline POST");
+    assert_eq!(query_param(stop_req, "state"), Some("stopped"));
+    assert_eq!(
+        query_param(stop_req, "X-Plex-Token"),
+        Some("transient-guest-tok"),
+        "off-frame scrobble_stop must still send the transient token: {stop_req}"
+    );
+
+    // Abandoned-plan retirement after main-thread slot retirement (superseding play/cancel race).
+    let obs2 = plx_net::net::spawn_observed(std::sync::Arc::clone(&cert), b"{}".to_vec());
+    let origin2 =
+        plx_plex::plex::Origin::parse(&format!("https://127.0.0.1:{}", obs2.port)).unwrap();
+    let sid2 = plx_plex::plex::register_ephemeral_companion_with_client_id(
+        "m-guest-abandon",
+        &origin2,
+        "transient-abandon-tok",
+        None,
+        "cid",
+    );
+    assert!(sid2.is_set());
+    let guest2_client = plx_plex::plex::client_for(sid2).expect("second ephemeral client");
+
+    let meta = plx_data::stores::metadata::MetadataStore::default();
+    let env = ResolveEnv::snapshot(&ps, meta.view(), sid2, "202");
+    let plan = Plan {
+        sid: sid2,
+        sess: "abandoned-sess".into(),
+        tsession: "abandoned-tsess".into(),
+        client: env.client,
+        token_hold: env.token_hold.clone(),
+        ..Default::default()
+    };
+    drop(env);
+    let resources = abandoned_plan_resources(&plan).expect("abandoned plan carries identities");
+    drop(plan);
+
+    // Simulate a superseding play/cancel retiring the ephemeral slot before retire_plan_resources runs.
+    plx_plex::plex::retire_ephemeral_server(sid2);
+    assert!(plx_plex::plex::client_for(sid2).is_none());
+    assert_eq!(guest2_client.token_for_test(), "transient-abandon-tok");
+
+    retire_plan_resources(resources);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !guest2_client.token_for_test().is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        guest2_client.token_for_test(),
+        "",
+        "abandon-stop worker wipes the retired token on completion"
+    );
+
+    let reqs2: Vec<String> = obs2
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|raw| String::from_utf8_lossy(raw).into_owned())
+        .collect();
+    let stop_lines: Vec<&String> = reqs2
+        .iter()
+        .filter(|r| r.starts_with("GET /video/:/transcode/universal/stop?"))
+        .collect();
+    assert_eq!(stop_lines.len(), 2, "expected tsession and sess stops: {reqs2:?}");
+    for line in stop_lines {
+        assert_eq!(
+            query_param(line, "X-Plex-Token"),
+            Some("transient-abandon-tok"),
+            "abandon-stop must still carry the transient token: {line}"
+        );
+    }
+}

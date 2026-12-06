@@ -133,6 +133,7 @@ pub use origin::{plex_direct_literal, url_host, CredentialPolicy, Origin, Resolv
 // singleton accessors, so every call site outside `plex/` reads unchanged; `client_for`,
 // `register`, `set_current` and `ServerId` are the multi-server additions.
 #[allow(unused_imports)]
+pub use client::TeardownTokenHold;
 pub use servers::{
     client, client_for, client_opt, commit_if_current, commit_reachability_if_current,
     count as server_count, current as current_server, describe as describe_server,

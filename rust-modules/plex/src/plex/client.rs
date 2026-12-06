@@ -160,6 +160,46 @@ pub struct Client {
     /// an HTTPS origin is normally a `plex.direct` hostname, while the winning candidate still
     /// knows whether the address behind that certificate name was v4 or v6.
     ip_version: AtomicU8,
+    teardown_holds: std::sync::atomic::AtomicUsize,
+    wipe_token_on_release: std::sync::atomic::AtomicBool,
+}
+
+/// Keeps a transient Companion client's token alive across off-frame teardown requests
+/// until the last worker using the captured `&'static Client` finishes.
+pub struct TeardownTokenHold(&'static Client);
+
+impl Clone for TeardownTokenHold {
+    fn clone(&self) -> Self {
+        self.0.hold_token_for_teardown()
+    }
+}
+
+impl std::fmt::Debug for TeardownTokenHold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TeardownTokenHold").finish_non_exhaustive()
+    }
+}
+
+impl Drop for TeardownTokenHold {
+    fn drop(&mut self) {
+        if self
+            .0
+            .teardown_holds
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst)
+            == 1
+            && self
+                .0
+                .wipe_token_on_release
+                .load(std::sync::atomic::Ordering::SeqCst)
+            && self
+                .0
+                .teardown_holds
+                .load(std::sync::atomic::Ordering::SeqCst)
+                == 0
+        {
+            self.0.set_token("");
+        }
+    }
 }
 
 /// The source of every [`Client::token_gen`] value, process-wide. Only the UNIQUENESS matters
@@ -281,6 +321,8 @@ impl Client {
             denied_data_requests: AtomicU32::new(0),
             link: AtomicU8::new(LINK_UNKNOWN),
             ip_version: AtomicU8::new(IP_UNKNOWN),
+            teardown_holds: std::sync::atomic::AtomicUsize::new(0),
+            wipe_token_on_release: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -371,8 +413,38 @@ impl Client {
     /// token). Cheap; the next request picks it up via [`Client::with_token`]. Bumps the token
     /// generation so token-baked caches (the poster key memo) invalidate, and — only across a
     /// revocation edge (live → blank, blank → live) — the [`Client::grant_epoch`].
+    pub fn hold_token_for_teardown(&'static self) -> TeardownTokenHold {
+        self.teardown_holds
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        TeardownTokenHold(self)
+    }
+
+    pub(super) fn request_token_wipe_on_release(&self) {
+        self.wipe_token_on_release
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        if self
+            .teardown_holds
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == 0
+        {
+            self.set_token("");
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn token_for_test(&self) -> String {
+        self.token
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
     pub fn set_token(&self, token: &str) {
         if let Ok(mut g) = self.token.write() {
+            if !token.is_empty() {
+                self.wipe_token_on_release
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+            }
             if g.is_empty() != token.is_empty() {
                 self.grant_epoch.store(next_gen(), Relaxed);
             }

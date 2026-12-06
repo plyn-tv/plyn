@@ -1115,13 +1115,13 @@ pub fn retire_ephemeral(id: ServerId) {
     let Some(s) = slot_of(id).filter(|s| s.ephemeral.load(Ordering::Acquire)) else {
         return;
     };
-    if let Some(c) = populated(id) {
-        c.set_token("");
-    }
-    s.retired.store(true, Ordering::Release);
+    s.retired.store(true, Ordering::SeqCst);
     s.active.store(false, Ordering::Release);
     s.credential_eligible.store(false, Ordering::Release);
     s.probe.store(PROBE_UNKNOWN, Ordering::Release);
+    if let Some(c) = populated(id) {
+        c.request_token_wipe_on_release();
+    }
 }
 
 /// Whether `id` names a currently live ephemeral Companion guest slot.
@@ -3153,5 +3153,51 @@ mod tests {
             grade_companion_identity_reply(&reply(500, valid_body), "m-guest"),
             CompanionIdentityCheck::Refused(msg) if msg.contains("500")
         ));
+    }
+
+    #[test]
+    fn retire_ephemeral_defers_token_wipe_while_teardown_hold_is_live() {
+        let _g = fresh();
+        let tls = Origin::parse("https://guest.example.invalid:32400").unwrap();
+        let guest = register_ephemeral_companion_with_client_id(
+            "m-guest-hold",
+            &tls,
+            "transient-hold-tok",
+            None,
+            "cid",
+        );
+        assert!(guest.is_set());
+        let guest_client = client_for(guest).expect("ephemeral client resolves");
+        let hold1 = guest_client.hold_token_for_teardown();
+        let hold2 = hold1.clone();
+
+        retire_ephemeral(guest);
+        assert!(
+            client_for(guest).is_none(),
+            "retire_ephemeral hides the slot immediately"
+        );
+        assert!(
+            !is_ephemeral(guest),
+            "retire_ephemeral marks the slot retired immediately"
+        );
+        assert_eq!(
+            token_of(guest_client),
+            "transient-hold-tok",
+            "live TeardownTokenHold preserves token across retire_ephemeral"
+        );
+
+        drop(hold1);
+        assert_eq!(
+            token_of(guest_client),
+            "transient-hold-tok",
+            "token stays intact while a second hold remains live"
+        );
+
+        drop(hold2);
+        assert_eq!(
+            token_of(guest_client),
+            "",
+            "dropping the final TeardownTokenHold wipes the retired token"
+        );
     }
 }

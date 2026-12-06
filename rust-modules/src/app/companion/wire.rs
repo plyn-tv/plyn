@@ -95,6 +95,13 @@ impl LanIp {
     pub(crate) fn timeline_url(self, port: u16) -> String {
         format!("http://{}/:/timeline", self.format_authority(port))
     }
+
+    pub(crate) fn is_ipv6_link_local(self) -> bool {
+        match self {
+            Self::V4(_) => false,
+            Self::V6(b) => (u16::from_be_bytes([b[0], b[1]]) & 0xffc0) == 0xfe80,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1565,6 +1572,13 @@ fn next_xml_tag(mut rest: &str) -> Result<Option<(&str, &str)>, WireError> {
             rest = &comment_body[end + 3..];
             continue;
         }
+        if let Some(cdata_body) = after_lt.strip_prefix("![CDATA[") {
+            let end = cdata_body
+                .find("]]>")
+                .ok_or(WireError::Malformed)?;
+            rest = &cdata_body[end + 3..];
+            continue;
+        }
         if let Some(pi_body) = after_lt.strip_prefix('?') {
             let end = pi_body
                 .find("?>")
@@ -2661,6 +2675,20 @@ mod tests {
         );
         assert_eq!(
             parse_content_length(b"GET / HTTP/1.1\r\nContent-Length : 5\r\n\r\n"),
+            Err(WireError::Malformed)
+        );
+
+        let cdata_xml = br#"<MediaContainer commandID="3">
+  <![CDATA[<Command type="playback" command="play"/>]]>
+  <Command id="real-1" clientIdentifier="ctrl-1" type="playback" command="pause"/>
+</MediaContainer>"#;
+        let cdata_cmds = parse_proxy_envelope(cdata_xml).unwrap();
+        assert_eq!(cdata_cmds.len(), 1);
+        assert_eq!(cdata_cmds[0].proxy_id.as_deref(), Some("real-1"));
+        assert_eq!(cdata_cmds[0].path, "/player/playback/pause");
+
+        assert_eq!(
+            parse_proxy_envelope(br#"<MediaContainer><![CDATA[<Command"#),
             Err(WireError::Malformed)
         );
     }

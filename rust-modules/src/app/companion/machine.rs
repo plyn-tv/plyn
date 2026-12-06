@@ -239,6 +239,7 @@ enum ReplyTarget {
 struct PollWaiter {
     target: ReplyTarget,
     client_id: String,
+    command_id: i64,
     cors_origin: Option<String>,
     include_metadata: bool,
     filter_type: Option<String>,
@@ -657,10 +658,6 @@ impl CompanionMachine {
                     (State::Active, false) => {
                         let parked = self.waiters.drain_all();
                         for waiter in parked {
-                            let cmd_id = self
-                                .controllers
-                                .command_id(&waiter.client_id)
-                                .unwrap_or(0);
                             emit_reply(
                                 waiter.target,
                                 200,
@@ -669,7 +666,7 @@ impl CompanionMachine {
                                 &teardown_identity.client_id,
                                 waiter.cors_origin,
                                 false,
-                                format_disconnected_xml(cmd_id).into_bytes(),
+                                format_disconnected_xml(waiter.command_id).into_bytes(),
                                 fx,
                             );
                         }
@@ -718,10 +715,6 @@ impl CompanionMachine {
                     (State::Active, false) => {
                         let parked = self.waiters.drain_all();
                         for waiter in parked {
-                            let cmd_id = self
-                                .controllers
-                                .command_id(&waiter.client_id)
-                                .unwrap_or(0);
                             emit_reply(
                                 waiter.target,
                                 200,
@@ -730,7 +723,7 @@ impl CompanionMachine {
                                 &self.identity.client_id,
                                 waiter.cors_origin,
                                 false,
-                                format_disconnected_xml(cmd_id).into_bytes(),
+                                format_disconnected_xml(waiter.command_id).into_bytes(),
                                 fx,
                             );
                         }
@@ -785,12 +778,8 @@ impl CompanionMachine {
                     self.timeline_rev = self.timeline_rev.wrapping_add(1);
                     let parked = self.waiters.drain_all();
                     for waiter in parked {
-                        let cmd_id = self
-                            .controllers
-                            .command_id(&waiter.client_id)
-                            .unwrap_or(0);
                         let xml = format_timeline_xml(
-                            cmd_id,
+                            waiter.command_id,
                             &self.timeline,
                             waiter.filter_type.as_deref(),
                             waiter.include_metadata,
@@ -950,12 +939,8 @@ impl CompanionMachine {
                 self.subscribers.prune_expired(now_ms);
                 let expired = self.waiters.take_expired(now_ms);
                 for waiter in expired {
-                    let cmd_id = self
-                        .controllers
-                        .command_id(&waiter.client_id)
-                        .unwrap_or(0);
                     let xml = format_timeline_xml(
-                        cmd_id,
+                        waiter.command_id,
                         &self.timeline,
                         waiter.filter_type.as_deref(),
                         waiter.include_metadata,
@@ -1001,10 +986,6 @@ impl CompanionMachine {
                 if self.state == State::Active {
                     let parked = self.waiters.drain_all();
                     for waiter in parked {
-                        let cmd_id = self
-                            .controllers
-                            .command_id(&waiter.client_id)
-                            .unwrap_or(0);
                         emit_reply(
                             waiter.target,
                             200,
@@ -1013,7 +994,7 @@ impl CompanionMachine {
                             &self.identity.client_id,
                             waiter.cors_origin,
                             false,
-                            format_disconnected_xml(cmd_id).into_bytes(),
+                            format_disconnected_xml(waiter.command_id).into_bytes(),
                             fx,
                         );
                     }
@@ -1152,6 +1133,22 @@ impl CompanionMachine {
                     continue;
                 }
             };
+            if matches!(endpoint, CompanionEndpoint::TimelineSubscribe { .. })
+                && !req.peer_ip.is_some_and(|ip| !ip.is_ipv6_link_local())
+            {
+                emit_reply(
+                    req.target,
+                    403,
+                    "Forbidden",
+                    "text/plain; charset=utf-8",
+                    &self.identity.client_id,
+                    req.cors_origin,
+                    false,
+                    Vec::new(),
+                    fx,
+                );
+                continue;
+            }
             let incoming_cmd_id = parse_command_id(&req.params).or(req.proxy_cmd_id_attr);
             let (cmd_id, bumped) =
                 self.controllers
@@ -1240,12 +1237,8 @@ impl CompanionMachine {
                         }
                         if self.waiters.len() >= MAX_PENDING_POLL_WAITERS {
                             if let Some(oldest) = self.waiters.take_oldest() {
-                                let old_cmd_id = self
-                                    .controllers
-                                    .command_id(&oldest.client_id)
-                                    .unwrap_or(0);
                                 let xml = format_timeline_xml(
-                                    old_cmd_id,
+                                    oldest.command_id,
                                     &self.timeline,
                                     oldest.filter_type.as_deref(),
                                     oldest.include_metadata,
@@ -1266,6 +1259,7 @@ impl CompanionMachine {
                         self.waiters.push(PollWaiter {
                             target: req.target,
                             client_id,
+                            command_id: cmd_id,
                             cors_origin: req.cors_origin,
                             include_metadata,
                             filter_type,
@@ -1274,7 +1268,7 @@ impl CompanionMachine {
                     }
                 }
                 CompanionEndpoint::TimelineSubscribe { port } => {
-                    let Some(ip) = req.peer_ip else {
+                    let Some(ip) = req.peer_ip.filter(|ip| !ip.is_ipv6_link_local()) else {
                         emit_reply(
                             req.target,
                             403,
@@ -2349,5 +2343,189 @@ mod tests {
         assert!(fx
             .iter()
             .any(|e| matches!(e, CompanionEffect::StopListeners)));
+    }
+
+    #[test]
+    fn parked_waiter_retains_command_id_after_controller_eviction() {
+        let mut m = boot_active_machine();
+
+        // Controller A parks wait=1 at commandID=42
+        let fx = http_get(
+            &mut m,
+            100,
+            501,
+            None,
+            "/player/timeline/poll?wait=1&commandID=42",
+            "X-Plex-Client-Identifier: ctrl-a\r\n",
+        );
+        assert!(fx.is_empty());
+        assert_eq!(m.controller_command_id("ctrl-a"), Some(42));
+
+        // 16 other controllers arrive and evict ctrl-a from ControllerBook
+        for i in 0..MAX_COMPANION_CONTROLLERS {
+            let cid = format!("evictor-{i}");
+            http_get(
+                &mut m,
+                200 + i as u64,
+                600 + i as u64,
+                None,
+                "/player/playback/play?commandID=1",
+                &format!("X-Plex-Client-Identifier: {cid}\r\n"),
+            );
+        }
+        assert_eq!(m.controller_command_id("ctrl-a"), None);
+        assert_eq!(m.active_waiter_count(), 1);
+
+        // Waking A's parked poll (timeout) still emits commandID="42"
+        let fx = m.step(CompanionEvent::Wake {
+            now_ms: 100 + POLL_HOLD_MS,
+        });
+        assert!(fx.iter().any(|e| {
+            if let CompanionEffect::HttpReply { conn_id: 501, reply } = e {
+                String::from_utf8_lossy(&reply.body).contains("commandID=\"42\"")
+            } else {
+                false
+            }
+        }));
+
+        // Also verify edge flush and teardown preserve commandID="42" after eviction
+        let mut m = boot_active_machine();
+        http_get(
+            &mut m,
+            100,
+            502,
+            None,
+            "/player/timeline/poll?wait=1&commandID=42",
+            "X-Plex-Client-Identifier: ctrl-a\r\n",
+        );
+        for i in 0..MAX_COMPANION_CONTROLLERS {
+            let cid = format!("evictor-{i}");
+            http_get(
+                &mut m,
+                200 + i as u64,
+                700 + i as u64,
+                None,
+                "/player/playback/play?commandID=1",
+                &format!("X-Plex-Client-Identifier: {cid}\r\n"),
+            );
+        }
+        let mut t = TimelineState::stopped();
+        t.state = TimelinePlaybackState::Playing;
+        let fx = m.step(CompanionEvent::PlayerReadout {
+            now_ms: 300,
+            timeline: t,
+        });
+        assert!(fx.iter().any(|e| {
+            if let CompanionEffect::HttpReply { conn_id: 502, reply } = e {
+                String::from_utf8_lossy(&reply.body).contains("commandID=\"42\"")
+            } else {
+                false
+            }
+        }));
+
+        http_get(
+            &mut m,
+            400,
+            503,
+            None,
+            "/player/timeline/poll?wait=1&commandID=42",
+            "X-Plex-Client-Identifier: ctrl-a\r\n",
+        );
+        for i in 0..MAX_COMPANION_CONTROLLERS {
+            let cid = format!("evictor-b-{i}");
+            http_get(
+                &mut m,
+                500 + i as u64,
+                800 + i as u64,
+                None,
+                "/player/playback/play?commandID=1",
+                &format!("X-Plex-Client-Identifier: {cid}\r\n"),
+            );
+        }
+        let fx = m.step(CompanionEvent::Shutdown { now_ms: 600 });
+        assert!(fx.iter().any(|e| {
+            if let CompanionEffect::HttpReply { conn_id: 503, reply } = e {
+                let body = String::from_utf8_lossy(&reply.body);
+                body.contains("commandID=\"42\"") && body.contains("disconnected=\"1\"")
+            } else {
+                false
+            }
+        }));
+    }
+
+    #[test]
+    fn subscribe_rejects_ineligible_peer_before_recording_controller_and_allows_ula_and_loopback() {
+        let mut m = boot_active_machine();
+
+        // Park wait=1 for sub-ctrl at commandID=5
+        http_get(
+            &mut m,
+            100,
+            900,
+            None,
+            "/player/timeline/poll?wait=1&commandID=5",
+            "X-Plex-Client-Identifier: sub-ctrl\r\n",
+        );
+        assert_eq!(m.controller_command_id("sub-ctrl"), Some(5));
+        assert_eq!(m.active_waiter_count(), 1);
+
+        // Rejected subscribe (peer_ip: None and link-local fe80::1) must return 403 WITHOUT
+        // advancing commandID, flushing the parked poll, or adding a subscriber
+        let link_local = LanIp::parse("fe80::1").unwrap();
+        assert!(link_local.is_ipv6_link_local());
+
+        for (conn_id, peer) in [(901, None), (902, Some(link_local))] {
+            let fx = http_get(
+                &mut m,
+                200,
+                conn_id,
+                peer,
+                "/player/timeline/subscribe?protocol=http&port=32400&commandID=99",
+                "X-Plex-Client-Identifier: sub-ctrl\r\n",
+            );
+            assert!(fx.iter().any(|e| {
+                if let CompanionEffect::HttpReply {
+                    conn_id: c,
+                    reply: HttpResponse { status: 403, .. },
+                } = e
+                {
+                    *c == conn_id
+                } else {
+                    false
+                }
+            }));
+            assert_eq!(m.controller_command_id("sub-ctrl"), Some(5));
+            assert_eq!(m.active_waiter_count(), 1);
+            assert_eq!(m.subscriber_count(), 0);
+        }
+
+        // IPv6 ULA (fc00::1), IPv6 loopback (::1), and IPv4 loopback (127.0.0.1) succeed
+        for (idx, addr) in ["fc00::1", "::1", "127.0.0.1"].into_iter().enumerate() {
+            let ip = LanIp::parse(addr).unwrap();
+            assert!(!ip.is_ipv6_link_local());
+            let fx = http_get(
+                &mut m,
+                300 + idx as u64,
+                910 + idx as u64,
+                Some(ip),
+                "/player/timeline/subscribe?protocol=http&port=32400&commandID=7",
+                &format!("X-Plex-Client-Identifier: valid-sub-{idx}\r\n"),
+            );
+            assert!(fx.iter().any(|e| {
+                if let CompanionEffect::HttpReply {
+                    conn_id: c,
+                    reply: HttpResponse { status: 200, .. },
+                } = e
+                {
+                    *c == 910 + idx as u64
+                } else {
+                    false
+                }
+            }));
+            assert!(fx
+                .iter()
+                .any(|e| matches!(e, CompanionEffect::PostSubscriberTimeline { .. })));
+        }
+        assert_eq!(m.subscriber_count(), 3);
     }
 }

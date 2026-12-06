@@ -1268,8 +1268,15 @@ fn autoplay_arm(app: &mut App, fr: &mut Frame) {
     }
 }
 
+fn direct_nav_route_ready(route: &AppArg) -> bool {
+    !matches!(route, AppArg::Player | AppArg::Login | AppArg::Profiles)
+}
+
 fn grid_library_search_heroidx_arm(app: &mut App, _fr: &mut Frame) {
-    if !app.scenarios.grid_tried && _fr.now.wrapping_sub(app.t0) > 400 {
+    if !app.scenarios.grid_tried
+        && direct_nav_route_ready(&app.route())
+        && _fr.now.wrapping_sub(app.t0) > 400
+    {
         app.scenarios.grid_tried = true;
         // `grid` alone (or `itemmenu`) seats the first card; `grid=<row>,<col>` any other.
         if let Some(v) = plx_base::devtrig::read("grid").or_else(|| plx_base::devtrig::flag("itemmenu").then(String::new)) {
@@ -1473,7 +1480,10 @@ fn itemmenu_arm(app: &mut App, fr: &mut Frame) {
 /// the same landing every other opener uses. The scene now measures the cold MOUNT of a detail
 /// page, which is what its name says and what a user experiences.
 fn detail_arm(app: &mut App, fr: &mut Frame) -> bool {
-    if !app.scenarios.detail_tried && fr.now.wrapping_sub(app.t0) > 500 {
+    if !app.scenarios.detail_tried
+        && direct_nav_route_ready(&app.route())
+        && fr.now.wrapping_sub(app.t0) > 500
+    {
         app.scenarios.detail_tried = true;
         if let Some(rk) = plx_base::devtrig::read("detail") {
             let rk = rk.as_str();
@@ -1503,7 +1513,12 @@ fn detail_arm(app: &mut App, fr: &mut Frame) -> bool {
 /// `/tmp/plxnative-collection=<ratingKey>` — mount the Collection page through the same argument
 /// a kind-4 card produces. The mock/server supplies the header and children asynchronously.
 fn collection_arm(app: &mut App, fr: &mut Frame) -> bool {
-    if app.scenarios.collection_tried || fr.now.wrapping_sub(app.t0) <= 500 { return true; }
+    if app.scenarios.collection_tried
+        || !direct_nav_route_ready(&app.route())
+        || fr.now.wrapping_sub(app.t0) <= 500
+    {
+        return true;
+    }
     app.scenarios.collection_tried = true;
     let Some(rk) = plx_base::devtrig::read("collection").filter(|rk| !rk.is_empty()) else { return true };
     let sid = match crate::app::boot::direct_trigger_server() {
@@ -3185,5 +3200,43 @@ pub(crate) fn arm_hud_text_metrics() {
     match crate::hud_tools::dump_metrics(&path) {
         Ok(count) => plx_base::eventlog::log(&format!("hud-text-metrics: wrote {count} samples")),
         Err(reason) => plx_base::eventlog::log(&format!("hud-text-metrics: FAILED {reason}")),
+    }
+}
+
+#[cfg(test)]
+mod boot_trigger_guard_tests {
+    use super::{direct_nav_route_ready, AppArg};
+
+    #[test]
+    fn direct_nav_route_ready_refuses_login_profiles_and_player() {
+        assert!(!direct_nav_route_ready(&AppArg::Profiles));
+        assert!(!direct_nav_route_ready(&AppArg::Login));
+        assert!(!direct_nav_route_ready(&AppArg::Player));
+        assert!(direct_nav_route_ready(&AppArg::Home));
+    }
+
+    #[cfg(feature = "devtriggers")]
+    #[test]
+    fn app_init_value_fails_closed_on_untrusted_trigger_and_none_when_absent() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        plx_base::devtrig::with_private_triggers(|| {
+            assert!(super::app_init_value().is_none(), "absent trigger returns None");
+
+            let path = plx_base::devtrig::path("app-init");
+            let target = plx_base::devtrig::path("app-init-target");
+            std::fs::write(&target, br#"{"ok":true}"#).unwrap();
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+            symlink(&target, &path).unwrap();
+            assert!(matches!(super::app_init_value(), Some(Err(_))), "symlinked app-init must fail closed");
+
+            std::fs::remove_file(&path).unwrap();
+            std::fs::write(&path, br#"{"ok":true}"#).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
+            assert!(matches!(super::app_init_value(), Some(Err(_))), "world-writable app-init must fail closed");
+
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(super::app_init_value(), Some(Ok(serde_json::json!({"ok": true}))));
+        });
     }
 }

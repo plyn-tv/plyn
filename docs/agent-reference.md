@@ -2819,7 +2819,10 @@ path. Never run only this one before a release. `tests/README.md` has the tier t
   Trigger files must be regular files owned by root or the app UID, with one link and no
   group or other write permission. See `dev::DIAG` for the diagnostic exemptions.
   Automation does not bypass the stored profile picker. For headless Home runs, supply
-  the harness test identity rather than relying on a stored profile.
+  the harness test identity rather than relying on a stored profile; stored-session
+  automation (`tests/run.py` `session: stored` cases and `tools/tv-session.sh --server N`)
+  on a multi-user Plex Home requires either Automatic Sign-In enabled or an explicit
+  unprotected `plxnative-pickuser=<index>`.
   `/tmp/plxnative-token` beats the stored session entirely — so headless runs always land on a
   deterministic Home.
   `/tmp/plxnative-pickuser=<index>` requests the multi-user picker and selects the tile if it is not PIN protected.

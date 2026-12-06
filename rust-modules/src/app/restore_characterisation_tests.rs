@@ -772,7 +772,13 @@ fn dev_token_boot_is_unseated_and_reads_the_fallback() {
     let loudness = AudioEnhancements { boost_dialog: false, normalize_loudness: true };
 
     plx_base::devtrig::with_private_triggers(|| {
-        std::fs::write(plx_base::devtrig::path("audioenh"), "loudness").unwrap();
+        let p = plx_base::devtrig::path("audioenh");
+        std::fs::write(&p, "loudness").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
         crate::app::boot::restore_player_preferences(&session::load(), false);
         crate::dev::scenarios::arm_audio_enhancements();
         let (runtime, retained) = crate::app::bridge::BridgeRetained::for_session_test(crate::app::boot::captured_session_for_boot(
@@ -810,7 +816,13 @@ fn audioenh_arm_writes_the_seated_profile() {
     let loudness = AudioEnhancements { boost_dialog: false, normalize_loudness: true };
 
     plx_base::devtrig::with_private_triggers(|| {
-        std::fs::write(plx_base::devtrig::path("audioenh"), "loudness").unwrap();
+        let p = plx_base::devtrig::path("audioenh");
+        std::fs::write(&p, "loudness").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
         // Boot, with nobody seated.
         crate::app::boot::restore_player_preferences(&session::load(), false);
         crate::dev::scenarios::arm_audio_enhancements();
@@ -859,7 +871,13 @@ fn trackmemory_arm_forgets_the_first_seated_profiles_shows() {
     let held = |uuid: &str| plx_media::route::recall_all::<TrackMemoryEntry>(uuid).len();
 
     plx_base::devtrig::with_private_triggers(|| {
-        std::fs::write(plx_base::devtrig::path("trackmemory"), "clear").unwrap();
+        let p = plx_base::devtrig::path("trackmemory");
+        std::fs::write(&p, "clear").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
         crate::app::boot::restore_player_preferences(&session::load(), false);
         // Something remembered before the boot's seat, as an earlier case's pick would have left it.
         seat_globally("guest");

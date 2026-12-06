@@ -89,6 +89,15 @@ pub fn flag(_name: &str) -> bool {
 }
 
 #[cfg(feature = "devtriggers")]
+fn trusted_stat(st: &libc::stat) -> bool {
+    let uid = unsafe { libc::geteuid() };
+    (st.st_mode & libc::S_IFMT) == libc::S_IFREG
+        && (st.st_uid == uid || st.st_uid == 0)
+        && (st.st_mode & 0o022) == 0
+        && st.st_nlink == 1
+}
+
+#[cfg(feature = "devtriggers")]
 fn trusted_metadata(meta: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
     let uid = unsafe { libc::geteuid() };
@@ -96,24 +105,107 @@ fn trusted_metadata(meta: &std::fs::Metadata) -> bool {
         && meta.mode() & 0o022 == 0 && meta.nlink() == 1
 }
 
+#[cfg(feature = "devtriggers")]
+fn open_dir_and_name(path: &std::path::Path) -> std::io::Result<Option<(std::fs::File, std::ffi::CString)>> {
+    use std::os::unix::ffi::OsStrExt;
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid trigger path",
+        ));
+    };
+    let c_name = std::ffi::CString::new(name.as_bytes()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in trigger name")
+    })?;
+    let dir = match crate::paths::open_trusted_runtime_dir(parent) {
+        Ok(dir) => dir,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            if matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+                return Ok(None);
+            }
+            return Err(err);
+        }
+        Err(err) => return Err(err),
+    };
+    Ok(Some((dir, c_name)))
+}
+
 /// Check whether a directory entry can count as a trigger without consuming its contents.
 #[cfg(feature = "devtriggers")]
 pub fn trusted_file(path: &std::path::Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok_and(|meta| trusted_metadata(&meta))
+    use std::os::unix::io::AsRawFd;
+    let Ok(Some((dir, c_name))) = open_dir_and_name(path) else {
+        return false;
+    };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe {
+        libc::fstatat(
+            dir.as_raw_fd(),
+            c_name.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        return false;
+    }
+    trusted_stat(&st)
 }
 
 #[cfg(feature = "devtriggers")]
 fn open_trusted(path: &std::path::Path) -> std::io::Result<Option<std::fs::File>> {
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+    let Some((dir, c_name)) = open_dir_and_name(path)? else {
+        return Ok(None);
+    };
+    let dirfd = dir.as_raw_fd();
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe {
+        libc::fstatat(
+            dirfd,
+            c_name.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::NotFound {
+            return Ok(None);
+        }
+        return Err(err);
+    }
     // Pre-filter special files before opening. Recheck on the descriptor so a replaced
     // entry cannot pass on the strength of its predecessor's metadata.
-    if !trusted_file(path) {
-        return Ok(None);
+    if !trusted_stat(&st) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "untrusted trigger file",
+        ));
     }
-    let file = std::fs::OpenOptions::new().read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open(path)?;
-    Ok(trusted_metadata(&file.metadata()?).then_some(file))
+    let fd = unsafe {
+        libc::openat(
+            dirfd,
+            c_name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::NotFound {
+            return Ok(None);
+        }
+        return Err(err);
+    }
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    if !trusted_metadata(&file.metadata()?) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "untrusted trigger file",
+        ));
+    }
+    Ok(Some(file))
 }
 
 /// Open an authorized trigger for callers with their own bounded decoder.
@@ -405,13 +497,21 @@ mod private {
     }
 
     pub(super) fn with<R>(f: impl FnOnce() -> R) -> R {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
         static N: AtomicU32 = AtomicU32::new(0);
         let dir = std::env::temp_dir().join(format!(
             "plx-private-triggers-{}-{}",
             std::process::id(),
             N.fetch_add(1, Ordering::Relaxed)
         ));
-        std::fs::create_dir_all(&dir).expect("a private trigger directory");
+        if let Some(parent) = dir.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .expect("a private trigger directory");
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
         struct Restore(Option<PathBuf>, PathBuf);
         impl Drop for Restore {
             fn drop(&mut self) {
@@ -426,6 +526,12 @@ mod private {
 
 #[cfg(test)]
 mod tests {
+    fn write_trigger(path: &std::path::Path, content: &[u8]) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, content).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
     /// An empty trigger file and an absent one mean different things to several call sites
     /// (`autoseek` empty = one seek to 140s; `navosc` empty = Home <-> the first library section).
     #[test]
@@ -440,7 +546,7 @@ mod tests {
         // read must go through the one door.
         let got = super::with_private_triggers(|| {
             let p = super::path("devtest-empty");
-            std::fs::write(&p, "").unwrap();
+            write_trigger(&p, b"");
             super::read("devtest-empty")
         });
         assert_eq!(
@@ -456,20 +562,39 @@ mod tests {
         use std::os::unix::fs::{symlink, PermissionsExt};
 
         super::with_private_triggers(|| {
+            assert!(super::open("devtest-absent").unwrap().is_none());
+
             let path = super::path("devtest-insecure");
             let target = super::path("devtest-source");
-            std::fs::write(&target, "value").unwrap();
+            write_trigger(&target, b"value");
             symlink(&target, &path).unwrap();
             assert_eq!((super::flag("devtest-insecure"), super::read("devtest-insecure")), (false, None));
+            assert_eq!(super::open("devtest-insecure").unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
+
             std::fs::remove_file(&path).unwrap();
             std::fs::write(&path, "value").unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
             assert_eq!((super::flag("devtest-insecure"), super::read("devtest-insecure")), (false, None));
+            assert_eq!(super::open("devtest-insecure").unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
+
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
             assert_eq!((super::flag("devtest-insecure"), super::read("devtest-insecure").as_deref()), (true, Some("value")));
+            assert!(super::open("devtest-insecure").unwrap().is_some());
+
             let alias = super::path("devtest-alias");
             std::fs::hard_link(&path, &alias).unwrap();
             assert_eq!((super::flag("devtest-alias"), super::read("devtest-alias")), (false, None));
+            assert_eq!(super::open("devtest-alias").unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
+
+            // An unsticky world/group-writable runtime directory cannot authorize triggers inside it.
+            let bad_dir = super::path("bad-dir");
+            std::fs::create_dir(&bad_dir).unwrap();
+            let inside = bad_dir.join("plxnative-bad");
+            write_trigger(&inside, b"value");
+            std::fs::set_permissions(&bad_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+            assert!(!super::trusted_file(&inside));
+            assert_eq!(super::open_trusted(&inside).unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
+            assert!(super::open_trusted(&bad_dir.join("plxnative-absent")).unwrap().is_none());
         });
     }
 
@@ -484,7 +609,7 @@ mod tests {
         let shared = super::path(name);
         let (inside, armed, other_thread) = super::with_private_triggers(|| {
             let p = super::path(name);
-            std::fs::write(&p, "x").unwrap();
+            write_trigger(&p, b"x");
             let other = std::thread::spawn(move || super::flag(name)).join().unwrap();
             (super::flag(name), p, other)
         });
@@ -520,6 +645,7 @@ mod preset_tests {
 
     #[test]
     fn the_file_wins_and_the_preset_answers_when_there_is_no_file() {
+        use std::os::unix::fs::PermissionsExt;
         with_private_triggers(|| {
             assert_eq!(read("devtest-preset-a"), None, "nothing is set yet");
             assert!(!flag("devtest-preset-flag"));
@@ -537,7 +663,9 @@ mod preset_tests {
             assert_eq!(read("devtest-preset-unlisted"), None, "a name in neither place stays absent");
             assert!(!flag("devtest-preset-unlisted"));
 
-            std::fs::write(path("devtest-preset-b"), "from-file\n").unwrap();
+            let p = path("devtest-preset-b");
+            std::fs::write(&p, "from-file\n").unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
             assert_eq!(read("devtest-preset-b").as_deref(), Some("from-file"), "a file beats the preset");
 
             assert_eq!(preset_names(), ["devtest-preset-a", "devtest-preset-b", "devtest-preset-flag"], "the names, in order");

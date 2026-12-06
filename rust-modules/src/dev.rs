@@ -1089,21 +1089,35 @@ mod tests {
         assert!(super::DIAG.contains(&"plxnative-api"));
     }
 
+    #[cfg(unix)]
+    fn write_test_file(path: &std::path::Path, bytes: &[u8]) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, bytes).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn create_test_dir(path: &std::path::Path) {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        std::fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
     #[test]
     fn storage_diagnostics_is_never_an_armed_trigger() {
         let _serial = plx_base::testlock::serial();
         let root = std::env::temp_dir().join(format!(".plx-diag-trigger-{}", std::process::id()));
-        std::fs::create_dir(&root).unwrap();
+        create_test_dir(&root);
         struct Cleanup(std::path::PathBuf);
         impl Drop for Cleanup {
             fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
         }
         let _cleanup = Cleanup(root.clone());
-        std::fs::write(root.join(plx_os::storage::diagnostics::NAME), b"schema=1\n").unwrap();
+        write_test_file(&root.join(plx_os::storage::diagnostics::NAME), b"schema=1\n");
         let entry = std::fs::read_dir(&root).unwrap().next().unwrap().unwrap();
         assert!(!super::is_armed_trigger(&entry));
         assert!(super::armed_triggers_in(&root, &[]).is_empty());
-        std::fs::write(root.join("plxnative-home"), b"").unwrap();
+        write_test_file(&root.join("plxnative-home"), b"");
         assert_eq!(super::armed_triggers_in(&root, &[]), vec!["plxnative-home"]);
     }
 
@@ -1117,7 +1131,7 @@ mod tests {
         use plx_telemetry::telemetry::consent::{should_ask, Consent};
         let _serial = plx_base::testlock::serial();
         let root = std::env::temp_dir().join(format!(".plx-preset-trigger-{}", std::process::id()));
-        std::fs::create_dir(&root).unwrap();
+        create_test_dir(&root);
         struct Cleanup(std::path::PathBuf);
         impl Drop for Cleanup {
             fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
@@ -1131,7 +1145,7 @@ mod tests {
         assert!(owed(super::any_trigger_in(&root, &[])), "an interactive boot is asked");
         assert!(!owed(super::any_trigger_in(&root, &["token"])), "a harness-driven boot by preset is not asked");
 
-        std::fs::write(root.join("plxnative-token"), b"t").unwrap();
+        write_test_file(&root.join("plxnative-token"), b"t");
         assert_eq!(super::armed_triggers_in(&root, &["token", "url"]), ["plxnative-token", "plxnative-url"], "listed once");
         assert_eq!(super::armed_triggers_in(&root, &[]), ["plxnative-token"]);
 
@@ -1150,14 +1164,14 @@ mod tests {
     fn the_a11y_state_files_are_never_armed_triggers() {
         let _serial = plx_base::testlock::serial();
         let root = std::env::temp_dir().join(format!(".plx-a11y-trigger-{}", std::process::id()));
-        std::fs::create_dir(&root).unwrap();
+        create_test_dir(&root);
         struct Cleanup(std::path::PathBuf);
         impl Drop for Cleanup {
             fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
         }
         let _cleanup = Cleanup(root.clone());
         for name in [plx_base::paths::runtime_file::A11Y_STATE, plx_base::paths::runtime_file::A11Y_STATE_TMP] {
-            std::fs::write(root.join(name), b"{}").unwrap();
+            write_test_file(&root.join(name), b"{}");
         }
         let mut seen = 0;
         for entry in std::fs::read_dir(&root).unwrap() {
@@ -1165,7 +1179,7 @@ mod tests {
             seen += 1;
         }
         assert_eq!(seen, 2);
-        std::fs::write(root.join("plxnative-a11y"), b"").unwrap();
+        write_test_file(&root.join("plxnative-a11y"), b"");
         assert!(std::fs::read_dir(&root).unwrap().any(|e| super::is_armed_trigger(&e.unwrap())),
             "a name that merely starts like the state file is still an armed trigger");
     }
@@ -1179,14 +1193,14 @@ mod tests {
     fn the_poster_observers_are_never_armed_triggers() {
         let _serial = plx_base::testlock::serial();
         let root = std::env::temp_dir().join(format!(".plx-poster-observers-{}", std::process::id()));
-        std::fs::create_dir(&root).unwrap();
+        create_test_dir(&root);
         struct Cleanup(std::path::PathBuf);
         impl Drop for Cleanup {
             fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
         }
         let _cleanup = Cleanup(root.clone());
         for name in ["plxnative-imgtrace", "plxnative-imagecache-stats"] {
-            std::fs::write(root.join(name), b"").unwrap();
+            write_test_file(&root.join(name), b"");
         }
         // `is_armed_trigger` is the predicate `any_trigger_present` (the automation check) applies
         // to each runtime entry; `armed_triggers_in` lists DIAG files too, by design.

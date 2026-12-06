@@ -612,11 +612,29 @@ class Claims(Rig):
 
 class ParkGuards(Rig):
     def test_a_shared_nonsticky_ancestor_is_refused(self):
+        ok_tree = self.tree(lane="ok-lane")
+        self.assertEqual(self.park(self.store(), ok_tree, dry_run=True).status, cold.DRY_RUN)
+
         path = self.tree()
         os.chmod(os.path.dirname(os.path.dirname(path)), 0o777)
         out = self.park(self.store(), path)
         self.assertEqual(out.status, cold.REFUSED, out)
         self.assertTrue(os.path.isdir(path))
+
+    def test_dot_entries_and_dotdot_across_symlinks_are_handled_safely(self):
+        path = self.tree()
+        outside = os.path.join(self.tmp, "outside")
+        target = os.path.join(outside, "real-dir")
+        os.makedirs(target, mode=0o700)
+        os.chmod(outside, 0o777)
+        link = os.path.join(self.tmp, "linkdir")
+        os.symlink(target, link)
+        os.symlink(path, os.path.join(target, "child"))
+        with self.assertRaises(PermissionError):
+            cold.park_source(os.path.join(link, "..", "real-dir", "child"))
+        with self.assertRaises(PermissionError):
+            with cold.trusted_dir(self.tmp) as (_, fd):
+                cold.source_stat(fd, "..")
 
     def test_a_source_replaced_during_the_live_check_is_refused(self):
         path = self.tree()

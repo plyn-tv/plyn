@@ -67,8 +67,10 @@ the one copy primitive (macOS), replaced by tests.
 import argparse
 import errno
 import fcntl
+import grp
 import json
 import os
+import pwd
 import re
 import shutil
 import stat
@@ -148,23 +150,72 @@ def directory_id(st):
     return st.st_dev, st.st_ino
 
 
-def trusted(st, *, sticky=False):
-    """Root and the store's user are trusted; sticky shared directories protect entries they own."""
-    return st.st_uid in (0, os.geteuid()) and (
-        not st.st_mode & 0o022 or (sticky and st.st_mode & stat.S_ISVTX))
+def _has_posix_acl(target) -> bool:
+    if not sys.platform.startswith("linux") or not hasattr(os, "listxattr"):
+        return False
+    try:
+        names = (os.listxattr(target, follow_symlinks=False)
+                 if isinstance(target, (str, bytes)) else os.listxattr(target))
+    except OSError as exc:
+        if exc.errno in (getattr(errno, "ENOTSUP", 95), getattr(errno, "EOPNOTSUPP", 95), errno.ENOSYS):
+            return False
+        return True
+    return "system.posix_acl_access" in names
+
+
+def _sole_user_private_group(gid: int, uid: int) -> bool:
+    try:
+        pw = pwd.getpwuid(uid)
+        gr = grp.getgrgid(gid)
+    except KeyError:
+        return False
+    if pw.pw_gid != gid or gr.gr_name != pw.pw_name:
+        return False
+    if any(m != pw.pw_name for m in gr.gr_mem):
+        return False
+    try:
+        for entry in pwd.getpwall():
+            if entry.pw_gid == gid and entry.pw_uid != uid:
+                return False
+    except OSError:
+        return False
+    return True
+
+
+def _anchor_raw(path: str) -> str:
+    """Anchor relative paths at cwd without lexically collapsing `..` across symlinks."""
+    raw = os.path.join(os.getcwd(), path) if not os.path.isabs(path) else path
+    stripped = raw.rstrip(os.sep)
+    return stripped if stripped else os.sep
+
+
+def trusted(st, *, sticky=False, target=None):
+    """Root and the store's user are trusted; sticky shared dirs protect entries they own;
+    Linux sole-user private groups (umask 0002) are allowed without POSIX ACLs."""
+    uid = os.geteuid()
+    if st.st_uid not in (0, uid):
+        return False
+    if not st.st_mode & 0o022:
+        return True
+    if sticky and st.st_mode & stat.S_ISVTX:
+        return True
+    if (st.st_mode & stat.S_IWGRP) and not (st.st_mode & stat.S_IWOTH) and st.st_uid == uid:
+        if _sole_user_private_group(st.st_gid, uid):
+            return target is None or not _has_posix_acl(target)
+    return False
 
 
 @contextmanager
 def trusted_dir(path):
     """Open from / one component at a time. Resolve only links protected by a trusted parent
     and owner, including macOS's /tmp and /var aliases."""
-    pending = os.path.abspath(path).split(os.sep)[1:]
+    pending = _anchor_raw(path).split(os.sep)[1:]
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     fd = os.open(os.sep, flags)
     resolved = []
     links = 0
     try:
-        if not trusted(os.fstat(fd), sticky=True):
+        if not trusted(os.fstat(fd), sticky=True, target=fd):
             raise PermissionError("untrusted filesystem root")
         while pending:
             name = pending.pop(0)
@@ -194,7 +245,7 @@ def trusted_dir(path):
                 resolved.append(name)
             os.close(fd)
             fd = child
-            if not trusted(os.fstat(fd), sticky=True):
+            if not trusted(os.fstat(fd), sticky=True, target=fd):
                 raise PermissionError("directory path is writable by other users: %s" % path)
         yield os.sep + os.sep.join(resolved), fd
     finally:
@@ -207,14 +258,30 @@ def trusted_root(path):
 
 
 def source_stat(parent_fd, name):
+    if not name or name in (".", "..") or os.sep in name:
+        raise PermissionError("invalid directory entry: %r" % name)
     st = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
-    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or not trusted(st):
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid():
         raise PermissionError("not a directory owned and controlled by this user: %s" % name)
+    if st.st_mode & 0o022:
+        try:
+            dfd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+        except OSError as exc:
+            raise PermissionError("cannot inspect directory %s: %s" % (name, exc)) from exc
+        try:
+            st = os.fstat(dfd)
+            if not trusted(st, target=dfd):
+                raise PermissionError("not a directory owned and controlled by this user: %s" % name)
+        finally:
+            os.close(dfd)
     return st
 
 
 def park_source(path):
-    parent, name = os.path.split(os.path.abspath(path))
+    anchored = _anchor_raw(path)
+    parent, name = os.path.split(anchored)
+    if not name or name in (".", ".."):
+        raise PermissionError("invalid source directory path: %s" % path)
     with trusted_dir(parent) as (resolved, fd):
         st = source_stat(fd, name)
         return os.path.join(resolved, name), (directory_id(os.fstat(fd)), directory_id(st))
@@ -1040,13 +1107,17 @@ class ColdStore:
     @staticmethod
     def _rebuilt(rec, facts) -> bool:
         # Legacy records do not identify the parent that was approved for parking.
-        parent, name = os.path.split(rec["origin"])
+        origin = rec.get("origin")
+        if not isinstance(origin, str) or not os.path.isabs(origin) or os.path.normpath(origin) != origin:
+            return False
+        parent, name = os.path.split(origin)
+        if not name or name in (".", "..") or os.path.sep in name:
+            return False
         try:
             with trusted_dir(parent) as (resolved, fd):
                 if resolved != parent or rec.get("origin_parent") != list(directory_id(os.fstat(fd))):
                     return False
                 st = source_stat(fd, name)
-                origin = rec["origin"]
                 if origin in facts.built:
                     built = facts.built[origin]
                 else:

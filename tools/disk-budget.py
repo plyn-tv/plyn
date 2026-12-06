@@ -735,7 +735,7 @@ class Worktree:
     locked: bool
 
 
-def worktrees(root: str, resolve_path=real) -> Tuple[List[Worktree], str]:
+def worktrees(root: str) -> Tuple[List[Worktree], str]:
     """(every existing worktree, the main checkout), from `git worktree list --porcelain`."""
     out = git(["worktree", "list", "--porcelain"], root)
     common = git(["rev-parse", "--path-format=absolute", "--git-common-dir"], root)
@@ -753,11 +753,7 @@ def worktrees(root: str, resolve_path=real) -> Tuple[List[Worktree], str]:
                 elif line.startswith("locked"):
                     locked = True
             if path and os.path.isdir(path):
-                try:
-                    path = resolve_path(path)
-                except OSError:
-                    continue
-                found.append(Worktree(path, sha, branch, locked))
+                found.append(Worktree(real(path), sha, branch, locked))
     main = real(root)
     if common is not None and common.returncode == 0 and common.stdout.strip().endswith("/.git"):
         main = real(common.stdout.strip()[:-len("/.git")])
@@ -1160,7 +1156,7 @@ def collect(root: str, env, probes: Probes, now: float, size_foreign: bool = Fal
     building into this very tree. `size_foreign` is unrelated: it sizes a /tmp tree that carries no
     PlxNative marker (the report's "not ours" row), on the build's volume."""
     root = real(root)
-    wts, main = worktrees(root, cold.trusted_root if cold else real)
+    wts, main = worktrees(root)
     if not any(w.path == root for w in wts):
         wts.append(Worktree(root, "", "(detached)", False))
     ref = base_ref(root)

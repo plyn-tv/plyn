@@ -452,10 +452,6 @@ early exit ("free space already above threshold") now sits below this stage, and
 age-out and the planner pass as before. `build-gc.sh --park` is the same pass by hand, without the free-space gate and without the
 comfort line (the owner asked for it); `-n` names what would move and changes nothing on either volume.
 
-<!-- coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated-section:v1:8246b3edb9707ad90120edcc7caabb8379689ca0ce52498d52aa7dad301447fc -->
-
 **What never parks.** Anything the planner never plans (`never()` above): the main checkout's trees, the cargo
 seed, a tree with a tracked file, a tree git does not recognise as ours, a live tree. Anything on another
 volume than the build, and a cold root on the build's own volume (parking would free nothing; the store checks
@@ -467,8 +463,6 @@ the current user and protected from other users' writes. Its directory path must
 current user; a shared sticky directory like `/tmp` can contain a protected tree. The store checks the inventory's
 directory identities again before moving the tree. One refused tree is skipped and the pass goes on; a failed
 copy ends it.
-
-<!-- /coderabbit-ai-generated:v1 -->
 
 **How one tree moves.** (1) Rename it out of the checkout to `$PLX_BUILD_CACHE/cold-store/parking/<id>/` (same
 volume, atomic; a build that starts in the lane now sees an absent tree, as after a deletion). (2) `ditto` it to
@@ -494,20 +488,10 @@ needs the ladder, and why nothing here may count on a preflight waiting longer t
 handed the lock over ends there (the preflight plans its own eviction); a flag whose process is gone, or that
 nobody refreshed for two minutes, is not a waiter.
 
-<!-- coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated-section:v1:d74e200bd39e28e832a98480e6690abd13237b97db9d7fdb3c894c50ce4fe3f9 -->
-
 **Prune.** After the pass (and `recover`) it drops parked copies whose tree was rebuilt since parking in the same
 protected parent directory. Older records without a parent identity cannot use the rebuild rule. Copies are also
 dropped when their lane is gone or already merged, when they are older than `max_days`, and, while the cold volume
 is under `min_free_gib`, oldest first. Merged and gone come from git for the lanes the records name.
-
-<!-- /coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated-section:v1:356a691cf8f080db9bb1587c92c782a85a6fb1c528cb21a27258d0943b86bd1d -->
 
 **The cost rule** (when a parked tree is worth bringing back; `cold-store.py unpark PATH`): only into an ABSENT
 tree, and only when `apparent_bytes / min(rate_floor, the park's measured rate)` is under the directory's
@@ -518,8 +502,6 @@ starts (the decision and the claim of the parked copy under build-gc's auto lock
 declined or failed unpark leaves the parked copy where it is and the build rebuilds, or restores from the seed,
 exactly as after any eviction. A direct `cargo` reaches no preflight and rebuilds cold; prune then drops the stale
 parked copy, when the rebuilt tree meets the prune rule above. `PLX_COLD_STORE=off` skips the check altogether.
-
-<!-- /coderabbit-ai-generated:v1 -->
 
 **Where the files are.** SSD: `$PLX_BUILD_CACHE/cold-store/index/<escaped origin>.json` (one record per parked
 tree: origin, kind, owning checkout and its HEAD, parked-at, file count, apparent bytes, private bytes freed, the

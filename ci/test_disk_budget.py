@@ -1783,6 +1783,72 @@ class ParkPass(Repo):
         self.assertIn(gone, facts.gone)
         self.assertNotIn(self.lanes[0], facts.gone)
 
+    def test_a_world_writable_worktree_nested_in_a_tmp_tree_still_protects_the_holder(self):
+        holder = os.path.join(self.tmpr, "holder")
+        cargo_tree(holder, size=64 * 1024, hours=30)
+        nested = os.path.join(holder, "nested-lane")
+        git(self.main, "worktree", "add", "-q", "-b", "nested-lane", nested)
+        os.chmod(nested, 0o777)
+
+        inv = self.collect()
+        self.assertNotIn(db.real(holder), {t.path for t in inv.trees},
+                         "a /tmp tree holding a 0o777 registered worktree must stay excluded")
+        self.run_pass()
+        self.assertNotIn(db.real(holder), {r["origin"] for r in self.store.records()},
+                         "a /tmp holder tree must never be parked")
+
+    def test_prune_prunes_legitimately_rebuilt_origin_and_leaves_untrusted_profile_subdirs(self):
+        self.run_pass()
+        by_origin = {r["origin"]: r for r in self.store.records()}
+        rebuilt_origin = db.real(os.path.join(self.lanes[0], "rust-modules", "target"))
+        symlink_origin = db.real(os.path.join(self.lanes[1], "rust-modules", "target"))
+        writable_origin = db.real(os.path.join(self.lanes[2], "rust-modules", "target"))
+        future = max(r["parked_at"] for r in by_origin.values()) + 3600
+
+        # 1) Legitimately rebuilt origin with a newer trusted profile output should be pruned.
+        cargo_tree(rebuilt_origin, size=64 * 1024, hours=0)
+        os.chmod(os.path.join(rebuilt_origin, "debug"), 0o755)
+        for root, dirs, files in os.walk(rebuilt_origin):
+            os.chmod(root, 0o755)
+            for name in files:
+                os.chmod(os.path.join(root, name), 0o644)
+                os.utime(os.path.join(root, name), (future, future))
+            os.utime(root, (future, future))
+
+        # 2) Origin whose profile subdir is a symlink (pointing at a newer file) must NOT prune.
+        outside = os.path.join(self.tmp, "outside-prof")
+        os.makedirs(outside, mode=0o755)
+        outside_bin = os.path.join(outside, "app")
+        write(outside_bin, 64, None)
+        os.utime(outside_bin, (future, future))
+        os.utime(outside, (future, future))
+        os.makedirs(symlink_origin, mode=0o755)
+        os.symlink(outside, os.path.join(symlink_origin, "debug"))
+        old = by_origin[symlink_origin]["parked_at"] - 60
+        os.utime(symlink_origin, (old, old))
+
+        # 3) Origin whose profile subdir is world-writable must NOT prune via unsafe child mtime.
+        os.makedirs(writable_origin, mode=0o755)
+        bad_prof = os.path.join(writable_origin, "debug")
+        os.makedirs(bad_prof)
+        os.chmod(bad_prof, 0o777)
+        bad_bin = os.path.join(bad_prof, "app")
+        write(bad_bin, 64, None)
+        os.utime(bad_bin, (future, future))
+        os.utime(bad_prof, (future, future))
+        os.utime(writable_origin, (old, old))
+
+        facts = db.prune_facts(cold, self.store, self.main, self.env)
+        dropped = self.store.prune(now=by_origin[rebuilt_origin]["parked_at"] + 60, facts=facts)
+        dropped_origins = {o for o, _, _ in dropped}
+        remaining = {r["origin"] for r in self.store.records()}
+        self.assertIn(rebuilt_origin, dropped_origins)
+        self.assertNotIn(rebuilt_origin, remaining)
+        self.assertNotIn(symlink_origin, dropped_origins)
+        self.assertIn(symlink_origin, remaining)
+        self.assertNotIn(writable_origin, dropped_origins)
+        self.assertIn(writable_origin, remaining)
+
 
 class WaitingFlag(unittest.TestCase):
     def setUp(self):

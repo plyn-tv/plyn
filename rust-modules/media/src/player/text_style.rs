@@ -167,10 +167,11 @@ pub const INTER_BOLD_WIN_EM: f64 = INTER_BOLD_WIN_ASCENT_EM + INTER_BOLD_WIN_DES
 /// `text_style::tests::inter_win_ratio` pins it to the shipped TTF.
 pub const INTER_BOLD_HHEA_ASCENT_EM: f32 = 1984.0 / 2048.0;
 
-/// The face-size multiplier for the viewer's size pick: its percentage of the Medium face (the named
-/// sizes are 0.78, 1.0, 1.25, 1.5 and 1.8; a Custom size anything from 0.5 to 2.0).
+/// The face-size multiplier for the viewer's size pick: its px over the Medium face's
+/// [`CAPTION_FACE`] (the named sizes are 28/36, 1.0, 1.25, 1.5 and 65/36; a size from the style
+/// page anything from 0.5 to 2.0).
 pub fn size_scale(size: SubtitleSize) -> f32 {
-    size.percent() as f32 / 100.0
+    size.px() as f32 / CAPTION_FACE
 }
 
 /// How far ABOVE the Low baseline the viewer's Position pick lifts the caption: the pick's gap
@@ -246,20 +247,17 @@ pub struct FontFace {
     pub win_em: f64,
     /// `sCapHeight / unitsPerEm` of that face.
     pub cap_em: f64,
+    /// What a face the package ships maps (read from its file by
+    /// `each_shipped_face_draws_the_letters_its_table_says`); `None` for the television's own, whose
+    /// file differs by set and is read where it is ([`read_system_face`], [`Self::letters`]).
+    pub drawn: Option<Drawn>,
 }
 
 /// Inter Bold's cap height over its em (`1490 / 2048`): the cap height every face is sized to.
 pub const INTER_CAP_EM: f64 = 1490.0 / 2048.0;
 
-// The shipped alternative faces (`pkg/subfont-*.ttf`, SIL OFL 1.1), read from their OS/2 and head
-// tables; `text_style::tests::subtitle_face_metrics_match_the_shipped_files` reads the files.
-/// Atkinson Hyperlegible Next Bold: upm 1000, win 996 + 411, cap height 668. Latin only: Cyrillic,
-/// Greek and the other scripts fall back to Inter and the Noto faces.
-pub const ATKINSON_WIN_EM: f64 = (996.0 + 411.0) / 1000.0;
-pub const ATKINSON_CAP_EM: f64 = 668.0 / 1000.0;
-/// Open Sans Bold: upm 2048, win 2302 + 651, cap height 1462.
-pub const OPEN_SANS_WIN_EM: f64 = (2302.0 + 651.0) / 2048.0;
-pub const OPEN_SANS_CAP_EM: f64 = 1462.0 / 2048.0;
+// The shipped alternative face (`pkg/subfont-arimo-bold.ttf`, SIL OFL 1.1), read from its OS/2 and
+// head tables; `text_style::tests::subtitle_face_metrics_match_the_shipped_files` reads the file.
 /// Arimo Bold (Arial's metrics): upm 2048, win 2136 + 797, cap height 1409.
 pub const ARIMO_WIN_EM: f64 = (2136.0 + 797.0) / 2048.0;
 pub const ARIMO_CAP_EM: f64 = 1409.0 / 2048.0;
@@ -274,30 +272,22 @@ impl FontFace {
                 files: FaceFiles::Builtin,
                 win_em: INTER_BOLD_WIN_EM,
                 cap_em: INTER_CAP_EM,
+                // the Noto faces were cut for exactly what Inter lacks
+                drawn: Some(Drawn::named(&[], false)),
             },
             // The television's own UI typeface (`/usr/share/fonts`, webOS 4.x): one 500-weight face
             // whose family record reads "LG Display-Regular", drawn at its own weight. Measured on an
-            // OLED55C8 (webOS 4.4.3): upm 1000, win 950 + 220, cap height 711.
+            // OLED55C8 (webOS 4.4.3): upm 1000, win 950 + 220, cap height 711. What it draws is read
+            // from the set's own file at boot (on that set: Thai, Arabic, Hebrew and CJK past Latin,
+            // Greek and Cyrillic, 43,457 codepoints; a few rare letters, Azerbaijani ə among them,
+            // fall back one by one).
             SubtitleFont::LgDisplay => FontFace {
                 family: "LG Display-Regular",
                 bold: false,
                 files: FaceFiles::System("/usr/share/fonts/LG_Display-Regular.ttf"),
                 win_em: 1170.0 / 1000.0,
                 cap_em: 711.0 / 1000.0,
-            },
-            SubtitleFont::Atkinson => FontFace {
-                family: "Atkinson Hyperlegible Next",
-                bold: true,
-                files: FaceFiles::Bundled(&["subfont-atkinson-bold.ttf"]),
-                win_em: ATKINSON_WIN_EM,
-                cap_em: ATKINSON_CAP_EM,
-            },
-            SubtitleFont::OpenSans => FontFace {
-                family: "Open Sans",
-                bold: true,
-                files: FaceFiles::Bundled(&["subfont-opensans-bold.ttf"]),
-                win_em: OPEN_SANS_WIN_EM,
-                cap_em: OPEN_SANS_CAP_EM,
+                drawn: None,
             },
             SubtitleFont::Arimo => FontFace {
                 family: "Arimo",
@@ -305,6 +295,7 @@ impl FontFace {
                 files: FaceFiles::Bundled(&["subfont-arimo-bold.ttf"]),
                 win_em: ARIMO_WIN_EM,
                 cap_em: ARIMO_CAP_EM,
+                drawn: Some(Drawn::named(&["Hebrew"], false)),
             },
         }
     }
@@ -320,6 +311,165 @@ pub fn font_size_for(scale: f32, font: SubtitleFont) -> f64 {
 /// [`line_spacing`] for the face of `font`: the pitch stays `CAPTION_LINE_PITCH * scale`.
 pub fn line_spacing_for(scale: f32, font: SubtitleFont) -> f64 {
     CAPTION_LINE_PITCH as f64 * scale as f64 - font_size_for(scale, font)
+}
+
+/// **The letters a subtitle's language is written in**, grouped as the bundled fallback faces split them
+/// (`pkg/fonts/subs/manifest.json`, cut by `tools/cut-noto-subs.py`): a letter the viewer's face does not
+/// map is drawn by those faces (`ass::fonts`), so a face pick changes nothing for a subtitle written in
+/// a script the face lacks. The player's Style menu and the subtitle style page say so
+/// ([`falls_back`]) rather than leave the pick looking broken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Letters {
+    /// Latin, Greek and Cyrillic: the manifest's `inter` bucket.
+    Inter,
+    /// The script one bundled Noto face is cut for: its index in [`SCRIPT_LANGUAGES`].
+    Script(usize),
+    /// Chinese, Japanese and Korean (the manifest's `cjk` bucket): Noto Sans CJK's.
+    Cjk,
+}
+
+/// The manifest's Noto faces in its order (`faces[].script`), each with the languages (ISO 639-1)
+/// written in its script and five of its common letters, what a face is probed with
+/// ([`Drawn::of_coverage`]). The manifest's own `sample` is the cut's rarest letters, which a face
+/// that draws the script's everyday text can lack (the set's LG Display maps basic Arabic, not
+/// U+0620). `letters_match_the_fallback_manifest` holds the names and languages equal to the manifest.
+pub const SCRIPT_LANGUAGES: [(&str, &[&str], &str); 22] = [
+    ("Thai", &["th"], "กขคงจ"),
+    ("Lao", &["lo"], "ກຂຄງຈ"),
+    ("Khmer", &["km"], "កខគឃង"),
+    ("Myanmar", &["my"], "ကခဂဃင"),
+    ("Devanagari", &["hi", "mr", "ne", "sa", "pi", "bh", "ks", "sd"], "कखगघङ"),
+    ("Bengali", &["bn", "as"], "কখগঘঙ"),
+    ("Gurmukhi", &["pa"], "ਕਖਗਘਙ"),
+    ("Gujarati", &["gu"], "કખગઘઙ"),
+    ("Tamil", &["ta"], "கஙசஞட"),
+    ("Telugu", &["te"], "కఖగఘఙ"),
+    ("Kannada", &["kn"], "ಕಖಗಘಙ"),
+    ("Malayalam", &["ml"], "കഖഗഘങ"),
+    ("Sinhala", &["si"], "කඛගඝඞ"),
+    ("Oriya", &["or"], "କଖଗଘଙ"),
+    ("Tibetan", &["bo", "dz"], "ཀཁགངཅ"),
+    ("Arabic", &["ar", "fa", "ur", "ps", "ug", "ha"], "ابتثج"),
+    ("Hebrew", &["he", "yi"], "אבגדה"),
+    ("Thaana", &["dv"], "ހށނރބ"),
+    ("Georgian", &["ka"], "აბგდე"),
+    ("Armenian", &["hy"], "աբգդե"),
+    ("Ethiopic", &["am", "ti"], "ሀለሐመሠ"),
+    ("CanadianAboriginal", &["iu", "cr", "oj"], "ᐁᐃᐅᐊᐸ"),
+];
+/// The manifest's `cjk` bucket, by primary subtag, and the line a face is probed with for it.
+const CJK_LANGUAGES: [&str; 3] = ["ja", "zh", "ko"];
+const CJK_SAMPLE: &str = "字幕はこう見えます자막";
+/// The manifest's `uncovered` languages: no bundled face draws their script (or, for Mongolian, the
+/// script a subtitle is in cannot be told from the tag), so nothing is said about them.
+const UNCOVERED_LANGUAGES: [&str; 3] = ["ii", "ae", "mn"];
+
+/// The letters a subtitle in the language `tag` is written in (a stream's ISO 639-2 `languageCode`,
+/// an account's `"pt-BR"`): `None` for an empty, unknown or uncovered language.
+pub fn letters_of(tag: &str) -> Option<Letters> {
+    let code = plx_data::metadata::two_letter_code(tag)?;
+    let code = code.as_str();
+    if CJK_LANGUAGES.contains(&code) {
+        return Some(Letters::Cjk);
+    }
+    if let Some(i) = SCRIPT_LANGUAGES.iter().position(|(_, languages, _)| languages.contains(&code)) {
+        return Some(Letters::Script(i));
+    }
+    // every other language of the account catalog is the `inter` bucket's
+    let catalogued = plx_plex::plex::languages::LANGUAGES.iter().any(|l| l.code.split('-').next() == Some(code));
+    (catalogued && !UNCOVERED_LANGUAGES.contains(&code)).then_some(Letters::Inter)
+}
+
+/// What a face maps past Latin, Greek and Cyrillic (which every face draws): one bit per
+/// [`SCRIPT_LANGUAGES`] entry, and whether it maps Chinese, Japanese and Korean.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Drawn {
+    pub scripts: u32,
+    pub cjk: bool,
+}
+
+impl Drawn {
+    /// A face that maps the scripts named (by their [`SCRIPT_LANGUAGES`] names).
+    fn named(scripts: &[&str], cjk: bool) -> Drawn {
+        let bits = SCRIPT_LANGUAGES.iter().enumerate().filter(|(_, (name, ..))| scripts.contains(name)).fold(0, |b, (i, _)| b | 1 << i);
+        Drawn { scripts: bits, cjk }
+    }
+
+    /// What a face with the cmap `cov` maps, each script probed with its common letters.
+    pub fn of_coverage(cov: &plx_base::fontcov::Coverage) -> Drawn {
+        let covers = |text: &str| text.chars().all(|c| cov.contains(c as u32));
+        let bits = SCRIPT_LANGUAGES.iter().enumerate().filter(|(_, (.., sample))| covers(sample)).fold(0, |b, (i, _)| b | 1 << i);
+        Drawn { scripts: bits, cjk: covers(CJK_SAMPLE) }
+    }
+
+    pub fn draws(self, letters: Letters) -> bool {
+        match letters {
+            Letters::Inter => true,
+            Letters::Script(i) => self.scripts & (1 << i) != 0,
+            Letters::Cjk => self.cjk,
+        }
+    }
+
+    /// The scripts' names, for the boot log.
+    fn names(self) -> Vec<&'static str> {
+        let mut out: Vec<&str> = SCRIPT_LANGUAGES.iter().enumerate().filter(|(i, _)| self.scripts & (1 << i) != 0).map(|(_, (n, ..))| *n).collect();
+        if self.cjk {
+            out.push("CJK");
+        }
+        out
+    }
+}
+
+/// What the television's own face draws (LG Display, the one [`FaceFiles::System`] face), read from
+/// the set's file once at boot ([`read_system_face`]): its file differs by model, firmware and
+/// region, so it is never assumed. Unset on a host, before the read and where the file is unreadable.
+static SYSTEM_FACE: std::sync::OnceLock<Drawn> = std::sync::OnceLock::new();
+
+/// **Read the television face's cmap**, once, at boot beside `devcaps::probe`: only the `cmap` table is
+/// read (`plx_base::fontcov::of_file`, the reader the app's own fonts use), and the file is closed before
+/// it is decoded. Logs what it found, e.g. on the OLED55C8 (webOS 4.4.3):
+/// `subtitle font: LG Display-Regular draws Thai Arabic Hebrew CJK (read in 4 ms)`.
+pub fn read_system_face() {
+    for font in SubtitleFont::LADDER {
+        let face = FontFace::of(font);
+        let FaceFiles::System(path) = face.files else { continue };
+        let t0 = std::time::Instant::now();
+        match plx_base::fontcov::of_file(std::path::Path::new(path)) {
+            Ok(cov) => {
+                let drawn = Drawn::of_coverage(&cov);
+                let _ = SYSTEM_FACE.set(drawn);
+                plx_base::eventlog::log(&format!(
+                    "subtitle font: {} draws {} (read in {} ms)",
+                    face.family,
+                    drawn.names().join(" "),
+                    t0.elapsed().as_millis()
+                ));
+            }
+            Err(e) => plx_base::eventlog::log(&format!("subtitle font: {} unreadable at {path} ({e}): nothing said of it", face.family)),
+        }
+    }
+}
+
+impl FontFace {
+    /// What this face maps: a shipped face's table ([`Self::drawn`]), the television's as read at boot,
+    /// `None` before that read or where it failed.
+    pub fn letters(&self) -> Option<Drawn> {
+        match self.files {
+            FaceFiles::System(_) => SYSTEM_FACE.get().copied(),
+            FaceFiles::Builtin | FaceFiles::Bundled(_) => self.drawn,
+        }
+    }
+}
+
+/// Whether a subtitle in the language `tag` is drawn in the bundled Noto faces rather than in the face
+/// of `font`, because that face lacks its letters: what the player's Style menu and the subtitle style
+/// page say beside the face. `false` when the face draws them, when the language is unknown, and when
+/// what the face draws is not known (the television's face before its read).
+pub fn falls_back(font: SubtitleFont, tag: &str) -> bool {
+    match (letters_of(tag), FontFace::of(font).letters()) {
+        (Some(letters), Some(drawn)) => !drawn.draws(letters),
+        _ => false,
+    }
 }
 
 /// The viewer picks the synthesized header is a function of.
@@ -372,7 +522,7 @@ impl TextStyle {
     /// A number that differs for every distinct set of picks, so a stored copy is stale exactly
     /// when the header it was built for no longer matches.
     pub fn generation(&self) -> u32 {
-        ((self.size.percent() as u32 * SubtitlePosition::LADDER.len() as u32 + self.position.index() as u32)
+        ((self.size.px() as u32 * SubtitlePosition::LADDER.len() as u32 + self.position.index() as u32)
             * SubtitleTone::LADDER.len() as u32
             + self.tone.index() as u32)
             * SubtitleFont::LADDER.len() as u32
@@ -500,7 +650,8 @@ mod tests {
     #[test]
     fn scales_and_lifts_are_todays() {
         let scales: Vec<f32> = SubtitleSize::LADDER.iter().map(|s| size_scale(*s)).collect();
-        assert_eq!(scales, [0.78, 1.0, 1.25, 1.5, 1.8]);
+        // the named sizes in px over the 36 px face: the old 0.78 and 1.8 to the nearest px
+        assert_eq!(scales, [28.0 / 36.0, 1.0, 1.25, 1.5, 65.0 / 36.0]);
         let named = [SubtitlePosition::LOW, SubtitlePosition::MIDDLE, SubtitlePosition::HIGH];
         let lifts: Vec<f32> = named.iter().map(|p| position_lift(*p)).collect();
         assert_eq!(lifts, [0.0, 160.0, 320.0]);
@@ -720,6 +871,82 @@ mod tests {
             assert!((win - face.win_em).abs() < 1e-9, "{font:?} win {win} vs {}", face.win_em);
             assert!((cap - face.cap_em).abs() < 1e-9, "{font:?} cap {cap} vs {}", face.cap_em);
         }
+    }
+
+    /// The language groups are the fallback manifest's: its Noto faces in order with their languages,
+    /// its `cjk` bucket and its `uncovered` languages, so a face cut for a new script cannot go unsaid.
+    #[test]
+    fn letters_match_the_fallback_manifest() {
+        let manifest: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../pkg/fonts/subs/manifest.json")).expect("the manifest parses");
+        let strings = |v: &serde_json::Value| -> Vec<String> {
+            v.as_array().expect("a list").iter().map(|s| s.as_str().expect("a string").to_string()).collect()
+        };
+        let faces: Vec<(String, Vec<String>)> = manifest["faces"]
+            .as_array()
+            .expect("faces")
+            .iter()
+            .map(|f| (f["script"].as_str().expect("a script").to_string(), strings(&f["languages"])))
+            .collect();
+        let ours: Vec<(String, Vec<String>)> =
+            SCRIPT_LANGUAGES.iter().map(|(s, l, _)| (s.to_string(), l.iter().map(|l| l.to_string()).collect())).collect();
+        assert_eq!(ours, faces);
+        let mut cjk: Vec<String> = strings(&manifest["buckets"]["cjk"]).iter().map(|c| c.split('-').next().unwrap().to_string()).collect();
+        cjk.dedup();
+        assert_eq!(cjk, CJK_LANGUAGES);
+        let uncovered: Vec<String> = manifest["uncovered"].as_array().unwrap().iter().flat_map(|u| strings(&u["languages"])).collect();
+        assert_eq!(uncovered, UNCOVERED_LANGUAGES);
+        for code in strings(&manifest["buckets"]["inter"]) {
+            assert_eq!(letters_of(&code), Some(Letters::Inter), "{code}");
+        }
+        // a stream's ISO 639-2 tag, an account's regional one, an unknown one
+        let arabic = SCRIPT_LANGUAGES.iter().position(|(s, ..)| *s == "Arabic");
+        assert_eq!(letters_of("ara"), arabic.map(Letters::Script));
+        assert_eq!(letters_of("jpn"), Some(Letters::Cjk));
+        assert_eq!(letters_of("zh-TW"), Some(Letters::Cjk));
+        assert_eq!(letters_of("pt-BR"), Some(Letters::Inter));
+        assert_eq!((letters_of(""), letters_of("und"), letters_of("ii")), (None, None, None));
+    }
+
+    /// What each shipped face draws, read from its file's cmap: every language of the `inter` bucket
+    /// by its native name, then the probe the television's face is read with at boot
+    /// ([`Drawn::of_coverage`]) gives each shipped face's table. Each script's common letters are
+    /// also drawn by its own Noto face, so the probe never calls a script missing that a face cut for
+    /// it draws. The television's face is unread on a host, so nothing is said of it.
+    #[test]
+    fn each_shipped_face_draws_the_letters_its_table_says() {
+        use plx_plex::plex::session::SubtitleFont;
+        let manifest: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../pkg/fonts/subs/manifest.json")).expect("the manifest parses");
+        let pkg = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../pkg");
+        for font in SubtitleFont::LADDER {
+            let face = FontFace::of(font);
+            let read;
+            let coverage = match face.files {
+                FaceFiles::Builtin => plx_base::fontcov::shipped("appfont-bold.ttf").as_ref().expect("Inter Bold"),
+                FaceFiles::Bundled(files) => {
+                    read = plx_base::fontcov::of_file(&pkg.join(files[0])).expect("a shipped face");
+                    &read
+                }
+                FaceFiles::System(_) => {
+                    assert_eq!(face.letters(), None, "unread on a host");
+                    continue;
+                }
+            };
+            for code in manifest["buckets"]["inter"].as_array().unwrap().iter().map(|c| c.as_str().unwrap()) {
+                let name = plx_plex::plex::languages::label(code);
+                assert!(name.chars().all(|c| c.is_whitespace() || coverage.contains(c as u32)), "{font:?} lacks a letter of {code}'s name {name:?}");
+            }
+            assert_eq!(face.letters(), Some(Drawn::of_coverage(coverage)), "{font:?}");
+        }
+        for (i, f) in manifest["faces"].as_array().unwrap().iter().enumerate() {
+            let noto = plx_base::fontcov::of_file(&pkg.join("fonts/subs").join(f["file"].as_str().unwrap())).expect("a Noto face");
+            assert!(Drawn::of_coverage(&noto).draws(Letters::Script(i)), "{} lacks its own common letters", SCRIPT_LANGUAGES[i].0);
+        }
+        assert!(falls_back(SubtitleFont::Arimo, "ara") && !falls_back(SubtitleFont::Arimo, "heb"));
+        assert!(falls_back(SubtitleFont::Inter, "jpn") && !falls_back(SubtitleFont::Inter, "fin"));
+        assert!(!falls_back(SubtitleFont::LgDisplay, "ara"), "the television's face, unread, is not claimed");
+        assert!(!falls_back(SubtitleFont::Inter, ""), "no language, nothing to say");
     }
 
     /// Every face draws Inter's cap height at a size, and the line pitch is the same for every face.

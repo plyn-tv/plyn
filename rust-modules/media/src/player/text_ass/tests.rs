@@ -506,7 +506,7 @@ fn header_follows_the_viewers_size_and_position() {
     let an1 = h.lines().find(|l| l.starts_with("Style: An1,")).unwrap();
     assert!(an1.contains(",1,390,390,417,-1"), "{an1}");
     let small = header(&TextStyle { size: SubtitleSize::Small, position: SubtitlePosition::MIDDLE, ..TextStyle::default() });
-    assert!(style_lines(&small)[0].contains(",40.16,"), "{}", style_lines(&small)[0]);
+    assert!(style_lines(&small)[0].contains(",40.04,"), "28 * 1.4302: {}", style_lines(&small)[0]);
     assert!(style_lines(&small)[0].contains(",2,664,664,257,-1"));
 }
 

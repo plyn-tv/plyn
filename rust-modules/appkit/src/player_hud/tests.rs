@@ -1434,7 +1434,7 @@ fn a_two_line_cue_at_huge_stays_two_lines_at_full_size() {
 fn caption_lines_stay_inside_the_wrap_width() {
     use plx_plex::plex::session::SubtitleSize;
     let widths: Vec<f32> = SubtitleSize::LADDER.iter().map(|&s| wrap_width(size_scale(s))).collect();
-    assert_eq!(widths, [760.0 * 0.78, 760.0, 950.0, 1140.0, 1368.0]);
+    assert_eq!(widths, [760.0 * (28.0 / 36.0), 760.0, 950.0, 1140.0, 760.0 * (65.0 / 36.0)]);
     assert!(widths.iter().all(|&w| w <= 1440.0), "{widths:?}");
     assert_eq!(wrap_width(10.0), 1440.0, "any size is capped at 75% of 1920");
     let measure = |s: &str| s.chars().count() as f32 * 10.0;
@@ -1514,14 +1514,14 @@ fn image_sub_lift_follows_the_band() {
 }
 
 /// **A size above Huge is held on the screen at the bound**, not inside `SAFE`: the style page reaches
-/// `SubtitleSize::MAX_PCT` (200 %), which `min_controls_top_y` deliberately does not promise (it follows the
+/// `SubtitleSize::MAX_PX` (72 px, twice Medium), which `min_controls_top_y` deliberately does not promise (it follows the
 /// named sizes, so a HUD package's bound does not move with the style page's range). The bespoke draw's
 /// block top and the bitmap lift's top both stay at or below the screen's top edge.
 #[test]
 fn a_size_above_huge_stays_on_screen_at_the_bound() {
     use plx_plex::plex::session::{SubtitlePosition, SubtitleSize};
     let band = HudBand::from_controls_top(min_controls_top_y());
-    let (size, position) = (SubtitleSize::from_percent(SubtitleSize::MAX_PCT), SubtitlePosition::HIGH);
+    let (size, position) = (SubtitleSize::from_px(SubtitleSize::MAX_PX), SubtitlePosition::HIGH);
     let (scale, baseline, floor) = caption_geometry_for(size, position, true, band);
     assert!(caption_layout(CAPTION_ANCHOR_LINES, scale, baseline, floor).top >= 0.0, "the drawn block is on the screen");
     let height = CAPTION_ANCHOR_LINES as f32 * CAPTION_LINE_PITCH * size_scale(size);

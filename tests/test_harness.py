@@ -885,7 +885,7 @@ class ReplayFixtures(unittest.TestCase):
             self.assertEqual(tuple(re.findall(r'#\[serde\(rename = "([^"]+)"\)\]', body)), tool['UI_ENUMS'][key])
         # Size and position are numbers with named presets: the names are the deserializer's own list,
         # the numeric domain its consts.
-        for key, name, low, high, step in (('subtitle_size', 'SubtitleSize', 'MIN_PCT', 'MAX_PCT', None),
+        for key, name, low, high, step in (('subtitle_size', 'SubtitleSize', 'MIN_PX', 'MAX_PX', None),
                                            ('subtitle_position', 'SubtitlePosition', 'MIN_PX', 'MAX_PX', 'STEP_PX')):
             de = re.search(r"impl<'de> Deserialize<'de> for " + name + r" \{.*?unknown_variant\(&name, &\[(.*?)\]\)", session, re.S).group(1)
             self.assertEqual(tuple(re.findall(r'"([^"]+)"', de)), tool['UI_ENUMS'][key])

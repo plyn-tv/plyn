@@ -104,6 +104,12 @@ const ATMOS_CHARCOAL: [f32; 4] = rgb8(0x18, 0x18, 0x1a);
 const ATMOS_WARM_GREY: [f32; 4] = rgb8(0x4a, 0x46, 0x40);
 const ATMOS_UMBER: [f32; 4] = rgb8(0x5e, 0x3e, 0x24);
 const ATMOS_ASH: [f32; 4] = rgb8(0x42, 0x42, 0x4a);
+// Sample frame — the four corners of the subtitle style page's generated picture: a night-dark
+// top over a stone-grey bottom, so a caption is judged over a light ground as well as a dark one.
+const SAMPLE_SLATE: [f32; 4] = rgb8(0x2e, 0x36, 0x42);
+const SAMPLE_NIGHT: [f32; 4] = rgb8(0x1c, 0x20, 0x28);
+const SAMPLE_STONE: [f32; 4] = rgb8(0x6e, 0x70, 0x6c);
+const SAMPLE_PALE_STONE: [f32; 4] = rgb8(0x9a, 0x9a, 0x92);
 
 // Semantic — amber / red / green: state and verdict, never decoration.
 const AMBER_300: [f32; 4] = rgb8(0xfa, 0xb8, 0x2e);
@@ -1016,6 +1022,12 @@ pub const WASH_LIVE_TV_W: f32 = 0.5;
 /// [`crate::route_screen::RouteGround`] uses that instead.
 pub const ROUTE_GROUND_FALLBACK: [[f32; 4]; 4] =
     [ATMOS_WARM_GREY, ATMOS_CHARCOAL, ATMOS_UMBER, ATMOS_ASH];
+/// The subtitle style page's sample picture (`Settings > Audio & Subtitles > Subtitle style`): a
+/// neutral frame generated in code rather than a shipped photograph, so the package carries no
+/// image and the page no credit. Dark at the top, as most film frames are, and lightest at the
+/// bottom left, under the caption, so the outline is judged against a bright ground too. Corner
+/// order is `Painter::ambient`'s: top-left, top-right, bottom-right, bottom-left.
+pub const SUBTITLE_SAMPLE_GROUND: [[f32; 4]; 4] = [SAMPLE_SLATE, SAMPLE_NIGHT, SAMPLE_STONE, SAMPLE_PALE_STONE];
 /// Warm amber Continue-Watching progress fill (Plex-specific; no player equivalent). `#fab82e`.
 pub const RESUME_FILL: [f32; 4] = with_a(AMBER_300, 0.95);
 /// Plex's own "Plex Pass" gold, `#e5a00d` — a BRAND REFERENCE, not a palette member

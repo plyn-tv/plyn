@@ -291,7 +291,7 @@ fn caption_layout(lines: usize, scale: f32, baseline: f32, floor: f32) -> Captio
 /// pixel so the bound is never optimistic. A plain fn on purpose: a lazy static would be a new
 /// global. Not a `MAX_*` constant, so `ci/list-caps.ini` has nothing to classify.
 ///
-/// A size the style page sets above Huge (to `SubtitleSize::MAX_PCT`, 200 %) is not what this bound
+/// A size the style page sets above Huge (to `SubtitleSize::MAX_PX`, 72 px) is not what this bound
 /// promises: under a band at the bound such a block is held on the screen by the layout's own fit and
 /// the lift's clamp, not inside `SAFE` (`a_size_above_huge_stays_on_screen_at_the_bound`). Raising the
 /// bound to it would fail every HUD package whose control row sits between the two tops.

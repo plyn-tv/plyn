@@ -97,11 +97,11 @@ UI_ENUMS = {
     'dolby_vision_mode': ('auto', 'off'),
     'deck_press': ('details', 'play'),
 }
-# The two caption settings a profile may also hold as a number: a size in percent and a position as
+# The two caption settings a profile may also hold as a number: a size as the face's px and a position as
 # the px gap above the bottom edge (`SubtitleSize`/`SubtitlePosition`'s own serializers write a
 # preset's name, else the number). (low, high, step); tests/test_harness.py ties them to the Rust consts.
 UI_NUMBERS = {
-    'subtitle_size': (50, 200, 1),
+    'subtitle_size': (18, 72, 1),
     'subtitle_position': (10, 420, 10),
 }
 LANGUAGE_ENUM = ('system', 'en', 'es', 'be', 'ca', 'fr', 'it', 'pt', 'de', 'hu', 'ru', 'pl', 'nl', 'hr', 'sq')

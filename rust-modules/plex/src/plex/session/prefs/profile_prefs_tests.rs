@@ -53,7 +53,7 @@ fn the_record_has_one_field_for_each_setting_with_a_legacy_fallback() {
         subtitle_tone: Some(SubtitleTone::Silver),
         subtitle_size: Some(SubtitleSize::Large),
         subtitle_position: Some(SubtitlePosition::HIGH),
-        subtitle_font: Some(crate::plex::session::SubtitleFont::Atkinson),
+        subtitle_font: Some(crate::plex::session::SubtitleFont::Arimo),
         hdr_overlay_brightness: Some(HdrOverlayBrightness::Half),
         next_episode_mode: Some(NextEpisodeMode::AfterCredits),
         skip_interval: Some(SkipInterval::Seconds30),

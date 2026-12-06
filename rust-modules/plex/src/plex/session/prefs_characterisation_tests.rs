@@ -225,8 +225,9 @@ fn scalar_garbage_null_and_future_spellings_read_todays_fallback() {
     for scalar in scalars() {
         let garbage = [json!("garbage"), json!(42), Value::Null, json!([]), json!({"x":1}), scalar.future.clone()];
         for value in garbage {
-            // The position's gap in px is a number: 42 is a valid pick for it (the nearest rung).
-            if scalar.key == "subtitle_position" && value == json!(42) {
+            // The position's gap and the size are numbers of px: 42 is a valid pick for either (the
+            // position's nearest rung, a size between Medium and Large).
+            if (scalar.key == "subtitle_position" || scalar.key == "subtitle_size") && value == json!(42) {
                 continue;
             }
             let legacy_session = legacy_from(json!({ scalar.key: value.clone() }));

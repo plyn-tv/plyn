@@ -147,9 +147,9 @@ packed_by_index!(DetailAutoplay = 0, MarkerSkipMode = 1, DolbyVisionMode = 0, In
 
 /// Packed as its percentage, so any size round-trips; its seed is Medium's.
 impl Packed for SubtitleSize {
-    const SEED: u16 = SubtitleSize::Medium.percent();
-    fn to_bits(self) -> u16 { self.percent() }
-    fn from_bits(b: u16) -> Self { SubtitleSize::from_percent(b) }
+    const SEED: u16 = SubtitleSize::Medium.px();
+    fn to_bits(self) -> u16 { self.px() }
+    fn from_bits(b: u16) -> Self { SubtitleSize::from_px(b) }
 }
 
 /// Packed by its place on the px ladder; its seed is Low's place, not a literal.
@@ -1056,6 +1056,10 @@ pub fn select_subtitle_position(position: SubtitlePosition, reply: Option<Sender
 
 pub fn subtitle_font() -> SubtitleFont { SubtitleFontPref::live() }
 pub fn restore_subtitle_font(font: SubtitleFont) { restore_live::<SubtitleFontPref>(font) }
+/// [`select_subtitle_size`] for the caption face.
+pub fn select_subtitle_font(font: SubtitleFont, reply: Option<Sender<bool>>) {
+    choose::<SubtitleFontPref>(font, How::Optimistic(reply));
+}
 
 pub fn hdr_overlay_brightness() -> HdrOverlayBrightness { HdrOverlayBrightnessPref::live() }
 pub fn restore_hdr_overlay_brightness(brightness: HdrOverlayBrightness) {

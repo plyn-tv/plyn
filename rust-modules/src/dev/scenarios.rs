@@ -1372,7 +1372,7 @@ fn settings_boot_arm(app: &mut App, fr: &mut Frame) {
                 plx_base::eventlog::log(&format!("BADTRIGGER settings-boot target {target:?} unknown; opened root instead"));
                 plx_screens::family::SettingsPage::Root
             });
-            // `/tmp/plxnative-subfont=<inter|lg_display|atkinson|open_sans|arimo>`: the live subtitle font for
+            // `/tmp/plxnative-subfont=<inter|lg_display|arimo>`: the live subtitle font for
             // this run (no write), so the subtitle style page's face preview can be captured on a dev boot,
             // whose unseated profile cannot save a pick.
             if let Some(font) = plx_base::devtrig::read("subfont")

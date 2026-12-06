@@ -197,6 +197,9 @@ fn pick_row(id: &TrackRow) -> Option<PickRow> {
         | TrackRow::SubForcedOnly
         | TrackRow::Timing
         | TrackRow::Style
+        | TrackRow::StyleEditor
+        | TrackRow::OpenField(_)
+        | TrackRow::Choice(..)
         | TrackRow::OpenSearch
         | TrackRow::SearchLang
         | TrackRow::SearchRetry
@@ -211,7 +214,7 @@ fn pick_page(page: TrackPage) -> PickPage {
     match page {
         TrackPage::OtherLanguages => PickPage::OtherLanguages,
         TrackPage::Language(stream) => PickPage::Language(stream),
-        TrackPage::Search | TrackPage::SearchLanguage => {
+        TrackPage::Style | TrackPage::Picker(_) | TrackPage::Search | TrackPage::SearchLanguage => {
             unreachable!("a row that opens {page:?} has no row in this panel, so it is demoted before its kind is read")
         }
     }

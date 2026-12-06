@@ -801,14 +801,14 @@ fn live_cell_indices_are_pinned() {
         assert_eq!(DECK_PRESS.raw(), index, "{press:?}");
     }
     assert_eq!(DeckPress::from_index(250), DeckPress::Details);
-    // a size is packed as its percentage, so a Custom size round-trips
+    // a size is packed as its px, so a size between the named ones round-trips
     for (size, index) in [
-        (SubtitleSize::Small, 78),
-        (SubtitleSize::Medium, 100),
-        (SubtitleSize::Large, 125),
-        (SubtitleSize::ExtraLarge, 150),
-        (SubtitleSize::Huge, 180),
-        (SubtitleSize::from_percent(115), 115),
+        (SubtitleSize::Small, 28),
+        (SubtitleSize::Medium, 36),
+        (SubtitleSize::Large, 45),
+        (SubtitleSize::ExtraLarge, 54),
+        (SubtitleSize::Huge, 65),
+        (SubtitleSize::from_px(40), 40),
     ] {
         restore_subtitle_size(size);
         assert_eq!(SUBTITLE_SIZE.raw(), index, "{size:?}");
@@ -891,7 +891,7 @@ fn unrestored_cells_hold_their_seeds() {
     assert_eq!(NEXT_EPISODE_MODE.raw(), 0);
     assert_eq!(SKIP_INTERVAL.raw(), 1);
     assert_eq!(DECK_PRESS.raw(), 0);
-    assert_eq!(SUBTITLE_SIZE.raw(), 100);
+    assert_eq!(SUBTITLE_SIZE.raw(), SubtitleSize::Medium.px());
     assert_eq!(SUBTITLE_POSITION.raw(), u16::from(SubtitlePosition::LOW.index()));
     assert_eq!(QUALITY.raw(), 1);
     assert_eq!(quality(), Quality::Original);

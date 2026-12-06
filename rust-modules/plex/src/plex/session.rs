@@ -1071,8 +1071,10 @@ impl SubtitleTone {
 /// `FontFace` holds each face's family, file and metrics); authored ASS/SSA keeps its own fonts and
 /// picture subtitles have none. Absence is `Inter`, the face every build before this preference
 /// drew. `LgDisplay` is the television's own system typeface, read from the set's font directory
-/// rather than shipped; a set without it draws Inter. Spelling on disk is explicit, like every other
-/// persisted ladder here.
+/// rather than shipped; a set without it draws Inter. `Arimo` (Arial's metrics, the classic subtitle
+/// look) is the one face the package ships for this, covering Latin, Greek, Cyrillic and Hebrew. A
+/// letter a face lacks is drawn in Inter or the Noto faces. Spelling on disk is explicit, like every
+/// other persisted ladder here.
 #[derive(Serialize, Deserialize, Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SubtitleFont {
     #[default]
@@ -1080,23 +1082,13 @@ pub enum SubtitleFont {
     Inter,
     #[serde(rename = "lg_display")]
     LgDisplay,
-    #[serde(rename = "atkinson")]
-    Atkinson,
-    #[serde(rename = "open_sans")]
-    OpenSans,
     #[serde(rename = "arimo")]
     Arimo,
 }
 
 impl SubtitleFont {
     /// Every face, in the order the subtitle style page's Font tab steps through them.
-    pub const LADDER: [SubtitleFont; 5] = [
-        SubtitleFont::Inter,
-        SubtitleFont::LgDisplay,
-        SubtitleFont::Atkinson,
-        SubtitleFont::OpenSans,
-        SubtitleFont::Arimo,
-    ];
+    pub const LADDER: [SubtitleFont; 3] = [SubtitleFont::Inter, SubtitleFont::LgDisplay, SubtitleFont::Arimo];
 
     /// An in-memory index back to a face (the live cell packs it): out of range is `Inter`, never a
     /// neighbouring face, for the reason [`SubtitleTone::from_index`] gives.
@@ -1109,12 +1101,18 @@ impl SubtitleFont {
     }
 }
 
-/// The persisted subtitle text sizes, smallest first — one per PROFILE, like [`SubtitleTone`]: a
-/// legible caption size is as much about the viewer's eyes as the panel and the couch distance, and
-/// two people on one couch differ. A profile that has not picked reads the install's older key.
-/// Absence is `Medium`, which is the caption face every build before this
-/// preference drew (`appkit::player_hud`'s hardcoded `sz = 36`). Spelling on disk is explicit, like
-/// every other persisted ladder here.
+/// The persisted subtitle text size: the caption face's em in px of the 1920x1080 canvas (the size a
+/// font is set at), one per PROFILE, like [`SubtitleTone`]: a legible caption size is as much about
+/// the viewer's eyes as the panel and the couch distance, and two people on one couch differ. A
+/// profile that has not picked reads the install's older key. Absence is [`Self::Medium`], 36 px,
+/// the caption face every build before this preference drew (`appkit::player_hud`'s hardcoded
+/// `sz = 36`). A face other than Inter is set so its capitals stand as tall as Inter's at this size
+/// (`media::player::text_style::font_size_for`), so a size reads the same in every font.
+///
+/// The subtitle style page offers every [`Self::STEP_PX`] from [`Self::MIN_PX`] to [`Self::MAX_PX`];
+/// the player's Style menu offers the five named sizes. The named sizes keep their spelling on disk
+/// (`"small"` ... `"huge"`), so a pick of one of them reads back the same on an older build; any other
+/// size is written as its px, which an older build reads as Medium (the field is parsed softly).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SubtitleSize(u16);
 
@@ -1126,25 +1124,27 @@ impl Default for SubtitleSize {
 
 #[allow(non_upper_case_globals)]
 impl SubtitleSize {
-    /// The five named sizes earlier builds offered, as percentages of the Medium face; the scales
-    /// those builds drew them at (`media::player::text_style::size_scale`). Stored values keep their names.
-    pub const Small: SubtitleSize = SubtitleSize(78);
-    pub const Medium: SubtitleSize = SubtitleSize(100);
-    pub const Large: SubtitleSize = SubtitleSize(125);
-    pub const ExtraLarge: SubtitleSize = SubtitleSize(150);
+    /// The five named sizes earlier builds offered, in px: the scales those builds drew them at
+    /// (0.78, 1, 1.25, 1.5 and 1.8 of the 36 px face) to the nearest px. Stored values keep their names.
+    pub const Small: SubtitleSize = SubtitleSize(28);
+    pub const Medium: SubtitleSize = SubtitleSize(36);
+    pub const Large: SubtitleSize = SubtitleSize(45);
+    pub const ExtraLarge: SubtitleSize = SubtitleSize(54);
     /// Added on top of the ladder rather than by moving the other rungs up, so no saved pick
     /// changes size. A build from before it reads `"huge"` as a value it cannot parse: the
     /// per-profile field falls back to the install's older value and the install key to `Medium`
     /// (both are parsed softly), never a failed load.
-    pub const Huge: SubtitleSize = SubtitleSize(180);
+    pub const Huge: SubtitleSize = SubtitleSize(65);
 
-    /// The smallest and largest size, and one Up/Down step of the subtitle style page.
-    pub const MIN_PCT: u16 = 50;
-    pub const MAX_PCT: u16 = 200;
-    pub const STEP_PCT: u16 = 5;
+    /// The smallest and largest size the style page offers (half and twice Medium), in px.
+    pub const MIN_PX: u16 = 18;
+    pub const MAX_PX: u16 = 72;
+    /// One Up/Down step of the style page: the even px between the ends (a named size between two,
+    /// 45 or 65, steps to its neighbour in the step's direction).
+    pub const STEP_PX: u16 = 2;
 
-    /// The named sizes, smallest first. Any other percentage in range is a size set on Settings'
-    /// subtitle style page.
+    /// The named sizes, smallest first. Any other px in range is a size set on Settings' subtitle
+    /// style page.
     pub const LADDER: [SubtitleSize; 5] = [
         SubtitleSize::Small,
         SubtitleSize::Medium,
@@ -1153,21 +1153,33 @@ impl SubtitleSize {
         SubtitleSize::Huge,
     ];
 
-    /// The size `pct` percent of Medium, clamped to [`Self::MIN_PCT`]..=[`Self::MAX_PCT`].
-    pub const fn from_percent(pct: u16) -> SubtitleSize {
-        let pct = if pct < Self::MIN_PCT { Self::MIN_PCT } else if pct > Self::MAX_PCT { Self::MAX_PCT } else { pct };
-        SubtitleSize(pct)
+    /// The size `px`, clamped to [`Self::MIN_PX`]..=[`Self::MAX_PX`].
+    pub const fn from_px(px: u16) -> SubtitleSize {
+        let px = if px < Self::MIN_PX { Self::MIN_PX } else if px > Self::MAX_PX { Self::MAX_PX } else { px };
+        SubtitleSize(px)
     }
 
-    /// The size as a percentage of the Medium face.
-    pub const fn percent(self) -> u16 {
+    /// The face's em, in px of the 1920x1080 canvas.
+    pub const fn px(self) -> u16 {
         self.0
     }
 
-    /// The size `steps` [`Self::STEP_PCT`] larger (smaller, for a negative count), clamped.
+    /// The size `steps` [`Self::STEP_PX`] rungs larger (smaller, for a negative count), clamped. The
+    /// rungs are the even px, so a named size between two lands on the nearer one in the step's
+    /// direction (45 up is 46, down 44).
     pub fn stepped(self, steps: i32) -> SubtitleSize {
-        let pct = self.0 as i32 + steps * Self::STEP_PCT as i32;
-        Self::from_percent(pct.clamp(0, u16::MAX as i32) as u16)
+        let (px, step) = (self.0 as i32, Self::STEP_PX as i32);
+        let rung = match steps.signum() {
+            1 => px.div_euclid(step),
+            -1 => (px + step - 1).div_euclid(step),
+            _ => return self,
+        };
+        Self::from_px(((rung + steps) * step).clamp(0, u16::MAX as i32) as u16)
+    }
+
+    /// Whether this is one of the five named sizes, the ones the player's Style menu lists.
+    pub fn is_named(self) -> bool {
+        Self::LADDER.contains(&self)
     }
 
     /// An in-memory index back to a named size — out of range is `Medium`, never a neighbouring
@@ -1176,7 +1188,7 @@ impl SubtitleSize {
         Self::LADDER.get(i as usize).copied().unwrap_or(SubtitleSize::Medium)
     }
 
-    /// The named size's index on [`Self::LADDER`]; a Custom size reads as Medium's.
+    /// The named size's index on [`Self::LADDER`]; any other size reads as Medium's.
     pub fn index(self) -> u8 {
         Self::LADDER.iter().position(|&s| s == self).unwrap_or(1) as u8
     }
@@ -1195,8 +1207,8 @@ impl SubtitleSize {
 }
 
 /// A named size keeps its spelling (`"small"` ... `"huge"`), so a pick of one of them reads back the
-/// same on an older build; a Custom size is written as its percentage, which an older build reads
-/// as Medium (the field is parsed softly).
+/// same on an older build; any other size is written as its px, which an older build reads as
+/// Medium (the field is parsed softly).
 impl Serialize for SubtitleSize {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         match self.legacy_name() {
@@ -1212,7 +1224,7 @@ impl<'de> Deserialize<'de> for SubtitleSize {
         #[serde(untagged)]
         enum Wire {
             Name(String),
-            Pct(u64),
+            Px(u64),
         }
         match Wire::deserialize(d)? {
             Wire::Name(name) => match name.as_str() {
@@ -1225,8 +1237,8 @@ impl<'de> Deserialize<'de> for SubtitleSize {
             },
             // Outside the range is not a size this build drew: refused, so the soft parse reads the
             // field's fallback rather than a clamp to an end of the range.
-            Wire::Pct(pct) if (Self::MIN_PCT as u64..=Self::MAX_PCT as u64).contains(&pct) => Ok(Self(pct as u16)),
-            Wire::Pct(pct) => Err(serde::de::Error::custom(format!("subtitle size {pct}% is outside 50-200"))),
+            Wire::Px(px) if (Self::MIN_PX as u64..=Self::MAX_PX as u64).contains(&px) => Ok(Self(px as u16)),
+            Wire::Px(px) => Err(serde::de::Error::custom(format!("subtitle size {px} px is outside 18-72"))),
         }
     }
 }
@@ -1265,6 +1277,8 @@ impl SubtitlePosition {
     pub const LOW: SubtitlePosition = SubtitlePosition(100);
     pub const MIDDLE: SubtitlePosition = SubtitlePosition(260);
     pub const HIGH: SubtitlePosition = SubtitlePosition(420);
+    /// The three named rungs, lowest first: what the player's Style > Position picker lists.
+    pub const PRESETS: [SubtitlePosition; 3] = [Self::LOW, Self::MIDDLE, Self::HIGH];
 
     /// The rung `steps` [`Self::STEP_PX`] above this one (below, for a negative count), clamped to
     /// the ladder.

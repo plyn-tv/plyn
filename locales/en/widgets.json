@@ -758,6 +758,24 @@
     "value": "Font",
     "description": "Subtitle style page (Settings > Audio & Subtitles, and Style in the player's Subtitles menu): tab label for the typeface of text subtitles."
   },
+  "widgets.tracks.style_font_fallback": {
+    "value": "No {language} letters, shown in Noto",
+    "description": "Player > Subtitles > Style > Font: the sub-line under a font on the Font picker's rows when that font has no letters for the playing subtitle's language, so those letters are drawn in the bundled Noto fonts and picking the font changes nothing for them. {language} is the subtitle's language as the track list names it (e.g. \"Arabic\"). Settings' Subtitle style page shows it under the Font value for the account's preferred subtitle language. Short: one line.",
+    "args": {
+      "language": "str"
+    }
+  },
+  "widgets.tracks.style_font_fallback_note": {
+    "value": "This font has no {language} letters, so they are shown in Noto.",
+    "description": "Player > Subtitles > Style page: a quiet note under the Size / Position / Color / Font rows, wrapped to as many lines as it needs, when the chosen font has no letters for the playing subtitle's language, so those letters are drawn in the bundled Noto fonts. \"This font\" is the Font row just above it. {language} is the subtitle's language as the track list names it (e.g. \"Arabic\").",
+    "args": {
+      "language": "str"
+    }
+  },
+  "widgets.tracks.style_editor": {
+    "value": "Style editor",
+    "description": "Player > Subtitles > Style page: the last row, a button that opens Settings' Subtitle style page, where every caption setting is set over a sample frame (fine steps between the named sizes and positions, aspect-ratio previews). Short."
+  },
   "widgets.tracks.style_position": {
     "value": "Position",
     "description": "Subtitle style page (Settings > Audio & Subtitles, and Style in the player's Subtitles menu): tab label for how high the caption sits, read out in pixels above the picture's bottom edge."

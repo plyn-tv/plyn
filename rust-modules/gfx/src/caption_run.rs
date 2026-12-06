@@ -3,14 +3,14 @@
 //!
 //! The application's own text renderer draws only its bundled UI faces (SDL2_ttf over Inter and the
 //! script fallbacks), while a text subtitle is drawn by libass in whichever face the viewer picked
-//! (Atkinson Hyperlegible, Open Sans, Arimo, the television's LG Display). The subtitle style preview
+//! (Arimo, the television's LG Display). The subtitle style preview
 //! must show the picked face, so it shapes and rasterizes its lines through the same bundled text
 //! facade `rtl.rs` binds for Arabic and Hebrew (HarfBuzz and FreeType in `libass-plx`, which open any
 //! face file at a pixel size), and uploads each line as a premultiplied WHITE texture the caller
 //! tints: once in the outline ink at the outline's offsets, once in the caption ink.
 //!
 //! The facade draws ONE face with no fallback, so a line holding a letter the face does not map (the
-//! Cyrillic sample under a Latin-only face) is refused here by the face's own cmap
+//! Japanese sample under Arimo) is refused here by the face's own cmap
 //! (`plx_base::fontcov`), and the caller draws Inter, where libass would have fallen back per letter.
 //!
 //! Main thread only (it uploads textures). Lines are cached by (file, size, text) and faces by
@@ -116,16 +116,17 @@ pub fn caption_run(path: &Path, px: i32, text: &str) -> Option<CaptionRun> {
 mod tests {
     use super::*;
 
-    /// The preview refuses a line its face cannot draw, from the face's own cmap: Atkinson Hyperlegible
-    /// is Latin only, so the Cyrillic sample falls back to Inter while Open Sans draws it; a missing file
-    /// maps nothing. (No texture is touched: the refusal comes before any shaping.)
+    /// The preview refuses a line its face cannot draw, from the face's own cmap: Arimo draws Latin and
+    /// Cyrillic but no Japanese, so a Japanese sample falls back to Inter; a missing file maps nothing.
+    /// (No texture is touched: the refusal comes before any shaping.)
     #[test]
     fn a_line_with_a_letter_the_face_lacks_is_refused() {
         let pkg = super::super::rtl::asset_dir();
-        assert!(covers(&pkg.join("subfont-atkinson-bold.ttf"), "This is how"));
-        assert!(!covers(&pkg.join("subfont-atkinson-bold.ttf"), "Так будут выглядеть"));
-        assert!(caption_run(&pkg.join("subfont-atkinson-bold.ttf"), 36, "Так").is_none());
-        assert!(covers(&pkg.join("subfont-opensans-bold.ttf"), "Так будут выглядеть"));
+        let arimo = pkg.join("subfont-arimo-bold.ttf");
+        assert!(covers(&arimo, "This is how"));
+        assert!(covers(&arimo, "Так будут выглядеть"));
+        assert!(!covers(&arimo, "字幕はこう見えます"));
+        assert!(caption_run(&arimo, 36, "字幕").is_none());
         assert!(!covers(&pkg.join("no-such-face.ttf"), "H"));
     }
 }
@@ -140,7 +141,7 @@ mod native_tests {
     #[ignore = "needs the host libass-plx (make libass-host)"]
     fn a_shipped_subtitle_face_renders_a_line() {
         let pkg = super::super::rtl::asset_dir();
-        for file in ["subfont-atkinson-bold.ttf", "subfont-opensans-bold.ttf", "subfont-arimo-bold.ttf"] {
+        for file in ["subfont-arimo-bold.ttf"] {
             let small = shape(&pkg.join(file), 36, "Hxg").unwrap_or_else(|| panic!("{file} rendered nothing"));
             let large = shape(&pkg.join(file), 72, "Hxg").unwrap();
             assert!(small.w > 20 && small.h > 20 && small.ascent > 0 && small.ascent < small.h, "{file}: {}x{} ascent {}", small.w, small.h, small.ascent);
@@ -148,6 +149,6 @@ mod native_tests {
             assert!(small.alpha.iter().any(|&a| a > 200), "{file}: solid ink");
         }
         assert!(caption_run(&pkg.join("no-such-face.ttf"), 36, "Hxg").is_none(), "a missing file draws nothing (before any upload)");
-        assert!(caption_run(&pkg.join("subfont-atkinson-bold.ttf"), 36, "Так").is_none(), "a letter the face lacks: the caller draws Inter");
+        assert!(caption_run(&pkg.join("subfont-arimo-bold.ttf"), 36, "字幕").is_none(), "a letter the face lacks: the caller draws Inter");
     }
 }

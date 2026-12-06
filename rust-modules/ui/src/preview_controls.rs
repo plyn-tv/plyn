@@ -1,5 +1,10 @@
 //! Full-image preview chrome: one shared CircleButton and TabStrip, one engine-owned row.
 //! Focus never chooses a scene. Activation is handled by the owner.
+//!
+//! The row is Back (element 0), then one tab per label, then, for a page that saves what it
+//! previews ([`PreviewControls::with_confirm`]), a confirm button (a check mark) at the safe
+//! frame's right edge, the mirror of Back: a page that writes on OK says so with a control rather
+//! than with a line of key hints.
 use crate::screen::{AxisMask, Dir, EdgeRule, ElemKind, GroupKind, GroupSpec, Placed, Seat, Step};
 use crate::widgets::{self, CircleButton, SelMark, StripLay, TabBand, TabGround, TabStrip};
 use crate::{consts::SAFE, icons::Icon, theme, Env, Painter, Rect, View};
@@ -8,14 +13,28 @@ use plx_machine::machine::{EntryId, FocusKey, GroupId, Measure};
 pub struct PreviewControls {
     lays: Vec<StripLay>,
     back: Rect,
+    /// The confirm button's frame, the mirror of `back` at the safe frame's right edge, for a page
+    /// built [`with_confirm`](Self::with_confirm); `None` for a preview that saves nothing.
+    confirm: Option<Rect>,
     band: TabBand,
 }
 
 impl PreviewControls {
     pub fn new(labels: impl Iterator<Item = String>, measure: &dyn Measure) -> Self {
+        Self::build(labels, measure, false)
+    }
+
+    /// The same row with a confirm button after the last tab, at the safe frame's right edge
+    /// ([`confirm_elem`](Self::confirm_elem)); the tabs centre between Back and it.
+    pub fn with_confirm(labels: impl Iterator<Item = String>, measure: &dyn Measure) -> Self {
+        Self::build(labels, measure, true)
+    }
+
+    fn build(labels: impl Iterator<Item = String>, measure: &dyn Measure, confirm: bool) -> Self {
         let mut back = CircleButton::new(std::ptr::null()).frame;
         back.x = SAFE.x;
         back.y = SAFE.y;
+        let confirm = confirm.then(|| Rect::new(SAFE.x + SAFE.w - back.w, back.y, back.w, back.h));
         let mut lays = widgets::strip_layout_measured(
             labels,
             0.0,
@@ -33,11 +52,26 @@ impl PreviewControls {
                 lay.x += shift;
             }
         }
-        Self { lays, back, band: TabBand::new() }
+        Self { lays, back, confirm, band: TabBand::new() }
     }
 
     pub fn len(&self) -> usize {
-        self.lays.len() + 1
+        self.lays.len() + 1 + usize::from(self.confirm.is_some())
+    }
+
+    /// The confirm button's element, after the last tab; `None` for a row built without one.
+    pub fn confirm_elem(&self) -> Option<u32> {
+        self.confirm.map(|_| self.lays.len() as u32 + 1)
+    }
+
+    /// The tab index `elem` is, `None` for Back and the confirm button.
+    pub fn tab_of(&self, elem: u32) -> Option<usize> {
+        elem.checked_sub(1).map(|i| i as usize).filter(|i| *i < self.lays.len())
+    }
+
+    /// The pill rect of tab `index` at rest, for a read-out that hangs under the selected tab.
+    pub fn tab_rect(&self, index: usize) -> Option<Rect> {
+        self.lays.get(index).map(|lay| widgets::strip_pill_rect(lay, self.back.y, self.back.h))
     }
     pub fn contains(&self, elem: u32) -> bool {
         (elem as usize) < self.len()
@@ -58,6 +92,8 @@ impl PreviewControls {
     pub fn place(&self, elem: u32) -> Option<Placed> {
         let rect = if elem == 0 {
             self.back
+        } else if Some(elem) == self.confirm_elem() {
+            self.confirm?
         } else {
             widgets::strip_pill_rect(self.lays.get(elem as usize - 1)?, self.back.y, self.back.h)
         };
@@ -95,11 +131,10 @@ impl PreviewControls {
 
     pub fn update(&mut self, strip: &mut TabStrip, selected: usize, focused: Option<u32>, dt: f32) {
         self.band.step(dt);
+        let focused_tab = focused.and_then(|e| self.tab_of(e)).map_or(-1, |i| i as i32);
         strip.update(
             selected as i32,
-            focused
-                .and_then(|e| e.checked_sub(1))
-                .map_or(-1, |e| e as i32),
+            focused_tab,
             |i| widgets::strip_span(&self.lays, i, self.back.h),
             SelMark::Travels,
             dt,
@@ -118,6 +153,14 @@ impl PreviewControls {
             .glass(self.band.face())
             .focused(focused == Some(0))
             .draw(&Env::inert(), p);
+        if let Some(confirm) = self.confirm {
+            CircleButton::new(std::ptr::null())
+                .icon(Icon::Check)
+                .frame(confirm)
+                .glass(self.band.face())
+                .focused(focused.is_some() && focused == self.confirm_elem())
+                .draw(&Env::inert(), p);
+        }
         widgets::draw_strip(
             p,
             strip,

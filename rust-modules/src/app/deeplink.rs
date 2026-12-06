@@ -101,6 +101,7 @@ pub(crate) struct Link {
     pub(crate) play_queue_id: Option<i64>,
     pub(crate) preflight: Option<TransientPreflight>,
     pub(crate) dismiss_non_consent_modals: bool,
+    pub(crate) from_companion: bool,
 }
 
 impl Link {
@@ -113,6 +114,7 @@ impl Link {
             play_queue_id: None,
             preflight: None,
             dismiss_non_consent_modals: false,
+            from_companion: false,
         }
     }
 
@@ -147,6 +149,7 @@ impl Link {
             play_queue_id,
             preflight,
             dismiss_non_consent_modals,
+            from_companion: true,
         })
     }
 }
@@ -253,6 +256,8 @@ pub(crate) struct LinkEnv<'a> {
     /// A playback session stands: a player page is up, a parked one awaits its restore, or an
     /// engine is live that is not a preview. See [`session_stands`].
     pub(crate) session_stands: bool,
+    /// Whether Plex Companion remote control is currently enabled (`RemoteControl::On`).
+    pub(crate) remote_control_on: bool,
     pub(crate) roster: &'a dyn LinkRoster,
 }
 
@@ -271,6 +276,7 @@ pub(crate) struct LinkArm {
     pub(crate) open: bool,
     pub(crate) offset_ns: Option<i64>,
     pub(crate) play_queue_id: Option<i64>,
+    pub(crate) from_companion: bool,
 }
 
 /// What a step asks for: existing effect values, plus the app-loop outputs.
@@ -284,8 +290,6 @@ pub(crate) struct LinkOut {
     pub(crate) leaves_playback: bool,
     /// Start off-frame HTTPS `/identity` check for a `transient-...` guest server.
     pub(crate) preflight: Option<PreflightReq>,
-    /// Cancel any prior in-flight `MenuPlayAwait` when a new `Parsed::Link` arrives.
-    pub(crate) cancel_await: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -370,7 +374,6 @@ impl DeepLink {
                 Parsed::None => {}
                 Parsed::Bad => out.fx.push(log_line("deeplink: not opened (bad ratingKey)")),
                 Parsed::Link(link) => {
-                    out.cancel_await = true;
                     if let Some(reason) = invalid_transient_target(&link) {
                         self.state = LinkState::Idle;
                         out.fx.push(log_line(reason));
@@ -397,18 +400,26 @@ impl DeepLink {
                 }
             },
             LinkEvent::Preflight { gen, outcome } => {
-                if let LinkState::Waiting { preflight, .. } = &mut self.state {
+                if let LinkState::Waiting { link, preflight, .. } = &mut self.state {
                     if *preflight == (PreflightPhase::Requested { gen }) {
                         match outcome {
                             PreflightOutcome::Verified => {
                                 *preflight = PreflightPhase::Verified;
                             }
                             PreflightOutcome::Failed(reason) => {
-                                self.state = LinkState::Idle;
-                                out.fx.push(log_line(format!(
-                                    "deeplink: not opened (transient server /identity failed: {reason})"
-                                )));
-                                return out;
+                                if link
+                                    .preflight
+                                    .as_ref()
+                                    .is_some_and(|t| env.roster.by_machine(&t.machine_id).is_some())
+                                {
+                                    *preflight = PreflightPhase::None;
+                                } else {
+                                    self.state = LinkState::Idle;
+                                    out.fx.push(log_line(format!(
+                                        "deeplink: not opened (transient server /identity failed: {reason})"
+                                    )));
+                                    return out;
+                                }
                             }
                         }
                     }
@@ -435,6 +446,11 @@ impl DeepLink {
                 return out;
             }
             Root::Home => {}
+        }
+        if link.from_companion && !env.remote_control_on {
+            self.state = LinkState::Idle;
+            out.fx.push(log_line("deeplink: dropped (remote control is off)"));
+            return out;
         }
         if link.server.is_none() && *crossed_sign_in {
             self.state = LinkState::Idle;
@@ -534,6 +550,7 @@ impl DeepLink {
                 open,
                 offset_ns: link.offset_ns,
                 play_queue_id: link.play_queue_id,
+                from_companion: link.from_companion,
             });
         } else {
             out.arm = Some(LinkArm {
@@ -542,6 +559,7 @@ impl DeepLink {
                 open: false,
                 offset_ns: link.offset_ns,
                 play_queue_id: link.play_queue_id,
+                from_companion: link.from_companion,
             });
         }
         out
@@ -554,6 +572,10 @@ impl DeepLink {
             return out;
         };
         if !env.session_stands && !env.nav_pending {
+            if link.from_companion && !env.remote_control_on {
+                out.fx.push(log_line("deeplink: dropped (remote control is off)"));
+                return out;
+            }
             self.state = LinkState::Waiting {
                 link,
                 server_deadline: None,
@@ -698,6 +720,7 @@ fn link_env(
         nav_pending: pages.has_pending_navigation(),
         home_settled: super::bridge::top_settled_on(pages, &AppArg::Home),
         session_stands,
+        remote_control_on: plx_media::route::remote_control() == plx_plex::plex::session::RemoteControl::On,
         roster: &GlobalRoster,
     }
 }
@@ -735,6 +758,13 @@ pub(crate) fn step_with_driver(
     let mut leaves_playback = false;
     let mut stepped = false;
 
+    if !matches!(arrived, LinkEvent::Frame) {
+        let out = link.step(arrived, &env);
+        leaves_playback |= out.leaves_playback;
+        outs.push(out);
+        stepped = true;
+    }
+
     for (gen, outcome) in completions {
         let out = link.step(LinkEvent::Preflight { gen, outcome }, &env);
         leaves_playback |= out.leaves_playback;
@@ -742,8 +772,8 @@ pub(crate) fn step_with_driver(
         stepped = true;
     }
 
-    if !matches!(arrived, LinkEvent::Frame) || !stepped {
-        let out = link.step(arrived, &env);
+    if !stepped {
+        let out = link.step(LinkEvent::Frame, &env);
         leaves_playback |= out.leaves_playback;
         outs.push(out);
     }
@@ -762,9 +792,6 @@ pub(crate) fn perform_with_driver(
     driver: Option<&mut super::adapters::deeplink_preflight::DeeplinkPreflightDriver>,
     now: u32,
 ) {
-    if out.cancel_await {
-        super::input::retire_menu_play_await(menu_play_await);
-    }
     for fx in out.fx {
         match fx {
             Fx::Nav(op) => pages.request(MachineId::Nav, op),
@@ -816,6 +843,7 @@ pub(crate) fn perform_with_driver(
             arm.open,
             arm.offset_ns,
             arm.play_queue_id,
+            arm.from_companion,
             now,
         ));
     }
@@ -828,11 +856,7 @@ pub(crate) fn perform_all(
     mut driver: Option<&mut super::adapters::deeplink_preflight::DeeplinkPreflightDriver>,
     now: u32,
 ) {
-    let last_cancel = outs.iter().rposition(|o| o.cancel_await);
-    for (idx, mut out) in outs.into_iter().enumerate() {
-        if last_cancel.is_some_and(|c| idx < c) {
-            out.arm = None;
-        }
+    for out in outs {
         perform_with_driver(out, pages, menu_play_await, driver.as_deref_mut(), now);
     }
 }
@@ -947,6 +971,7 @@ mod tests {
             nav_pending: false,
             home_settled: true,
             session_stands: false,
+            remote_control_on: true,
             roster,
         }
     }
@@ -1219,6 +1244,7 @@ mod tests {
         assert_eq!(parsed.play_queue_id, None);
         assert_eq!(parsed.preflight, None);
         assert!(!parsed.dismiss_non_consent_modals);
+        assert!(!parsed.from_companion);
     }
 
     #[test]
@@ -1232,19 +1258,19 @@ mod tests {
         let mut bad_tok = target.clone();
         bad_tok.token = "real-token".into();
         assert!(Link::for_companion_play(Some("m-guest".into()), "7".into(), None, None, Some(bad_tok.clone()), true).is_none());
-        assert!(Link::for_companion_play(Some("m-guest".into()), "7".into(), Some(0), Some(99), Some(target.clone()), true).is_some());
+        let valid = Link::for_companion_play(Some("m-guest".into()), "7".into(), Some(0), Some(99), Some(target.clone()), true).unwrap();
+        assert!(valid.from_companion);
 
         // Step rejects absent/mismatched server, Action::Open, non-TLS, and non-transient token on arrival.
         for bad in [
-            Link { server: None, rk: "7".into(), action: Action::Play, offset_ns: None, play_queue_id: None, preflight: Some(target.clone()), dismiss_non_consent_modals: true },
-            Link { server: Some("other".into()), rk: "7".into(), action: Action::Play, offset_ns: None, play_queue_id: None, preflight: Some(target.clone()), dismiss_non_consent_modals: true },
-            Link { server: Some("m-guest".into()), rk: "7".into(), action: Action::Open, offset_ns: None, play_queue_id: None, preflight: Some(target.clone()), dismiss_non_consent_modals: true },
-            Link { server: Some("m-guest".into()), rk: "7".into(), action: Action::Play, offset_ns: None, play_queue_id: None, preflight: Some(non_tls), dismiss_non_consent_modals: true },
-            Link { server: Some("m-guest".into()), rk: "7".into(), action: Action::Play, offset_ns: None, play_queue_id: None, preflight: Some(bad_tok), dismiss_non_consent_modals: true },
+            Link { server: None, rk: "7".into(), action: Action::Play, offset_ns: None, play_queue_id: None, preflight: Some(target.clone()), dismiss_non_consent_modals: true, from_companion: true },
+            Link { server: Some("other".into()), rk: "7".into(), action: Action::Play, offset_ns: None, play_queue_id: None, preflight: Some(target.clone()), dismiss_non_consent_modals: true, from_companion: true },
+            Link { server: Some("m-guest".into()), rk: "7".into(), action: Action::Open, offset_ns: None, play_queue_id: None, preflight: Some(target.clone()), dismiss_non_consent_modals: true, from_companion: true },
+            Link { server: Some("m-guest".into()), rk: "7".into(), action: Action::Play, offset_ns: None, play_queue_id: None, preflight: Some(non_tls), dismiss_non_consent_modals: true, from_companion: true },
+            Link { server: Some("m-guest".into()), rk: "7".into(), action: Action::Play, offset_ns: None, play_queue_id: None, preflight: Some(bad_tok), dismiss_non_consent_modals: true, from_companion: true },
         ] {
             let mut dl = DeepLink::default();
             let out = dl.step(LinkEvent::Arrived(Parsed::Link(bad)), &standing(&EMPTY));
-            assert!(out.cancel_await);
             assert!(out.preflight.is_none());
             assert!(out.arm.is_none());
             assert!(!out.leaves_playback, "invalid transient link must never stop active playback");
@@ -1261,7 +1287,7 @@ mod tests {
         assert!(out.preflight.is_none(), "known machine must bypass caller preflight");
         assert!(matches!(
             out.arm,
-            Some(LinkArm { target: ArmTarget::Server(_), ref rk, open: false, offset_ns: Some(0), play_queue_id: Some(11) }) if rk == "42"
+            Some(LinkArm { target: ArmTarget::Server(_), ref rk, open: false, offset_ns: Some(0), play_queue_id: Some(11), from_companion: true }) if rk == "42"
         ));
         assert!(dl.is_idle());
     }
@@ -1274,7 +1300,6 @@ mod tests {
 
         // Starts preflight without stopping active playback.
         let out = dl.step(LinkEvent::Arrived(Parsed::Link(link)), &standing(&EMPTY));
-        assert!(out.cancel_await);
         assert!(!out.leaves_playback);
         let req = out.preflight.expect("preflight requested");
         assert_eq!(req.gen, 1);
@@ -1303,6 +1328,7 @@ mod tests {
                 open: false,
                 offset_ns: Some(0),
                 play_queue_id: Some(55),
+                from_companion: true,
             })
         );
         assert!(dl.is_idle());
@@ -1318,6 +1344,28 @@ mod tests {
         let failed = dl.step(LinkEvent::Preflight { gen, outcome: PreflightOutcome::Failed("mismatch".into()) }, &standing(&EMPTY));
         assert!(!failed.leaves_playback && failed.arm.is_none() && dl.is_idle());
         assert_eq!(fx_names(&failed.fx), ["log:deeplink: not opened (transient server /identity failed: mismatch)"]);
+    }
+
+    #[test]
+    fn failed_preflight_falls_back_to_permanent_server_when_learned_in_flight() {
+        let mut dl = DeepLink::default();
+        let target = transient_target("abc");
+        let link = Link::for_companion_play(Some("abc".into()), "77".into(), Some(0), None, Some(target), true).unwrap();
+
+        // Initially unknown in roster -> starts off-frame TLS preflight.
+        let out = dl.step(LinkEvent::Arrived(Parsed::Link(link)), &env(&EMPTY));
+        let gen = out.preflight.expect("preflight started").gen;
+
+        // While TLS preflight is in flight, "abc" is learned in permanent roster; preflight then fails.
+        let armed = dl.step(
+            LinkEvent::Preflight { gen, outcome: PreflightOutcome::Failed("refused".into()) },
+            &env(&KNOWN),
+        );
+        assert!(
+            matches!(armed.arm, Some(LinkArm { target: ArmTarget::Server(_), ref rk, .. }) if rk == "77"),
+            "permanent roster fallback must resolve instead of dropping on preflight failure"
+        );
+        assert!(dl.is_idle());
     }
 
     #[test]
@@ -1343,7 +1391,7 @@ mod tests {
     }
 
     #[test]
-    fn arrival_while_leaving_cancels_await_and_clears_preflight_verified() {
+    fn arrival_while_leaving_keeps_pending_state_and_clears_preflight_verified() {
         let mut dl = DeepLink::default();
         let target1 = transient_target("m-guest-1");
         let link1 = Link::for_companion_play(Some("m-guest-1".into()), "10".into(), None, None, Some(target1), false).unwrap();
@@ -1355,12 +1403,47 @@ mod tests {
         let target2 = transient_target("m-guest-2");
         let link2 = Link::for_companion_play(Some("m-guest-2".into()), "20".into(), None, None, Some(target2), false).unwrap();
         let sup = dl.step(LinkEvent::Arrived(Parsed::Link(link2)), &standing(&EMPTY));
-        assert!(sup.cancel_await && !sup.leaves_playback && dl.is_leaving() && dl.leaving_rk() == Some("20"));
+        assert!(!sup.leaves_playback && dl.is_leaving() && dl.leaving_rk() == Some("20"));
 
         // Leaving finishes -> Waiting with preflight_verified == false -> requests fresh preflight for link2.
         let _ = dl.step(LinkEvent::Frame, &env(&EMPTY));
         let req2 = dl.step(LinkEvent::Frame, &env(&EMPTY)).preflight.expect("link2 must run its own preflight");
         assert_eq!(req2.target.machine_id, "m-guest-2");
+    }
+
+    #[test]
+    fn companion_link_drops_when_remote_control_off_at_home_or_after_leaving_while_launcher_link_proceeds() {
+        // 1. Companion link arriving during Login waits; once Home is reached with remote_control_on == false, it drops cleanly.
+        let mut dl = DeepLink::default();
+        let comp = Link::for_companion_play(Some("abc".into()), "7".into(), Some(0), None, None, true).unwrap();
+        let mut login = env(&KNOWN);
+        login.root = Root::Login;
+        let out = dl.step(LinkEvent::Arrived(Parsed::Link(comp.clone())), &login);
+        assert!(out.arm.is_none() && !dl.is_idle());
+
+        let mut home_off = standing(&KNOWN);
+        home_off.remote_control_on = false;
+        let dropped = dl.step(LinkEvent::Frame, &home_off);
+        assert!(!dropped.leaves_playback && dropped.arm.is_none() && dl.is_idle());
+        assert_eq!(fx_names(&dropped.fx), ["log:deeplink: dropped (remote control is off)"]);
+
+        // 2. Companion link that triggered Leaving, then remote control turns Off before Leaving settles -> drops without arming.
+        let mut dl_leaving = DeepLink::leaving_for_test(comp, 1_000 + LEAVE_WAIT_MS);
+        let mut settled_off = env(&KNOWN);
+        settled_off.remote_control_on = false;
+        let dropped_after_leave = dl_leaving.step(LinkEvent::Frame, &settled_off);
+        assert!(dropped_after_leave.arm.is_none() && dl_leaving.is_idle());
+        assert_eq!(fx_names(&dropped_after_leave.fx), ["log:deeplink: dropped (remote control is off)"]);
+
+        // 3. Ordinary webOS launcher link ignores remote_control_on == false and arms normally.
+        let mut dl_launcher = DeepLink::default();
+        let mut launcher_off = env(&KNOWN);
+        launcher_off.remote_control_on = false;
+        let armed = dl_launcher.step(
+            LinkEvent::Arrived(Parsed::Link(Link::simple(Some("abc".into()), "8".into(), Action::Open))),
+            &launcher_off,
+        );
+        assert!(matches!(armed.arm, Some(LinkArm { target: ArmTarget::Server(_), ref rk, from_companion: false, .. }) if rk == "8"));
     }
 
     #[test]

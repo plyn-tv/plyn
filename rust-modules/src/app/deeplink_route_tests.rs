@@ -619,7 +619,7 @@ fn superseding_preflight_spawns_without_starving_and_drains_stale_without_alloca
     assert!(plx_plex::plex::client_for(next_ephem_slot).is_none(), "stale gen 1 must allocate zero slots");
     assert!(rig.wait.is_none());
 
-    // Now gen 2 completes AND Link 3 arrives in the SAME frame -> Link 3's cancel_await prevents Link 2 slot allocation!
+    // Now gen 2 completes AND Link 3 arrives in the SAME frame -> Link 3 steps first, so gen 2 never allocates a slot!
     let machine_perm = plx_plex::plex::client_for(rig.sid).unwrap().machine_id().to_owned();
     let l3 = deeplink::Link::for_companion_play(Some(machine_perm), KNOWN.into(), Some(0), None, None, false).unwrap();
     fixture_driver.push_completion_for_test(gen2, deeplink::PreflightOutcome::Verified);
@@ -627,6 +627,98 @@ fn superseding_preflight_spawns_without_starving_and_drains_stale_without_alloca
     deeplink::frame_with_driver(&mut rig.d, &mut rig.link, &mut rig.wait, Some(&mut fixture_driver), true, false, 148);
     assert!(plx_plex::plex::client_for(next_ephem_slot).is_none(), "same-frame superseded link 2 must allocate zero slots");
     assert!(rig.wait.is_some(), "Link 3 armed MenuPlayAwait");
+    crate::app::input::retire_menu_play_await(&mut rig.wait);
+
+    plx_plex::plex::reset_servers_for_test();
+}
+
+#[test]
+fn same_frame_superseding_link_for_unavailable_server_prevents_stale_preflight_exit_and_slot_alloc() {
+    let mut rig = Rig::new(AppArg::Home);
+    let _session = plx_plex::plex::session::TempSession::new("deeplink-same-frame-supersede");
+    plx_plex::plex::session::save(&plx_plex::plex::session::Session {
+        client_id: "c-same-frame-sup".into(),
+        ..Default::default()
+    });
+    let mut fixture_driver = crate::app::adapters::deeplink_preflight::DeeplinkPreflightDriver::fixture();
+    let origin = plx_plex::plex::Origin::parse("https://127.0.0.1:32443").unwrap();
+
+    // Link A starts preflight gen 1 while a playback session stands.
+    let t_a = deeplink::TransientPreflight {
+        machine_id: "m-guest-a".into(),
+        origin,
+        token: "transient-a".into(),
+        pin: None,
+    };
+    let l_a = deeplink::Link::for_companion_play(Some("m-guest-a".into()), "10".into(), None, None, Some(t_a), false).unwrap();
+    fixture_driver.enqueue_external_link(l_a);
+    let (outs_start, leaves_start) = deeplink::step_with_driver(
+        &rig.d, &mut rig.link, Some(&mut fixture_driver), true, true, 100,
+    );
+    assert!(!leaves_start);
+    deeplink::perform_all(outs_start, &mut rig.d, &mut rig.wait, Some(&mut fixture_driver), 100);
+    let gen_a = fixture_driver.take_started_for_test()[0].gen;
+
+    // Link A's /identity completes in the SAME frame that superseding Link B (unavailable server) arrives.
+    let next_ephem_slot = ServerId::from_raw(rig.sid.raw() + 1);
+    fixture_driver.push_completion_for_test(gen_a, deeplink::PreflightOutcome::Verified);
+    fixture_driver.enqueue_external_link(deeplink::Link::simple(
+        Some("m-unavailable".into()),
+        "20".into(),
+        deeplink::Action::Play,
+    ));
+    let (outs_same, leaves_same) = deeplink::step_with_driver(
+        &rig.d, &mut rig.link, Some(&mut fixture_driver), true, true, 116,
+    );
+    assert!(!leaves_same, "stale A completion must NOT emit PlayerReq::Exit after B arrived");
+    assert!(
+        !outs_same.iter().any(|o| o.fx.iter().any(|f| matches!(f, plx_machine::machine::Fx::App(plx_screens::registry::AppFx::Player(_))))),
+        "must emit zero PlayerReq::Exit effects"
+    );
+    deeplink::perform_all(outs_same, &mut rig.d, &mut rig.wait, Some(&mut fixture_driver), 116);
+    assert!(plx_plex::plex::client_for(next_ephem_slot).is_none(), "must allocate zero ephemeral slots");
+    assert!(rig.wait.is_none());
+
+    plx_plex::plex::reset_servers_for_test();
+}
+
+#[test]
+fn unresolved_launcher_link_keeps_armed_await_until_new_link_arms() {
+    let mut rig = Rig::new(AppArg::Home);
+    let _session = plx_plex::plex::session::TempSession::new("deeplink-unresolved-keeps-await");
+    plx_plex::plex::session::save(&plx_plex::plex::session::Session {
+        client_id: "c-unresolved-await".into(),
+        ..Default::default()
+    });
+    let mut fixture_driver = crate::app::adapters::deeplink_preflight::DeeplinkPreflightDriver::fixture();
+    let tls = plx_plex::plex::Origin::parse("https://127.0.0.1:32443").unwrap();
+    let ephem_a = plx_plex::plex::register_ephemeral_companion_with_client_id(
+        "m-ephem-a", &tls, "transient-a", None, "c-unresolved-await",
+    );
+    rig.wait = Some(input::MenuPlayAwait::for_external_launch(
+        ephem_a, "101".into(), false, Some(0), None, true, 100,
+    ));
+
+    // Unresolved launcher link B arrives (naming an unavailable server): must NOT cancel A's armed await.
+    fixture_driver.enqueue_external_link(deeplink::Link::simple(
+        Some("m-missing-srv".into()),
+        KNOWN.into(),
+        deeplink::Action::Play,
+    ));
+    deeplink::frame_with_driver(&mut rig.d, &mut rig.link, &mut rig.wait, Some(&mut fixture_driver), true, false, 116);
+    assert!(rig.wait.is_some(), "unresolved link B must not cancel A's active MenuPlayAwait");
+    assert!(plx_plex::plex::is_ephemeral_server(ephem_a), "A's ephemeral slot stays live while A is armed");
+
+    // Now a resolvable link C arms on permanent server -> replaces and retires A's ephemeral slot.
+    let perm_machine = plx_plex::plex::client_for(rig.sid).unwrap().machine_id().to_owned();
+    fixture_driver.enqueue_external_link(deeplink::Link::simple(
+        Some(perm_machine),
+        KNOWN.into(),
+        deeplink::Action::Open,
+    ));
+    deeplink::frame_with_driver(&mut rig.d, &mut rig.link, &mut rig.wait, Some(&mut fixture_driver), true, false, 132);
+    assert!(rig.wait.is_some(), "C armed new MenuPlayAwait");
+    assert!(!plx_plex::plex::is_ephemeral_server(ephem_a), "arming C must retire replaced ephemeral A");
     crate::app::input::retire_menu_play_await(&mut rig.wait);
 
     plx_plex::plex::reset_servers_for_test();

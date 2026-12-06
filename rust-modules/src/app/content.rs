@@ -250,6 +250,7 @@ pub(super) fn request_play_intent(
     meta: &mut plx_data::stores::metadata::MetadataStore,
     play: &plx_screens::registry::PlayIntent,
 ) -> bool {
+    let prior_cur = plx_media::route::cur_sid(session);
     let prior_req = plx_media::route::request_sid(session);
     match play {
         plx_screens::registry::PlayIntent::Item {
@@ -263,6 +264,7 @@ pub(super) fn request_play_intent(
                 super::playback::retire_overwritten_request_ephemeral(
                     prior_req,
                     plx_media::route::item_sid(*sid),
+                    prior_cur,
                 );
                 note_extra_now_playing(meta, *sid, rk, context);
             }
@@ -274,6 +276,7 @@ pub(super) fn request_play_intent(
                 super::playback::retire_overwritten_request_ephemeral(
                     prior_req,
                     plx_media::route::item_sid(item.sid),
+                    prior_cur,
                 );
             }
             ok
@@ -284,6 +287,7 @@ pub(super) fn request_play_intent(
                 super::playback::retire_overwritten_request_ephemeral(
                     prior_req,
                     plx_media::route::item_sid(*sid),
+                    prior_cur,
                 );
                 // The previous item's caption would otherwise label the channel for the whole tune.
                 meta.run(plx_data::stores::metadata::MetadataCmd::SetNowPlaying(None));

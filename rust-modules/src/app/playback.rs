@@ -515,7 +515,8 @@ pub(super) fn start_playback_with<R: PlaybackResources>(
     } else if !pa.playback_needs_teardown(ps) && !pa.parked_uri_owes_stop(ps) {
         retire_session_ephemerals(ps, None);
     } else if let Some(req_sid) = plx_media::route::request_sid(ps) {
-        retire_overwritten_request_ephemeral(Some(req_sid), plx_media::route::cur_sid(ps));
+        let cur_sid = plx_media::route::cur_sid(ps);
+        retire_overwritten_request_ephemeral(Some(req_sid), plx_plex::plex::ServerId::UNSET, cur_sid);
     }
     // A NEW session starts on the scrubber. The cursor is per-session state that nothing
     // else clears: the auto-hide re-park later in the loop only runs while the route is
@@ -631,15 +632,17 @@ pub(crate) fn retire_outgoing_ephemerals(
     }
 }
 
-/// Retire an overwritten in-flight `request_sid` when replaced by `keep`, leaving `cur_sid`
-/// unretired so [`plx_media::player::stop_playback`] / [`plx_media::player::stop_for_replacement`]
-/// can still read [`plx_media::route::cur_client`] during teardown.
+/// Retire an overwritten in-flight `request_sid` when replaced by `keep_new`, excluding
+/// `keep_cur` (`cur_sid`) so [`plx_media::player::stop_playback`] /
+/// [`plx_media::player::stop_for_replacement`] can still read [`plx_media::route::cur_client`]
+/// during teardown.
 pub(crate) fn retire_overwritten_request_ephemeral(
     prior_req: Option<plx_plex::plex::ServerId>,
-    keep: plx_plex::plex::ServerId,
+    keep_new: plx_plex::plex::ServerId,
+    keep_cur: plx_plex::plex::ServerId,
 ) {
     if let Some(sid) = prior_req {
-        if sid != keep {
+        if sid != keep_new && sid != keep_cur {
             retire_ephemeral_if_live(sid);
         }
     }
@@ -671,6 +674,7 @@ pub(crate) fn request_loaded_hero_with(
     offset_ns: Option<i64>,
 ) -> Option<i64> {
     let d = meta.view().current()?.clone();
+    let prior_cur = plx_media::route::cur_sid(ps);
     let prior_req = plx_media::route::request_sid(ps);
     let new_sid = plx_media::route::item_sid(d.sid);
     let (started, default_resume) = if d.kind == "show" || !d.seasons.is_empty() {
@@ -714,7 +718,7 @@ pub(crate) fn request_loaded_hero_with(
     if !started {
         return None;
     }
-    retire_overwritten_request_ephemeral(prior_req, new_sid);
+    retire_overwritten_request_ephemeral(prior_req, new_sid, prior_cur);
     Some(offset_ns.map_or(default_resume, |ns| ns.max(0)))
 }
 
@@ -722,10 +726,11 @@ pub(crate) fn request_loaded_episode(ps: &mut plx_media::route::PlaybackSession,
     version: Option<plx_plex::plex::MediaId>) -> bool {
     let Some(d) = meta.view().current().cloned() else { return false };
     let Some(ep) = d.episodes.position(rk).and_then(|i| d.episodes.get(i)).cloned() else { return false };
+    let prior_cur = plx_media::route::cur_sid(ps);
     let prior_req = plx_media::route::request_sid(ps);
     let ok = request_episode(ps, meta, &d, &ep, version);
     if ok {
-        retire_overwritten_request_ephemeral(prior_req, plx_media::route::item_sid(d.sid));
+        retire_overwritten_request_ephemeral(prior_req, plx_media::route::item_sid(d.sid), prior_cur);
     }
     ok
 }
@@ -1538,11 +1543,12 @@ pub(super) fn play_item_now_with<R: PlaybackResources>(
     if mm.rk.is_empty() {
         return;
     }
+    let prior_cur = plx_media::route::cur_sid(ps);
     let prior_req = plx_media::route::request_sid(ps);
     if !resources.request_movie(ps, bridge.metadata_mut(), mm, version) {
         return;
     }
-    retire_overwritten_request_ephemeral(prior_req, plx_media::route::item_sid(mm.sid));
+    retire_overwritten_request_ephemeral(prior_req, plx_media::route::item_sid(mm.sid), prior_cur);
     // resolve OFF the SDL loop — pump_play starts it
     // Fetch OFF the loop too — pump_detail lands it. Nothing here reads current(): every
     // start_playback argument comes from `mm` (the catalog row), and the in-player track
@@ -2660,6 +2666,10 @@ mod request_loaded_hero_with_tests {
         assert!(plx_media::route::wait_resolve_workers_for_test(std::time::Duration::from_secs(5)));
         assert!(!plx_plex::plex::is_ephemeral_server(ephem1), "replaced ephemeral slot must retire");
         assert!(plx_plex::plex::is_ephemeral_server(ephem2), "incoming ephemeral slot stays live");
+
+        // When prior_req == cur_sid and keep_new != cur_sid, retire_overwritten_request_ephemeral keeps cur_sid live.
+        retire_overwritten_request_ephemeral(Some(ephem2), perm, ephem2);
+        assert!(plx_plex::plex::is_ephemeral_server(ephem2), "keep_cur must keep active cur_sid live");
 
         // Exiting playback retires ephem2 (and never touches permanent servers).
         let mt = unsafe { plx_base::task::MainThread::assume() };

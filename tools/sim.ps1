@@ -155,8 +155,9 @@ runtime="${PLX_RUNTIME:-$HOME/.local/state/plxnative-sim}"
 target="${PLX_TARGET:-$HOME/.cache/plxnative-sim/target}"
 assets="${PLX_ASSETS:-$HOME/.local/share/plxnative-sim/assets}"
 mkdir -p -m 0700 "$runtime"
-if [ -d "$runtime" ] && [ ! -L "$runtime" ] && [ -O "$runtime" ]; then
-    chmod go-w "$runtime" 2>/dev/null || true
+_r="${runtime%/}"; [ -n "$_r" ] || _r="/"
+if [ "$_r" != "/tmp" ] && [ -d "$_r" ] && [ ! -L "$_r" ] && [ -O "$_r" ] && [ ! -k "$_r" ]; then
+    chmod go-w "$_r" 2>/dev/null || true
 fi
 mkdir -p "$target" "$assets"
 # All launch paths use the same build-and-stage operation. The ASS library is
@@ -212,8 +213,9 @@ set -euo pipefail
 runtime="${PLX_RUNTIME:-$HOME/.local/state/plxnative-sim}"
 target="${PLX_TARGET:-$HOME/.cache/plxnative-sim/target}"
 mkdir -p -m 0700 "$runtime"
-if [ -d "$runtime" ] && [ ! -L "$runtime" ] && [ -O "$runtime" ]; then
-    chmod go-w "$runtime" 2>/dev/null || true
+_r="${runtime%/}"; [ -n "$_r" ] || _r="/"
+if [ "$_r" != "/tmp" ] && [ -d "$_r" ] && [ ! -L "$_r" ] && [ -O "$_r" ] && [ ! -k "$_r" ]; then
+    chmod go-w "$_r" 2>/dev/null || true
 fi
 mkdir -p "$target"
 exec 9>"$runtime/plxnative-sim.lock"

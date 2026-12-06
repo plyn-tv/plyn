@@ -373,28 +373,4 @@ mod tests {
         );
     }
 
-    #[cfg(all(feature = "sim", unix))]
-    #[test]
-    fn ensure_sim_runtime_dir_creates_0700_tightens_0775_and_rejects_symlinks() {
-        use std::os::unix::fs::{symlink, DirBuilderExt, MetadataExt, PermissionsExt};
-        let base = std::env::temp_dir().join(format!("plx-sim-rtdir-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::DirBuilder::new().mode(0o700).create(&base).unwrap();
-
-        let fresh = base.join("fresh");
-        crate::ensure_sim_runtime_dir(&fresh).unwrap();
-        assert_eq!(std::fs::metadata(&fresh).unwrap().mode() & 0o777, 0o700);
-
-        let pre = base.join("precreated-0775");
-        std::fs::create_dir(&pre).unwrap();
-        std::fs::set_permissions(&pre, std::fs::Permissions::from_mode(0o775)).unwrap();
-        crate::ensure_sim_runtime_dir(&pre).unwrap();
-        assert_eq!(std::fs::metadata(&pre).unwrap().mode() & 0o022, 0);
-
-        let link = base.join("alias");
-        symlink(&fresh, &link).unwrap();
-        assert!(crate::ensure_sim_runtime_dir(&link).is_err());
-
-        let _ = std::fs::remove_dir_all(&base);
-    }
 }

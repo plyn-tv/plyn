@@ -340,9 +340,14 @@ macro_rules! live_setting {
 
 live_setting!(DirectPlayModePref, DIRECT_PLAY_MODE, "direct play mode");
 live_setting!(InstantDpadSeekingPref, INSTANT_DPAD_SEEKING, "instant D-pad seeking");
+static REMOTE_CONTROL_PUBLISH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 impl LiveSetting for RemoteControlPref {
     fn live() -> RemoteControl { REMOTE_CONTROL.get() }
     fn publish(v: RemoteControl) {
+        let _guard = REMOTE_CONTROL_PUBLISH_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         REMOTE_CONTROL.set(v);
         plx_plex::plex::identity::set_pubsub_advertised(v == RemoteControl::On);
     }

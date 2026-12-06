@@ -650,7 +650,9 @@ mod keepalive_tests {
 
         let end = thread::scope(|s| {
             let h = s.spawn(move || {
-                opened_rx.recv().unwrap();
+                opened_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("Event::Opened did not arrive before timeout");
                 // Let the drive loop enter wait(...) with long POLL_CAP/idle.
                 thread::sleep(Duration::from_millis(30));
                 *cancel_at_w.lock().unwrap() = Some(Instant::now());

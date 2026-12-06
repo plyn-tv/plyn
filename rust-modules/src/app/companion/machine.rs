@@ -1,6 +1,8 @@
 //! Sans-IO Plex Companion receiver state machine.
 #![deny(clippy::wildcard_enum_match_arm)]
 
+use plx_plex::plex::ServerId;
+
 use super::wire::{
     decode_endpoint, format_ack_xml, format_disconnected_xml, format_gdm_bye, format_gdm_hello,
     format_gdm_response, format_resources_xml, format_timeline_xml, is_known_route,
@@ -231,6 +233,8 @@ impl SubscriberBook {
 enum ReplyTarget {
     Http { conn_id: u64 },
     Proxy {
+        origin_sid: ServerId,
+        origin_epoch: u64,
         proxy_cmd_id: Option<String>,
         client_id: Option<String>,
     },
@@ -382,7 +386,12 @@ pub(crate) enum CompanionEvent {
     /// TCP connection closed while a `wait=1` poll was parked.
     HttpWaiterClosed { conn_id: u64 },
     /// Incoming PMS `/player/proxy/poll` XML command envelope.
-    ProxyEnvelope { now_ms: u64, xml_bytes: Vec<u8> },
+    ProxyEnvelope {
+        now_ms: u64,
+        origin_sid: ServerId,
+        origin_epoch: u64,
+        xml_bytes: Vec<u8>,
+    },
     /// Incoming Cloud PubSub XML command envelope (one-way push).
     PubsubEnvelope { now_ms: u64, xml_bytes: Vec<u8> },
     /// Monotonic wake timer expired (`next_wake_ms()`).
@@ -437,6 +446,9 @@ pub(crate) enum CompanionEffect {
         client_identifier: String,
     },
     ProxyReply {
+        origin_sid: ServerId,
+        origin_epoch: u64,
+        is_disconnect: bool,
         proxy_cmd_id: Option<String>,
         client_id: Option<String>,
         reply: HttpResponse,
@@ -489,6 +501,7 @@ fn emit_reply(
     own_client_id: &str,
     cors_origin: Option<String>,
     cors_preflight: bool,
+    is_disconnect: bool,
     body: Vec<u8>,
     fx: &mut Vec<CompanionEffect>,
 ) {
@@ -506,10 +519,15 @@ fn emit_reply(
             fx.push(CompanionEffect::HttpReply { conn_id, reply });
         }
         ReplyTarget::Proxy {
+            origin_sid,
+            origin_epoch,
             proxy_cmd_id,
             client_id,
         } => {
             fx.push(CompanionEffect::ProxyReply {
+                origin_sid,
+                origin_epoch,
+                is_disconnect,
                 proxy_cmd_id,
                 client_id,
                 reply,
@@ -686,6 +704,7 @@ impl CompanionMachine {
                                 &teardown_identity.client_id,
                                 waiter.cors_origin,
                                 false,
+                                true,
                                 format_disconnected_xml(waiter.command_id).into_bytes(),
                                 fx,
                             );
@@ -743,6 +762,7 @@ impl CompanionMachine {
                                 &self.identity.client_id,
                                 waiter.cors_origin,
                                 false,
+                                true,
                                 format_disconnected_xml(waiter.command_id).into_bytes(),
                                 fx,
                             );
@@ -818,6 +838,7 @@ impl CompanionMachine {
                             &self.identity.client_id,
                             waiter.cors_origin,
                             false,
+                            false,
                             xml.into_bytes(),
                             fx,
                         );
@@ -873,6 +894,7 @@ impl CompanionMachine {
                             &self.identity.client_id,
                             reject.cors_origin,
                             false,
+                            false,
                             Vec::new(),
                             fx,
                         );
@@ -887,6 +909,7 @@ impl CompanionMachine {
                         "text/plain; charset=utf-8",
                         &self.identity.client_id,
                         head.cors_origin,
+                        false,
                         false,
                         Vec::new(),
                         fx,
@@ -903,6 +926,7 @@ impl CompanionMachine {
                             &self.identity.client_id,
                             head.cors_origin,
                             false,
+                            false,
                             Vec::new(),
                             fx,
                         );
@@ -915,6 +939,7 @@ impl CompanionMachine {
                             &self.identity.client_id,
                             head.cors_origin,
                             true,
+                            false,
                             Vec::new(),
                             fx,
                         );
@@ -937,7 +962,12 @@ impl CompanionMachine {
             CompanionEvent::HttpWaiterClosed { conn_id } => {
                 self.waiters.remove_http(conn_id);
             }
-            CompanionEvent::ProxyEnvelope { now_ms, xml_bytes } => {
+            CompanionEvent::ProxyEnvelope {
+                now_ms,
+                origin_sid,
+                origin_epoch,
+                xml_bytes,
+            } => {
                 if let Ok(cmds) = parse_proxy_envelope(&xml_bytes) {
                     dispatch_now_ms = now_ms;
                     for cmd in cmds {
@@ -945,6 +975,8 @@ impl CompanionMachine {
                             cmd.proxy_id.or_else(|| Some(cmd.command_id.to_string()));
                         dispatch_queue.push(DispatchRequest {
                             target: ReplyTarget::Proxy {
+                                origin_sid,
+                                origin_epoch,
                                 proxy_cmd_id,
                                 client_id: cmd.client_id.clone(),
                             },
@@ -999,6 +1031,7 @@ impl CompanionMachine {
                         &self.identity.client_id,
                         waiter.cors_origin,
                         false,
+                        false,
                         xml.into_bytes(),
                         fx,
                     );
@@ -1040,6 +1073,7 @@ impl CompanionMachine {
                             &self.identity.client_id,
                             waiter.cors_origin,
                             false,
+                            true,
                             format_disconnected_xml(waiter.command_id).into_bytes(),
                             fx,
                         );
@@ -1070,6 +1104,7 @@ impl CompanionMachine {
                     &self.identity.client_id,
                     req.cors_origin,
                     false,
+                    false,
                     Vec::new(),
                     fx,
                 );
@@ -1084,6 +1119,7 @@ impl CompanionMachine {
                         "text/plain; charset=utf-8",
                         &self.identity.client_id,
                         req.cors_origin,
+                        false,
                         false,
                         Vec::new(),
                         fx,
@@ -1100,6 +1136,7 @@ impl CompanionMachine {
                     &self.identity.client_id,
                     req.cors_origin,
                     false,
+                    false,
                     Vec::new(),
                     fx,
                 );
@@ -1115,6 +1152,7 @@ impl CompanionMachine {
                         &self.identity.client_id,
                         req.cors_origin,
                         false,
+                        false,
                         Vec::new(),
                         fx,
                     );
@@ -1129,6 +1167,7 @@ impl CompanionMachine {
                     &self.identity.client_id,
                     req.cors_origin,
                     false,
+                    false,
                     xml.into_bytes(),
                     fx,
                 );
@@ -1142,6 +1181,7 @@ impl CompanionMachine {
                     "text/plain; charset=utf-8",
                     &self.identity.client_id,
                     req.cors_origin,
+                    false,
                     false,
                     Vec::new(),
                     fx,
@@ -1159,6 +1199,7 @@ impl CompanionMachine {
                         &self.identity.client_id,
                         req.cors_origin,
                         false,
+                        false,
                         Vec::new(),
                         fx,
                     );
@@ -1172,6 +1213,7 @@ impl CompanionMachine {
                         "text/plain; charset=utf-8",
                         &self.identity.client_id,
                         req.cors_origin,
+                        false,
                         false,
                         Vec::new(),
                         fx,
@@ -1189,6 +1231,7 @@ impl CompanionMachine {
                     "text/plain; charset=utf-8",
                     &self.identity.client_id,
                     req.cors_origin,
+                    false,
                     false,
                     Vec::new(),
                     fx,
@@ -1222,6 +1265,7 @@ impl CompanionMachine {
                             &self.identity.client_id,
                             waiter.cors_origin,
                             false,
+                            false,
                             xml.into_bytes(),
                             fx,
                         );
@@ -1239,6 +1283,7 @@ impl CompanionMachine {
                         "application/xml; charset=utf-8",
                         &self.identity.client_id,
                         req.cors_origin,
+                        false,
                         false,
                         xml.into_bytes(),
                         fx,
@@ -1264,6 +1309,7 @@ impl CompanionMachine {
                             &self.identity.client_id,
                             req.cors_origin,
                             false,
+                            false,
                             xml.into_bytes(),
                             fx,
                         );
@@ -1287,6 +1333,7 @@ impl CompanionMachine {
                                 &self.identity.client_id,
                                 old.cors_origin,
                                 false,
+                                false,
                                 xml.into_bytes(),
                                 fx,
                             );
@@ -1306,6 +1353,7 @@ impl CompanionMachine {
                                     "application/xml; charset=utf-8",
                                     &self.identity.client_id,
                                     oldest.cors_origin,
+                                    false,
                                     false,
                                     xml.into_bytes(),
                                     fx,
@@ -1333,6 +1381,7 @@ impl CompanionMachine {
                             &self.identity.client_id,
                             req.cors_origin,
                             false,
+                            false,
                             Vec::new(),
                             fx,
                         );
@@ -1347,6 +1396,7 @@ impl CompanionMachine {
                         "application/xml; charset=utf-8",
                         &self.identity.client_id,
                         req.cors_origin,
+                        false,
                         false,
                         format_ack_xml(cmd_id).into_bytes(),
                         fx,
@@ -1369,6 +1419,7 @@ impl CompanionMachine {
                         &self.identity.client_id,
                         req.cors_origin,
                         false,
+                        false,
                         format_ack_xml(cmd_id).into_bytes(),
                         fx,
                     );
@@ -1381,6 +1432,7 @@ impl CompanionMachine {
                         "application/xml; charset=utf-8",
                         &self.identity.client_id,
                         req.cors_origin,
+                        false,
                         false,
                         format_ack_xml(cmd_id).into_bytes(),
                         fx,
@@ -1450,6 +1502,7 @@ impl CompanionMachine {
                         &self.identity.client_id,
                         req.cors_origin,
                         false,
+                        false,
                         format_ack_xml(cmd_id).into_bytes(),
                         fx,
                     );
@@ -1464,6 +1517,7 @@ impl CompanionMachine {
                         &self.identity.client_id,
                         req.cors_origin,
                         false,
+                        false,
                         format_ack_xml(cmd_id).into_bytes(),
                         fx,
                     );
@@ -1477,6 +1531,7 @@ impl CompanionMachine {
                         "application/xml; charset=utf-8",
                         &self.identity.client_id,
                         req.cors_origin,
+                        false,
                         false,
                         format_ack_xml(cmd_id).into_bytes(),
                         fx,
@@ -1951,24 +2006,32 @@ mod tests {
         assert_eq!(m.next_wake_ms(), Some(110 + GDM_ANNOUNCE_INTERVAL_MS));
 
         // Proxy target mismatch -> 404
+        let sid_1 = ServerId::from_raw(1);
         let mismatch = br#"<MediaContainer commandID="1"><Command id="p0" targetClientIdentifier="other" clientIdentifier="c1" context="/player/playback/play"/></MediaContainer>"#;
         let fx = m.step(CompanionEvent::ProxyEnvelope {
             now_ms: 500,
+            origin_sid: sid_1,
+            origin_epoch: 7,
             xml_bytes: mismatch.to_vec(),
         });
         assert!(matches!(
             fx.as_slice(),
             [CompanionEffect::ProxyReply {
+                origin_sid,
+                origin_epoch: 7,
+                is_disconnect: false,
                 proxy_cmd_id: Some(_),
                 reply: HttpResponse { status: 404, .. },
                 ..
-            }]
+            }] if *origin_sid == sid_1
         ));
 
         // Proxy wait=1 poll parks and wakes on edge
         let poll = br#"<MediaContainer commandID="4"><Command id="p1" clientIdentifier="c1" type="timeline" command="poll" wait="1"/></MediaContainer>"#;
         let fx = m.step(CompanionEvent::ProxyEnvelope {
             now_ms: 600,
+            origin_sid: sid_1,
+            origin_epoch: 7,
             xml_bytes: poll.to_vec(),
         });
         assert!(fx.is_empty());
@@ -1982,12 +2045,15 @@ mod tests {
         });
         assert!(fx.iter().any(|e| {
             if let CompanionEffect::ProxyReply {
+                origin_sid,
+                origin_epoch: 7,
+                is_disconnect: false,
                 proxy_cmd_id: Some(pid),
                 reply,
                 ..
             } = e
             {
-                pid == "p1" && reply.status == 200
+                *origin_sid == sid_1 && pid == "p1" && reply.status == 200
             } else {
                 false
             }
@@ -2159,9 +2225,12 @@ mod tests {
         let mut m = boot_active_machine();
 
         // Proxy wait=1 waiter at commandID=14
+        let sid_1 = ServerId::from_raw(1);
         let poll = br#"<MediaContainer commandID="14"><Command id="pw1" clientIdentifier="proxy-c" type="timeline" command="poll" wait="1"/></MediaContainer>"#;
         let fx = m.step(CompanionEvent::ProxyEnvelope {
             now_ms: 100,
+            origin_sid: sid_1,
+            origin_epoch: 3,
             xml_bytes: poll.to_vec(),
         });
         assert!(fx.is_empty());
@@ -2176,13 +2245,17 @@ mod tests {
         });
         assert!(fx.iter().any(|e| {
             if let CompanionEffect::ProxyReply {
+                origin_sid,
+                origin_epoch: 3,
+                is_disconnect: true,
                 proxy_cmd_id: Some(pid),
                 reply,
                 ..
             } = e
             {
                 let body = String::from_utf8_lossy(&reply.body);
-                pid == "pw1"
+                *origin_sid == sid_1
+                    && pid == "pw1"
                     && body.contains("commandID=\"14\"")
                     && body.contains("disconnected=\"1\"")
             } else {
@@ -2195,15 +2268,20 @@ mod tests {
         let play = br#"<MediaContainer commandID="15"><Command id="pw2" clientIdentifier="proxy-c" context="/player/playback/play"/></MediaContainer>"#;
         let fx = m.step(CompanionEvent::ProxyEnvelope {
             now_ms: 250,
+            origin_sid: sid_1,
+            origin_epoch: 3,
             xml_bytes: play.to_vec(),
         });
         assert!(matches!(
             fx.as_slice(),
             [CompanionEffect::ProxyReply {
+                origin_sid,
+                origin_epoch: 3,
+                is_disconnect: false,
                 proxy_cmd_id: Some(_),
                 reply: HttpResponse { status: 503, .. },
                 ..
-            }]
+            }] if *origin_sid == sid_1
         ));
 
         // Re-enable still remembers commandID=14
@@ -2691,11 +2769,14 @@ mod tests {
     #[test]
     fn pms_proxy_command_id_correlates_without_id_attr_and_preserves_inner_query_command_id() {
         let mut m = boot_active_machine();
+        let sid_1 = ServerId::from_raw(42);
 
         // Real PMS <Command commandID="42" path="/player/timeline/poll" query="wait=1&commandID=7" clientIdentifier="ctrl-1"/>
         let poll = br#"<MediaContainer><Command commandID="42" path="/player/timeline/poll" query="wait=1&amp;commandID=7" clientIdentifier="ctrl-1"/></MediaContainer>"#;
         let fx = m.step(CompanionEvent::ProxyEnvelope {
             now_ms: 500,
+            origin_sid: sid_1,
+            origin_epoch: 11,
             xml_bytes: poll.to_vec(),
         });
         assert!(fx.is_empty());
@@ -2710,13 +2791,20 @@ mod tests {
         });
         assert!(fx.iter().any(|e| {
             if let CompanionEffect::ProxyReply {
+                origin_sid,
+                origin_epoch: 11,
+                is_disconnect: false,
                 proxy_cmd_id: Some(pid),
                 client_id: Some(cid),
                 reply,
             } = e
             {
                 let body = String::from_utf8_lossy(&reply.body);
-                pid == "42" && cid == "ctrl-1" && reply.status == 200 && body.contains("commandID=\"7\"")
+                *origin_sid == sid_1
+                    && pid == "42"
+                    && cid == "ctrl-1"
+                    && reply.status == 200
+                    && body.contains("commandID=\"7\"")
             } else {
                 false
             }
@@ -2726,6 +2814,8 @@ mod tests {
         let play = br#"<MediaContainer><Command commandID="99" path="/player/playback/play" clientIdentifier="ctrl-1"/></MediaContainer>"#;
         let fx = m.step(CompanionEvent::ProxyEnvelope {
             now_ms: 700,
+            origin_sid: sid_1,
+            origin_epoch: 11,
             xml_bytes: play.to_vec(),
         });
         assert_eq!(m.controller_command_id("ctrl-1"), Some(99));
@@ -2733,10 +2823,200 @@ mod tests {
         assert!(fx.iter().any(|e| matches!(
             e,
             CompanionEffect::ProxyReply {
+                origin_sid,
+                origin_epoch: 11,
+                is_disconnect: false,
                 proxy_cmd_id: Some(pid),
                 client_id: Some(cid),
                 reply: HttpResponse { status: 200, .. },
-            } if pid == "99" && cid == "ctrl-1"
+            } if *origin_sid == sid_1 && pid == "99" && cid == "ctrl-1"
+        )));
+    }
+
+    #[test]
+    fn identical_proxy_command_ids_across_origin_sids_and_epochs_route_strictly_and_only_teardown_sets_is_disconnect() {
+        let mut m = boot_active_machine();
+        let sid_a = ServerId::from_raw(10);
+        let sid_b = ServerId::from_raw(20);
+        let sid_c = ServerId::from_raw(30);
+
+        // Two distinct (origin_sid, origin_epoch) hosts both send commandID="1" (no id attr) as wait=1 polls.
+        let poll_a = br#"<MediaContainer><Command commandID="1" path="/player/timeline/poll" query="wait=1&amp;commandID=1" clientIdentifier="ctrl-a"/></MediaContainer>"#;
+        let poll_b = br#"<MediaContainer><Command commandID="1" path="/player/timeline/poll" query="wait=1&amp;commandID=1" clientIdentifier="ctrl-b"/></MediaContainer>"#;
+        assert!(m
+            .step(CompanionEvent::ProxyEnvelope {
+                now_ms: 500,
+                origin_sid: sid_a,
+                origin_epoch: 100,
+                xml_bytes: poll_a.to_vec(),
+            })
+            .is_empty());
+        assert!(m
+            .step(CompanionEvent::ProxyEnvelope {
+                now_ms: 510,
+                origin_sid: sid_b,
+                origin_epoch: 200,
+                xml_bytes: poll_b.to_vec(),
+            })
+            .is_empty());
+        assert_eq!(m.active_waiter_count(), 2);
+
+        // A third host also uses commandID="1" for an immediate playback command while both waiters remain parked.
+        let play_c = br#"<MediaContainer><Command commandID="1" path="/player/playback/play" clientIdentifier="ctrl-c"/></MediaContainer>"#;
+        let fx_c = m.step(CompanionEvent::ProxyEnvelope {
+            now_ms: 520,
+            origin_sid: sid_c,
+            origin_epoch: 300,
+            xml_bytes: play_c.to_vec(),
+        });
+        assert!(fx_c.iter().any(|e| matches!(
+            e,
+            CompanionEffect::ProxyReply {
+                origin_sid,
+                origin_epoch: 300,
+                is_disconnect: false,
+                proxy_cmd_id: Some(pid),
+                client_id: Some(cid),
+                reply: HttpResponse { status: 200, .. },
+            } if *origin_sid == sid_c && pid == "1" && cid == "ctrl-c"
+        )));
+        assert_eq!(m.active_waiter_count(), 2);
+
+        // Significant readout edge wakes both parked waiters: each keeps its own (origin_sid, origin_epoch) and is_disconnect == false.
+        let mut playing = TimelineState::stopped();
+        playing.state = TimelinePlaybackState::Playing;
+        let fx_edge = m.step(CompanionEvent::PlayerReadout {
+            now_ms: 600,
+            timeline: playing,
+        });
+        assert_eq!(
+            fx_edge
+                .iter()
+                .filter(|e| matches!(e, CompanionEffect::ProxyReply { .. }))
+                .count(),
+            2
+        );
+        assert!(fx_edge.iter().any(|e| matches!(
+            e,
+            CompanionEffect::ProxyReply {
+                origin_sid,
+                origin_epoch: 100,
+                is_disconnect: false,
+                proxy_cmd_id: Some(pid),
+                client_id: Some(cid),
+                reply: HttpResponse { status: 200, .. },
+            } if *origin_sid == sid_a && pid == "1" && cid == "ctrl-a"
+        )));
+        assert!(fx_edge.iter().any(|e| matches!(
+            e,
+            CompanionEffect::ProxyReply {
+                origin_sid,
+                origin_epoch: 200,
+                is_disconnect: false,
+                proxy_cmd_id: Some(pid),
+                client_id: Some(cid),
+                reply: HttpResponse { status: 200, .. },
+            } if *origin_sid == sid_b && pid == "1" && cid == "ctrl-b"
+        )));
+
+        // Expired Wake drain must keep is_disconnect == false.
+        assert!(m
+            .step(CompanionEvent::ProxyEnvelope {
+                now_ms: 700,
+                origin_sid: sid_a,
+                origin_epoch: 101,
+                xml_bytes: poll_a.to_vec(),
+            })
+            .is_empty());
+        let fx_wake = m.step(CompanionEvent::Wake {
+            now_ms: 700 + POLL_HOLD_MS,
+        });
+        assert!(fx_wake.iter().any(|e| matches!(
+            e,
+            CompanionEffect::ProxyReply {
+                origin_sid,
+                origin_epoch: 101,
+                is_disconnect: false,
+                proxy_cmd_id: Some(pid),
+                client_id: Some(cid),
+                reply: HttpResponse { status: 200, .. },
+            } if *origin_sid == sid_a && pid == "1" && cid == "ctrl-a"
+        )));
+
+        // SetPolicy(remote_control_on: false) drain marks is_disconnect == true on every flushed waiter.
+        assert!(m
+            .step(CompanionEvent::ProxyEnvelope {
+                now_ms: 1_000 + POLL_HOLD_MS,
+                origin_sid: sid_a,
+                origin_epoch: 102,
+                xml_bytes: poll_a.to_vec(),
+            })
+            .is_empty());
+        assert!(m
+            .step(CompanionEvent::ProxyEnvelope {
+                now_ms: 1_010 + POLL_HOLD_MS,
+                origin_sid: sid_b,
+                origin_epoch: 202,
+                xml_bytes: poll_b.to_vec(),
+            })
+            .is_empty());
+        let fx_off = m.step(CompanionEvent::SetPolicy {
+            now_ms: 1_020 + POLL_HOLD_MS,
+            remote_control_on: false,
+            session_ready: true,
+            foreground: true,
+        });
+        assert!(fx_off.iter().any(|e| matches!(
+            e,
+            CompanionEffect::ProxyReply {
+                origin_sid,
+                origin_epoch: 102,
+                is_disconnect: true,
+                proxy_cmd_id: Some(pid),
+                client_id: Some(cid),
+                reply: HttpResponse { status: 200, .. },
+            } if *origin_sid == sid_a && pid == "1" && cid == "ctrl-a"
+        )));
+        assert!(fx_off.iter().any(|e| matches!(
+            e,
+            CompanionEffect::ProxyReply {
+                origin_sid,
+                origin_epoch: 202,
+                is_disconnect: true,
+                proxy_cmd_id: Some(pid),
+                client_id: Some(cid),
+                reply: HttpResponse { status: 200, .. },
+            } if *origin_sid == sid_b && pid == "1" && cid == "ctrl-b"
+        )));
+
+        // Re-enable and verify Shutdown drain also marks is_disconnect == true.
+        m.step(CompanionEvent::SetPolicy {
+            now_ms: 2_000 + POLL_HOLD_MS,
+            remote_control_on: true,
+            session_ready: true,
+            foreground: true,
+        });
+        assert!(m
+            .step(CompanionEvent::ProxyEnvelope {
+                now_ms: 2_010 + POLL_HOLD_MS,
+                origin_sid: sid_b,
+                origin_epoch: 203,
+                xml_bytes: poll_b.to_vec(),
+            })
+            .is_empty());
+        let fx_shut = m.step(CompanionEvent::Shutdown {
+            now_ms: 2_020 + POLL_HOLD_MS,
+        });
+        assert!(fx_shut.iter().any(|e| matches!(
+            e,
+            CompanionEffect::ProxyReply {
+                origin_sid,
+                origin_epoch: 203,
+                is_disconnect: true,
+                proxy_cmd_id: Some(pid),
+                client_id: Some(cid),
+                reply: HttpResponse { status: 200, .. },
+            } if *origin_sid == sid_b && pid == "1" && cid == "ctrl-b"
         )));
     }
 

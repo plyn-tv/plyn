@@ -1896,18 +1896,45 @@ fn suite8_pms_proxy_origin_pinned_across_server_switch() {
     let _ = rig.pump(16, true, true, true, None);
     let _ = srv_b.recv_poll();
 
-    // Wake the parked waiter via playback edge -> reply MUST route back to sid_a, never sid_b.
+    // 1. Wake the parked sid_a waiter via playback edge (!is_disconnect) after switching to sid_b:
+    //    must be rejected because sid_a's worker epoch was replaced.
     let _ = rig.pump(16, true, true, true, Some(playing_timeline("55", 1_000)));
-    let reply_a = srv_a.recv_response();
-    assert!(reply_a.path.contains("commandID=71"), "{}", reply_a.path);
-    assert!(reply_a.body.contains("<Timeline type=\"video\""), "{}", reply_a.body);
-    srv_b.assert_no_response(Duration::from_millis(80));
+    srv_a.assert_no_response(Duration::from_millis(80));
+    srv_b.assert_no_response(Duration::from_millis(40));
+
+    // 2. Release srv_b's hold so it delivers wait=1 waiter commandID=72, then switch back to sid_a
+    //    and park commandID=73, then trigger RemoteControl::Off (is_disconnect=true): each disconnect
+    //    reply routes strictly to its originating ServerId despite the server switch.
+    srv_b.queue_poll_xml(
+        r#"<MediaContainer><Command commandID="72" path="/player/timeline/poll" query="wait=1&amp;commandID=2" clientIdentifier="ctrl-pin-b"/></MediaContainer>"#,
+    );
+    let _ = hold_b.send(());
+    let _ = srv_b.recv_poll();
+    let hold_b2 = srv_b.queue_poll_hold();
+    rig.pump_until(16, 200, |o| o.active_waiter_count() == 1);
 
     let _ = hold_a.send(());
-    let _ = hold_b.send(());
-    rig.tick = rig.tick.wrapping_add(16);
-    rig.owner.shutdown(rig.tick);
+    plx_plex::plex::set_current(sid_a);
+    srv_a.queue_poll_xml(
+        r#"<MediaContainer><Command commandID="73" path="/player/timeline/poll" query="wait=1&amp;commandID=3" clientIdentifier="ctrl-pin-a"/></MediaContainer>"#,
+    );
+    let _ = rig.pump(16, true, true, true, None);
+    let _ = srv_a.recv_poll();
+    let hold_a2 = srv_a.queue_poll_hold();
+    rig.pump_until(16, 200, |o| o.active_waiter_count() == 2);
+
+    let off_out = rig.pump(16, false, true, true, None);
+    assert!(!off_out.active);
+    let reply_b = srv_b.recv_response();
+    assert!(reply_b.path.contains("commandID=72"), "{}", reply_b.path);
+    assert!(reply_b.body.contains("disconnected=\"1\""), "{}", reply_b.body);
+    let reply_a = srv_a.recv_response();
+    assert!(reply_a.path.contains("commandID=73"), "{}", reply_a.path);
+    assert!(reply_a.body.contains("disconnected=\"1\""), "{}", reply_a.body);
+
     assert!(rig.owner.join_remote_for_test(Duration::from_secs(2)));
+    let _ = hold_a2.send(());
+    let _ = hold_b2.send(());
     drop(rig.owner);
     plx_plex::plex::reset_servers_for_test();
 }
@@ -2089,9 +2116,392 @@ fn suite10_remote_control_off_sends_proxy_disconnected_and_wakes_pubsub_immediat
     assert!(disc.path.contains("commandID=91"), "{}", disc.path);
     assert!(disc.body.contains("disconnected=\"1\""), "{}", disc.body);
 
+    assert!(rig.owner.join_remote_for_test(Duration::from_secs(2)));
     let _ = hold_poll.send(());
+    ws_handle.join().expect("ws join");
+    drop(rig.owner);
+    plx_plex::plex::reset_servers_for_test();
+}
+
+#[test]
+fn suite11_worker_epoch_discards_stale_proxy_and_pubsub_arrivals() {
+    let _serial = plx_base::testlock::serial();
+    if !plx_net::net::global_init() || !plx_net::net::curl_ready() {
+        return;
+    }
+    plx_plex::plex::reset_servers_for_test();
+
+    let srv_a = MockProxyServer::start();
+    let srv_b = MockProxyServer::start();
+    let sid_a = plx_plex::plex::register_for_test(
+        "m-a-11",
+        "127.0.0.1",
+        i32::from(srv_a.port),
+        "tok-a-11",
+        "cid-11",
+    );
+    plx_plex::plex::describe_server(sid_a, "A11", "a11", plx_plex::plex::GrantEvidence::ours());
+    plx_plex::plex::client_for(sid_a)
+        .unwrap()
+        .set_link(plx_plex::plex::probe::Location::Local);
+
+    let sid_b = plx_plex::plex::register_for_test(
+        "m-b-11",
+        "127.0.0.1",
+        i32::from(srv_b.port),
+        "tok-b-11",
+        "cid-11",
+    );
+    plx_plex::plex::describe_server(sid_b, "B11", "b11", plx_plex::plex::GrantEvidence::ours());
+    plx_plex::plex::client_for(sid_b)
+        .unwrap()
+        .set_link(plx_plex::plex::probe::Location::Local);
+    plx_plex::plex::set_current(sid_a);
+
+    let hold_a = srv_a.queue_poll_hold();
+    let hold_b = srv_b.queue_poll_hold();
+
+    let (ws_connected_tx, ws_connected_rx) = mpsc::channel();
+    let (ws_url, ws_handle) = spawn_ws_mock(move |mut stream, mut parser| {
+        let _ = ws_connected_tx.send(());
+        while let Some(frame) = next_ws_frame(&mut stream, &mut parser) {
+            if frame.opcode == plx_net::ws::Opcode::Close {
+                break;
+            }
+        }
+    });
+
+    let (mut rig, _) = LoopbackRig::start_with_remote("tv-epoch-11", "Epoch TV", Some(ws_url));
+    let _ = srv_a.recv_poll();
+    ws_connected_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("ws connected");
+
+    let (gen, stale_proxy_epoch, stale_pubsub_epoch, remote_tx) = match &rig.owner.resources {
+        super::Resources::Live(live) => (
+            live.generation,
+            live.proxy_epoch,
+            live.pubsub_epoch,
+            live.remote_tx.clone(),
+        ),
+        super::Resources::Disabled => panic!("expected live resources"),
+    };
+
+    // Rotate proxy worker (sid_a -> sid_b) and pubsub worker (pubsub_epoch bumps).
+    plx_plex::plex::set_current(sid_b);
+    if let super::Resources::Live(live) = &mut rig.owner.resources {
+        live.cfg.pubsub_override_url = None;
+    }
+    let _ = rig.pump(16, true, true, true, None);
+    let _ = srv_b.recv_poll();
+
+    let current_proxy_epoch = match &rig.owner.resources {
+        super::Resources::Live(live) => {
+            assert!(live.proxy_epoch > stale_proxy_epoch);
+            assert!(live.pubsub_epoch > stale_pubsub_epoch);
+            live.proxy_epoch
+        }
+        super::Resources::Disabled => panic!("expected live resources"),
+    };
+
+    // Queue stale-epoch proxy + pubsub envelopes alongside a current-epoch proxy Stop command.
+    remote_tx
+        .try_send(super::Arrival {
+            generation: gen,
+            kind: super::ArrivalKind::ProxyEnvelope {
+                source_sid: sid_a,
+                worker_epoch: stale_proxy_epoch,
+                xml_bytes: br#"<MediaContainer><Command commandID="111" path="/player/playback/play" query="commandID=1" clientIdentifier="ctrl-11"/></MediaContainer>"#.to_vec(),
+            },
+        })
+        .expect("enqueue stale proxy");
+    remote_tx
+        .try_send(super::Arrival {
+            generation: gen,
+            kind: super::ArrivalKind::PubsubEnvelope {
+                worker_epoch: stale_pubsub_epoch,
+                xml_bytes: br#"<MediaContainer><Command commandID="112" path="/player/playback/pause" query="commandID=2" clientIdentifier="ctrl-11"/></MediaContainer>"#.to_vec(),
+            },
+        })
+        .expect("enqueue stale pubsub");
+    remote_tx
+        .try_send(super::Arrival {
+            generation: gen,
+            kind: super::ArrivalKind::ProxyEnvelope {
+                source_sid: sid_b,
+                worker_epoch: current_proxy_epoch,
+                xml_bytes: br#"<MediaContainer><Command commandID="113" path="/player/playback/stop" query="commandID=3" clientIdentifier="ctrl-11"/></MediaContainer>"#.to_vec(),
+            },
+        })
+        .expect("enqueue current proxy");
+
+    let out = rig.pump(16, true, true, true, None);
+    assert!(
+        !out.effects.iter().any(|e| matches!(
+            e,
+            CompanionEffect::Playback(PlaybackCommand::Play | PlaybackCommand::Pause)
+        )),
+        "stale-epoch arrivals must be discarded: {:?}",
+        out.effects
+    );
+    assert!(
+        out.effects
+            .iter()
+            .any(|e| matches!(e, CompanionEffect::Playback(PlaybackCommand::Stop))),
+        "current-epoch arrival must dispatch: {:?}",
+        out.effects
+    );
+    srv_a.assert_no_response(Duration::from_millis(80));
+    let r113 = srv_b.recv_response();
+    assert!(r113.path.contains("commandID=113"), "{}", r113.path);
+
+    let _ = hold_a.send(());
+    let _ = hold_b.send(());
+    rig.tick = rig.tick.wrapping_add(16);
+    rig.owner.shutdown(rig.tick);
     assert!(rig.owner.join_remote_for_test(Duration::from_secs(2)));
     ws_handle.join().expect("ws join");
+    drop(rig.owner);
+    plx_plex::plex::reset_servers_for_test();
+}
+
+#[cfg(feature = "devtriggers")]
+#[test]
+fn suite12_production_pubsub_stops_when_last_owned_pms_becomes_ineligible() {
+    let _serial = plx_base::testlock::serial();
+    if !plx_net::net::global_init() || !plx_net::net::curl_ready() {
+        return;
+    }
+    let _session = plx_plex::plex::session::TempSession::new("pubsub-owned-gate");
+    assert!(plx_plex::plex::session::update(|s| {
+        let mut next = s.clone();
+        next.client_id = "tv-gate-12".to_owned();
+        next.account_token = "real-acct-tok-12".to_owned();
+        next.user.id = 7;
+        next.user.uuid = "u-admin-12".to_owned();
+        next.user.plex_tv_token = None;
+        next.home_users = vec![plx_plex::plex::session::HomeUserRef {
+            id: 7,
+            uuid: "u-admin-12".to_owned(),
+            title: "Owner".to_owned(),
+            thumb: String::new(),
+            protected: false,
+            admin: true,
+            extensions: Default::default(),
+        }];
+        Some(next)
+    }));
+    plx_plex::plex::reset_servers_for_test();
+
+    let (ws_connected_tx, ws_connected_rx) = mpsc::channel();
+    let (ws_close_tx, ws_close_rx) = mpsc::channel();
+    let (ws_url, ws_handle) = spawn_ws_mock(move |mut stream, mut parser| {
+        let _ = ws_connected_tx.send(());
+        while let Some(frame) = next_ws_frame(&mut stream, &mut parser) {
+            if frame.opcode == plx_net::ws::Opcode::Close {
+                let code = if frame.payload.len() >= 2 {
+                    u16::from_be_bytes([frame.payload[0], frame.payload[1]])
+                } else {
+                    0
+                };
+                let _ = ws_close_tx.send(code);
+                break;
+            }
+        }
+    });
+    let ws_base = ws_url
+        .split("/sub/websockets/")
+        .next()
+        .expect("ws base")
+        .to_owned();
+
+    plx_base::devtrig::with_private_triggers(|| {
+        let _pubsub = plx_base::devtrig::write_test_file("pubsub", &ws_base);
+
+        // 1. Only a shared server exists -> production PubSub must NOT start.
+        let shared_srv = MockProxyServer::start();
+        let shared_sid = plx_plex::plex::register_for_test(
+            "m-shared-12",
+            "127.0.0.1",
+            i32::from(shared_srv.port),
+            "tok-shared-12",
+            "tv-gate-12",
+        );
+        plx_plex::plex::describe_server(
+            shared_sid,
+            "Friend 12",
+            "friend-12",
+            plx_plex::plex::GrantEvidence::outside(),
+        );
+        plx_plex::plex::set_current(shared_sid);
+
+        let (mut rig, _) = LoopbackRig::start_with_remote("tv-gate-12", "Gate TV", None);
+        for _ in 0..8 {
+            let _ = rig.pump(16, true, true, true, None);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            matches!(
+                ws_connected_rx.recv_timeout(Duration::from_millis(80)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ),
+            "PubSub must stay stopped without an eligible owned PMS"
+        );
+        shared_srv.assert_no_poll(Duration::from_millis(40));
+
+        // 2. Register an owned non-ephemeral server -> PubSub connects.
+        let owned_srv = MockProxyServer::start();
+        let hold_owned = owned_srv.queue_poll_hold();
+        let owned_sid = plx_plex::plex::register_for_test(
+            "m-owned-12",
+            "127.0.0.1",
+            i32::from(owned_srv.port),
+            "tok-owned-12",
+            "tv-gate-12",
+        );
+        plx_plex::plex::describe_server(
+            owned_sid,
+            "Home 12",
+            "home-12",
+            plx_plex::plex::GrantEvidence::ours(),
+        );
+        plx_plex::plex::client_for(owned_sid)
+            .unwrap()
+            .set_link(plx_plex::plex::probe::Location::Local);
+        plx_plex::plex::set_current(owned_sid);
+
+        let _ = rig.pump(16, true, true, true, None);
+        let _ = owned_srv.recv_poll();
+        ws_connected_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("PubSub connects once owned PMS is eligible");
+
+        // 3. Last owned PMS loses ownership -> PubSub stops cleanly with 1001.
+        plx_plex::plex::describe_server(
+            owned_sid,
+            "Demoted 12",
+            "demoted-12",
+            plx_plex::plex::GrantEvidence::outside(),
+        );
+        let _ = rig.pump(16, true, true, true, None);
+        let close_code = ws_close_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("PubSub closes when last owned PMS becomes ineligible");
+        assert_eq!(close_code, 1001);
+        assert!(rig.owner.join_remote_for_test(Duration::from_secs(2)));
+
+        let _ = hold_owned.send(());
+        rig.tick = rig.tick.wrapping_add(16);
+        rig.owner.shutdown(rig.tick);
+        assert!(rig.owner.join_remote_for_test(Duration::from_secs(2)));
+        ws_handle.join().expect("ws join");
+        drop(rig.owner);
+    });
+    plx_plex::plex::reset_servers_for_test();
+}
+
+#[test]
+fn suite13_proxy_reply_queue_retains_disconnect_when_inflight_saturated() {
+    let _serial = plx_base::testlock::serial();
+    plx_plex::plex::reset_servers_for_test();
+
+    let owned_srv = MockProxyServer::start();
+    let hold_poll = owned_srv.queue_poll_hold();
+    let owned_sid = plx_plex::plex::register_for_test(
+        "m-q-13",
+        "127.0.0.1",
+        i32::from(owned_srv.port),
+        "tok-q-13",
+        "cid-13",
+    );
+    plx_plex::plex::describe_server(
+        owned_sid,
+        "Home 13",
+        "home-13",
+        plx_plex::plex::GrantEvidence::ours(),
+    );
+    plx_plex::plex::client_for(owned_sid)
+        .unwrap()
+        .set_link(plx_plex::plex::probe::Location::Local);
+    plx_plex::plex::set_current(owned_sid);
+
+    let (mut rig, _) = LoopbackRig::start_with_remote("tv-q-13", "Queue TV", None);
+    let _ = owned_srv.recv_poll();
+
+    let (origin_epoch, remote_tx, gen) = match &rig.owner.resources {
+        super::Resources::Live(live) => (live.proxy_epoch, live.remote_tx.clone(), live.generation),
+        super::Resources::Disabled => panic!("expected live resources"),
+    };
+
+    // Park 1 wait=1 proxy waiter (commandID="999") that will emit is_disconnect=true on teardown.
+    remote_tx
+        .try_send(super::Arrival {
+            generation: gen,
+            kind: super::ArrivalKind::ProxyEnvelope {
+                source_sid: owned_sid,
+                worker_epoch: origin_epoch,
+                xml_bytes: br#"<MediaContainer><Command commandID="999" path="/player/timeline/poll" query="wait=1&amp;commandID=1" clientIdentifier="ctrl-13"/></MediaContainer>"#.to_vec(),
+            },
+        })
+        .expect("park wait=1");
+    rig.pump_until(16, 200, |o| o.active_waiter_count() == 1);
+
+    // Saturate all 8 proxy_reply_inflight slots.
+    let inflight_guards: Vec<_> = (0..super::MAX_PROXY_REPLY_INFLIGHT)
+        .map(|_| {
+            super::InflightGuard::try_acquire(
+                &rig.owner.proxy_reply_inflight,
+                super::MAX_PROXY_REPLY_INFLIGHT,
+            )
+            .expect("acquire inflight slot")
+        })
+        .collect();
+
+    // Fill pending_proxy_replies to MAX_PENDING_PROXY_REPLIES (64) with ordinary !is_disconnect replies.
+    let mut overflow_fx: Vec<CompanionEffect> = (0..super::MAX_PENDING_PROXY_REPLIES)
+        .map(|i| CompanionEffect::ProxyReply {
+            origin_sid: owned_sid,
+            origin_epoch,
+            is_disconnect: false,
+            proxy_cmd_id: Some(format!("ord-{i}")),
+            client_id: Some("ctrl-13".to_owned()),
+            reply: super::HttpResponse {
+                status: 200,
+                reason: "OK",
+                content_type: "application/xml; charset=utf-8",
+                client_identifier: "tv-q-13".to_owned(),
+                cors_origin: None,
+                cors_preflight: false,
+                body: b"<MediaContainer commandID=\"1\"/>".to_vec(),
+            },
+        })
+        .collect();
+    let _ = rig.owner.execute_io_effects(&mut overflow_fx);
+    assert_eq!(
+        rig.owner.pending_proxy_replies.len(),
+        super::MAX_PENDING_PROXY_REPLIES
+    );
+
+    // Trigger RemoteControl::Off -> StopListeners drops ordinary replies, retains disconnected="1" (999) even when queue was full.
+    let off_out = rig.pump(16, false, true, true, None);
+    assert!(!off_out.active);
+    assert_eq!(rig.owner.pending_proxy_replies.len(), 1);
+    assert!(
+        rig.owner.pending_proxy_replies[0].is_disconnect
+            && rig.owner.pending_proxy_replies[0].proxy_cmd_id == "999"
+    );
+    owned_srv.assert_no_response(Duration::from_millis(60));
+
+    // Free inflight slots and drain -> disconnected="1" for 999 dispatches immediately and reaches PMS.
+    drop(inflight_guards);
+    rig.owner.drain_pending_proxy_replies();
+    assert!(rig.owner.pending_proxy_replies.is_empty());
+    let disc = owned_srv.recv_response();
+    assert!(disc.path.contains("commandID=999"), "{}", disc.path);
+    assert!(disc.body.contains("disconnected=\"1\""), "{}", disc.body);
+
+    assert!(rig.owner.join_remote_for_test(Duration::from_secs(2)));
+    let _ = hold_poll.send(());
     drop(rig.owner);
     plx_plex::plex::reset_servers_for_test();
 }

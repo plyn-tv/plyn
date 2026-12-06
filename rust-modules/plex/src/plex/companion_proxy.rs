@@ -16,8 +16,9 @@ use std::time::Duration;
 /// tripping spurious transport backoff).
 pub const PROXY_POLL_IDLE: Duration = Duration::from_secs(75);
 
-/// Maximum XML bytes accepted from one `/player/proxy/poll` response.
-pub const MAX_PROXY_POLL_BYTES: usize = 256 * 1024;
+/// Maximum XML bytes accepted from one `/player/proxy/poll` response (aligned with
+/// `wire::MAX_HTTP_BODY_BYTES`).
+pub const MAX_PROXY_POLL_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProxyPollOutcome {
@@ -107,8 +108,12 @@ pub fn send_proxy_response(
     reply_status: u16,
     content_type: &str,
     body: &[u8],
+    cancel: &AtomicBool,
 ) -> bool {
-    if proxy_cmd_id.is_empty() || !client.has_token() {
+    if cancel.load(std::sync::atomic::Ordering::Acquire)
+        || proxy_cmd_id.is_empty()
+        || !client.has_token()
+    {
         return false;
     }
     let path = super::client::QueryBuilder::new("/player/proxy/response")
@@ -272,11 +277,14 @@ mod tests {
             let mut buf = [0u8; 4096];
             let _ = sock.read(&mut buf);
             sock.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").unwrap();
-            let _ = done_rx.recv_timeout(Duration::from_secs(5));
+            done_rx.recv_timeout(Duration::from_secs(5)).is_ok()
         });
         let out2 = poll_once(&client, 8, &cancel);
         let _ = done_tx.send(());
-        server2.join().unwrap();
+        assert!(
+            server2.join().unwrap(),
+            "204 poll must finish before server closes socket"
+        );
         assert_eq!(out2, ProxyPollOutcome::Ok { xml_bytes: Vec::new() });
 
         // 3. Overflow past MAX_PROXY_POLL_BYTES -> Transport
@@ -348,6 +356,7 @@ mod tests {
             200,
             "text/xml; charset=utf-8",
             reply_xml,
+            &cancel,
         ));
         assert!(send_proxy_response(
             &client,
@@ -356,6 +365,7 @@ mod tests {
             204,
             "text/xml; charset=utf-8",
             b"ignored",
+            &cancel,
         ));
 
         let reqs = obs.requests.lock().unwrap();
@@ -376,5 +386,33 @@ mod tests {
             "{resp_204_req}"
         );
         assert!(!resp_204_req.contains("ignored"), "204 reply must send empty body: {resp_204_req}");
+    }
+
+    #[test]
+    fn send_proxy_response_cancelled_skips_dialling() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let client = Client::new(
+            ServerId::from_raw(3),
+            "m-cancel",
+            Origin::http("127.0.0.1", port as i32),
+            "tok-cancel",
+            "cid-cancel",
+        );
+        let cancel = AtomicBool::new(true);
+        assert!(!send_proxy_response(
+            &client,
+            "44",
+            None,
+            200,
+            "text/xml; charset=utf-8",
+            b"<Response code=\"200\"/>",
+            &cancel,
+        ));
+        assert!(
+            matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "cancelled send_proxy_response must not dial"
+        );
     }
 }

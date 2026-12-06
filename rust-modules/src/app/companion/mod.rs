@@ -5,7 +5,6 @@ pub(crate) mod wire;
 
 pub(crate) use machine::{CompanionEffect, CompanionEvent, CompanionMachine, PlaybackCommand};
 #[cfg(test)]
-#[allow(unused_imports)] // Consumed by companion_loopback_tests.rs in PR 4 M3
 pub(crate) use machine::State;
 
 pub(crate) use wire::{

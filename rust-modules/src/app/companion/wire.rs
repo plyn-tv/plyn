@@ -949,7 +949,7 @@ pub(crate) fn decode_endpoint(
                     }
                     Some(id)
                 }
-                _ => None,
+                Some(_) | None => None,
             };
             let rating_key = match param_last(params, "ratingKey") {
                 Some(raw) if !raw.trim().is_empty() => {
@@ -959,11 +959,11 @@ pub(crate) fn decode_endpoint(
                     }
                     Some(trimmed.to_owned())
                 }
-                _ => match param_last(params, "key") {
+                Some(_) | None => match param_last(params, "key") {
                     Some(raw) if !raw.trim().is_empty() => {
                         Some(extract_rk_from_key(raw).ok_or(WireError::InvalidParam)?)
                     }
-                    _ => None,
+                    Some(_) | None => None,
                 },
             };
             if pq_item_id.is_none() && rating_key.is_none() {
@@ -989,7 +989,7 @@ pub(crate) fn decode_endpoint(
                     }
                     Some(id)
                 }
-                _ => None,
+                Some(_) | None => None,
             };
             let subtitle_stream_id = match param_last(params, "subtitleStreamID") {
                 Some(raw) if !raw.trim().is_empty() => {
@@ -1002,7 +1002,7 @@ pub(crate) fn decode_endpoint(
                     }
                     Some(id)
                 }
-                _ => None,
+                Some(_) | None => None,
             };
             if audio_stream_id.is_none() && subtitle_stream_id.is_none() {
                 return Err(WireError::InvalidParam);
@@ -1046,7 +1046,7 @@ pub(crate) fn decode_endpoint(
                     }
                     Some(ms.checked_mul(1_000_000).ok_or(WireError::InvalidParam)?)
                 }
-                _ => None,
+                Some(_) | None => None,
             };
             let play_queue_id = match param_last(params, "playQueueID") {
                 Some(raw) if !raw.trim().is_empty() => {
@@ -1059,7 +1059,7 @@ pub(crate) fn decode_endpoint(
                     }
                     Some(id)
                 }
-                _ => param_last(params, "containerKey")
+                Some(_) | None => param_last(params, "containerKey")
                     .and_then(parse_play_queue_id_from_container_key),
             };
             let machine_id = extract_machine_id(params)?;

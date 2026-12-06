@@ -2,7 +2,8 @@
 //! (`/player/proxy/response`) client for owned, non-ephemeral servers.
 //!
 //! Against Plex Media Server `1.43.5`:
-//! * `GET /player/proxy/poll` expects the five `X-Plex-*` identity headers (`client.pms_headers`)
+//! * `GET /player/proxy/poll` sends `client.pms_headers` (the seven `identity_fields` plus
+//!   `X-Plex-Language`, omitting `X-Plex-Provides`)
 //!   plus `wait=1`, `commandID`, `deviceClass=tv`, `protocolVersion=3`, and
 //!   `protocolCapabilities=timeline,playback,navigation,mirror,playqueues`.
 //! * `POST /player/proxy/response` correlates by `?commandID=<id>` (and optional

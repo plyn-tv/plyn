@@ -367,7 +367,9 @@ pub(crate) fn parse_content_length(head: &[u8]) -> Result<usize, WireError> {
             break;
         }
         let (name, val) = line.split_once(':').ok_or(WireError::Malformed)?;
-        let name = name.trim();
+        if !is_valid_header_name(name) {
+            return Err(WireError::Malformed);
+        }
         let val = val.trim();
         if name.eq_ignore_ascii_case("Transfer-Encoding") {
             return Err(WireError::TransferEncodingUnsupported);
@@ -1556,18 +1558,18 @@ fn next_xml_tag(mut rest: &str) -> Result<Option<(&str, &str)>, WireError> {
             return Ok(None);
         };
         let after_lt = &rest[lt + 1..];
-        if after_lt.starts_with("!--") {
-            let end = after_lt
+        if let Some(comment_body) = after_lt.strip_prefix("!--") {
+            let end = comment_body
                 .find("-->")
                 .ok_or(WireError::Malformed)?;
-            rest = &after_lt[end + 3..];
+            rest = &comment_body[end + 3..];
             continue;
         }
-        if after_lt.starts_with('?') {
-            let end = after_lt
+        if let Some(pi_body) = after_lt.strip_prefix('?') {
+            let end = pi_body
                 .find("?>")
                 .ok_or(WireError::Malformed)?;
-            rest = &after_lt[end + 2..];
+            rest = &pi_body[end + 2..];
             continue;
         }
         // Scan until closing `>`, respecting quoted attributes.
@@ -2652,6 +2654,14 @@ mod tests {
         assert_eq!(
             parse_proxy_envelope(many.as_bytes()),
             Err(WireError::TooLarge)
+        );
+        assert_eq!(
+            parse_proxy_envelope(b"<!-->"),
+            Err(WireError::Malformed)
+        );
+        assert_eq!(
+            parse_content_length(b"GET / HTTP/1.1\r\nContent-Length : 5\r\n\r\n"),
+            Err(WireError::Malformed)
         );
     }
 }

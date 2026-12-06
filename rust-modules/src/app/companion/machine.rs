@@ -529,18 +529,15 @@ fn is_significant_readout_edge(
     {
         return true;
     }
-    let dt_ms = i64::try_from(now_ms.saturating_sub(prev_ms)).unwrap_or(i64::MAX);
+    let dt_ms = i128::from(now_ms.saturating_sub(prev_ms));
     match next.state {
         TimelinePlaybackState::Playing => {
-            let expected_delta = dt_ms.saturating_mul(i64::from(next.rate_permille)) / 1000;
-            next.time_ms
-                .saturating_sub(prev.time_ms)
-                .saturating_sub(expected_delta)
-                .abs()
-                > SEEK_EDGE_THRESHOLD_MS
+            let expected_delta = dt_ms.saturating_mul(i128::from(next.rate_permille)) / 1000;
+            (i128::from(next.time_ms) - i128::from(prev.time_ms) - expected_delta).unsigned_abs()
+                > (SEEK_EDGE_THRESHOLD_MS as u128)
         }
         TimelinePlaybackState::Paused | TimelinePlaybackState::Buffering => {
-            next.time_ms.saturating_sub(prev.time_ms).abs() > 250
+            (i128::from(next.time_ms) - i128::from(prev.time_ms)).unsigned_abs() > 250
         }
         TimelinePlaybackState::Stopped => false,
     }
@@ -867,9 +864,7 @@ impl CompanionMachine {
                         return;
                     }
                 };
-                if body.len() > MAX_HTTP_BODY_BYTES
-                    || (head.content_length > 0 && body.len() != head.content_length)
-                {
+                if body.len() > MAX_HTTP_BODY_BYTES || body.len() != head.content_length {
                     emit_reply(
                         target,
                         400,
@@ -2247,10 +2242,58 @@ mod tests {
         t.state = TimelinePlaybackState::Paused;
         let fx = m.step(CompanionEvent::PlayerReadout {
             now_ms: 13_000,
-            timeline: t,
+            timeline: t.clone(),
         });
         assert!(fx
             .iter()
             .any(|e| matches!(e, CompanionEffect::HttpReply { conn_id: 12, .. })));
+
+        // Extreme i64::MIN / i64::MAX readout time jump never panics or wraps
+        http_get(
+            &mut m,
+            13_000,
+            13,
+            None,
+            "/player/timeline/poll?wait=1&commandID=3",
+            "X-Plex-Client-Identifier: tick-c\r\n",
+        );
+        t.state = TimelinePlaybackState::Playing;
+        t.time_ms = i64::MIN;
+        m.step(CompanionEvent::PlayerReadout {
+            now_ms: 13_016,
+            timeline: t.clone(),
+        });
+        http_get(
+            &mut m,
+            13_016,
+            14,
+            None,
+            "/player/timeline/poll?wait=1&commandID=4",
+            "X-Plex-Client-Identifier: tick-c\r\n",
+        );
+        t.time_ms = i64::MAX;
+        let fx = m.step(CompanionEvent::PlayerReadout {
+            now_ms: 13_032,
+            timeline: t,
+        });
+        assert!(fx
+            .iter()
+            .any(|e| matches!(e, CompanionEffect::HttpReply { conn_id: 14, .. })));
+
+        // Non-empty body with absent Content-Length (0) is rejected with 400
+        let fx = m.step(CompanionEvent::HttpRequest {
+            now_ms: 13_100,
+            conn_id: 15,
+            peer_ip: None,
+            raw_head: b"POST /player/playback/play HTTP/1.1\r\nX-Plex-Client-Identifier: tick-c\r\n\r\n".to_vec(),
+            body: b"unexpected-smuggled-body".to_vec(),
+        });
+        assert!(matches!(
+            fx.as_slice(),
+            [CompanionEffect::HttpReply {
+                conn_id: 15,
+                reply: HttpResponse { status: 400, .. }
+            }]
+        ));
     }
 }

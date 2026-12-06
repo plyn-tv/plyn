@@ -145,8 +145,8 @@ impl Client {
     }
 
     fn complete_selected_window(&self, queue: PlayQueueResult) -> PlayQueueResult {
-        match self.play_queue_window_with_version(&queue.id.to_string(), queue.selected_item_id) {
-            Some((version, rows)) => queue.with_window_and_version(rows, version),
+        match self.play_queue_window_snapshot(&queue.id.to_string(), queue.selected_item_id) {
+            Some(snapshot) => queue.with_window_snapshot(snapshot),
             None => queue,
         }
     }
@@ -718,9 +718,59 @@ mod tests {
             QueueRow { item_id: 7002, sid, rk: "102".into(), ..Default::default() },
             QueueRow { item_id: 7003, sid, rk: "103".into(), ..Default::default() },
         ];
-        let accepted = rejected.with_window_and_version(completed, 9);
+        // Stale or unversioned snapshots must not overwrite a newer versioned result.
+        let stale = rejected.with_window_and_version(completed.clone(), 2);
+        assert_eq!((stale.version, stale.items.len(), stale.remaining), (3, 1, 2));
+        let unversioned = stale.with_window_and_version(completed.clone(), 0);
+        assert_eq!((unversioned.version, unversioned.items.len(), unversioned.remaining), (3, 1, 2));
+
+        let accepted = unversioned.with_window_and_version(completed, 9);
         assert_eq!((accepted.version, accepted.items.len()), (9, 3));
         assert_eq!(accepted.next.as_ref().map(|r| r.rk.as_str()), Some("103"));
+        assert_eq!((accepted.before, accepted.remaining), (1, 1));
+    }
+
+    #[test]
+    fn with_window_snapshot_updates_before_and_remaining_from_whole_queue_counts() {
+        let sid = ServerId::from_raw(2);
+        let initial = PlayQueueResult::of(
+            serde_json::from_str::<Envelope>(
+                r#"{"MediaContainer":{
+                "playQueueID":12,"playQueueVersion":3,"playQueueSelectedItemID":7003,
+                "playQueueSelectedItemOffset":2,"playQueueTotalCount":6,"Metadata":[
+                {"playQueueItemID":7003,"ratingKey":"103","type":"episode"}]}}"#,
+            )
+            .unwrap()
+            .media_container,
+            sid,
+            "103",
+        );
+        assert_eq!((initial.before, initial.remaining), (2, 3));
+
+        // Queue shrinks on the server (total_count=3, 7003 is now last at offset 2 -> remaining=0).
+        let completed = initial.with_window_snapshot(super::super::queue_window::QueueWindowSnapshot {
+            version: 4,
+            total_count: 3,
+            selected_item_id: 7002,
+            selected_item_offset: 1,
+            rows: vec![
+                QueueRow { item_id: 7001, sid, rk: "101".into(), ..Default::default() },
+                QueueRow { item_id: 7002, sid, rk: "102".into(), ..Default::default() },
+                QueueRow { item_id: 7003, sid, rk: "103".into(), ..Default::default() },
+            ],
+        });
+        assert_eq!((completed.version, completed.before, completed.remaining), (4, 2, 0));
+        assert!(completed.next.is_none());
+
+        // Absent counters fall back to the completed window offsets while still rejecting stale versions.
+        let stale_snapshot = completed.with_window_snapshot(super::super::queue_window::QueueWindowSnapshot {
+            version: 3,
+            total_count: 10,
+            selected_item_id: 7002,
+            selected_item_offset: 5,
+            rows: vec![QueueRow { item_id: 7003, sid, rk: "103".into(), ..Default::default() }],
+        });
+        assert_eq!((stale_snapshot.version, stale_snapshot.before, stale_snapshot.remaining, stale_snapshot.items.len()), (4, 2, 0, 3));
     }
 }
 
@@ -780,26 +830,61 @@ impl PlayQueueResult {
     }
 
     /// This result over `rows`, a window read of the same queue around the selected row, adopting
-    /// `version` when positive and rows match. Only a window that holds the selected row replaces
-    /// the answer: an expired or mismatched one cannot discard the selection or mix versions.
+    /// `version` when fresh and rows match. Only a window that holds the selected row and is not
+    /// older or unversioned relative to `self.version` replaces the answer.
     pub(super) fn with_window_and_version(
         self,
         rows: Vec<QueueRow>,
         version: i64,
     ) -> PlayQueueResult {
+        self.with_window_snapshot(super::queue_window::QueueWindowSnapshot {
+            version,
+            total_count: 0,
+            selected_item_id: 0,
+            selected_item_offset: 0,
+            rows,
+        })
+    }
+
+    pub(super) fn with_window_snapshot(
+        self,
+        snapshot: super::queue_window::QueueWindowSnapshot,
+    ) -> PlayQueueResult {
+        let super::queue_window::QueueWindowSnapshot {
+            version,
+            total_count,
+            selected_item_id: orig_selected_id,
+            selected_item_offset: selected_offset,
+            rows,
+        } = snapshot;
+        if self.version > 0 && (version <= 0 || version < self.version) {
+            return self;
+        }
         let Some(selected) = self.items.iter().find(|row| row.item_id == self.selected_item_id) else {
             return self;
         };
         let (sid, rk) = (selected.sid, selected.rk.clone());
-        if !rows.iter().any(|row| row.item_id == self.selected_item_id && row.rk == rk) {
+        let Some(pos) = rows
+            .iter()
+            .position(|row| row.item_id == self.selected_item_id && row.rk == rk)
+        else {
             return self;
-        }
+        };
+        let (before, remaining) = super::queue_window::window_counts(
+            &rows,
+            pos,
+            total_count,
+            orig_selected_id,
+            selected_offset,
+        );
         let next = next_after(&rows, self.selected_item_id, sid, &rk).cloned();
         let version = if version > 0 { version } else { self.version };
         PlayQueueResult {
             items: rows,
             next,
             version,
+            before,
+            remaining,
             ..self
         }
     }

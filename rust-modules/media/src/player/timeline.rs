@@ -47,6 +47,7 @@ struct MailboxState {
     urgent: bool,
     last_sent_at: Option<Instant>,
     retry_after: Option<Instant>,
+    invalidation_gen: u64,
 }
 
 struct SampleDelivery {
@@ -54,6 +55,7 @@ struct SampleDelivery {
     was_urgent: bool,
     prev_reported_state: Option<plx_plex::plex::TimelineState>,
     prev_sent_at: Option<Instant>,
+    invalidation_gen: u64,
 }
 
 /// A reporter's private stop and sample mailbox. Resetting a later Engine cannot clear it.
@@ -72,6 +74,7 @@ impl ReportStop {
                 urgent: false,
                 last_sent_at: None,
                 retry_after: None,
+                invalidation_gen: 0,
             }),
             changed: Condvar::new(),
         })
@@ -113,6 +116,7 @@ impl ReportStop {
         if !state.stopped {
             state.latest = None;
             state.urgent = true;
+            state.invalidation_gen = state.invalidation_gen.wrapping_add(1);
         }
     }
 
@@ -149,6 +153,7 @@ impl ReportStop {
     ) -> Option<Option<SampleDelivery>> {
         let periodic_deadline = Instant::now() + interval;
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut retry_due = false;
         loop {
             if state.stopped {
                 return None;
@@ -164,11 +169,13 @@ impl ReportStop {
                     continue;
                 }
                 state.retry_after = None;
+                retry_due = true;
             }
-            if now >= periodic_deadline {
+            if now >= periodic_deadline || (retry_due && state.latest.is_some()) {
                 let prev_reported_state = state.last_reported_state;
                 let prev_sent_at = state.last_sent_at;
                 let was_urgent = state.urgent;
+                let invalidation_gen = state.invalidation_gen;
                 let sample = state.latest.take();
                 return Some(sample.map(|snapshot| {
                     state.urgent = false;
@@ -179,6 +186,7 @@ impl ReportStop {
                         was_urgent,
                         prev_reported_state,
                         prev_sent_at,
+                        invalidation_gen,
                     }
                 }));
             }
@@ -187,6 +195,7 @@ impl ReportStop {
                 if now >= urgent_ready_at {
                     let prev_reported_state = state.last_reported_state;
                     let prev_sent_at = state.last_sent_at;
+                    let invalidation_gen = state.invalidation_gen;
                     state.urgent = false;
                     let sample = state.latest.take();
                     return Some(sample.map(|snapshot| {
@@ -197,6 +206,7 @@ impl ReportStop {
                             was_urgent: true,
                             prev_reported_state,
                             prev_sent_at,
+                            invalidation_gen,
                         }
                     }));
                 }
@@ -225,7 +235,7 @@ impl ReportStop {
         }
         state.last_reported_state = delivery.prev_reported_state;
         state.last_sent_at = delivery.prev_sent_at;
-        if state.latest.is_none() {
+        if state.latest.is_none() && state.invalidation_gen == delivery.invalidation_gen {
             state.latest = Some(delivery.snapshot);
         }
         if delivery.was_urgent
@@ -536,6 +546,76 @@ mod tests {
         assert!(
             started.elapsed() >= Duration::from_millis(35),
             "suppressed retry must wait out retry backoff before waking urgently"
+        );
+    }
+
+    #[test]
+    fn clear_and_nudge_during_suppressed_delivery_never_resurrects_pre_seek_sample() {
+        let mail = ReportStop::new();
+        let pre_seek = TimelineSnapshot::from_content_ns(2_000_000_000, 40_000_000_000, false).unwrap();
+        let post_seek = TimelineSnapshot::from_content_ns(25_000_000_000, 40_000_000_000, false).unwrap();
+
+        mail.publish(Some(pre_seek));
+        let delivery = mail
+            .wait_delivery_with(Duration::ZERO, Duration::ZERO)
+            .unwrap()
+            .unwrap();
+        assert!(delivery.snapshot == pre_seek);
+
+        // Seek invalidates the mailbox while the prior delivery is in flight and suppressed.
+        mail.clear_and_nudge();
+        mail.requeue_suppressed(delivery, Duration::ZERO);
+        assert!(
+            mail.state.lock().unwrap().latest.is_none(),
+            "requeue_suppressed must not restore a pre-seek sample invalidated by clear_and_nudge"
+        );
+        assert!(matches!(
+            mail.wait_delivery_with(Duration::ZERO, Duration::ZERO),
+            Some(None)
+        ));
+
+        mail.publish(Some(post_seek));
+        let next = mail
+            .wait_delivery_with(Duration::from_secs(10), Duration::ZERO)
+            .unwrap()
+            .unwrap();
+        assert!(next.snapshot == post_seek);
+    }
+
+    #[test]
+    fn suppressed_periodic_sample_retries_after_backoff_without_waiting_full_interval() {
+        let mail = ReportStop::new();
+        let initial = TimelineSnapshot::from_content_ns(4_000_000_000, 40_000_000_000, false).unwrap();
+        let periodic = TimelineSnapshot::from_content_ns(14_000_000_000, 40_000_000_000, false).unwrap();
+
+        mail.publish(Some(initial));
+        assert!(mail.wait_sample_with(Duration::ZERO, Duration::ZERO) == Some(Some(initial)));
+
+        // Same-state periodic sample (`was_urgent == false`) suppressed by transient phase.
+        mail.publish(Some(periodic));
+        let delivery = mail
+            .wait_delivery_with(Duration::ZERO, Duration::ZERO)
+            .unwrap()
+            .unwrap();
+        assert!(!delivery.was_urgent);
+        assert!(delivery.snapshot == periodic);
+
+        let started = Instant::now();
+        let retry_delay = Duration::from_millis(35);
+        mail.requeue_suppressed(delivery, retry_delay);
+        let retried = mail
+            .wait_delivery_with(Duration::from_secs(10), Duration::ZERO)
+            .unwrap()
+            .unwrap();
+        let elapsed = started.elapsed();
+        assert!(retried.snapshot == periodic);
+        assert!(
+            elapsed >= Duration::from_millis(25),
+            "suppressed periodic retry must respect backoff ({elapsed:?})"
+        );
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "suppressed periodic retry must not wait for the full periodic interval ({elapsed:?})"
         );
     }
 }

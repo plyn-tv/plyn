@@ -31,16 +31,63 @@ fn adopt_query(id: i64) -> Option<String> {
     queue_window_query(id, None)
 }
 
-fn window_rows(mc: MediaContainer, id: i64, sid: ServerId) -> Option<Vec<QueueRow>> {
+pub(super) struct QueueWindowSnapshot {
+    pub version: i64,
+    pub total_count: i64,
+    pub selected_item_id: i64,
+    pub selected_item_offset: i64,
+    pub rows: Vec<QueueRow>,
+}
+
+pub(super) fn window_counts(
+    rows: &[QueueRow],
+    pos: usize,
+    total_count: i64,
+    orig_selected_id: i64,
+    selected_offset: i64,
+) -> (i64, i64) {
+    let whole_offset = (total_count > 0 && selected_offset >= 0 && orig_selected_id != 0)
+        .then(|| {
+            rows.iter()
+                .position(|row| row.item_id == orig_selected_id)
+                .and_then(|orig_pos| {
+                    let offset = selected_offset + (pos as i64 - orig_pos as i64);
+                    (0 <= offset && offset < total_count).then_some(offset)
+                })
+        })
+        .flatten();
+    if let Some(offset) = whole_offset {
+        (offset, (total_count - offset - 1).max(0))
+    } else {
+        (pos as i64, (rows.len() - 1 - pos) as i64)
+    }
+}
+
+fn window_snapshot(mc: MediaContainer, id: i64, sid: ServerId) -> Option<QueueWindowSnapshot> {
     if mc.play_queue_id != id {
         return None;
     }
-    Some(
-        mc.metadata
-            .into_iter()
-            .map(|row| QueueRow::of(row, sid))
-            .collect(),
-    )
+    let version = mc.play_queue_version.max(0);
+    let total_count = mc.play_queue_total_count;
+    let selected_item_id = mc.play_queue_selected_item_id;
+    let selected_item_offset = mc.play_queue_selected_item_offset;
+    let rows = mc
+        .metadata
+        .into_iter()
+        .map(|row| QueueRow::of(row, sid))
+        .collect();
+    Some(QueueWindowSnapshot {
+        version,
+        total_count,
+        selected_item_id,
+        selected_item_offset,
+        rows,
+    })
+}
+
+#[cfg(test)]
+fn window_rows(mc: MediaContainer, id: i64, sid: ServerId) -> Option<Vec<QueueRow>> {
+    window_snapshot(mc, id, sid).map(|snap| snap.rows)
 }
 
 fn adopt_result(
@@ -67,26 +114,16 @@ fn adopt_result(
                 .iter()
                 .position(|row| same_item((row.sid, &row.rk), (sid, rk)))?;
             let item_id = queue.items[pos].item_id;
-            let whole_offset = (total_count > 0 && selected_offset >= 0 && orig_selected_id != 0)
-                .then(|| {
-                    queue
-                        .items
-                        .iter()
-                        .position(|row| row.item_id == orig_selected_id)
-                        .and_then(|orig_pos| {
-                            let offset = selected_offset + (pos as i64 - orig_pos as i64);
-                            (0 <= offset && offset < total_count).then_some(offset)
-                        })
-                })
-                .flatten();
+            let (before, remaining) = window_counts(
+                &queue.items,
+                pos,
+                total_count,
+                orig_selected_id,
+                selected_offset,
+            );
             queue.selected_item_id = item_id;
-            if let Some(offset) = whole_offset {
-                queue.remaining = (total_count - offset - 1).max(0);
-                queue.before = offset;
-            } else {
-                queue.remaining = (queue.items.len() - 1 - pos) as i64;
-                queue.before = pos as i64;
-            }
+            queue.remaining = remaining;
+            queue.before = before;
             queue.next = next_after(&queue.items, item_id, sid, rk).cloned();
         }
     } else if queue.selected_item_id == 0
@@ -101,6 +138,17 @@ fn adopt_result(
 }
 
 impl Client {
+    pub(super) fn play_queue_window_snapshot(
+        &self,
+        id: &str,
+        center: i64,
+    ) -> Option<QueueWindowSnapshot> {
+        let id_num = id.parse::<i64>().ok()?;
+        let query = window_query(id, center)?;
+        let mc = self.get_json(&query)?;
+        window_snapshot(mc, id_num, self.id())
+    }
+
     /// GET the moving window and `playQueueVersion` of an existing queue around `center`,
     /// without transferring ownership (`own=0`) or changing the selected item.
     pub fn play_queue_window_with_version(
@@ -108,12 +156,8 @@ impl Client {
         id: &str,
         center: i64,
     ) -> Option<(i64, Vec<QueueRow>)> {
-        let id_num = id.parse::<i64>().ok()?;
-        let query = window_query(id, center)?;
-        let mc = self.get_json(&query)?;
-        let version = mc.play_queue_version.max(0);
-        let rows = window_rows(mc, id_num, self.id())?;
-        Some((version, rows))
+        self.play_queue_window_snapshot(id, center)
+            .map(|snap| (snap.version, snap.rows))
     }
 
     /// GET the existing queue around an item, without transferring ownership or changing the

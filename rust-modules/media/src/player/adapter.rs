@@ -1723,7 +1723,11 @@ impl PlayerAdapter {
                             // Replacement did not run the full stop ritual. Retire this exact
                             // reporter before the release queue starts another backend; its
                             // mailbox stop is sticky and dropping the handle does not join here.
-                            let _ = self.stop_timeline(route_attempt);
+                            // Guard on `self.timeline.is_some()` so an earlier `stop_timeline_for(..., true)`
+                            // from a reload teardown does not lose `timeline_urgent_carry`.
+                            if self.timeline.is_some() {
+                                let _ = self.stop_timeline(route_attempt);
+                            }
                         }
                         self.uri_route_attempt = None;
                         self.uri_offer_id = None;
@@ -2977,6 +2981,97 @@ mod uri_stop_refusal_tests {
         assert_eq!(ps.attempt_view().facts().seek_display_ns, None);
         assert_eq!(ps.attempt_view().facts().position_ns, Some(120_500_000_000));
         assert_eq!(super::super::intended_pos_known_ns(&ps), Some(120_500_000_000));
+    }
+
+    #[test]
+    fn uri_release_outcome_after_reload_stop_preserves_timeline_urgent_carry() {
+        let _serial = plx_base::testlock::serial();
+        let caps = Capabilities { progressive_uri: true, hls_uri: false, packet_feed: false,
+            pause: true, seek: true, audio_track: false, subtitle_track: false,
+            audio_off: false, subtitle_off: false };
+        let mut adapter = PlayerAdapter::new_fed(unsafe { MainThread::assume() });
+        let (driver, handle) = plx_playback_contract::test_support::FakeUriDriver::new(caps);
+        assert!(adapter.install_uri_driver(Box::new(driver)).is_ok());
+
+        let mut ps = crate::route::PlaybackSession::IDLE;
+        crate::route::reset_player_control_for_test(&ps);
+        crate::route::swap_cur_sid_for_test(&mut ps, plx_plex::plex::ServerId::from_raw(1));
+        crate::route::seed_queue_for_test(&mut ps, "42", Vec::new(), None);
+
+        let ticket = crate::route::begin_route_start().expect("route start ticket");
+        assert!(crate::route::prepare_route_start(ticket));
+        let route = crate::route::claim_route_start_attempt(ticket).expect("route attempt");
+        let attempt = route.contract_id();
+        ps.begin_attempt_view(route, super::super::attempt_view::Backend::Uri);
+        adapter.bind_uri_attempt(route, crate::route::backend_policy::OfferId::URI_ORIGINAL);
+
+        handle.queue([DriverEvent::Observation {
+            attempt,
+            observation: Observation::Playback(Observed {
+                value: Playback::ReadyAwaitPlay,
+                from: EvidenceSource::BackendReport,
+            }),
+        }]);
+        let at = adapter.backend_tick();
+        let _ = adapter.backend_send_at(&mut ps, Intent::Start {
+            backend: BackendKind::Uri,
+            attempt,
+            source: SourceKey::new(1),
+            requirements: Requirements {
+                source: SourceKind::ProgressiveUri,
+                video: Fidelity::Exact,
+                audio: Fidelity::Exact,
+                audio_track: TrackChoice::Unspecified,
+                subtitle_track: TrackChoice::Unspecified,
+            },
+            initial: InitialPlayback { position: None, paused: false },
+        }, crate::player::attempt_metrics::Origin::Fresh, at);
+        let at = adapter.backend_tick();
+        let _ = adapter.backend_poll_session_at(&mut ps, at);
+
+        adapter.start_timeline(&ps, route);
+        assert!(adapter.timeline.is_some());
+        adapter.nudge_timeline_after_seek();
+        let handle_th = adapter.stop_timeline_for(route, true);
+        assert!(adapter.timeline.is_none());
+        assert!(adapter.timeline_urgent_carry);
+        if let Some(th) = handle_th {
+            let _ = th.join();
+        }
+
+        // Complete the URI stop and receive ReleaseOutcome::Released while timeline is already None.
+        let at = adapter.backend_tick();
+        let _ = adapter.backend_send_at(&mut ps, Intent::Stop {
+            backend: BackendKind::Uri,
+            attempt,
+            reason: plx_playback_contract::StopReason::Replace,
+        }, crate::player::attempt_metrics::Origin::Fresh, at);
+        handle.queue([DriverEvent::Release { attempt, status: ReleaseStatus::Released }]);
+        let at = adapter.backend_tick();
+        let poll = adapter.backend_poll_session_at(&mut ps, at);
+        assert!(poll.playback.iter().any(|fx| matches!(
+            fx,
+            plx_playback_contract::Fx::ReleaseOutcome {
+                backend: BackendKind::Uri,
+                status: ReleaseStatus::Released,
+                ..
+            }
+        )));
+        assert!(
+            adapter.timeline_urgent_carry,
+            "ReleaseOutcome::Released after a reload stop must preserve timeline_urgent_carry"
+        );
+
+        // Explicit Stop and ResetScope::Stop still clear timeline_urgent_carry.
+        assert!(adapter.stop_timeline(route).is_none());
+        assert!(!adapter.timeline_urgent_carry);
+
+        adapter.nudge_timeline_after_seek();
+        assert!(adapter.timeline_urgent_carry);
+        adapter.reset_session(plx_playback_contract::feed::ResetScope::Stop, &mut || {});
+        assert!(!adapter.timeline_urgent_carry);
+
+        crate::route::reset_player_control_for_test(&ps);
     }
 }
 

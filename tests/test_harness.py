@@ -842,6 +842,9 @@ class ReplayFixtures(unittest.TestCase):
             check(changed, 0)
             for key in prefs:
                 for invalid in ('PrivateCredentialSentinel', 'unknown', 'ORIGINAL', None, True, 42, [], {}):
+                    low, high, step = tool['UI_NUMBERS'].get(key, (1, 0, 1))
+                    if type(invalid) is int and low <= invalid <= high and invalid % step == 0:
+                        continue  # a number in the setting's own domain (42 px is a size) is admitted above
                     changed = copy.deepcopy(header)
                     changed['init']['data']['ui_preferences'][key] = invalid
                     check(changed, 1)

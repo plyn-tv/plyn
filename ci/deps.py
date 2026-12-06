@@ -54,6 +54,25 @@ CURL_BOUNDS = ['--connect-timeout', '15', '--retry', '2', '--retry-delay', '2', 
 HEX = set('0123456789abcdef')
 
 
+def apply_source_patch(git, source, patch):
+    """Check and apply a pinned patch with no configuration from the source or the caller."""
+    # An archive can contain its own repository (including a bare one). Select a fresh Git
+    # directory explicitly and give Git only the environment it needs, without workflow tokens.
+    git = str(Path(git).resolve())
+    env = {'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_ATTR_NOSYSTEM': '1'}
+    with tempfile.TemporaryDirectory() as git_dir:
+        subprocess.run([git, 'init', '--bare', '--quiet', '--template=', git_dir],
+                       cwd=git_dir, env=env, check=True)
+        command = [git, '--git-dir=' + git_dir, '--work-tree=' + str(Path(source).resolve()),
+                   '-c', 'core.attributesFile=' + os.devnull, 'apply']
+        for check in (['--check'], []):
+            result = subprocess.run([*command, *check, str(patch)], cwd=source, env=env,
+                                    capture_output=True, text=True)
+            if result.returncode:
+                break
+        return result
+
+
 def cache_dir():
     """The directory fetched archives live in: $PLX_DEPS_CACHE, else vendor/downloads."""
     return Path(os.environ.get('PLX_DEPS_CACHE') or DEFAULT_CACHE)

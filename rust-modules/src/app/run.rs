@@ -2863,6 +2863,34 @@ unsafe fn pump_companion(app: &mut App, fr: &Frame) {
     }
 }
 
+fn companion_nav_home(
+    player: &mut plx_media::player::machine::Player,
+    pa: &mut plx_media::player::adapter::PlayerAdapter,
+    repause_at: &mut i64,
+    refresh_hubs: &mut bool,
+    pages: &mut plx_ui::dispatch::Dispatcher<AppHost>,
+) -> Option<bool> {
+    if pages.surface_up()
+        || !matches!(
+            pages.nav.tabs.stack.entries.first().map(|e| &e.arg),
+            Some(AppArg::Home)
+        )
+    {
+        return None;
+    }
+    let mut stopped_playback = false;
+    let st = plx_media::player::state(&player.session);
+    if super::bridge::player(pages).is_some() {
+        super::playback::exit_player(player, pa, repause_at, refresh_hubs, pages);
+        stopped_playback = true;
+    } else if st != plx_media::player::PlaybackState::Idle || plx_media::route::play_pending() {
+        super::playback::stop_player_resources(player, pa, repause_at, pages);
+        stopped_playback = true;
+    }
+    super::bridge::nav_select_tab(pages, AppArg::Home);
+    Some(stopped_playback)
+}
+
 unsafe fn execute_companion_effects(
     app: &mut App,
     fr: &Frame,
@@ -3212,29 +3240,14 @@ unsafe fn execute_companion_effects(
                     }
                 }
                 NavAction::Home => {
-                    if !app.pages.surface_up() {
-                        let st = plx_media::player::state(&app.player.session);
-                        if super::bridge::player(&app.pages).is_some() {
-                            super::playback::exit_player(
-                                &mut app.player,
-                                &mut app.adapters.player,
-                                &mut app.repause_at,
-                                &mut app.refresh_hubs,
-                                &mut app.pages,
-                            );
-                            mutated = true;
-                        } else if st != plx_media::player::PlaybackState::Idle
-                            || plx_media::route::play_pending()
-                        {
-                            super::playback::stop_player_resources(
-                                &mut app.player,
-                                &mut app.adapters.player,
-                                &mut app.repause_at,
-                                &mut app.pages,
-                            );
-                            mutated = true;
-                        }
-                        super::bridge::nav_select_tab(&mut app.pages, AppArg::Home);
+                    if let Some(stopped) = companion_nav_home(
+                        &mut app.player,
+                        &mut app.adapters.player,
+                        &mut app.repause_at,
+                        &mut app.refresh_hubs,
+                        &mut app.pages,
+                    ) {
+                        mutated |= stopped;
                         app.last_input = fr.now;
                         app.note_presentation_damage(plx_machine::present::Provenance::Input);
                     }
@@ -13971,5 +13984,66 @@ mod straighten_wiring_tests {
         // The compositor stand-in sits behind the same bit the pass is handed.
         let guard = "        if app.player.video_plane_bound {\n            (app.frame.present.compose_under)();";
         assert!(src.contains(guard), "the simulator composites on exactly the frames the pass straightened");
+    }
+}
+
+#[cfg(test)]
+mod companion_nav_tests {
+    use super::companion_nav_home;
+    use crate::app::bridge::{self, AppHost};
+    use plx_machine::machine::{MachineId, NavOp, Tick};
+    use plx_screens::registry::AppArg;
+
+    #[test]
+    fn nav_action_home_requires_home_as_stack_root_and_no_surface() {
+        let _serial = plx_base::testlock::serial();
+        let mt = unsafe { plx_base::task::MainThread::assume() };
+        let mut harness = crate::app::runtime_owners::Harness::new(|| 0);
+        let mut pages = plx_ui::dispatch::Dispatcher::<AppHost>::new();
+        pages.nav.tabs.stack.transition = Box::new(plx_ui::containers::transition::Immediate);
+        let mut player = plx_media::player::machine::Player::new();
+        let mut pa = plx_media::player::adapter::PlayerAdapter::new(mt);
+        let mut repause_at = -1i64;
+        let mut refresh_hubs = false;
+
+        // 1. When AppArg::Onboard is the stack root, NavAction::Home is ignored and does not cover it.
+        bridge::nav_root(&mut pages, AppArg::Onboard);
+        bridge::frame(&mut pages, &mut harness.bridge(), Tick { ms: 16, dt_us: 16_000 }, vec![]);
+        assert_eq!(pages.nav.tabs.stack.entries.len(), 1);
+        assert!(matches!(pages.top_arg(), Some(AppArg::Onboard)));
+        assert_eq!(
+            companion_nav_home(&mut player, &mut pa, &mut repause_at, &mut refresh_hubs, &mut pages),
+            None,
+        );
+        bridge::frame(&mut pages, &mut harness.bridge(), Tick { ms: 32, dt_us: 16_000 }, vec![]);
+        assert_eq!(pages.nav.tabs.stack.entries.len(), 1);
+        assert!(matches!(pages.top_arg(), Some(AppArg::Onboard)));
+
+        // 2. When AppArg::Home is the stack root and another tab/page is above it, NavAction::Home unwinds to Home.
+        bridge::nav_root(&mut pages, AppArg::Home);
+        bridge::frame(&mut pages, &mut harness.bridge(), Tick { ms: 48, dt_us: 16_000 }, vec![]);
+        bridge::nav_select_tab(&mut pages, AppArg::Search);
+        bridge::frame(&mut pages, &mut harness.bridge(), Tick { ms: 64, dt_us: 16_000 }, vec![]);
+        assert_eq!(pages.nav.tabs.stack.entries.len(), 2);
+        assert!(matches!(pages.top_arg(), Some(AppArg::Search)));
+        assert_eq!(
+            companion_nav_home(&mut player, &mut pa, &mut repause_at, &mut refresh_hubs, &mut pages),
+            Some(false),
+        );
+        bridge::frame(&mut pages, &mut harness.bridge(), Tick { ms: 80, dt_us: 16_000 }, vec![]);
+        assert_eq!(pages.nav.tabs.stack.entries.len(), 1);
+        assert!(matches!(pages.top_arg(), Some(AppArg::Home)));
+
+        // 3. When a modal surface is up over Home, NavAction::Home is ignored.
+        pages.request(
+            MachineId::Nav,
+            NavOp::Present(AppArg::Settings(plx_screens::family::SettingsPage::Root)),
+        );
+        bridge::frame(&mut pages, &mut harness.bridge(), Tick { ms: 96, dt_us: 16_000 }, vec![]);
+        assert!(pages.surface_up());
+        assert_eq!(
+            companion_nav_home(&mut player, &mut pa, &mut repause_at, &mut refresh_hubs, &mut pages),
+            None,
+        );
     }
 }

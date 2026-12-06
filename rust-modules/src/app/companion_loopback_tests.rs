@@ -1897,10 +1897,21 @@ fn suite8_pms_proxy_origin_pinned_across_server_switch() {
     let _ = srv_b.recv_poll();
 
     // 1. Wake the parked sid_a waiter via playback edge (!is_disconnect) after switching to sid_b:
-    //    must be rejected because sid_a's worker epoch was replaced.
+    //    must route back to originating sid_a rather than dropping on worker epoch rotation.
     let _ = rig.pump(16, true, true, true, Some(playing_timeline("55", 1_000)));
-    srv_a.assert_no_response(Duration::from_millis(80));
-    srv_b.assert_no_response(Duration::from_millis(40));
+    let reply_a_71 = srv_a.recv_response();
+    assert!(reply_a_71.path.contains("commandID=71"), "{}", reply_a_71.path);
+    assert!(
+        reply_a_71.body.contains("<Timeline type=\"video\""),
+        "{}",
+        reply_a_71.body
+    );
+    assert!(
+        !reply_a_71.body.contains("disconnected=\"1\""),
+        "{}",
+        reply_a_71.body
+    );
+    srv_b.assert_no_response(Duration::from_millis(80));
 
     // 2. Release srv_b's hold so it delivers wait=1 waiter commandID=72, then switch back to sid_a
     //    and park commandID=73, then trigger RemoteControl::Off (is_disconnect=true): each disconnect
@@ -2500,6 +2511,82 @@ fn suite13_proxy_reply_queue_retains_disconnect_when_inflight_saturated() {
     assert!(disc.path.contains("commandID=999"), "{}", disc.path);
     assert!(disc.body.contains("disconnected=\"1\""), "{}", disc.body);
 
+    assert!(rig.owner.join_remote_for_test(Duration::from_secs(2)));
+    let _ = hold_poll.send(());
+    drop(rig.owner);
+    plx_plex::plex::reset_servers_for_test();
+}
+
+#[test]
+fn suite14_remote_spawn_failure_respects_backoff_before_retrying() {
+    let _serial = plx_base::testlock::serial();
+    if !plx_net::net::global_init() || !plx_net::net::curl_ready() {
+        return;
+    }
+    plx_plex::plex::reset_servers_for_test();
+
+    let (mut rig, _) = LoopbackRig::start_with_remote("tv-backoff-14", "Backoff TV", None);
+    assert_eq!(rig.owner.remote_spawn_attempts_for_test(), 0);
+    assert_eq!(rig.owner.has_remote_workers_for_test(), (false, false));
+
+    let owned_srv = MockProxyServer::start();
+    let owned_sid = plx_plex::plex::register_for_test(
+        "m-owned-14",
+        "127.0.0.1",
+        i32::from(owned_srv.port),
+        "tok-14",
+        "cid-14",
+    );
+    plx_plex::plex::describe_server(
+        owned_sid,
+        "Home 14",
+        "home-14",
+        plx_plex::plex::GrantEvidence::ours(),
+    );
+    plx_plex::plex::client_for(owned_sid)
+        .unwrap()
+        .set_link(plx_plex::plex::probe::Location::Local);
+    plx_plex::plex::set_current(owned_sid);
+    let hold_poll = owned_srv.queue_poll_hold();
+
+    let closed_ws_port = TcpListener::bind("127.0.0.1:0")
+        .expect("bind ephemeral ws port")
+        .local_addr()
+        .expect("ws local_addr")
+        .port();
+    let ws_url = format!("ws://127.0.0.1:{closed_ws_port}/pubsub");
+
+    // Inject spawn failure before enabling proxy + pubsub targets.
+    rig.owner.set_fail_remote_spawns_for_test(true);
+    rig.owner.set_pubsub_override_for_test(Some(ws_url));
+
+    // Initial pump attempts proxy + pubsub once each (2 attempts), both fail -> backoff armed (1000 ms).
+    let _ = rig.pump(16, true, true, true, None);
+    assert_eq!(rig.owner.remote_spawn_attempts_for_test(), 2);
+    assert_eq!(rig.owner.has_remote_workers_for_test(), (false, false));
+
+    // Intermediate frames before 1000 ms (including a server_facts_gen bump for the same server)
+    // must NOT retry spawn every frame, even after fail_remote_spawns is cleared.
+    rig.owner.set_fail_remote_spawns_for_test(false);
+    plx_plex::plex::describe_server(
+        owned_sid,
+        "Home 14 Renamed",
+        "home-14",
+        plx_plex::plex::GrantEvidence::ours(),
+    );
+    for _ in 0..10 {
+        let _ = rig.pump(80, true, true, true, None);
+    }
+    assert_eq!(rig.owner.remote_spawn_attempts_for_test(), 2);
+    assert_eq!(rig.owner.has_remote_workers_for_test(), (false, false));
+
+    // Advance past 1000 ms backoff window -> both proxy and pubsub retry once and spawn.
+    let _ = rig.pump(250, true, true, true, None);
+    assert_eq!(rig.owner.remote_spawn_attempts_for_test(), 4);
+    assert_eq!(rig.owner.has_remote_workers_for_test(), (true, true));
+
+    let off_out = rig.pump(16, false, true, true, None);
+    assert!(!off_out.active);
     assert!(rig.owner.join_remote_for_test(Duration::from_secs(2)));
     let _ = hold_poll.send(());
     drop(rig.owner);

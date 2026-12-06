@@ -44,9 +44,6 @@ LEGS="${3:?legs, e.g. \"0:pass 40:rate:2500\"}"
 RUN_SECS="${RUN_SECS:-180}"
 
 PROXY_PORT="${PROXY_PORT:-32499}"
-DIR="/tmp/abr-sim-$NAME"
-LOG="$DIR/plxnative-events.log"
-MODEFILE="/tmp/netcond-$NAME.mode"
 # Ask the Makefile where it put the binary rather than restating the path: `SIM_TDIR` is
 # overridable (agents running several simulators keep separate target dirs) and a literal copy
 # here would silently test a stale build from another lane.
@@ -87,17 +84,22 @@ for leg in $LEGS; do
   printf '     t=%-4s %s\n' "${leg%%:*}s" "$(resolve_leg "${leg#*:}")"
 done
 
+# Keep the proxy files and simulator token in one private directory per run.
+DIR="$(mktemp -d "${TMPDIR:-/tmp}/abr-sim.XXXXXX")" || exit 1
+LOG="$DIR/plxnative-events.log"
+MODEFILE="$DIR/netcond.mode"
+PROXY_LOG="$DIR/netcond.log"
+
 # ---- netcond, on loopback -----------------------------------------------------
-rm -f "$MODEFILE"; echo pass > "$MODEFILE"
+echo pass > "$MODEFILE" || exit 1
 python3 -u tools/netcond.py --bind 127.0.0.1 --listen "$PROXY_PORT" \
     --target "127.0.0.1:$PMS_PORT" --control "$MODEFILE" \
-    > "/tmp/netcond-$NAME.log" 2>&1 &
+    > "$PROXY_LOG" 2>&1 &
 NETCOND_PID=$!
 sleep 1
-kill -0 "$NETCOND_PID" 2>/dev/null || { echo "netcond died:"; tail -5 "/tmp/netcond-$NAME.log"; exit 1; }
+kill -0 "$NETCOND_PID" 2>/dev/null || { echo "netcond died:"; tail -5 "$PROXY_LOG"; exit 1; }
 
 # ---- the instance root --------------------------------------------------------
-rm -rf "$DIR"; mkdir -p "$DIR"
 printf '%s' "$TOKEN" > "$DIR/plxnative-token"
 : > "$DIR/plxnative-clocksink"   # accept AUs, discard them, advance a real-time clock
 : > "$DIR/plxnative-noidle"      # the present gate would otherwise stall a settled screen

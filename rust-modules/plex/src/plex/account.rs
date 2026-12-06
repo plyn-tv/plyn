@@ -1772,7 +1772,7 @@ mod tests {
             assert_eq!(client.token_for_url(url), None);
             assert_eq!(client.headers_for(url), None);
         }
-        let err = client.post_raw("https://plex.tv.example.invalid/api").unwrap_err();
+        let err = client.post_raw("https://plex.tv.example.invalid/api").err().expect("disallowed origin refused");
         assert_eq!(err.cause, plx_net::net::RequestError::Transport);
         assert_eq!(err.status, None);
         let loopback = "http://127.0.0.1:41999/api";
@@ -1797,21 +1797,18 @@ mod tests {
     fn account_override_refuses_unsafe_selector_files() {
         use std::fs;
         use std::os::unix::fs::{symlink, PermissionsExt};
-        use plx_base::devtrig::{path, with_private_triggers, write_test_file};
+        use plx_base::devtrig::{with_private_triggers, write_test_file};
 
         with_private_triggers(|| {
-            let direct = path("discover");
-            let fallback = path("plextv");
-            write_test_file("plextv", "http://127.0.0.1:41998").unwrap();
-            write_test_file("discover", "http://localhost:41999").unwrap();
+            let fallback = write_test_file("plextv", "http://127.0.0.1:41998");
+            let direct = write_test_file("discover", "http://localhost:41999");
             assert_eq!(super::discover(), "http://localhost:41999");
 
             fs::set_permissions(&direct, fs::Permissions::from_mode(0o664)).unwrap();
             assert_eq!(super::discover(), "http://127.0.0.1:41998");
 
             fs::remove_file(&direct).unwrap();
-            let target = path("selector-target");
-            write_test_file("selector-target", "http://localhost:41999").unwrap();
+            let target = write_test_file("selector-target", "http://localhost:41999");
             symlink(&target, &direct).unwrap();
             assert_eq!(super::discover(), "http://127.0.0.1:41998");
 

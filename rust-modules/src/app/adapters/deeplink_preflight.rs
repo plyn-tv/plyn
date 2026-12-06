@@ -51,13 +51,11 @@ impl DeeplinkPreflightDriver {
 
     /// Queue an external launch link (Companion `playMedia`) to be drained on the next frame
     /// alongside OS launch payloads.
-    #[allow(dead_code)]
     pub(crate) fn enqueue_external_link(&mut self, link: Link) {
         self.external_links.push_back(link);
     }
 
     /// Drop queued Companion links while preserving non-companion external/launcher links.
-    #[allow(dead_code)]
     pub(crate) fn clear_companion_links(&mut self) {
         self.external_links.retain(|link| !link.from_companion);
     }

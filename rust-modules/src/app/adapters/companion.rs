@@ -91,6 +91,7 @@ impl CompanionNetConfig {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)] // Consumed by companion_loopback_tests.rs in PR 4 M4
     pub(crate) fn loopback(
         gdm_discovery_port: u16,
         gdm_server_port: u16,
@@ -152,6 +153,7 @@ impl CompanionOwner {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)] // Consumed by companion_loopback_tests.rs in PR 4 M4
     pub(crate) fn with_config(cfg: CompanionNetConfig) -> Self {
         Self::with_resources(Resources::Live(LiveNet::new(cfg)))
     }
@@ -373,26 +375,31 @@ impl CompanionOwner {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)] // Consumed by companion_loopback_tests.rs in PR 4 M4
     pub(crate) fn bound_http_port(&self) -> u16 {
         self.machine.http_port()
     }
 
     #[cfg(test)]
+    #[allow(dead_code)] // Consumed by companion_loopback_tests.rs in PR 4 M4
     pub(crate) fn is_enabled(&self) -> bool {
         self.machine.is_enabled()
     }
 
     #[cfg(test)]
+    #[allow(dead_code)] // Consumed by companion_loopback_tests.rs in PR 4 M4
     pub(crate) fn subscriber_count(&self) -> usize {
         self.machine.subscriber_count()
     }
 
     #[cfg(test)]
+    #[allow(dead_code)] // Consumed by companion_loopback_tests.rs in PR 4 M4
     pub(crate) fn active_waiter_count(&self) -> usize {
         self.machine.active_waiter_count()
     }
 
     #[cfg(test)]
+    #[allow(dead_code)] // Consumed by companion_loopback_tests.rs in PR 4 M4
     pub(crate) fn controller_command_id(&self, client_id: &str) -> Option<i64> {
         self.machine.controller_command_id(client_id)
     }

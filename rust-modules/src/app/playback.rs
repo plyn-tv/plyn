@@ -972,7 +972,6 @@ pub(crate) fn commit_track(
     true
 }
 
-#[allow(dead_code)]
 pub(super) fn play_queue_row(
     ps: &mut plx_media::route::PlaybackSession,
     pa: &mut plx_media::player::adapter::PlayerAdapter,
@@ -984,7 +983,6 @@ pub(super) fn play_queue_row(
     queue_transport::play(ps, pa, row, hud_ms, pages, bridge)
 }
 
-#[allow(dead_code)]
 pub(crate) fn commit_track_pair(
     ps: &mut plx_media::route::PlaybackSession,
     pa: &mut plx_media::player::adapter::PlayerAdapter,

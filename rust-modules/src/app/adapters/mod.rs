@@ -3,7 +3,6 @@
 //! and `sys` arrive with the stores that emit to them (phase 4).
 
 pub(crate) mod backends;
-#[allow(dead_code)] // Wired into RuntimeOwners/Bridge in PR 4 M3
 pub(crate) mod companion;
 pub(crate) mod consent;
 pub(crate) mod deeplink_preflight;

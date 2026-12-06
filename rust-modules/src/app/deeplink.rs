@@ -120,7 +120,6 @@ impl Link {
 
     /// Build a Companion `playMedia` launch link. When `preflight` is `Some(target)`, enforces
     /// `server.as_deref() == Some(target.machine_id.as_str())`, TLS origin, and `transient-` token.
-    #[allow(dead_code)]
     pub(crate) fn for_companion_play(
         server: Option<String>,
         rk: String,
@@ -154,7 +153,6 @@ impl Link {
     }
 
     /// Build a Companion `mirror/details` launch link (`Action::Open`). Rejects empty `rk` or `Some("")` server.
-    #[allow(dead_code)]
     pub(crate) fn for_companion_open(server: Option<String>, rk: String) -> Option<Self> {
         if rk.is_empty() || server.as_deref().is_some_and(str::is_empty) {
             return None;
@@ -614,7 +612,6 @@ impl DeepLink {
     }
 
     /// Cancel any pending or leaving Companion-originated link without disturbing launcher links.
-    #[allow(dead_code)]
     pub(crate) fn cancel_companion(&mut self) {
         let is_companion = match &self.state {
             LinkState::Waiting { link, .. } | LinkState::Leaving { link, .. } => link.from_companion,

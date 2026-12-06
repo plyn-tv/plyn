@@ -456,7 +456,6 @@ impl MenuPlayAwait {
         self
     }
 
-    #[allow(dead_code)]
     pub(crate) fn is_companion(&self) -> bool {
         self.from_companion
     }

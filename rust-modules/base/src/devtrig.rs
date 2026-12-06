@@ -482,6 +482,20 @@ pub fn with_private_triggers<R>(f: impl FnOnce() -> R) -> R {
     private::with(f)
 }
 
+/// Write a trigger file in the active (usually private) trigger root with mode `0o644` so tests
+/// pass regardless of process umask (e.g., `umask 0002` on Linux).
+#[cfg(any(test, feature = "test-support"))]
+pub fn write_test_file(name: &str, bytes: impl AsRef<[u8]>) -> std::path::PathBuf {
+    let p = path(name);
+    std::fs::write(&p, bytes).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    p
+}
+
 #[cfg(any(test, feature = "test-support"))]
 mod private {
     use std::cell::RefCell;

@@ -947,11 +947,11 @@ mod track_memory_arm_tests {
             arm_track_memory("");
             assert_eq!(held(""), 2, "nothing is armed, so nothing is forgotten");
 
-            std::fs::write(plx_base::devtrig::path("trackmemory"), "keep").unwrap();
+            plx_base::devtrig::write_test_file("trackmemory", "keep");
             arm_track_memory("");
             assert_eq!(held(""), 2, "an unrecognised value is ignored, not guessed at");
 
-            std::fs::write(plx_base::devtrig::path("trackmemory"), "clear").unwrap();
+            plx_base::devtrig::write_test_file("trackmemory", "clear");
             arm_track_memory("kid");
             assert_eq!(held(""), 2, "a profile that is not the seated one clears nothing");
 
@@ -979,7 +979,7 @@ mod track_memory_arm_tests {
 
         plx_base::devtrig::with_private_triggers(|| {
             let arm = |value: &str, user: &str| {
-                std::fs::write(plx_base::devtrig::path("trackmemory"), value).unwrap();
+                plx_base::devtrig::write_test_file("trackmemory", value);
                 arm_track_memory(user);
             };
             for refused in ["fill:0", &format!("fill:{}", cap + 1), "fill:many", "fill:-3"] {
@@ -1385,16 +1385,19 @@ fn settings_boot_arm(app: &mut App, fr: &mut Frame) {
     }
 }
 
-fn press_arm(app: &mut App, fr: &mut Frame) {
+pub(crate) fn press_arm(app: &mut App, fr: &mut Frame) {
     if !app.scenarios.press_tried && fr.now.wrapping_sub(app.t0) > 1600 {
-        app.scenarios.press_tried = true;
-        if plx_base::devtrig::flag("press")
-            && ((matches!(app.route(), AppArg::Home) && app.runtime.bridge(&mut app.bridge).home_grid_focused(&app.pages))
-                || (matches!(app.route(), AppArg::Library) && crate::app::bridge::Bridge::library_card_focused(&app.pages)))
-        {
-            app.inputs.push(crate::app::bridge::script_key(Key::Ok,
-                Tick { ms: fr.now, dt_us: 0 })[0].clone());
-            app.scenarios.press_release_at = fr.now.wrapping_add(150).max(1);
+        if !plx_base::devtrig::flag("press") {
+            app.scenarios.press_tried = true;
+        } else if direct_nav_route_ready(&app.route()) {
+            app.scenarios.press_tried = true;
+            if (matches!(app.route(), AppArg::Home) && app.runtime.bridge(&mut app.bridge).home_grid_focused(&app.pages))
+                || (matches!(app.route(), AppArg::Library) && crate::app::bridge::Bridge::library_card_focused(&app.pages))
+            {
+                app.inputs.push(crate::app::bridge::script_key(Key::Ok,
+                    Tick { ms: fr.now, dt_us: 0 })[0].clone());
+                app.scenarios.press_release_at = fr.now.wrapping_add(150).max(1);
+            }
         }
     }
     if app.scenarios.press_release_at != 0 && fr.now.wrapping_sub(app.scenarios.press_release_at) < 0x8000_0000 {
@@ -1452,13 +1455,15 @@ fn acct_arm(app: &mut App, fr: &mut Frame) {
 /// on the enqueue could mark the scene armed for a panel that never appeared, which reads on the
 /// television as an fps scene measuring the wrong screen. The 12 s ceiling is what stops it
 /// retrying forever on a boot that never reaches a grid at all.
-fn itemmenu_arm(app: &mut App, fr: &mut Frame) {
+pub(crate) fn itemmenu_arm(app: &mut App, fr: &mut Frame) {
     if !app.scenarios.itemmenu_tried && fr.now.wrapping_sub(app.t0) > 1800 {
-        if plx_base::devtrig::flag("itemmenu") && matches!(app.route(), AppArg::Home) {
+        if !plx_base::devtrig::flag("itemmenu") {
+            app.scenarios.itemmenu_tried = true;
+        } else if matches!(app.route(), AppArg::Home) {
             app.runtime.bridge(&mut app.bridge).request_home_menu(&app.pages);
             app.scenarios.itemmenu_tried = crate::app::bridge::item_menu_up(&app.pages)
                 || fr.now.wrapping_sub(app.t0) > 12_000;
-        } else {
+        } else if direct_nav_route_ready(&app.route()) {
             app.scenarios.itemmenu_tried = true;
         }
     }
@@ -2507,7 +2512,11 @@ pub(crate) fn account_osc_tick(app: &mut App, now: u32) {
 
 /// `/tmp/plxnative-modalosc` (with `plxnative-settings=root`) — open/dismiss Settings every 1.5 s.
 pub(crate) fn modal_osc_tick(app: &mut App, now: u32) {
-    if app.scenarios.dev.modal_osc && app.scenarios.settings_tried && now.wrapping_sub(app.scenarios.modal_osc_last) > 1500 {
+    if app.scenarios.dev.modal_osc
+        && app.scenarios.settings_tried
+        && direct_nav_route_ready(&app.route())
+        && now.wrapping_sub(app.scenarios.modal_osc_last) > 1500
+    {
         app.scenarios.modal_osc_last = now;
         if crate::app::bridge::settings_up(&app.pages) {
             crate::app::bridge::dismiss_surfaces(&mut app.pages);
@@ -2681,7 +2690,7 @@ fn push_bench_refresh_person(app: &mut App) {
 /// `/tmp/plxnative-pushbench` — see `bench`'s module doc. Called from `land_results` beside
 /// `nav_osc_tick`, the same phase boundary every route-changing dev arm runs at.
 pub(crate) fn push_bench_tick(app: &mut App, now: u32) {
-    if app.scenarios.push_bench.is_none() {
+    if app.scenarios.push_bench.is_none() || !direct_nav_route_ready(&app.route()) {
         return;
     }
     push_bench_refresh_person(app);
@@ -2760,7 +2769,7 @@ fn modal_bench_open(app: &mut App, target: bench::ModalTarget) {
 /// reverse leg): a Compact/Sheet/Alert surface is dismissed the same way regardless of which one
 /// is up.
 pub(crate) fn modal_bench_tick(app: &mut App, now: u32) {
-    if app.scenarios.modal_bench.is_none() {
+    if app.scenarios.modal_bench.is_none() || !direct_nav_route_ready(&app.route()) {
         return;
     }
     let step = {
@@ -2861,7 +2870,7 @@ fn deep_bench_close(app: &mut App) {
 /// `/tmp/plxnative-deepbench` — see `bench`'s module doc. Called from `land_results` beside
 /// `push_bench_tick`, the same phase boundary: this bench changes the page stack every step too.
 pub(crate) fn deep_bench_tick(app: &mut App, now: u32) {
-    if app.scenarios.deep_bench.is_none() {
+    if app.scenarios.deep_bench.is_none() || !direct_nav_route_ready(&app.route()) {
         return;
     }
     deep_bench_refresh_person(app);
@@ -2917,6 +2926,9 @@ pub(crate) fn deep_bench_tick(app: &mut App, now: u32) {
 /// and back. Called from `land_results` beside the other bench ticks. Each half of the round-trip
 /// clock is one flip, measured to its settle point.
 pub(crate) fn hero_bench_tick(app: &mut App, now: u32) {
+    if !direct_nav_route_ready(&app.route()) {
+        return;
+    }
     let Some(period) = app.scenarios.hero_bench.as_ref().map(|b| b.period_ms) else { return };
     let step = {
         let b = app.scenarios.hero_bench.as_mut().unwrap();
@@ -2979,6 +2991,9 @@ fn press_host(app: &mut App) -> Option<(bench::PressHost, bool)> {
 /// Reported as `bench: kind=hold ... target=<host>` (`<host>-nomenu` when a hold did not open the
 /// menu, `<host>-nocard` when no card could be pressed; `grade_bench` fails both).
 pub(crate) fn hold_bench_tick(app: &mut App, now: u32) {
+    if !direct_nav_route_ready(&app.route()) {
+        return;
+    }
     let Some(period) = app.scenarios.hold_bench.as_ref().map(|b| b.period_ms) else { return };
     let host = press_host(app);
     let menu_up = crate::app::bridge::item_menu_up(&app.pages);

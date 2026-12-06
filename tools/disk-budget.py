@@ -1544,14 +1544,15 @@ def cmd_tmp_trees(args, env) -> int:
     seen = set()
     for path in tmp_candidates(env, checkouts):
         try:
-            resolved = check_eviction_path(path)
-            if resolved in seen:
+            if path in seen or os.path.islink(path) or os.path.realpath(path) != path:
                 continue
-            if (os.stat(resolved).st_dev == dev and os.path.lexists(os.path.join(resolved, "CACHEDIR.TAG"))
-                    and has_plx_marker(resolved)):
-                seen.add(resolved)
-                print(resolved)
-        except (OSError, ValueError):
+            tag = os.path.join(path, "CACHEDIR.TAG")
+            if (os.lstat(path).st_dev == dev
+                    and os.path.lexists(tag) and not os.path.islink(tag)
+                    and has_plx_marker(path)):
+                seen.add(path)
+                print(path)
+        except OSError:
             continue
     return 0
 

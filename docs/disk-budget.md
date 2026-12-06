@@ -235,15 +235,16 @@ all (exit 2).
 **What `--evict` does with a line.** The plan is untrusted: a stale plan, a hand-edited one and one
 from a future planner must all fail safe, so nothing is taken on its word.
 
-1. *What it is.* The path is resolved physically. GC skips it if any component is owned by
-   someone other than the caller or root, or if another local user can replace a component. A
-   sticky shared ancestor such as `/tmp` is allowed because it protects entries owned by the caller
-   or root. On macOS, paths with extended ACLs or volumes with ownership disabled are also skipped.
-   The path must be a derived PlxNative build tree, found
+1. *What it is.* The path must classify as a derived PlxNative build tree, found
    again from the machine: a registered checkout's `rust-modules/target*` or an `incremental` dir in
    one; a `target*` under `$PLX_FLEET_DIR`; an interrupted delete's leftover (`.tmp.`, `.restore.`,
    `.old.`, `.tombstone.`) under `<cache>/cargo-seed` or a `.tombstone.` under `<cache>/ffmpeg`; or a
-   tree `disk-budget.py tmp-trees` lists. Anything else is **refused** (reported as `REFUSED`, exit 1,
+   tree `disk-budget.py tmp-trees` lists. GC also walks the unresolved path top-down, skipping it if
+   any component is owned by someone other than the caller or root, if an untrusted ancestor symlink
+   redirects it, or if another local user can replace a component (sticky shared ancestors like `/tmp`,
+   and sole-user private groups without POSIX ACLs, are allowed; on macOS, paths with permissive
+   non-deny extended ACLs or volumes with ownership disabled are skipped). Anything else is
+   **refused** (reported as `REFUSED`, exit 1,
    nothing touched): a tracked file, `pkg/`, `vendor/`, another project's tree, a symlink, a path
    outside every root, the cargo seed, a live FFmpeg cache entry, a relative path, a bad rung or
    scope, and a path whose shape does not match its scope (`tree` is the tree root, `incremental` is

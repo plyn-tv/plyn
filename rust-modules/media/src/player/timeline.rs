@@ -95,6 +95,9 @@ impl ReportStop {
         );
         let had_sample = state.latest.is_some();
         state.latest = snapshot;
+        if snapshot.is_none() {
+            state.invalidation_gen = state.invalidation_gen.wrapping_add(1);
+        }
         if state_changed {
             state.urgent = true;
         }
@@ -617,5 +620,31 @@ mod tests {
             elapsed < Duration::from_millis(500),
             "suppressed periodic retry must not wait for the full periodic interval ({elapsed:?})"
         );
+    }
+
+    #[test]
+    fn publish_none_during_suppressed_delivery_never_resurrects_cleared_sample() {
+        let mail = ReportStop::new();
+        let playing = TimelineSnapshot::from_content_ns(4_000_000_000, 40_000_000_000, false).unwrap();
+
+        mail.publish(Some(playing));
+        let delivery = mail
+            .wait_delivery_with(Duration::ZERO, Duration::ZERO)
+            .unwrap()
+            .unwrap();
+        assert!(delivery.snapshot == playing);
+
+        // Clearing the mailbox with `publish(None)` (e.g. entering Buffering) while a delivery
+        // is suppressed must prevent `requeue_suppressed` from resurrecting the stale sample.
+        mail.publish(None);
+        mail.requeue_suppressed(delivery, Duration::ZERO);
+        assert!(
+            mail.state.lock().unwrap().latest.is_none(),
+            "requeue_suppressed must not restore a sample cleared by publish(None)"
+        );
+        assert!(matches!(
+            mail.wait_delivery_with(Duration::ZERO, Duration::ZERO),
+            Some(None)
+        ));
     }
 }

@@ -772,6 +772,41 @@ mod tests {
         });
         assert_eq!((stale_snapshot.version, stale_snapshot.before, stale_snapshot.remaining, stale_snapshot.items.len()), (4, 2, 0, 3));
     }
+
+    #[test]
+    fn with_window_snapshot_preserves_whole_queue_counts_when_orig_selected_is_off_window() {
+        let sid = ServerId::from_raw(2);
+        let mut initial = PlayQueueResult::of(
+            serde_json::from_str::<Envelope>(
+                r#"{"MediaContainer":{
+                "playQueueID":12,"playQueueVersion":5,"playQueueSelectedItemID":7151,
+                "playQueueSelectedItemOffset":150,"playQueueTotalCount":200,"Metadata":[
+                {"playQueueItemID":7151,"ratingKey":"251","type":"episode"}]}}"#,
+            )
+            .unwrap()
+            .media_container,
+            sid,
+            "251",
+        );
+        initial.before = 150;
+        initial.remaining = 49;
+
+        // Reselected item 7151 is 150 rows into a 200-item queue while the server's own
+        // playQueueSelectedItemID (7001) sits outside the returned 3-row completion window.
+        let completed = initial.with_window_snapshot(super::super::queue_window::QueueWindowSnapshot {
+            version: 5,
+            total_count: 200,
+            selected_item_id: 7001,
+            selected_item_offset: 0,
+            rows: vec![
+                QueueRow { item_id: 7150, sid, rk: "250".into(), ..Default::default() },
+                QueueRow { item_id: 7151, sid, rk: "251".into(), ..Default::default() },
+                QueueRow { item_id: 7152, sid, rk: "252".into(), ..Default::default() },
+            ],
+        });
+        assert_eq!((completed.version, completed.before, completed.remaining), (5, 150, 49));
+        assert_eq!(completed.next.as_ref().map(|r| r.rk.as_str()), Some("252"));
+    }
 }
 
 /// What a POST /playQueues gives the app: the two ids the `/:/timeline` report carries, plus the
@@ -870,13 +905,20 @@ impl PlayQueueResult {
         else {
             return self;
         };
-        let (before, remaining) = super::queue_window::window_counts(
-            &rows,
-            pos,
-            total_count,
-            orig_selected_id,
-            selected_offset,
-        );
+        let (before, remaining) = if total_count > 0 {
+            super::queue_window::whole_window_counts(
+                &rows,
+                pos,
+                total_count,
+                orig_selected_id,
+                selected_offset,
+            )
+            .unwrap_or((self.before, self.remaining))
+        } else if version > 0 && version != self.version {
+            (pos as i64, (rows.len() - 1 - pos) as i64)
+        } else {
+            (self.before, self.remaining)
+        };
         let next = next_after(&rows, self.selected_item_id, sid, &rk).cloned();
         let version = if version > 0 { version } else { self.version };
         PlayQueueResult {

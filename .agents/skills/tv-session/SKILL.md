@@ -530,7 +530,7 @@ the TV is signed in as whatever the automation chose.
 | `no route= heartbeat` after launch | Check the install-scoped PID with `fuser`. No PID: `crash-triage`; live PID: `profile-tv` / `tools/plxnative-sample snapshot`. |
 | Landed on the wrong screen | A stale trigger. Re-run `up` (it clears), or check `status`, which lists what is armed. |
 | Boot shows the QR sign-in screen | No token — `src/config.local.h` is missing/unreadable, or you passed `--no-token`. |
-| Picker appeared during an automated run | You armed only DIAG-exempt triggers. Add any other trigger, or use `--screen profiles` deliberately. |
+| Picker appeared during an automated run | Non-DIAG triggers do not bypass a multi-user stored session's picker; supply `plxnative-token`, enable Automatic Sign-In, arm an unprotected `plxnative-pickuser=<index>`, or pass `--screen profiles` deliberately. |
 | `<appdir> does not exist … the <f> flavour is not installed` | The one thing a deploy cannot do. `make FLAVOR=<f> install` once, then re-run `up`. |
 | `deploy did not land (md5 still differs)` | The TV likely slept mid-scp. Re-run `up`. **Check the install first** — if the flavour was never installed, `up` says so in the line above and no amount of re-running fixes it. |
 | The log names an app id you did not ask for | You are reading the other install's log. The `install:` boot line is the witness; `make -s print-eventlog FLAVOR=<f>` is the path you meant. |

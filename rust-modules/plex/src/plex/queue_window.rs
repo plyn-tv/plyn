@@ -1,23 +1,34 @@
 //! Read the moving window of an existing PlayQueue; never replace or take ownership of it.
 use super::client::{Client, QueryBuilder};
-use super::{models::MediaContainer, QueueRow, ServerId};
+use super::timeline::{next_after, PlayQueueResult};
+use super::{models::MediaContainer, same_item, QueueRow, ServerId};
 
-fn window_query(id: &str, center: i64) -> Option<String> {
-    let id = id.parse::<i64>().ok().filter(|id| *id > 0)?;
-    if center <= 0 {
+fn queue_window_query(id: i64, center: Option<i64>) -> Option<String> {
+    if id <= 0 || center.is_some_and(|c| c <= 0) {
         return None;
     }
     // docs/plex-openapi.json: GET /playQueues/{playQueueId}. `center` is an item ID,
     // independent of the server's selected item. `window` is a page size, not a total cap.
+    let mut query = QueryBuilder::new(&format!("/playQueues/{id}")).int("own", 0);
+    if let Some(center) = center {
+        query = query.int("center", center);
+    }
     Some(
-        QueryBuilder::new(&format!("/playQueues/{id}"))
-            .int("own", 0)
-            .int("center", center)
+        query
             .int("window", 50)
             .int("includeBefore", 1)
             .int("includeAfter", 1)
             .build(),
     )
+}
+
+fn window_query(id: &str, center: i64) -> Option<String> {
+    let id = id.parse::<i64>().ok()?;
+    queue_window_query(id, Some(center))
+}
+
+fn adopt_query(id: i64) -> Option<String> {
+    queue_window_query(id, None)
 }
 
 fn window_rows(mc: MediaContainer, id: i64, sid: ServerId) -> Option<Vec<QueueRow>> {
@@ -32,12 +43,72 @@ fn window_rows(mc: MediaContainer, id: i64, sid: ServerId) -> Option<Vec<QueueRo
     )
 }
 
+fn adopt_result(
+    mc: MediaContainer,
+    expected_id: i64,
+    sid: ServerId,
+    rating_key: Option<&str>,
+) -> Option<PlayQueueResult> {
+    if expected_id <= 0 || mc.play_queue_id != expected_id {
+        return None;
+    }
+    let target_rk = rating_key.filter(|rk| !rk.is_empty());
+    let mut queue = PlayQueueResult::of(mc, sid, target_rk.unwrap_or_default());
+    if queue.items.is_empty() {
+        return None;
+    }
+    if let Some(rk) = target_rk {
+        if !queue.selects(rk, sid) {
+            let pos = queue
+                .items
+                .iter()
+                .position(|row| same_item((row.sid, &row.rk), (sid, rk)))?;
+            let item_id = queue.items[pos].item_id;
+            queue.selected_item_id = item_id;
+            queue.remaining = (queue.items.len() - 1 - pos) as i64;
+            queue.next = next_after(&queue.items, item_id, sid, rk).cloned();
+        }
+    } else if queue.selected_item_id == 0
+        || !queue
+            .items
+            .iter()
+            .any(|row| row.item_id == queue.selected_item_id)
+    {
+        return None;
+    }
+    Some(queue)
+}
+
 impl Client {
+    /// GET the moving window and `playQueueVersion` of an existing queue around `center`,
+    /// without transferring ownership (`own=0`) or changing the selected item.
+    pub fn play_queue_window_with_version(
+        &self,
+        id: &str,
+        center: i64,
+    ) -> Option<(i64, Vec<QueueRow>)> {
+        let id_num = id.parse::<i64>().ok()?;
+        let query = window_query(id, center)?;
+        let mc = self.get_json(&query)?;
+        let version = mc.play_queue_version.max(0);
+        let rows = window_rows(mc, id_num, self.id())?;
+        Some((version, rows))
+    }
+
     /// GET the existing queue around an item, without transferring ownership or changing the
     /// selected item. The caller validates that the requested identity exists in the response.
     pub fn play_queue_window(&self, id: &str, center: i64) -> Option<Vec<QueueRow>> {
-        let query = window_query(id, center)?;
-        window_rows(self.get_json(&query)?, id.parse().ok()?, self.id())
+        self.play_queue_window_with_version(id, center)
+            .map(|(_, rows)| rows)
+    }
+
+    /// Adopt an existing server-side PlayQueue (from a Companion `playMedia` `containerKey`)
+    /// without mutating ownership (`own=0`), completing predecessor rows if the window starts on
+    /// the selected item.
+    pub fn adopt_play_queue(&self, id: i64, rating_key: Option<&str>) -> Option<PlayQueueResult> {
+        let query = adopt_query(id)?;
+        let queue = adopt_result(self.get_json(&query)?, id, self.id(), rating_key)?;
+        Some(self.complete_before(queue))
     }
 }
 
@@ -70,5 +141,44 @@ mod tests {
         );
         assert!(rows.iter().all(|r| r.sid == sid));
         assert!(window_rows(MediaContainer::default(), 7, sid).is_none());
+    }
+
+    #[test]
+    fn adopt_play_queue_builds_non_owning_query_and_parses_version() {
+        assert_eq!(
+            adopt_query(42).as_deref(),
+            Some("/playQueues/42?own=0&window=50&includeBefore=1&includeAfter=1")
+        );
+        assert!(adopt_query(0).is_none());
+        assert!(adopt_query(-5).is_none());
+
+        let body = r#"{"MediaContainer":{
+            "playQueueID":42,"playQueueVersion":7,"playQueueSelectedItemID":7002,
+            "playQueueSelectedItemOffset":1,"playQueueTotalCount":4,"Metadata":[
+            {"playQueueItemID":7001,"ratingKey":"101","type":"episode"},
+            {"playQueueItemID":7002,"ratingKey":"102","type":"episode"},
+            {"playQueueItemID":7003,"ratingKey":"103","type":"episode"}]}}"#;
+        let parse = || {
+            serde_json::from_str::<super::super::models::Envelope>(body)
+                .unwrap()
+                .media_container
+        };
+        let sid = ServerId::from_raw(2);
+        let q = adopt_result(parse(), 42, sid, Some("102")).unwrap();
+        assert_eq!((q.id, q.version, q.selected_item_id, q.remaining), (42, 7, 7002, 2));
+        assert_eq!(q.next.as_ref().map(|r| r.rk.as_str()), Some("103"));
+
+        // Re-selects requested ratingKey when present at another queue row.
+        let reselected = adopt_result(parse(), 42, sid, Some("101")).unwrap();
+        assert_eq!((reselected.selected_item_id, reselected.remaining), (7001, 2));
+        assert_eq!(reselected.next.as_ref().map(|r| r.rk.as_str()), Some("102"));
+
+        // Refuses mismatched queue ID or missing ratingKey.
+        assert!(adopt_result(parse(), 99, sid, Some("102")).is_none());
+        assert!(adopt_result(parse(), 42, sid, Some("999")).is_none());
+
+        // Accepts no explicit ratingKey when playQueueSelectedItemID identifies a row.
+        let by_selected = adopt_result(parse(), 42, sid, None).unwrap();
+        assert_eq!(by_selected.selected_item_id, 7002);
     }
 }

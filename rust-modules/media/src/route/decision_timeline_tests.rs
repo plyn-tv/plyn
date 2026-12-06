@@ -458,6 +458,7 @@ fn a_session_resolved_for_a_preview_never_reports_a_timeline() {
         live: None,
         version: None,
         show_rk: String::new(),
+        adopted_play_queue: None,
     });
     apply_plan(
         &mut ps,
@@ -2102,4 +2103,142 @@ fn a_channel_change_s_tune_waits_for_the_playing_channel_s_stopped() {
     release_tx.send(()).unwrap();
     assert!(wait_resolve_workers_for_test(Duration::from_secs(5)), "the fence opens once the tuner is freed");
     server.join().unwrap();
+}
+
+#[test]
+fn apply_refreshed_queue_updates_version_and_up_next_and_refuses_mismatch() {
+    let mut ps = PlaybackSession::IDLE;
+    let sid = ServerId::from_raw(1);
+    ps.cur_sid = sid;
+    ps.cur_rk = "102".into();
+    ps.pq_id = "88".into();
+    ps.pq_item_id = "7002".into();
+    ps.pq_version = 1;
+    let initial = vec![
+        plx_plex::plex::QueueRow { item_id: 7001, sid, rk: "101".into(), kind: "episode".into(), ..Default::default() },
+        plx_plex::plex::QueueRow { item_id: 7002, sid, rk: "102".into(), kind: "episode".into(), ..Default::default() },
+    ];
+    ps.queue = initial.clone();
+
+    assert!(!apply_refreshed_queue(&mut ps, "99", 4, initial.clone()));
+    assert!(!apply_refreshed_queue(
+        &mut ps,
+        "88",
+        4,
+        vec![plx_plex::plex::QueueRow { item_id: 7001, sid, rk: "101".into(), kind: "episode".into(), ..Default::default() }],
+    ));
+    assert_eq!(ps.pq_version, 1);
+
+    let updated = vec![
+        plx_plex::plex::QueueRow { item_id: 7001, sid, rk: "101".into(), kind: "episode".into(), ..Default::default() },
+        plx_plex::plex::QueueRow { item_id: 7002, sid, rk: "102".into(), kind: "episode".into(), ..Default::default() },
+        plx_plex::plex::QueueRow { item_id: 7003, sid, rk: "103".into(), kind: "episode".into(), ..Default::default() },
+    ];
+    assert!(apply_refreshed_queue(&mut ps, "88", 4, updated));
+    assert_eq!(ps.pq_version, 4);
+    assert_eq!(ps.queue.len(), 3);
+    assert_eq!(up_next(&ps).map(|u| u.rk.as_str()), Some("103"));
+}
+
+#[test]
+fn external_player_readout_maps_idle_preview_resolving_playing_paused_and_stopped() {
+    let _serial = plx_base::testlock::serial();
+    let mut ps = PlaybackSession::IDLE;
+    reset_session(&mut ps);
+    assert_eq!(external_player_readout(&ps).state, ExternalPlaybackState::Stopped);
+
+    ps.install_backends(plx_playback_contract::BackendSet::URI);
+    let sid = ServerId::from_raw(1);
+    ps.cur_sid = sid;
+    ps.machine_sid = sid;
+    ps.machine_id = "mach-1".into();
+    ps.cur_rk = "42".into();
+    ps.pq_id = "88".into();
+    ps.pq_item_id = "7002".into();
+    ps.pq_version = 6;
+    ps.cur_audio = Some(CarriedAudio {
+        sid: 201,
+        ordinal: 0,
+        codec: "eac3".into(),
+        channels: 6,
+        can_normalize_loudness: false,
+        immersive: false,
+        sample_rate: 0,
+        bit_depth: 0,
+    });
+    ps.cur_sub_sid = 301;
+    ps.requested_rate_permille = 1250;
+    ps.queue = vec![
+        plx_plex::plex::QueueRow { item_id: 7001, sid, rk: "41".into(), ..Default::default() },
+        plx_plex::plex::QueueRow { item_id: 7002, sid, rk: "42".into(), ..Default::default() },
+        plx_plex::plex::QueueRow { item_id: 7003, sid, rk: "43".into(), ..Default::default() },
+    ];
+    let attempt = RouteStartAttempt::fixture();
+    ps.begin_attempt_view(attempt, crate::player::attempt_view::Backend::Uri);
+    assert!(ps.ingest_attempt_facts(
+        attempt,
+        crate::player::attempt_view::Backend::Uri,
+        crate::player::attempt_view::AttemptFacts {
+            status: Some(crate::player::PlaybackState::Playing),
+            position_ns: Some(12_345_000_000),
+            duration_ns: Some(120_000_000_000),
+            seen_frame: Some(true),
+            ..Default::default()
+        }
+    ));
+
+    let playing = external_player_readout(&ps);
+    assert_eq!(playing.state, ExternalPlaybackState::Playing);
+    assert!(!playing.continuing);
+    assert_eq!(playing.sid, sid);
+    assert_eq!(playing.machine_id, "mach-1");
+    assert_eq!(playing.key, "/library/metadata/42");
+    assert_eq!((playing.time_ms, playing.duration_ms), (12_345, 120_000));
+    assert!(playing.first_frame_shown);
+    assert_eq!((playing.pq_id.as_str(), playing.pq_item_id.as_str(), playing.pq_version), ("88", "7002", 6));
+    assert_eq!((playing.audio_stream_id, playing.subtitle_stream_id), (201, 301));
+    assert_eq!((playing.has_prev, playing.has_next, playing.rate_permille), (true, true, 1250));
+
+    assert!(ps.ingest_attempt_facts(
+        attempt,
+        crate::player::attempt_view::Backend::Uri,
+        crate::player::attempt_view::AttemptFacts {
+            status: Some(crate::player::PlaybackState::Paused),
+            position_ns: Some(15_000_000_000),
+            duration_ns: Some(120_000_000_000),
+            ..Default::default()
+        }
+    ));
+    assert_eq!(external_player_readout(&ps).state, ExternalPlaybackState::Paused);
+
+    ps.preview = true;
+    assert_eq!(external_player_readout(&ps).state, ExternalPlaybackState::Stopped);
+}
+
+#[test]
+fn queue_row_by_id_or_rk_prefers_exact_item_id_and_falls_back_by_rk() {
+    let mut ps = PlaybackSession::IDLE;
+    let sid = ServerId::from_raw(1);
+    ps.cur_sid = sid;
+    ps.queue = vec![
+        plx_plex::plex::QueueRow { item_id: 11, sid, rk: "dup".into(), ..Default::default() },
+        plx_plex::plex::QueueRow { item_id: 12, sid, rk: "dup".into(), ..Default::default() },
+    ];
+    assert_eq!(
+        crate::route::queue_row_by_id_or_rk(&ps, 12, "dup")
+            .unwrap()
+            .item_id,
+        12
+    );
+    assert!(
+        crate::route::queue_row_by_id_or_rk(&ps, 99, "dup").is_none(),
+        "explicit missing item_id never falls back to a duplicate rk"
+    );
+    assert_eq!(
+        crate::route::queue_row_by_id_or_rk(&ps, 0, "dup")
+            .unwrap()
+            .item_id,
+        11
+    );
+    assert!(crate::route::queue_row_by_id_or_rk(&ps, 0, "").is_none());
 }

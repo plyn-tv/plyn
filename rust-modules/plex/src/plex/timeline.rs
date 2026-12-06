@@ -130,7 +130,7 @@ impl Client {
     /// item with the existing window read ([`Client::play_queue_window`]), so Previous is not lost
     /// to the page the create answered with. A read that fails, or that does not hold the selected
     /// row, leaves the answer as it was.
-    fn complete_before(&self, queue: PlayQueueResult) -> PlayQueueResult {
+    pub(super) fn complete_before(&self, queue: PlayQueueResult) -> PlayQueueResult {
         if !queue.opens_on_selected_with_rows_before() {
             return queue;
         }
@@ -283,7 +283,7 @@ pub fn queue_index_of(
 /// The queue row that follows the selected one — None at the end of the queue, and None when the
 /// selection matches no row at all (handing back `items[1]` there would start something the user
 /// was never watching).
-fn next_after<'a>(
+pub(super) fn next_after<'a>(
     items: &'a [QueueRow],
     selected_item_id: i64,
     sid: ServerId,
@@ -689,6 +689,8 @@ mod tests {
 pub struct PlayQueueResult {
     pub id: i64,
     pub selected_item_id: i64,
+    /// `playQueueVersion` (0 = absent) — bumped by PMS whenever items are added, removed, or reordered.
+    pub version: i64,
     /// items queued AFTER the one now playing (0 = this is the last)
     pub remaining: i64,
     /// The returned window of the queue, projected — the row now playing INCLUDED, in queue order,
@@ -723,7 +725,7 @@ impl PlayQueueResult {
     }
 
     /// The server says rows precede the selected one, and the returned window starts ON it.
-    fn opens_on_selected_with_rows_before(&self) -> bool {
+    pub(super) fn opens_on_selected_with_rows_before(&self) -> bool {
         self.before > 0
             && self.selected_item_id != 0
             && self.items.first().is_some_and(|row| row.item_id == self.selected_item_id)
@@ -746,7 +748,7 @@ impl PlayQueueResult {
 
     /// The WHOLE response→result mapping, kept out of `create_play_queue` so the host tests grade
     /// the code that ships instead of a copy of it (only the request build is left up there).
-    fn of(
+    pub(super) fn of(
         mc: super::models::MediaContainer,
         sid: super::ServerId,
         rating_key: &str,
@@ -768,6 +770,7 @@ impl PlayQueueResult {
         PlayQueueResult {
             id: mc.play_queue_id,
             selected_item_id: selected,
+            version: mc.play_queue_version.max(0),
             remaining,
             items,
             next,

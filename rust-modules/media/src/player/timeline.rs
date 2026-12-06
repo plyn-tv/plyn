@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use crate::route::{RouteStartAttempt, TimelineLease};
 
 const REPORT_INTERVAL: Duration = Duration::from_secs(10);
+const URGENT_DEBOUNCE: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct TimelineSnapshot {
@@ -41,6 +42,9 @@ impl TimelineSnapshot {
 struct MailboxState {
     stopped: bool,
     latest: Option<TimelineSnapshot>,
+    last_reported_state: Option<plx_plex::plex::TimelineState>,
+    urgent: bool,
+    last_sent_at: Option<Instant>,
 }
 
 /// A reporter's private stop and sample mailbox. Resetting a later Engine cannot clear it.
@@ -51,12 +55,47 @@ pub(super) struct ReportStop {
 
 impl ReportStop {
     fn new() -> Arc<Self> {
-        Arc::new(Self { state: Mutex::new(MailboxState { stopped: false, latest: None }), changed: Condvar::new() })
+        Arc::new(Self {
+            state: Mutex::new(MailboxState {
+                stopped: false,
+                latest: None,
+                last_reported_state: None,
+                urgent: false,
+                last_sent_at: None,
+            }),
+            changed: Condvar::new(),
+        })
     }
 
     fn publish(&self, snapshot: Option<TimelineSnapshot>) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if !state.stopped { state.latest = snapshot; }
+        if state.stopped {
+            return;
+        }
+        let prev_state = state
+            .latest
+            .map(|s| s.state)
+            .or(state.last_reported_state);
+        let state_changed = matches!(
+            (prev_state, snapshot.map(|s| s.state)),
+            (Some(prev), Some(next)) if prev != next
+        );
+        let had_sample = state.latest.is_some();
+        state.latest = snapshot;
+        if state_changed {
+            state.urgent = true;
+        }
+        if state_changed || (state.urgent && !had_sample && state.latest.is_some()) {
+            self.changed.notify_all();
+        }
+    }
+
+    fn nudge(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.stopped {
+            state.urgent = true;
+            self.changed.notify_all();
+        }
     }
 
     fn stop(&self) {
@@ -65,16 +104,60 @@ impl ReportStop {
         self.changed.notify_all();
     }
 
-    /// Consume the latest sample once per interval. `None` means stopped; `Some(None)`
-    /// means no fresh evidence arrived, so a stalled pump cannot repeat an old playhead.
+    /// Consume the latest sample on `interval` or earlier when a state transition / explicit nudge
+    /// arrives (subject to `debounce`). `None` means stopped; `Some(None)` means no fresh
+    /// evidence arrived, so a stalled pump cannot repeat an old playhead.
     fn wait_sample(&self, interval: Duration) -> Option<Option<TimelineSnapshot>> {
-        let deadline = Instant::now() + interval;
+        self.wait_sample_with(interval, URGENT_DEBOUNCE)
+    }
+
+    fn wait_sample_with(
+        &self,
+        interval: Duration,
+        debounce: Duration,
+    ) -> Option<Option<TimelineSnapshot>> {
+        let periodic_deadline = Instant::now() + interval;
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            if state.stopped { return None; }
+            if state.stopped {
+                return None;
+            }
             let now = Instant::now();
-            if now >= deadline { return Some(state.latest.take()); }
-            state = self.changed.wait_timeout(state, deadline - now).unwrap_or_else(|e| e.into_inner()).0;
+            if now >= periodic_deadline {
+                state.urgent = false;
+                let sample = state.latest.take();
+                if let Some(s) = sample {
+                    state.last_reported_state = Some(s.state);
+                    state.last_sent_at = Some(now);
+                }
+                return Some(sample);
+            }
+            if state.urgent && state.latest.is_some() {
+                let urgent_ready_at = state.last_sent_at.map_or(now, |t| t + debounce);
+                if now >= urgent_ready_at {
+                    state.urgent = false;
+                    let sample = state.latest.take();
+                    if let Some(s) = sample {
+                        state.last_reported_state = Some(s.state);
+                        state.last_sent_at = Some(now);
+                    }
+                    return Some(sample);
+                }
+                let wait = urgent_ready_at
+                    .min(periodic_deadline)
+                    .saturating_duration_since(now);
+                state = self
+                    .changed
+                    .wait_timeout(state, wait)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+                continue;
+            }
+            state = self
+                .changed
+                .wait_timeout(state, periodic_deadline - now)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
         }
     }
 }
@@ -97,6 +180,15 @@ impl TimelineRunner {
 
     pub fn publish(&self, attempt: RouteStartAttempt, snapshot: Option<TimelineSnapshot>) {
         if self.attempt == attempt { self.stop.publish(snapshot); }
+    }
+
+    #[allow(dead_code)]
+    pub fn nudge(&self, attempt: RouteStartAttempt) {
+        if self.attempt == attempt { self.stop.nudge(); }
+    }
+
+    pub fn nudge_active(&self) {
+        self.stop.nudge();
     }
 
     /// The handle goes to route::scrobble_stop on a real stop so final `stopped` is ordered
@@ -188,5 +280,57 @@ mod tests {
         assert!(mail.state.lock().unwrap().latest == Some(last));
         assert!(mail.wait_sample(Duration::ZERO).is_none());
         assert!(TimelineSnapshot::from_content_ns(0, 0, false).is_none());
+    }
+
+    #[test]
+    fn state_edge_wakes_before_periodic_interval() {
+        let mail = ReportStop::new();
+        let playing = TimelineSnapshot::from_content_ns(4_000_000_000, 40_000_000_000, false).unwrap();
+        let paused = TimelineSnapshot::from_content_ns(5_000_000_000, 40_000_000_000, true).unwrap();
+        mail.publish(Some(playing));
+        assert!(mail.wait_sample_with(Duration::ZERO, Duration::from_millis(5)) == Some(Some(playing)));
+
+        let mail_worker = mail.clone();
+        let started = Instant::now();
+        let handle = std::thread::spawn(move || {
+            mail_worker.wait_sample_with(Duration::from_secs(10), Duration::from_millis(5))
+        });
+        std::thread::sleep(Duration::from_millis(15));
+        mail.publish(Some(paused));
+        let got = handle.join().unwrap();
+        assert!(got == Some(Some(paused)));
+        assert!(started.elapsed() < Duration::from_millis(500), "state edge must wake long before 10 s");
+    }
+
+    #[test]
+    fn nudge_waits_for_confirmed_sample_and_respects_debounce() {
+        let mail = ReportStop::new();
+        let initial = TimelineSnapshot::from_content_ns(1_000_000_000, 40_000_000_000, false).unwrap();
+        let seeked = TimelineSnapshot::from_content_ns(20_000_000_000, 40_000_000_000, false).unwrap();
+        let paused = TimelineSnapshot::from_content_ns(20_500_000_000, 40_000_000_000, true).unwrap();
+
+        mail.publish(Some(initial));
+        assert!(mail.wait_sample_with(Duration::ZERO, Duration::from_millis(10)) == Some(Some(initial)));
+
+        // Seek begins: sample temporarily clears (`None`), then nudge is armed before confirmation lands.
+        mail.publish(None);
+        mail.nudge();
+
+        let mail_worker = mail.clone();
+        let t0 = Instant::now();
+        let handle = std::thread::spawn(move || {
+            mail_worker.wait_sample_with(Duration::from_secs(10), Duration::from_millis(10))
+        });
+        std::thread::sleep(Duration::from_millis(15));
+        mail.publish(Some(seeked));
+        assert!(handle.join().unwrap() == Some(Some(seeked)));
+        assert!(t0.elapsed() < Duration::from_millis(500), "confirmed sample wakes nudged wait immediately");
+
+        // A second state edge immediately afterwards is held until the debounce window elapses.
+        let t1 = Instant::now();
+        let debounce = Duration::from_millis(45);
+        mail.publish(Some(paused));
+        assert!(mail.wait_sample_with(Duration::from_secs(10), debounce) == Some(Some(paused)));
+        assert!(t1.elapsed() >= Duration::from_millis(30), "urgent send respects debounce window");
     }
 }

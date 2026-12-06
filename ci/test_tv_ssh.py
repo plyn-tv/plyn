@@ -6,6 +6,7 @@ programs get run, with what, and what text reaches the terminal.
 What it pins:
   * key accepted        -> `sshpass` is never invoked (and need not even be installed);
   * key rejected        -> the call is retried through `sshpass -p alpine`, and only then;
+  * host unverified     -> no password attempt or final command, an actionable error;
   * host unreachable    -> no password attempt at all, a fast failure, a message that says "the TV";
   * the placeholders    -> `ssh tv CMD` and `scp F tv:PATH` expand to root@<host> and keep every
                            argument (quoting, spaces, `scp -O`) as ONE argument, stdin intact;
@@ -32,12 +33,16 @@ HOST = "192.0.2.77"
 PASSWORD = "alpine"
 IPV4 = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}\b")
 
-# Behaviour is chosen by FAKE_MODE: key-ok | key-denied | unreachable.
+# Behaviour is chosen by FAKE_MODE (see the cases below).
 # `sshpass -p PW ssh ...` is faked as "run ssh with FAKE_VIA_SSHPASS=1", which every mode but
 # `unreachable` treats as an accepted password login.
 FAKE_SSH = r"""#!/bin/sh
 printf 'ssh' >> "$FAKE_LOG"; for a in "$@"; do printf ' [%s]' "$a" >> "$FAKE_LOG"; done; echo >> "$FAKE_LOG"
 case "$FAKE_MODE" in
+  unknown-host|changed-host)
+    echo "No trusted key for $FAKE_HOST" >&2
+    echo "Host key verification failed." >&2
+    exit 255 ;;
   unreachable)
     echo "ssh: connect to host $FAKE_HOST port 22: Operation timed out" >&2; exit 255 ;;
   key-denied)
@@ -142,14 +147,38 @@ class TvSshTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertFalse([c for c in self.calls() if c.startswith("sshpass")])
 
-    def test_key_attempt_is_batch_publickey_with_host_key_options(self):
-        self.run_wrapper("key-ok", "ssh", "tv", "true")
-        first = self.calls()[0]
-        for want in ("[BatchMode=yes]", "[PreferredAuthentications=publickey]",
-                     "[StrictHostKeyChecking=no]", "[UserKnownHostsFile=/dev/null]",
-                     f"[root@{HOST}]"):
-            self.assertIn(want, first)
-        self.assertRegex(first, r"\[ConnectTimeout=\d+\]")
+    def assert_strict_host_check(self, call):
+        self.assertIn("[StrictHostKeyChecking=yes]", call)
+        self.assertIn("[VerifyHostKeyDNS=no]", call)
+        self.assertNotIn("[UserKnownHostsFile=/dev/null]", call)
+        self.assertIn("[ControlPath=none]", call)
+
+    def test_probe_and_final_ssh_use_strict_host_checking(self):
+        proc = self.run_wrapper("key-ok", "ssh", "-o", "StrictHostKeyChecking=no", "tv", "true")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        probe, final = self.calls()
+        for call in (probe, final):
+            self.assert_strict_host_check(call)
+            self.assertIn("[BatchMode=yes]", call)
+            self.assertIn("[PreferredAuthentications=publickey]", call)
+            self.assertIn(f"[root@{HOST}]", call)
+        self.assertRegex(probe, r"\[ConnectTimeout=\d+\]")
+        self.assertLess(final.index("[StrictHostKeyChecking=yes]"),
+                        final.index("[StrictHostKeyChecking=no]"))
+
+    def test_unverified_host_never_runs_the_final_ssh_or_scp(self):
+        for mode in ("unknown-host", "changed-host"):
+            for args in (("ssh", "tv", "cat"), ("scp", "local-file", "tv:/tmp/")):
+                with self.subTest(mode=mode, args=args):
+                    self.log.write_text("")
+                    proc = self.run_wrapper(mode, *args, stdin="test-payload")
+                    self.assertEqual(proc.returncode, 255)
+                    self.assertIn("verify the TV host key", proc.stderr)
+                    self.assertEqual(len(self.calls()), 1, self.calls())
+                    self.assertTrue(self.calls()[0].startswith("ssh "))
+                    self.assert_strict_host_check(self.calls()[0])
+                    self.assertEqual(proc.stdout, "")
+                    self.assert_no_leak(proc)
 
     # ---- key rejected --------------------------------------------------------------------
     def test_key_rejected_falls_back_to_sshpass_with_the_password(self):
@@ -158,6 +187,7 @@ class TvSshTests(unittest.TestCase):
         self.assertIn("ran: echo hello", proc.stdout)
         sshpass = [c for c in self.calls() if c.startswith("sshpass")]
         self.assertEqual(len(sshpass), 1, self.calls())
+        self.assert_strict_host_check(sshpass[0])
         self.assertTrue(sshpass[0].startswith(f"sshpass [-p] [{PASSWORD}] [ssh]"), sshpass[0])
         self.assert_no_leak(proc)
 
@@ -177,6 +207,7 @@ class TvSshTests(unittest.TestCase):
         sshpass = [c for c in self.calls() if c.startswith("sshpass")]
         self.assertEqual(len(sshpass), 1, self.calls())
         self.assertIn("[scp]", sshpass[0])
+        self.assert_strict_host_check(sshpass[0])
         self.assert_no_leak(proc)
 
     # ---- unreachable ---------------------------------------------------------------------
@@ -209,7 +240,7 @@ class TvSshTests(unittest.TestCase):
         self.assertIn("[-O]", scp)
         self.assertIn("[a b]", scp)
         self.assertIn(f"[root@{HOST}:/tmp/dir/]", scp)
-        self.assertIn("[StrictHostKeyChecking=no]", scp)
+        self.assert_strict_host_check(scp)
 
     def test_scp_download_placeholder_in_first_position(self):
         self.run_wrapper("key-ok", "scp", "tv:/tmp/x.jsonl", "pkg/x.jsonl")

@@ -2768,9 +2768,12 @@ path. Never run only this one before a release. `tests/README.md` has the tier t
   collection-hold 60 / 50 (41, 42.6), home-tap and collection-tap 8 / 40 with `bench_drift_ms` 4.0 (4 and 3
   missed). A tree WITHOUT the item-menu opener-lift fix (PR #561) reads 525 / 498 / 12 missed on home-hold /
   collection-hold / home-tap, so the hold scenes FAIL there and depend on #561 being on main.
-  Remote-driving: `/tmp/plxnative-remote` is **not** a trigger — the app mkfifos and drains it
-  every frame on every boot (so it never affects the picker; its DIAG entry is a permanent
-  requirement, not an exception). Write key tokens like `down`/`ok`, or pointer clicks `ck:X,Y`
+  Remote-driving: `plxnative-remote` in the install's runtime root is **not** a trigger. A build
+  with `devtriggers` creates an app-owned FIFO with mode `0600` and drains it every frame (the
+  DIAG entry keeps it from affecting the picker). TV tools write over SSH as root; simulator tools
+  use the app's uid. On upgrade, if a legacy FIFO is refused, stop the old app and have the
+  operator remove that FIFO from the install's runtime root before relaunching. Changing its mode
+  would leave any already open descriptors usable. Write key tokens like `down`/`ok`, or pointer clicks `ck:X,Y`
   in authored 1920x1080 coords, and they replay through the real key/pointer handlers. `ok` is a
   TAP (both edges at once); **`okdown` / `okup` are the split halves**, which is the only way to
   drive a press-and-**hold** — `okdown`, sleep past `press::LONG_MS` (500 ms), `okup` opens the

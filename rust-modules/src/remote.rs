@@ -334,8 +334,8 @@ mod tests {
     /// Regression: the separator search was `char::is_whitespace`, whose match can be several
     /// bytes wide, while the split that follows is by BYTE index — so any multi-byte whitespace
     /// sliced through the middle of a codepoint and panicked, out of the SDL loop, taking the
-    /// app with it. U+00A0 arrives from an ordinary copy-paste; U+3000 from a CJK keyboard; the
-    /// FIFO is world-writable in /tmp, so neither needs to be our own fault.
+    /// app with it. U+00A0 arrives from an ordinary copy-paste and U+3000 from a CJK keyboard,
+    /// so a host paste can deliver multi-byte whitespace without any bug in the driver.
     ///
     /// The trailing-NBSP case is the exact panic: `rfind` returned the index where the NBSP
     /// STARTS, and `buf[..=i]` then cut between its two bytes.

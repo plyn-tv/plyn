@@ -2041,8 +2041,9 @@ you get without waking a television. What it covers today, by module:
   - `remote.rs` (3) — **the remote-FIFO token framing**: complete tokens fire while a partial
     trailing one is held over to the next drain, and a multi-byte whitespace separates tokens
     without panicking the tokenizer (the separator search is ASCII-only because the split that
-    follows is by BYTE index). The FIFO is world-writable in `/tmp` and drained every frame on every
-    boot, so a panic here unwinds out of the SDL loop and kills the app.
+    follows is by BYTE index). A `devtriggers` build creates the FIFO as an app-owned
+    mode-`0600` pipe in the install's runtime root and drains it every frame, so a panic here
+    unwinds out of the SDL loop and kills the app.
   - `ff.rs` (11) — the **pure** demuxer logic: the `nal_end` 32-bit bounds guard, AVCC→Annex-B
     conversion (keyframe detection, parameter-set prepending, truncation instead of panic), and the
     AVIO abort guards (a seek after teardown must not open a second connection — graded on an

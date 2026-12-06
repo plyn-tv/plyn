@@ -490,6 +490,15 @@ pub fn ensure_sim_runtime_dir(root: &Path) -> std::io::Result<()> {
                     (meta.mode() & 0o7777) & !0o022,
                 ))?;
             }
+            let meta = dir.metadata()?;
+            if (meta.uid() != uid && meta.uid() != 0)
+                || (meta.mode() & 0o022 != 0 && meta.mode() & 0o1000 == 0)
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "unsafe simulator runtime directory",
+                ));
+            }
         }
         Ok(())
     }

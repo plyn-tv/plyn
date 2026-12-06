@@ -155,7 +155,9 @@ runtime="${PLX_RUNTIME:-$HOME/.local/state/plxnative-sim}"
 target="${PLX_TARGET:-$HOME/.cache/plxnative-sim/target}"
 assets="${PLX_ASSETS:-$HOME/.local/share/plxnative-sim/assets}"
 mkdir -p -m 0700 "$runtime"
-_r="${runtime%/}"; [ -n "$_r" ] || _r="/"
+_r="$runtime"
+while [ "${_r%/}" != "$_r" ]; do _r="${_r%/}"; done
+[ -n "$_r" ] || _r="/"
 if [ "$_r" != "/tmp" ] && [ -d "$_r" ] && [ ! -L "$_r" ] && [ -O "$_r" ] && [ ! -k "$_r" ]; then
     chmod go-w "$_r" 2>/dev/null || true
 fi
@@ -213,7 +215,9 @@ set -euo pipefail
 runtime="${PLX_RUNTIME:-$HOME/.local/state/plxnative-sim}"
 target="${PLX_TARGET:-$HOME/.cache/plxnative-sim/target}"
 mkdir -p -m 0700 "$runtime"
-_r="${runtime%/}"; [ -n "$_r" ] || _r="/"
+_r="$runtime"
+while [ "${_r%/}" != "$_r" ]; do _r="${_r%/}"; done
+[ -n "$_r" ] || _r="/"
 if [ "$_r" != "/tmp" ] && [ -d "$_r" ] && [ ! -L "$_r" ] && [ -O "$_r" ] && [ ! -k "$_r" ]; then
     chmod go-w "$_r" 2>/dev/null || true
 fi

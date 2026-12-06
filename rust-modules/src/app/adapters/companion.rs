@@ -2064,6 +2064,17 @@ mod poll_index_tests {
         client1
             .write_all(b"GET /resources HTTP/1.1\r\nHost: localhost\r\n\r\n")
             .expect("write 1");
+        let mut ready = [libc::pollfd {
+            fd: srv1.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        }];
+        let rc = poll_fds(&mut ready, 500);
+        assert!(
+            rc == 1 && (ready[0].revents & libc::POLLIN) != 0,
+            "srv1 must become readable within 500ms (rc={rc}, revents={})",
+            ready[0].revents
+        );
 
         let mut conns = vec![
             HttpConn {

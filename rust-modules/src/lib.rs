@@ -74,5 +74,41 @@ pub fn sim_events_log() -> std::path::PathBuf {
 }
 
 #[cfg(feature = "sim")]
+pub fn ensure_sim_runtime_dir(root: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+        if let Some(parent) = root.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        match std::fs::DirBuilder::new().mode(0o700).create(root) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+        if root != std::path::Path::new("/tmp") && root != std::path::Path::new("/private/tmp") {
+            let dir = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(root)?;
+            let meta = dir.metadata()?;
+            let uid = unsafe { libc::geteuid() };
+            if meta.uid() == uid && (meta.mode() & 0o022 != 0) && (meta.mode() & 0o1000 == 0) {
+                dir.set_permissions(std::fs::Permissions::from_mode(
+                    (meta.mode() & 0o7777) & !0o022,
+                ))?;
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(root)
+    }
+}
+
+#[cfg(feature = "sim")]
 pub use app::synthetic_home_initial;
 

@@ -96,6 +96,12 @@ impl Remote {
 
     fn open_in(root: &Path) -> io::Result<Self> {
         let uid = unsafe { libc::geteuid() };
+        #[cfg(target_os = "macos")]
+        let root = if root == Path::new("/tmp") {
+            Path::new("/private/tmp")
+        } else {
+            root
+        };
         let dir = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
@@ -223,9 +229,13 @@ mod tests {
         };
         set_mode(dir.as_path(), 0o777);
         assert!(Remote::open_in(&dir).is_err());
+        set_mode(dir.as_path(), 0o775);
+        assert!(Remote::open_in(&dir).is_err());
+        set_mode(dir.as_path(), 0o700);
+        drop(Remote::open_in(&dir).unwrap());
         set_mode(dir.as_path(), 0o1777);
         let path = dir.join(FIFO_NAME.to_str().unwrap());
-        assert!(!path.exists());
+        assert!(path.exists());
 
         drop(Remote::open_in(&dir).unwrap()); // the next boot can reuse it
         assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
@@ -361,5 +371,30 @@ mod tests {
             tail, "le",
             "the partial token must survive to be completed next frame"
         );
+    }
+
+    #[cfg(all(feature = "sim", unix))]
+    #[test]
+    fn ensure_sim_runtime_dir_creates_0700_tightens_0775_and_rejects_symlinks() {
+        use std::os::unix::fs::{symlink, DirBuilderExt, MetadataExt, PermissionsExt};
+        let base = std::env::temp_dir().join(format!("plx-sim-rtdir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::DirBuilder::new().mode(0o700).create(&base).unwrap();
+
+        let fresh = base.join("fresh");
+        crate::ensure_sim_runtime_dir(&fresh).unwrap();
+        assert_eq!(std::fs::metadata(&fresh).unwrap().mode() & 0o777, 0o700);
+
+        let pre = base.join("precreated-0775");
+        std::fs::create_dir(&pre).unwrap();
+        std::fs::set_permissions(&pre, std::fs::Permissions::from_mode(0o775)).unwrap();
+        crate::ensure_sim_runtime_dir(&pre).unwrap();
+        assert_eq!(std::fs::metadata(&pre).unwrap().mode() & 0o022, 0);
+
+        let link = base.join("alias");
+        symlink(&fresh, &link).unwrap();
+        assert!(crate::ensure_sim_runtime_dir(&link).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -154,7 +154,11 @@ repo="$PLX_REPO"
 runtime="${PLX_RUNTIME:-$HOME/.local/state/plxnative-sim}"
 target="${PLX_TARGET:-$HOME/.cache/plxnative-sim/target}"
 assets="${PLX_ASSETS:-$HOME/.local/share/plxnative-sim/assets}"
-mkdir -p "$runtime" "$target" "$assets"
+mkdir -p -m 0700 "$runtime"
+if [ -d "$runtime" ] && [ ! -L "$runtime" ] && [ -O "$runtime" ]; then
+    chmod go-w "$runtime" 2>/dev/null || true
+fi
+mkdir -p "$target" "$assets"
 # All launch paths use the same build-and-stage operation. The ASS library is
 # produced by make, and the process loads it from PLXNATIVE_APP_DIR, not pkg/.
 build_simulator() {
@@ -207,7 +211,11 @@ $instanceLocks = @'
 set -euo pipefail
 runtime="${PLX_RUNTIME:-$HOME/.local/state/plxnative-sim}"
 target="${PLX_TARGET:-$HOME/.cache/plxnative-sim/target}"
-mkdir -p "$runtime" "$target"
+mkdir -p -m 0700 "$runtime"
+if [ -d "$runtime" ] && [ ! -L "$runtime" ] && [ -O "$runtime" ]; then
+    chmod go-w "$runtime" 2>/dev/null || true
+fi
+mkdir -p "$target"
 exec 9>"$runtime/plxnative-sim.lock"
 if ! flock -n 9; then
     echo "Simulator runtime is already in use: $runtime" >&2

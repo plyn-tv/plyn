@@ -2721,9 +2721,7 @@ sim-macos-shot: sim-macos
 # variadic C function correctly) — this line used to say it could not.
 sim-token: sim-macos-token
 sim-macos-token:
-	@$(SIM_RUNTIME)
-	@umask 077; printf '%s' '$(call cfg_macro,PMS_TOKEN)' > $(SIM_DIR)/plxnative-token
-	@test -s $(SIM_DIR)/plxnative-token || { echo "no PMS_TOKEN in src/config.local.h"; rm -f $(SIM_DIR)/plxnative-token; exit 1; }
+	@python3 tools/sim_runtime.py --stage-token "$(SIM_DIR)" src/config.local.h
 	@echo "token staged in $(SIM_DIR)"
 
 # `make sim-play` — a REAL playback session on this Mac, with no television and no Plex.

@@ -26,6 +26,8 @@
 # host-side file cannot see the second worktree, the second machine, or the colleague on the sofa,
 # and this project's collisions come from exactly those. It is under /tmp deliberately — a TV
 # reboot clears it, which is the one event that also makes every holder's session meaningless.
+# The parent must be owned by the lock user (root on the TV) and protect its entries. The lease
+# directory is private; an existing trusted directory made by an older script is tightened in place.
 #
 # The name does NOT begin with `plxnative-`, and that is load-bearing rather than cosmetic: for the
 # stable install the app's runtime root IS /tmp, and any file there matching that prefix marks the
@@ -210,7 +212,6 @@ pid=$$"
   script="$(cat <<PLX_HDR
 set -u
 L='$REMOTE_LOCK'
-O="\$L/owner"
 NOW=$(now)
 TOK='$TOKEN'
 MODE='$mode'
@@ -232,20 +233,63 @@ $REMOTE_BODY"
 # against a temp directory — the protocol is then tested for real, with no television involved.
 # POSIX only: this runs under busybox ash on the set.
 REMOTE_BODY='
-w() { printf "%s\n" "$OWNER" > "$O"; }   # QUOTE the format: bare %s\n loses the backslash to the
-                                             # shell and appends a literal "n", which then swallows the
-                                             # @@prev delimiter into the last field.
+unsafe() { echo "act=unsafe"; exit 2; }
+lock_stat() {
+  # BusyBox/GNU on Linux, BSD stat on macOS (host selftest). Neither follows a final symlink.
+  stat -c "%u:%a:%d:%i:%h" "$1" 2>/dev/null && return 0
+  # BSD exposes the special bits (including sticky) separately from permissions.
+  bsd=$(stat -f "%u:%OMp%03OLp:%d:%i:%l" "$1" 2>/dev/null) || return 1
+  uid=${bsd%%:*}; fields=${bsd#*:}
+  printf "%s:%s\n" "$uid" "${fields#0}"
+}
+state_ok() {
+  [ ! -L "$1" ] || return 1
+  [ -e "$1" ] || return 0
+  [ -f "$1" ] || return 1
+  case "$(lock_stat "$1")" in
+    "$U":[0-7][0145][0145]:*:*:1|"$U":[0-7][0145]:*:*:1|"$U":[0145]:*:*:1) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+umask 077
+U=$(id -u) || unsafe
+NAME=${L##*/}
+case "$NAME" in ""|.|..) unsafe ;; esac
+case "$L" in
+  */*) PARENT=${L%/*}; cd -P "${PARENT:-/}" || unsafe ;;
+esac
+L="./$NAME"
+# A sticky directory (such as /tmp) protects a trusted child from replacement.
+# A non-writable parent does too. Reject anything owned by a different user.
+case "$(lock_stat .)" in
+  "$U":1[0-7][0-7][0-7]:*|"$U":[0-7][0145][0145]:*) ;;
+  *) unsafe ;;
+esac
+
 EX=0
+MK=0
 if [ "$MODE" = acquire ]; then
-  MK=0; mkdir "$L" 2>/dev/null && MK=1
-  # A lock directory with no owner file yet is an acquire IN FLIGHT (the two writes cannot be one
-  # syscall). Treating that as a corpse would let the second lane steal the first one mid-take, so
-  # give it a moment before believing it.
-  if [ "$MK" = 0 ] && [ ! -f "$O" ]; then sleep 1; fi
-else
-  MK=0
-  [ -d "$L" ] || MK=2
+  mkdir "$L" 2>/dev/null && MK=1
 fi
+O=./owner
+P=./previous
+if [ -e "$L" ] || [ -L "$L" ]; then
+  [ ! -L "$L" ] && [ -d "$L" ] || unsafe
+  INFO=$(lock_stat "$L") || unsafe
+  case "$INFO" in "$U":7[0145][0145]:*) ;; *) unsafe ;; esac
+  # Pin the checked directory. A concurrent release can unlink it while we enter;
+  # verify that we entered the same inode before touching relative state paths.
+  cd -P "$L" && [ "$(lock_stat .)" = "$INFO" ] || unsafe
+  case "$INFO" in "$U":700:*) ;; *) chmod 700 . || unsafe ;; esac
+  state_ok "$O" && state_ok "$P" || unsafe
+  # An owner-less lock can be an acquire in flight. Keep the existing grace period.
+  if [ "$MODE" = acquire ] && [ "$MK" = 0 ] && [ ! -f "$O" ]; then sleep 1; fi
+else
+  [ "$MODE" != acquire ] || unsafe
+  MK=2
+  O=/dev/null
+fi
+w() { printf "%s\n" "$OWNER" > "$O" || unsafe; }
 CT=$(sed -n "s/^token=//p" "$O" 2>/dev/null)
 CE=$(sed -n "s/^expires=//p" "$O" 2>/dev/null)
 [ -n "$CE" ] || CE=0
@@ -258,7 +302,7 @@ case "$MODE" in
     else                                ACT=held; EX=1
     fi
     if [ "$ACT" != held ]; then
-      [ "$ACT" = acquired ] || cp "$O" "$L/previous" 2>/dev/null
+      if [ "$ACT" != acquired ] && [ -f "$O" ]; then cp "$O" "$P" || unsafe; fi
       w
     fi ;;
   renew)
@@ -268,7 +312,9 @@ case "$MODE" in
     fi ;;
   release)
     if   [ "$MK" = 2 ];      then ACT=absent
-    elif [ "$CT" = "$TOK" ] || [ "$FORCE" = 1 ]; then rm -rf "$L"; ACT=released
+    elif [ "$CT" = "$TOK" ] || [ "$FORCE" = 1 ]; then
+      rm -f "$O" "$P" && rmdir "../$NAME" || unsafe
+      ACT=released
     else                          ACT=notmine; EX=1
     fi ;;
   status)
@@ -282,7 +328,7 @@ echo "act=$ACT"
 echo "@@owner"
 case "$ACT" in free|absent|released) ;; *) cat "$O" 2>/dev/null ;; esac
 echo "@@prev"
-case "$ACT" in stolen|broken) cat "$L/previous" 2>/dev/null ;; esac
+case "$ACT" in stolen|broken) cat "$P" 2>/dev/null ;; esac
 echo "@@end"
 exit $EX
 '
@@ -414,6 +460,7 @@ do_acquire() {  # $1 = ttl minutes, $2 = force ; assumes TOKEN set
       lease_write "$(fld expires "$OWNER_BLK")"
       return 0 ;;
     held) return 1 ;;
+    unsafe) bad "TV lock state is unsafe or inaccessible"; return 2 ;;
     *)    bad "unexpected lock reply: $ACT"; return 2 ;;
   esac
 }
@@ -487,6 +534,7 @@ cmd_release() {
     absent)   lease_clear; info "lock was already gone (TV rebooted, or someone broke it)" ;;
     notmine)  lease_clear
               warn "your lease was gone — the TV is now held by:"; describe "$OWNER_BLK" >&2 ;;
+    unsafe)   bad "TV lock state is unsafe or inaccessible"; exit 2 ;;
     "")       bad "no answer from the TV; local lease dropped anyway"; lease_clear; exit 2 ;;
   esac
   exit 0
@@ -705,6 +753,7 @@ cmd_status() {
       else
         bad "HELD by another lane:"; describe "$OWNER_BLK"
       fi ;;
+    unsafe) bad "TV lock state is unsafe or inaccessible"; exit 2 ;;
     *) bad "no answer from the lock (act=${ACT:-none})" ;;
   esac
   preflight_note
@@ -719,6 +768,7 @@ cmd_break() {
   # "not held", and skipped the live-lease refusal below. cmd_status binds it the same way.
   lease_load || true
   RESP="$(remote_op status 0 0)"; parse_resp
+  if [ "$ACT" = unsafe ]; then bad "TV lock state is unsafe or inaccessible"; exit 2; fi
   if [ "$ACT" = free ]; then info "nothing to break — the lock is free"; exit 0; fi
   echo "breaking a lease held by:" >&2; describe "$OWNER_BLK" >&2
   if [ "$FORCE" != 1 ] && [ "$ACT" = held ]; then
@@ -760,6 +810,7 @@ cmd_require() {
   fi
 
   RESP="$(remote_op status 0 0)"; parse_resp
+  if [ "$ACT" = unsafe ]; then bad "TV lock state is unsafe or inaccessible"; exit 1; fi
   if [ -z "$ACT" ]; then
     # Unreachable is not a collision — an asleep television has nobody on it either. Let the
     # caller's own command produce the real error instead of a lock complaint about a lock the
@@ -914,11 +965,36 @@ cmd_selftest() {
   RESP="$(remote_op release 0 0)";    t "owner releases"                     released
   RESP="$(remote_op status 0 0)";     t "lock is free again"                 free
   RESP="$(remote_op release 0 0)";    t "releasing nothing is not an error"  absent
+  # Refuse untrusted state before opening either lease file.
+  mkdir -m 777 "$d/unsafe.lock"
+  RESP="$(REMOTE_LOCK="$d/unsafe.lock"; remote_op status 0 0)"; t "reject a writable lock directory" unsafe
+
+  mkdir -m 700 "$d/invalid.lock"
+  mkfifo "$d/invalid.lock/previous"
+  RESP="$(REMOTE_LOCK="$d/invalid.lock"; remote_op status 0 0)"; t "reject a non-regular state entry" unsafe
+  rm "$d/invalid.lock/previous"
+  ln -s missing "$d/invalid.lock/owner"
+  RESP="$(REMOTE_LOCK="$d/invalid.lock"; remote_op status 0 0)"; t "reject a symlink state entry" unsafe
+
+  local unsafe_rc=0
+  TV=selftest.invalid PLX_TV_LOCK_PATH="$d/invalid.lock" PLX_TV_LOCK_STATE="$d/unsafe-state" \
+    PLX_TV_LOCK_BYPASS=0 "${BASH_SOURCE[0]}" require --quiet >"$d/unsafe-require" 2>&1 || unsafe_rc=$?
+  if [ "$unsafe_rc" = 1 ] && grep -q "TV lock state is unsafe" "$d/unsafe-require"; then
+    printf '  ✓ require refuses unsafe state\n'
+  else
+    printf '  ✗ require did not refuse unsafe state\n'; fails=$((fails+1))
+  fi
+
   # The partial-acquire window: a lock directory with no owner file is an acquire IN FLIGHT, and
   # the grace path must not read it as a corpse and hand the set to two lanes at once.
-  mkdir -p "$REMOTE_LOCK"
+  mkdir -m 755 "$REMOTE_LOCK"
   TOKEN=ccc
   RESP="$(remote_op acquire 600 0)";  t "an owner-less lock dir is taken, not a wedge" stolen
+  if [ -n "$(find "$REMOTE_LOCK" -type d -perm 700)" ] && [ -n "$(find "$REMOTE_LOCK/owner" -perm 600)" ]; then
+    printf '  ✓ legacy lock directory tightened and new owner file private\n'
+  else
+    printf '  ✗ lock or owner permissions are not private\n'; fails=$((fails+1))
+  fi
 
   # The HEADS-UP line (.claude/hooks/tv-lock-notify.py keys on it), through the real subcommands
   # rather than remote_op: one on a NEW lease (acquire, break, your own expired one re-taken), none on a live renew or a refusal. Each

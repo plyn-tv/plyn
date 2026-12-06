@@ -241,8 +241,9 @@ pub fn open_log_append(path: &std::path::Path) -> std::io::Result<std::fs::File>
     open_log_append_checked(path, None)
 }
 
-/// Open a support log at 0640 only if its group is the app's effective group. A new file starts
-/// at 0600 because the filesystem may inherit its group from the parent directory.
+/// Open a support log at 0640 on exclusive creation if its group is the app's effective group.
+/// A new file starts at 0600 because the filesystem may inherit its group from the parent
+/// directory, and an existing file can only lose permission bits.
 pub fn open_app_group_log_append(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     open_log_append_checked(path, Some(unsafe { libc::getegid() }))
 }
@@ -460,6 +461,14 @@ mod log_sink_tests {
             assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
             assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o077, 0);
         }
+        let actual_gid = std::fs::metadata(&path).unwrap().gid();
+        // Reopening an existing 0600 file even with matching group must never widen permissions.
+        drop(super::open_log_append_checked(&path, Some(actual_gid)).unwrap());
+        assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o7777, 0o600);
+        // A freshly created support log with matching group upgrades its new 0600 inode to 0640.
+        let fresh = dir.join("fresh-support.log");
+        drop(super::open_log_append_checked(&fresh, Some(actual_gid)).unwrap());
+        assert_eq!(std::fs::metadata(&fresh).unwrap().mode() & 0o7777, 0o640);
     }
 
     #[test]

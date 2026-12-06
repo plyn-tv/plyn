@@ -90,8 +90,9 @@
 //! - `SetNowPlaying(Option<NowPlaying>)` → `metadata::set_now_playing`.
 //! - `ApplyView{at, edit}` → `metadata::set_watched_local` — the optimistic half of a view-state
 //!   change, answers whether it actually changed anything.
-//! - `InstallPlaying(Option<PlayingItem>)` → `metadata::install_playing` — the playback plan's leaf
-//!   (`route.rs`).
+//! - `InstallPlaying(Option<PlayingItem>)` / `InstallPlaybackPlan { playing, source_ready }` →
+//!   `metadata::install_playing` — the playback plan's leaf (`route.rs`); only a plan with a
+//!   playable source marks the item as played since the page loaded.
 //! - `PatchTracks{sid, rk, pick}` / `SpendPick{sid, rk, part_id}` → `metadata::pick_step` — the pre-play
 //!   pick's events: the viewer's choice in the Audio & Subtitles panel, and the start of a playback of its
 //!   file. Its third event is the page's end: `Clear`, `ClearItem`, `Reset` and the landing of another
@@ -232,6 +233,12 @@ pub enum MetadataCmd {
     ApplyView { at: crate::viewstate::ViewAt, edit: crate::viewstate::ViewEdit },
     /// The playback plan's leaf (`route.rs`).
     InstallPlaying(Option<crate::metadata::PlayingItem>),
+    /// A resolved route plan, plus whether it has a source to start. A refused plan still installs
+    /// its metadata for the failure screen but must not hide the detail page's pre-play tracks.
+    InstallPlaybackPlan {
+        playing: Option<crate::metadata::PlayingItem>,
+        source_ready: bool,
+    },
     /// A subtitle the server just installed for the PLAYING item (the player's subtitle search),
     /// appended to its subtitle list so the menu lists it and the pick can be committed. Touches
     /// nothing else — not `InstallPlaying`, which clears the skipped markers and replaces the whole

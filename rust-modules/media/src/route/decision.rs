@@ -13226,9 +13226,10 @@ fn apply_plan(ps: &mut PlaybackSession, meta: &mut plx_data::stores::metadata::M
     let preview = ps.request.as_ref().is_some_and(|r| r.preview);
     let pick_to_spend = plan.playing.as_ref().filter(|_| source_ready && !preview)
         .map(|item| PickSpend { sid: item.sid, rk: item.rk.clone(), part_id: plan.part_id });
-    meta.run(plx_data::stores::metadata::MetadataCmd::InstallPlaying(
-        plan.playing,
-    ));
+    meta.run(plx_data::stores::metadata::MetadataCmd::InstallPlaybackPlan {
+        playing: plan.playing,
+        source_ready,
+    });
     // main thread only — `up_next()`/`with_queue()` lend out of this (see their docs). The rows
     // arrive already projected: the worker never retained a `Metadata` tree to install here.
     { let s = &mut *ps; {

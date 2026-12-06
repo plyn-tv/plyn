@@ -2272,6 +2272,35 @@ fn external_player_readout_maps_idle_preview_resolving_playing_paused_and_stoppe
     assert_eq!((post_plan.time_ms, post_plan.duration_ms), (33_000, 90_000));
     assert_eq!((post_plan.audio_stream_id, post_plan.subtitle_stream_id), (201, 301));
 
+    // Paused Feed attempt (frames > 0 with viewer pause) reports Paused, and ReloadSeek(0) beats stale resume.
+    ps.step_readout(crate::player::readout::ReadoutEvent::ReleaseQueue { queued: false });
+    ps.step_readout(crate::player::readout::ReadoutEvent::CommitPaused { paused: true });
+    ps.step_readout(crate::player::readout::ReadoutEvent::FactsIngested(
+        plx_playback_contract::feed::FeedRaw {
+            frames: 5,
+            playpos_ns: 45_000_000_000,
+            ..plx_playback_contract::feed::FeedRaw::IDLE
+        },
+    ));
+    ps.step_readout(crate::player::readout::ReadoutEvent::Presented(
+        crate::player::readout::Presentation {
+            tick: plx_playback_contract::feed::PresentationTick {
+                stage: plx_playback_contract::feed::Stage::Playing,
+                eos_pushed: false,
+            },
+            rebuffering: false,
+            duration_ns: 90_000_000_000,
+            nothing_in_flight: false,
+        },
+    ));
+    let feed_paused = external_player_readout(&ps);
+    assert_eq!(feed_paused.state, ExternalPlaybackState::Paused);
+
+    ps.step_readout(crate::player::readout::ReadoutEvent::SessionReset);
+    ps.begin_attempt_view(RouteStartAttempt::fixture_n(3), crate::player::attempt_view::Backend::Feed);
+    ps.step_readout(crate::player::readout::ReadoutEvent::ReloadSeek { target_ns: 0 });
+    assert_eq!(external_player_readout(&ps).time_ms, 0, "reload-seek to 0 must not fall back to requested_resume_ns");
+
     ps.preview = true;
     assert_eq!(external_player_readout(&ps).state, ExternalPlaybackState::Stopped);
     plx_plex::plex::reset_servers_for_test();

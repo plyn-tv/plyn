@@ -7994,6 +7994,8 @@ pub fn external_player_readout(ps: &PlaybackSession) -> ExternalPlayerReadout {
         return stopped_readout();
     }
     let raw = crate::player::state(ps);
+    let uri_backend =
+        ps.attempt_view().backend() == Some(crate::player::attempt_view::Backend::Uri);
     let state = match raw {
         crate::player::PlaybackState::Idle | crate::player::PlaybackState::Error => {
             ExternalPlaybackState::Stopped
@@ -8002,7 +8004,13 @@ pub fn external_player_readout(ps: &PlaybackSession) -> ExternalPlayerReadout {
         | crate::player::PlaybackState::Connecting
         | crate::player::PlaybackState::Buffering
         | crate::player::PlaybackState::Seeking => ExternalPlaybackState::Buffering,
-        crate::player::PlaybackState::Playing => ExternalPlaybackState::Playing,
+        crate::player::PlaybackState::Playing => {
+            if !uri_backend && crate::player::transport::viewer_paused(ps) {
+                ExternalPlaybackState::Paused
+            } else {
+                ExternalPlaybackState::Playing
+            }
+        }
         crate::player::PlaybackState::Paused => ExternalPlaybackState::Paused,
     };
     if state == ExternalPlaybackState::Stopped {
@@ -8066,7 +8074,19 @@ pub fn external_player_readout(ps: &PlaybackSession) -> ExternalPlayerReadout {
     } else {
         format!("/library/metadata/{rk}")
     };
-    let time_ms = crate::player::observed_position_ns(ps)
+    let active_seek_ns = if uri_backend {
+        if raw == crate::player::PlaybackState::Seeking
+            || crate::player::seek_pending(ps).is_some()
+        {
+            crate::player::seek_display_ns(ps).or_else(|| crate::player::seek_pending(ps))
+        } else {
+            None
+        }
+    } else {
+        ps.readout().unconfirmed_seek_target()
+    };
+    let time_ms = active_seek_ns
+        .or_else(|| crate::player::observed_position_ns(ps))
         .unwrap_or(ps.requested_resume_ns)
         .max(0)
         / 1_000_000;

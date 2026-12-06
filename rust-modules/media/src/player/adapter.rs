@@ -2078,6 +2078,9 @@ impl PlayerAdapter {
     /// `common`.
     pub(super) fn reset_session(&mut self, scope: plx_playback_contract::feed::ResetScope,
         common: &mut dyn FnMut()) {
+        if scope == plx_playback_contract::feed::ResetScope::Stop {
+            self.timeline_urgent_carry = false;
+        }
         match self.physical.feed() {
             Some(feed) => feed.reset(scope, common),
             None => common(),

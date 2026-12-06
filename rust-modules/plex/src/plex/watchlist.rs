@@ -246,10 +246,9 @@ fn call_if_none_match(req: WatchTransport, method: &'static str, url: String, if
     }
 }
 
-/// The headers the live transport hands to `net` for `req`: the account's identity headers and
-/// token, plus the page-0 validator when the request carries one.
+/// Account identity and destination-scoped token, plus the page-0 validator when present.
 fn request_headers(client: &AccountClient, req: &WatchRequest) -> Vec<String> {
-    let mut headers = client.headers();
+    let mut headers = client.headers(&req.url);
     if let Some(tag) = &req.if_none_match {
         headers.push(format!("If-None-Match: {tag}"));
     }
@@ -904,6 +903,21 @@ mod tests {
         });
     }
 
+    #[cfg(feature = "devtriggers")]
+    #[test]
+    fn account_override_uses_only_a_synthetic_token() {
+        let client = client();
+        for base in ["http://127.0.0.1:41999", "http://localhost:41999", DISCOVER] {
+            let req = WatchRequest { method: "GET", url: format!("{base}/library/sections/watchlist/all"),
+                if_none_match: Some("validator".to_string()) };
+            let headers = request_headers(&client, &req);
+            let expected = if base == DISCOVER { "TOKEN-SECRET-123" } else { "mock-account-token" };
+            assert!(headers.contains(&format!("X-Plex-Token: {expected}")));
+            assert_eq!(headers.iter().filter(|h| h.starts_with("X-Plex-Token:")).count(), 1);
+            assert!(headers.iter().any(|h| h == "If-None-Match: validator"));
+        }
+    }
+
     #[test]
     fn a_write_line_names_the_shape_and_status_and_marks_a_live_write() {
         let url = format!("{DISCOVER}/actions/removeFromWatchlist?ratingKey={HEX}&X-Plex-Token=abc");
@@ -924,7 +938,7 @@ mod tests {
             if_none_match: None };
         assert!(!format!("{req:?}").contains("TOKEN-SECRET-123"));
         // The token lives in the client's headers, which the log lines never format.
-        assert!(client.headers().iter().any(|h| h.contains("TOKEN-SECRET-123")));
+        assert!(client.headers(&req.url).iter().any(|h| h.contains("TOKEN-SECRET-123")));
         for line in [failure_line(req.method, &req.url, Ok(401)), failure_line(req.method, &req.url, Err(()))] {
             assert!(!line.contains("TOKEN-SECRET-123"), "{line}");
             assert!(!line.contains(HEX), "{line}");

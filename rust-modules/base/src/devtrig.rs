@@ -148,6 +148,40 @@ pub fn read(_name: &str) -> Option<String> {
     None
 }
 
+/// Read a trigger that selects a credential destination. The shared runtime directory serves
+/// both the app and its root-run TV harness, so authenticate the opened file instead of trusting
+/// its path. In-process presets supplied by the platform remain supported.
+#[cfg(feature = "devtriggers")]
+pub fn read_trusted(name: &str) -> Option<String> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    crate::step::assert_io_allowed("developer trigger read");
+    let from_file = || {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path(name))
+            .ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || meta.nlink() != 1 || meta.mode() & 0o022 != 0
+            || (meta.uid() != 0 && meta.uid() != unsafe { libc::geteuid() })
+        {
+            return None;
+        }
+        // The selector is a short URL. Bound the read even if the file changes size.
+        const LIMIT: usize = 1024;
+        let mut value = String::new();
+        file.take(LIMIT as u64 + 1).read_to_string(&mut value).ok()?;
+        (value.len() <= LIMIT).then(|| value.trim().to_owned())
+    };
+    from_file().or_else(|| preset::value(name).map(str::to_owned))
+}
+#[cfg(not(feature = "devtriggers"))]
+pub fn read_trusted(_name: &str) -> Option<String> {
+    None
+}
+
 /// The platform's PRESET: the triggers a platform with no writable runtime root arms in a table instead of files.
 ///
 /// A hosted platform (the Tizen emulator build) has nobody who can write `plxnative-token` into its runtime root, so

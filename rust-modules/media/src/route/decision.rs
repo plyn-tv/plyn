@@ -7799,6 +7799,13 @@ fn cur_media_index(ps: &PlaybackSession) -> usize {
 pub fn cur_sid(ps: &PlaybackSession) -> ServerId {
     ps.cur_sid
 }
+/// The server the current playback request is aimed at, if any. MAIN THREAD.
+///
+/// Populated as soon as `request_play*` sets `ps.request` (during `PlaybackState::Resolving`),
+/// before `apply_plan` sets [`cur_sid`].
+pub fn request_sid(ps: &PlaybackSession) -> Option<ServerId> {
+    ps.request.as_ref().map(|r| r.sid)
+}
 /// Test-only: install the playing item's server directly, returning the previous value to restore.
 ///
 /// In production [`PlaybackSession::cur_sid`] has exactly one writer — `apply_plan` — and a `Plan` cannot

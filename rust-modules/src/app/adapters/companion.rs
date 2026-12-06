@@ -1416,279 +1416,15 @@ fn run_http_worker(
         }
         let timed_out = poll_rc == 0;
         let conn_fd_offset = 1 + usize::from(listener_idx.is_some());
-        let mut woke_main = false;
-
-        let mut idx = 0;
-        while idx < conn_poll_count && idx < conns.len() {
-            let revents = fds[conn_fd_offset + idx].revents;
-            let raw_fd = conns[idx].stream.as_raw_fd();
-            let mut remove = false;
-            let mut transition: Option<ConnState> = None;
-
-            let conn = &mut conns[idx];
-            match &mut conn.state {
-                ConnState::ReadingHead { buf, idle_polls } => {
-                    if (revents & libc::POLLERR) != 0
-                        || ((revents & libc::POLLHUP) != 0 && socket_error(raw_fd) != 0)
-                    {
-                        remove = true;
-                    } else if (revents & (libc::POLLIN | libc::POLLHUP)) != 0 {
-                        let mut chunk = [0u8; 4096];
-                        let mut saw_eof = false;
-                        loop {
-                            match conn.stream.read(&mut chunk) {
-                                Ok(0) => {
-                                    saw_eof = true;
-                                    break;
-                                }
-                                Ok(n) => {
-                                    *idle_polls = 0;
-                                    buf.extend_from_slice(&chunk[..n]);
-                                    if find_http_head_end(buf).is_some()
-                                        || buf.len() >= MAX_HTTP_HEAD_BYTES
-                                    {
-                                        break;
-                                    }
-                                }
-                                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                                Err(_) => {
-                                    remove = true;
-                                    break;
-                                }
-                            }
-                        }
-                        if !remove {
-                            if let Some(head_end) = find_http_head_end(buf) {
-                                let raw_head = buf[..head_end].to_vec();
-                                let leftover = &buf[head_end..];
-                                match parse_content_length(&raw_head) {
-                                    Err(super::super::companion::wire::WireError::TooLarge) => {
-                                        let origin = extract_single_allowed_origin(&raw_head);
-                                        let resp = build_early_413(origin);
-                                        let mut written = 0usize;
-                                        match try_write_reply(&mut conn.stream, &resp, &mut written)
-                                        {
-                                            Some(true) | None => remove = true,
-                                            Some(false) => {
-                                                transition = Some(ConnState::WritingReply {
-                                                    buf: resp,
-                                                    written,
-                                                    idle_polls: 0,
-                                                });
-                                            }
-                                        }
-                                    }
-                                    Err(_) => {
-                                        if arrival_tx
-                                            .send(Arrival {
-                                                generation,
-                                                kind: ArrivalKind::HttpRequest {
-                                                    conn_id: conn.id,
-                                                    peer_ip: conn.peer_ip,
-                                                    raw_head,
-                                                    body: Vec::new(),
-                                                },
-                                            })
-                                            .is_ok()
-                                        {
-                                            woke_main = true;
-                                        }
-                                        transition = Some(ConnState::WaitingReply {
-                                            peer_eof: saw_eof,
-                                        });
-                                    }
-                                    Ok(content_length) => {
-                                        let initial_len = leftover.len().min(content_length);
-                                        let mut body = Vec::with_capacity(content_length);
-                                        body.extend_from_slice(&leftover[..initial_len]);
-                                        if body.len() == content_length {
-                                            if arrival_tx
-                                                .send(Arrival {
-                                                    generation,
-                                                    kind: ArrivalKind::HttpRequest {
-                                                        conn_id: conn.id,
-                                                        peer_ip: conn.peer_ip,
-                                                        raw_head,
-                                                        body,
-                                                    },
-                                                })
-                                                .is_ok()
-                                            {
-                                                woke_main = true;
-                                            }
-                                            transition = Some(ConnState::WaitingReply {
-                                                peer_eof: saw_eof,
-                                            });
-                                        } else if saw_eof {
-                                            remove = true;
-                                        } else {
-                                            transition = Some(ConnState::ReadingBody {
-                                                raw_head,
-                                                body,
-                                                content_length,
-                                                idle_polls: 0,
-                                            });
-                                        }
-                                    }
-                                }
-                            } else if buf.len() >= MAX_HTTP_HEAD_BYTES {
-                                let resp = build_early_413(None);
-                                let mut written = 0usize;
-                                match try_write_reply(&mut conn.stream, &resp, &mut written) {
-                                    Some(true) | None => remove = true,
-                                    Some(false) => {
-                                        transition = Some(ConnState::WritingReply {
-                                            buf: resp,
-                                            written,
-                                            idle_polls: 0,
-                                        });
-                                    }
-                                }
-                            } else if saw_eof {
-                                remove = true;
-                            }
-                        }
-                    } else if timed_out {
-                        *idle_polls = idle_polls.saturating_add(1);
-                        if *idle_polls >= HTTP_IDLE_TIMEOUT_POLLS {
-                            remove = true;
-                        }
-                    }
-                }
-                ConnState::ReadingBody {
-                    raw_head,
-                    body,
-                    content_length,
-                    idle_polls,
-                } => {
-                    if (revents & libc::POLLERR) != 0
-                        || ((revents & libc::POLLHUP) != 0 && socket_error(raw_fd) != 0)
-                    {
-                        remove = true;
-                    } else if (revents & (libc::POLLIN | libc::POLLHUP)) != 0 {
-                        let mut chunk = [0u8; 4096];
-                        let mut saw_eof = false;
-                        while body.len() < *content_length {
-                            let rem = *content_length - body.len();
-                            let want = chunk.len().min(rem);
-                            match conn.stream.read(&mut chunk[..want]) {
-                                Ok(0) => {
-                                    saw_eof = true;
-                                    break;
-                                }
-                                Ok(n) => {
-                                    *idle_polls = 0;
-                                    body.extend_from_slice(&chunk[..n]);
-                                }
-                                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                                Err(_) => {
-                                    remove = true;
-                                    break;
-                                }
-                            }
-                        }
-                        if !remove {
-                            if body.len() == *content_length {
-                                let head_owned = std::mem::take(raw_head);
-                                let body_owned = std::mem::take(body);
-                                if arrival_tx
-                                    .send(Arrival {
-                                        generation,
-                                        kind: ArrivalKind::HttpRequest {
-                                            conn_id: conn.id,
-                                            peer_ip: conn.peer_ip,
-                                            raw_head: head_owned,
-                                            body: body_owned,
-                                        },
-                                    })
-                                    .is_ok()
-                                {
-                                    woke_main = true;
-                                }
-                                transition = Some(ConnState::WaitingReply {
-                                    peer_eof: saw_eof,
-                                });
-                            } else if saw_eof {
-                                remove = true;
-                            }
-                        }
-                    } else if timed_out {
-                        *idle_polls = idle_polls.saturating_add(1);
-                        if *idle_polls >= HTTP_IDLE_TIMEOUT_POLLS {
-                            remove = true;
-                        }
-                    }
-                }
-                ConnState::WaitingReply { peer_eof } => {
-                    let so_err = socket_error(raw_fd);
-                    if so_err != 0
-                        || (revents & libc::POLLERR) != 0
-                        || ((revents & libc::POLLHUP) != 0 && so_err != 0)
-                    {
-                        remove = true;
-                    } else if !*peer_eof && (revents & (libc::POLLIN | libc::POLLHUP)) != 0 {
-                        let mut probe = [0u8; 1];
-                        match conn.stream.read(&mut probe) {
-                            Ok(0) => {
-                                *peer_eof = true;
-                            }
-                            Ok(_) => {
-                                remove = true;
-                            }
-                            Err(e)
-                                if e.kind() == io::ErrorKind::WouldBlock
-                                    || e.kind() == io::ErrorKind::Interrupted => {}
-                            Err(_) => {
-                                remove = true;
-                            }
-                        }
-                    }
-                    if remove
-                        && arrival_tx
-                            .send(Arrival {
-                                generation,
-                                kind: ArrivalKind::HttpWaiterClosed { conn_id: conn.id },
-                            })
-                            .is_ok()
-                    {
-                        woke_main = true;
-                    }
-                }
-                ConnState::WritingReply {
-                    buf,
-                    written,
-                    idle_polls,
-                } => {
-                    if (revents & libc::POLLERR) != 0
-                        || ((revents & libc::POLLHUP) != 0 && socket_error(raw_fd) != 0)
-                    {
-                        remove = true;
-                    } else if (revents & libc::POLLOUT) != 0 {
-                        *idle_polls = 0;
-                        match try_write_reply(&mut conn.stream, buf, written) {
-                            Some(true) | None => remove = true,
-                            Some(false) => {}
-                        }
-                    } else if timed_out {
-                        *idle_polls = idle_polls.saturating_add(1);
-                        if *idle_polls >= HTTP_IDLE_TIMEOUT_POLLS {
-                            remove = true;
-                        }
-                    }
-                }
-            }
-
-            if remove {
-                conns.remove(idx);
-                continue;
-            }
-            if let Some(next_state) = transition {
-                conns[idx].state = next_state;
-            }
-            idx += 1;
-        }
+        let woke_main = step_polled_http_conns(
+            generation,
+            &mut conns,
+            &fds,
+            conn_fd_offset,
+            conn_poll_count,
+            timed_out,
+            &arrival_tx,
+        );
 
         if woke_main {
             plx_machine::present::wake_from_worker();
@@ -1701,6 +1437,291 @@ fn run_http_worker(
             }
         }
     }
+}
+
+fn step_polled_http_conns(
+    generation: u64,
+    conns: &mut Vec<HttpConn>,
+    fds: &[libc::pollfd],
+    conn_fd_offset: usize,
+    conn_poll_count: usize,
+    timed_out: bool,
+    arrival_tx: &Sender<Arrival>,
+) -> bool {
+    let mut woke_main = false;
+    let mut idx = 0usize;
+    let mut poll_idx = 0usize;
+    while poll_idx < conn_poll_count && idx < conns.len() {
+        let revents = fds[conn_fd_offset + poll_idx].revents;
+        poll_idx += 1;
+        let raw_fd = conns[idx].stream.as_raw_fd();
+        let mut remove = false;
+        let mut transition: Option<ConnState> = None;
+
+        let conn = &mut conns[idx];
+        match &mut conn.state {
+            ConnState::ReadingHead { buf, idle_polls } => {
+                if (revents & libc::POLLERR) != 0
+                    || ((revents & libc::POLLHUP) != 0 && socket_error(raw_fd) != 0)
+                {
+                    remove = true;
+                } else if (revents & (libc::POLLIN | libc::POLLHUP)) != 0 {
+                    let mut chunk = [0u8; 4096];
+                    let mut saw_eof = false;
+                    loop {
+                        match conn.stream.read(&mut chunk) {
+                            Ok(0) => {
+                                saw_eof = true;
+                                break;
+                            }
+                            Ok(n) => {
+                                *idle_polls = 0;
+                                buf.extend_from_slice(&chunk[..n]);
+                                if find_http_head_end(buf).is_some()
+                                    || buf.len() >= MAX_HTTP_HEAD_BYTES
+                                {
+                                    break;
+                                }
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                            Err(_) => {
+                                remove = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !remove {
+                        if let Some(head_end) = find_http_head_end(buf) {
+                            let raw_head = buf[..head_end].to_vec();
+                            let leftover = &buf[head_end..];
+                            match parse_content_length(&raw_head) {
+                                Err(super::super::companion::wire::WireError::TooLarge) => {
+                                    let origin = extract_single_allowed_origin(&raw_head);
+                                    let resp = build_early_413(origin);
+                                    let mut written = 0usize;
+                                    match try_write_reply(&mut conn.stream, &resp, &mut written) {
+                                        Some(true) | None => remove = true,
+                                        Some(false) => {
+                                            transition = Some(ConnState::WritingReply {
+                                                buf: resp,
+                                                written,
+                                                idle_polls: 0,
+                                            });
+                                        }
+                                    }
+                                }
+                                Err(_) => {
+                                    if arrival_tx
+                                        .send(Arrival {
+                                            generation,
+                                            kind: ArrivalKind::HttpRequest {
+                                                conn_id: conn.id,
+                                                peer_ip: conn.peer_ip,
+                                                raw_head,
+                                                body: Vec::new(),
+                                            },
+                                        })
+                                        .is_ok()
+                                    {
+                                        woke_main = true;
+                                    }
+                                    transition = Some(ConnState::WaitingReply {
+                                        peer_eof: saw_eof,
+                                    });
+                                }
+                                Ok(content_length) => {
+                                    let initial_len = leftover.len().min(content_length);
+                                    let mut body = Vec::with_capacity(content_length);
+                                    body.extend_from_slice(&leftover[..initial_len]);
+                                    if body.len() == content_length {
+                                        if arrival_tx
+                                            .send(Arrival {
+                                                generation,
+                                                kind: ArrivalKind::HttpRequest {
+                                                    conn_id: conn.id,
+                                                    peer_ip: conn.peer_ip,
+                                                    raw_head,
+                                                    body,
+                                                },
+                                            })
+                                            .is_ok()
+                                        {
+                                            woke_main = true;
+                                        }
+                                        transition = Some(ConnState::WaitingReply {
+                                            peer_eof: saw_eof,
+                                        });
+                                    } else if saw_eof {
+                                        remove = true;
+                                    } else {
+                                        transition = Some(ConnState::ReadingBody {
+                                            raw_head,
+                                            body,
+                                            content_length,
+                                            idle_polls: 0,
+                                        });
+                                    }
+                                }
+                            }
+                        } else if buf.len() >= MAX_HTTP_HEAD_BYTES {
+                            let resp = build_early_413(None);
+                            let mut written = 0usize;
+                            match try_write_reply(&mut conn.stream, &resp, &mut written) {
+                                Some(true) | None => remove = true,
+                                Some(false) => {
+                                    transition = Some(ConnState::WritingReply {
+                                        buf: resp,
+                                        written,
+                                        idle_polls: 0,
+                                    });
+                                }
+                            }
+                        } else if saw_eof {
+                            remove = true;
+                        }
+                    }
+                } else if timed_out {
+                    *idle_polls = idle_polls.saturating_add(1);
+                    if *idle_polls >= HTTP_IDLE_TIMEOUT_POLLS {
+                        remove = true;
+                    }
+                }
+            }
+            ConnState::ReadingBody {
+                raw_head,
+                body,
+                content_length,
+                idle_polls,
+            } => {
+                if (revents & libc::POLLERR) != 0
+                    || ((revents & libc::POLLHUP) != 0 && socket_error(raw_fd) != 0)
+                {
+                    remove = true;
+                } else if (revents & (libc::POLLIN | libc::POLLHUP)) != 0 {
+                    let mut chunk = [0u8; 4096];
+                    let mut saw_eof = false;
+                    while body.len() < *content_length {
+                        let rem = *content_length - body.len();
+                        let want = chunk.len().min(rem);
+                        match conn.stream.read(&mut chunk[..want]) {
+                            Ok(0) => {
+                                saw_eof = true;
+                                break;
+                            }
+                            Ok(n) => {
+                                *idle_polls = 0;
+                                body.extend_from_slice(&chunk[..n]);
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                            Err(_) => {
+                                remove = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !remove {
+                        if body.len() == *content_length {
+                            let head_owned = std::mem::take(raw_head);
+                            let body_owned = std::mem::take(body);
+                            if arrival_tx
+                                .send(Arrival {
+                                    generation,
+                                    kind: ArrivalKind::HttpRequest {
+                                        conn_id: conn.id,
+                                        peer_ip: conn.peer_ip,
+                                        raw_head: head_owned,
+                                        body: body_owned,
+                                    },
+                                })
+                                .is_ok()
+                            {
+                                woke_main = true;
+                            }
+                            transition = Some(ConnState::WaitingReply {
+                                peer_eof: saw_eof,
+                            });
+                        } else if saw_eof {
+                            remove = true;
+                        }
+                    }
+                } else if timed_out {
+                    *idle_polls = idle_polls.saturating_add(1);
+                    if *idle_polls >= HTTP_IDLE_TIMEOUT_POLLS {
+                        remove = true;
+                    }
+                }
+            }
+            ConnState::WaitingReply { peer_eof } => {
+                let so_err = socket_error(raw_fd);
+                if so_err != 0
+                    || (revents & libc::POLLERR) != 0
+                    || ((revents & libc::POLLHUP) != 0 && so_err != 0)
+                {
+                    remove = true;
+                } else if !*peer_eof && (revents & (libc::POLLIN | libc::POLLHUP)) != 0 {
+                    let mut probe = [0u8; 1];
+                    match conn.stream.read(&mut probe) {
+                        Ok(0) => {
+                            *peer_eof = true;
+                        }
+                        Ok(_) => {
+                            remove = true;
+                        }
+                        Err(e)
+                            if e.kind() == io::ErrorKind::WouldBlock
+                                || e.kind() == io::ErrorKind::Interrupted => {}
+                        Err(_) => {
+                            remove = true;
+                        }
+                    }
+                }
+                if remove
+                    && arrival_tx
+                        .send(Arrival {
+                            generation,
+                            kind: ArrivalKind::HttpWaiterClosed { conn_id: conn.id },
+                        })
+                        .is_ok()
+                {
+                    woke_main = true;
+                }
+            }
+            ConnState::WritingReply {
+                buf,
+                written,
+                idle_polls,
+            } => {
+                if (revents & libc::POLLERR) != 0
+                    || ((revents & libc::POLLHUP) != 0 && socket_error(raw_fd) != 0)
+                {
+                    remove = true;
+                } else if (revents & libc::POLLOUT) != 0 {
+                    *idle_polls = 0;
+                    match try_write_reply(&mut conn.stream, buf, written) {
+                        Some(true) | None => remove = true,
+                        Some(false) => {}
+                    }
+                } else if timed_out {
+                    *idle_polls = idle_polls.saturating_add(1);
+                    if *idle_polls >= HTTP_IDLE_TIMEOUT_POLLS {
+                        remove = true;
+                    }
+                }
+            }
+        }
+
+        if remove {
+            conns.remove(idx);
+            continue;
+        }
+        if let Some(next_state) = transition {
+            conns[idx].state = next_state;
+        }
+        idx += 1;
+    }
+    woke_main
 }
 
 struct InflightGuard(Arc<AtomicUsize>);
@@ -1811,6 +1832,57 @@ fn spawn_subscriber_post(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod poll_index_tests {
+    use super::*;
+
+    #[test]
+    fn removing_errored_conn_preserves_revents_alignment_for_trailing_conns() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind loopback");
+        let addr = listener.local_addr().expect("local_addr");
+
+        let client0 = TcpStream::connect(addr).expect("connect 0");
+        let (srv0, _) = listener.accept().expect("accept 0");
+        srv0.set_nonblocking(true).expect("nonblocking 0");
+        drop(client0);
+
+        let mut client1 = TcpStream::connect(addr).expect("connect 1");
+        let (srv1, _) = listener.accept().expect("accept 1");
+        srv1.set_nonblocking(true).expect("nonblocking 1");
+        client1
+            .write_all(b"GET /resources HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .expect("write 1");
+
+        let mut conns = vec![
+            HttpConn {
+                id: 1,
+                stream: srv0,
+                peer_ip: None,
+                state: ConnState::ReadingHead { buf: Vec::new(), idle_polls: 0 },
+            },
+            HttpConn {
+                id: 2,
+                stream: srv1,
+                peer_ip: None,
+                state: ConnState::ReadingHead { buf: Vec::new(), idle_polls: 0 },
+            },
+        ];
+        let fds = vec![
+            libc::pollfd { fd: -1, events: 0, revents: 0 }, // wake
+            libc::pollfd { fd: -1, events: 0, revents: 0 }, // listener
+            libc::pollfd { fd: conns[0].stream.as_raw_fd(), events: libc::POLLIN, revents: libc::POLLERR },
+            libc::pollfd { fd: conns[1].stream.as_raw_fd(), events: libc::POLLIN, revents: libc::POLLIN },
+        ];
+        let (tx, rx) = mpsc::channel();
+        let woke = step_polled_http_conns(1, &mut conns, &fds, 2, 2, false, &tx);
+        assert!(woke, "healthy trailing connection must emit HttpRequest");
+        assert_eq!(conns.len(), 1, "only errored conn 1 should be removed; conn 2 stays WaitingReply");
+        assert_eq!(conns[0].id, 2);
+        let arrival = rx.try_recv().expect("arrival for conn 2");
+        assert!(matches!(arrival.kind, ArrivalKind::HttpRequest { conn_id: 2, .. }));
+    }
 }
 
 #[cfg(test)]

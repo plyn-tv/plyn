@@ -96,6 +96,7 @@ impl Remote {
 
     fn open_in(root: &Path) -> io::Result<Self> {
         let uid = unsafe { libc::geteuid() };
+        let root = root.components().as_path();
         #[cfg(target_os = "macos")]
         let root = if root == Path::new("/tmp") {
             Path::new("/private/tmp")
@@ -265,6 +266,8 @@ mod tests {
         let alias = root.0.join("alias");
         symlink(&dir, &alias).unwrap();
         assert!(Remote::open_in(&alias).is_err());
+        let trailing_alias = std::path::PathBuf::from(format!("{}/", alias.display()));
+        assert!(Remote::open_in(&trailing_alias).is_err());
     }
 
     #[cfg(feature = "devtriggers")]
@@ -372,5 +375,4 @@ mod tests {
             "the partial token must survive to be completed next frame"
         );
     }
-
 }

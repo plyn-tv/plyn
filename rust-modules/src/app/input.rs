@@ -390,6 +390,7 @@ pub(crate) struct MenuPlayAwait {
     /// Stay on Home without opening Detail when a loaded item has nothing playable (Companion
     /// `playMedia`), whereas ordinary launcher `for_link` keeps the `open_detail` fallback.
     suppress_unplayable_detail: bool,
+    from_companion: bool,
     #[cfg(feature = "devtriggers")]
     api: bool,
 }
@@ -416,6 +417,7 @@ impl MenuPlayAwait {
             sid, expect, season_index, hud_ms, deadline: now.wrapping_add(12_000), phase: MenuPlayPhase::Detail,
             open: false, stay_on_miss: false, offset_ns: None, play_queue_id: None,
             suppress_unplayable_detail: false,
+            from_companion: false,
             #[cfg(feature = "devtriggers")]
             api: false,
         }
@@ -447,6 +449,16 @@ impl MenuPlayAwait {
             suppress_unplayable_detail,
             ..Self::new(sid, rk, None, plx_screens::player::input::HUD_LINGER_MS, now)
         }
+    }
+
+    pub(crate) fn with_companion(mut self, from_companion: bool) -> Self {
+        self.from_companion = from_companion;
+        self
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn is_companion(&self) -> bool {
+        self.from_companion
     }
 
     #[cfg(feature = "devtriggers")]
@@ -1083,6 +1095,24 @@ mod external_launch_await_tests {
 
         bridge.metadata_mut().run(MetadataCmd::Clear);
         plx_plex::plex::reset_servers_for_test();
+    }
+
+    #[test]
+    fn with_companion_tracks_companion_provenance() {
+        let plain = MenuPlayAwait::for_external_launch(
+            plx_plex::plex::ServerId::UNSET,
+            "10".into(),
+            false,
+            None,
+            None,
+            false,
+            0,
+        );
+        assert!(!plain.is_companion());
+
+        let comp = plain.with_companion(true);
+        assert!(comp.is_companion());
+        assert!(!comp.with_companion(false).is_companion());
     }
 }
 

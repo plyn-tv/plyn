@@ -39,14 +39,17 @@ pub(super) struct QueueWindowSnapshot {
     pub rows: Vec<QueueRow>,
 }
 
-pub(super) fn window_counts(
+pub(super) fn whole_window_counts(
     rows: &[QueueRow],
     pos: usize,
     total_count: i64,
     orig_selected_id: i64,
     selected_offset: i64,
-) -> (i64, i64) {
-    let whole_offset = (total_count > 0 && selected_offset >= 0 && orig_selected_id != 0)
+) -> Option<(i64, i64)> {
+    if total_count <= 0 {
+        return None;
+    }
+    let whole_offset = (selected_offset >= 0 && orig_selected_id != 0)
         .then(|| {
             rows.iter()
                 .position(|row| row.item_id == orig_selected_id)
@@ -57,9 +60,12 @@ pub(super) fn window_counts(
         })
         .flatten();
     if let Some(offset) = whole_offset {
-        (offset, (total_count - offset - 1).max(0))
+        Some((offset, (total_count - offset - 1).max(0)))
+    } else if rows.len() as i64 == total_count {
+        let offset = pos as i64;
+        Some((offset, (total_count - offset - 1).max(0)))
     } else {
-        (pos as i64, (rows.len() - 1 - pos) as i64)
+        None
     }
 }
 
@@ -114,13 +120,14 @@ fn adopt_result(
                 .iter()
                 .position(|row| same_item((row.sid, &row.rk), (sid, rk)))?;
             let item_id = queue.items[pos].item_id;
-            let (before, remaining) = window_counts(
+            let (before, remaining) = whole_window_counts(
                 &queue.items,
                 pos,
                 total_count,
                 orig_selected_id,
                 selected_offset,
-            );
+            )
+            .unwrap_or((pos as i64, (queue.items.len() - 1 - pos) as i64));
             queue.selected_item_id = item_id;
             queue.remaining = remaining;
             queue.before = before;

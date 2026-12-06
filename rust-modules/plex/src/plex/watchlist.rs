@@ -103,8 +103,9 @@ pub enum WatchlistError {
     NotFound,
     /// No answer: offline, TLS, timeout.
     Transport,
-    /// A `devtriggers` build refused the request: a WRITE while neither the discover stand-in nor
-    /// the owner's live switch is armed, or a READ on a dev-token boot with no stand-in armed.
+    /// The request was refused before hitting the wire: either a `devtriggers` build blocked a
+    /// WRITE (neither discover stand-in nor live switch armed) or a READ on a dev-token boot (no
+    /// stand-in armed), or `AccountClient::headers_for` rejected an unapproved request origin.
     Refused,
     /// A 2xx whose body this module could not read.
     Unreadable,
@@ -363,9 +364,6 @@ impl AccountClient {
                 return Err(e);
             }
             let Some(headers) = request_headers(self, req) else {
-                if req.method == "PUT" {
-                    LAST_WRITE_REFUSED.store(true, std::sync::atomic::Ordering::Relaxed);
-                }
                 return Err(WatchlistError::Refused);
             };
             let write = req.method == "PUT";

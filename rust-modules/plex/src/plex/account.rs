@@ -882,9 +882,14 @@ mod evidence_tests {
             let reply = format!("HTTP/1.1 {status} Refused\r\nContent-Length: 1000\r\nConnection: close\r\n\r\nshort");
             plx_net::net::with_test_response(reply.into_bytes(), false, |url| {
                 let client = AccountClient::new("synthetic-client", None);
-                let response = if let Some(limit) = limit {
-                    plx_net::net::request_evidence(url, &client.headers_for(url).unwrap(), "POST", Some(b""), plx_net::net::API, false, Some(limit), None)
-                } else { client.post_raw(url) };
+                let response = if cfg!(feature = "devtriggers") {
+                    if let Some(limit) = limit {
+                        plx_net::net::request_evidence(url, &client.headers_for(url).unwrap(), "POST", Some(b""), plx_net::net::API, false, Some(limit), None)
+                    } else { client.post_raw(url) }
+                } else {
+                    assert_eq!(client.headers_for(url), None);
+                    plx_net::net::request_evidence(url, &[], "POST", Some(b""), plx_net::net::API, false, limit, None)
+                };
                 assert_eq!(response_status(&response), Some(status));
                 set_unreachable_for_test(true);
                 // Logical service identity is fixed; transport above is loopback only.
@@ -944,8 +949,15 @@ mod evidence_tests {
             reply.extend_from_slice(body);
             plx_net::net::with_test_response(reply, false, |url| {
                 let client = AccountClient::new("synthetic-client", None);
-                if body[0] == b'[' { assert_eq!(client.get::<Vec<Resource>>(url).unwrap().len(), 1); }
-                else { assert!(client.get::<HomeUsers>(url).unwrap().users.is_empty()); }
+                if cfg!(feature = "devtriggers") {
+                    if body[0] == b'[' { assert_eq!(client.get::<Vec<Resource>>(url).unwrap().len(), 1); }
+                    else { assert!(client.get::<HomeUsers>(url).unwrap().users.is_empty()); }
+                } else {
+                    assert!(client.get::<Vec<Resource>>(url).is_none());
+                    let resp = plx_net::net::request_evidence(url, &[], "GET", None, plx_net::net::API, false, None, None).unwrap();
+                    if body[0] == b'[' { assert_eq!(decode::<Vec<Resource>>("GET", url, resp).unwrap().len(), 1); }
+                    else { assert!(decode::<HomeUsers>("GET", url, resp).unwrap().users.is_empty()); }
+                }
             });
         }
         *LAST_UNREACHABLE.lock().unwrap() = None;

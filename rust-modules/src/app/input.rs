@@ -1058,10 +1058,10 @@ impl<R: super::playback::PlaybackResources> LiveItemPlayback<'_, R> {
                 .and_then(|d| d.episodes.position(rk).and_then(|i| d.episodes.get(i)))
                 .map_or(0, |ep| plx_data::metadata::resume_ns(ep.resume_ms, ep.dur_ms)),
         };
-        let prior = super::playback::snapshot_session_sids(ps);
+        let prior_req = plx_media::route::request_sid(ps);
         if self.0.request_episode(ps, bridge.metadata_mut(), rk, version) {
             let keep = plx_media::route::request_sid(ps).unwrap_or_else(|| plx_media::route::cur_sid(ps));
-            super::playback::retire_outgoing_ephemerals(prior, Some(keep));
+            super::playback::retire_overwritten_request_ephemeral(prior_req, keep);
             super::playback::start_playback_with(ps, pa, resume_ns, Origin::Here, HUD_LINGER_MS,
                 None, pages, bridge, self.0);
         }

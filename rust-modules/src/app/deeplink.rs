@@ -11,26 +11,45 @@
 //! - `server` (optional): the server's `machineIdentifier`. Without it, the signed-in current server.
 //! - `action` (optional): `open` (the default) lands on the item's detail page; `play` starts it
 //!   where Resume would. Anything else is `open`.
+//! - Companion remote-control launches (`Link::for_companion_play`) additionally carry optional
+//!   `offset_ns` (explicit start/resume override), `play_queue_id` (server PlayQueue adoption),
+//!   `preflight` (`TransientPreflight` for an unknown server reachable over HTTPS `/identity`
+//!   verified with a `transient-...` token), and `dismiss_non_consent_modals`.
 //! - Unknown keys are ignored. No `plex` object at all is an ordinary launch.
 //! - A launch while the app runs carries the link too, where LG's SDL lets the app read relaunch
 //!   payloads (`system::tap_relaunch_payloads`, webOS 7.4 on); the page then replaces wherever
 //!   the app was. Elsewhere (webOS 4.x to 6.x) only a cold launch does, and a caller closes the app first
-//!   (`com.webos.applicationManager/closeByAppId`), then launches.
+//!   (`com.webos.applicationManager/closeByAppId`), then launches. Companion HTTP launches enqueue
+//!   links onto [`super::adapters::deeplink_preflight::DeeplinkPreflightDriver`].
 //!
-//! The payload arrives raw through `plx_os::tv::launch` (`argv[1]`, or a relaunch event). This
-//! module waits until
-//! there is a signed-in profile with Home at the root, makes sure Home is alone on the stack, asks
-//! for the item's metadata and hands the landing to the shared menu-play wait
-//! (`input::MenuPlayAwait::for_link`), which opens or plays it; a key the server does not know
-//! leaves Home in place (and a line in the event log), never a blank page.
+//! The payload arrives raw through `plx_os::tv::launch` (`argv[1]`, or a relaunch event), or via
+//! [`super::adapters::deeplink_preflight::DeeplinkPreflightDriver::enqueue_external_link`]. This
+//! module waits until there is a signed-in profile with Home at the root, verifies any
+//! `transient-...` target off-frame through `DeeplinkPreflightDriver`, makes sure Home is alone
+//! on the stack, asks for the item's metadata and hands the landing to the shared menu-play wait
+//! (`input::MenuPlayAwait::for_link` / `input::MenuPlayAwait::for_external_launch`), which opens
+//! or plays it; a key the server does not know leaves Home in place (and a line in the event
+//! log), never a blank page.
 //!
-//! **When it acts.** The link is a pure step ([`DeepLink::step`]): one event and the read-only
-//! facts of the frame in ([`link_inputs`] is the only reader of the outside world; whether a playback
-//! session stands is the one fact the caller hands it, read from the player by `run.rs`), effect values
-//! out ([`LinkOut`], performed by [`perform`], which decides nothing). Its landing waits, and never
-//! interrupts, behind sign-in, the profile picker and onboarding (the root is not Home), behind any
-//! surface that is up (the first-run consent question), and while the window is backgrounded.
+//! **When it acts.** The link is a pure step ([`DeepLink::step`], driven via
+//! [`step_with_driver`]): one event and the read-only facts of the frame in ([`link_inputs`] is
+//! the only reader of the outside world; whether a playback session stands is the one fact the
+//! caller hands it, read from the player by `run.rs`), effect values out ([`LinkOut`], performed
+//! by [`perform_with_driver`] / [`perform_all`], which decide nothing and dispatch off-frame TLS
+//! `/identity` preflight work to [`super::adapters::deeplink_preflight::DeeplinkPreflightDriver`]).
+//! Its landing waits, and never interrupts, behind sign-in, the profile picker and onboarding (the
+//! root is not Home), behind the first-run consent question (`LinkEnv::consent_up`), and while the
+//! window is backgrounded. When `Link::dismiss_non_consent_modals` is true, non-consent modal
+//! surfaces (`LinkEnv::dismissible_surfaces`) are actively dismissed via `NavOp::Dismiss` once
+//! Home is the root and playback is no longer standing; ordinary launcher links
+//! (`dismiss_non_consent_modals: false`) wait behind any open modal surface.
 //! Ending playback waits only for the window (see "Leaving playback" below).
+//! When a `TransientPreflight` target matches an already-known permanent server
+//! (`roster.by_machine`), preflight is bypassed and the known slot is used directly. Otherwise
+//! `DeeplinkPreflightDriver` verifies TLS `/identity` off-frame once per link (`preflight_verified`
+//! across `Leaving`; `Root::Login` / `Root::Other` resets `PreflightPhase`), and
+//! `perform_with_driver` registers the ephemeral Companion slot on the main thread only when
+//! arming the landing (skipping superseded arms in the same frame batch).
 //! A link that names a server survives a sign-in and resolves against the roster of the account
 //! that signed in (the wait for the server starts the first frame Home is the root, and ends
 //! after `SERVER_WAIT_MS`); a link that names none means "the signed-in server" and, having waited

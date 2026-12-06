@@ -512,8 +512,10 @@ pub(super) fn start_playback_with<R: PlaybackResources>(
     let entering = resources.prepare_start(ps, pa, resume_ns);
     if entering {
         enter_player(pages, bridge, from, ret);
-    } else {
+    } else if !pa.playback_needs_teardown(ps) && !pa.parked_uri_owes_stop(ps) {
         retire_session_ephemerals(ps, None);
+    } else if let Some(req_sid) = plx_media::route::request_sid(ps) {
+        retire_overwritten_request_ephemeral(Some(req_sid), plx_media::route::cur_sid(ps));
     }
     // A NEW session starts on the scrubber. The cursor is per-session state that nothing
     // else clears: the auto-hide re-park later in the loop only runs while the route is
@@ -629,6 +631,20 @@ pub(crate) fn retire_outgoing_ephemerals(
     }
 }
 
+/// Retire an overwritten in-flight `request_sid` when replaced by `keep`, leaving `cur_sid`
+/// unretired so [`plx_media::player::stop_playback`] / [`plx_media::player::stop_for_replacement`]
+/// can still read [`plx_media::route::cur_client`] during teardown.
+pub(crate) fn retire_overwritten_request_ephemeral(
+    prior_req: Option<plx_plex::plex::ServerId>,
+    keep: plx_plex::plex::ServerId,
+) {
+    if let Some(sid) = prior_req {
+        if sid != keep {
+            retire_ephemeral_if_live(sid);
+        }
+    }
+}
+
 /// Retire any live ephemeral guest slot currently bound to `ps` (playing or resolving) unless it matches `keep`.
 pub(crate) fn retire_session_ephemerals(
     ps: &plx_media::route::PlaybackSession,
@@ -655,7 +671,7 @@ pub(crate) fn request_loaded_hero_with(
     offset_ns: Option<i64>,
 ) -> Option<i64> {
     let d = meta.view().current()?.clone();
-    let prior = snapshot_session_sids(ps);
+    let prior_req = plx_media::route::request_sid(ps);
     let new_sid = plx_media::route::item_sid(d.sid);
     let (started, default_resume) = if d.kind == "show" || !d.seasons.is_empty() {
         let ep = d.play_episode()?;
@@ -698,7 +714,7 @@ pub(crate) fn request_loaded_hero_with(
     if !started {
         return None;
     }
-    retire_outgoing_ephemerals(prior, Some(new_sid));
+    retire_overwritten_request_ephemeral(prior_req, new_sid);
     Some(offset_ns.map_or(default_resume, |ns| ns.max(0)))
 }
 
@@ -706,10 +722,10 @@ pub(crate) fn request_loaded_episode(ps: &mut plx_media::route::PlaybackSession,
     version: Option<plx_plex::plex::MediaId>) -> bool {
     let Some(d) = meta.view().current().cloned() else { return false };
     let Some(ep) = d.episodes.position(rk).and_then(|i| d.episodes.get(i)).cloned() else { return false };
-    let prior = snapshot_session_sids(ps);
+    let prior_req = plx_media::route::request_sid(ps);
     let ok = request_episode(ps, meta, &d, &ep, version);
     if ok {
-        retire_outgoing_ephemerals(prior, Some(plx_media::route::item_sid(d.sid)));
+        retire_overwritten_request_ephemeral(prior_req, plx_media::route::item_sid(d.sid));
     }
     ok
 }
@@ -1226,12 +1242,13 @@ fn stop_player_resources(
         &mut PlayerForegroundActuator { pa: &mut *pa, repause_at },
     );
     let ps = &mut player.session;
-    retire_session_ephemerals(ps, None);
+    let prior = snapshot_session_sids(ps);
     ps.finish_metric_request(plx_media::player::attempt_metrics::RequestOutcome::Cancelled);
     pa.sync_request_metrics(ps);
     plx_media::route::cancel_play(ps); // BACK during a load: supersede, drop the landing
     close_player_overlays(pages);
     plx_media::player::stop_playback(ps, pa);
+    retire_outgoing_ephemerals(prior, None);
     // `stop_bufferfeed` reports/clears a real engine through `report::ended`, but a refusal or a
     // BACK during resolve has no engine for teardown to take. The exit ritual still ends that
     // attempt, so retire its in-memory trace here as the common backstop.
@@ -1521,11 +1538,11 @@ pub(super) fn play_item_now_with<R: PlaybackResources>(
     if mm.rk.is_empty() {
         return;
     }
-    let prior = snapshot_session_sids(ps);
+    let prior_req = plx_media::route::request_sid(ps);
     if !resources.request_movie(ps, bridge.metadata_mut(), mm, version) {
         return;
     }
-    retire_outgoing_ephemerals(prior, Some(plx_media::route::item_sid(mm.sid)));
+    retire_overwritten_request_ephemeral(prior_req, plx_media::route::item_sid(mm.sid));
     // resolve OFF the SDL loop — pump_play starts it
     // Fetch OFF the loop too — pump_detail lands it. Nothing here reads current(): every
     // start_playback argument comes from `mm` (the catalog row), and the in-player track
@@ -2652,6 +2669,196 @@ mod request_loaded_hero_with_tests {
         assert!(plx_plex::plex::client_for(perm).is_some(), "permanent slot untouched");
         plx_media::route::cancel_play(&mut ps);
         assert!(plx_media::route::wait_resolve_workers_for_test(std::time::Duration::from_secs(5)));
+        plx_plex::plex::reset_servers_for_test();
+    }
+
+    #[test]
+    fn ephemeral_stop_end_and_queue_replace_keep_client_live_during_teardown_then_retire_and_wipe_token() {
+        use plx_net::net::{mint_cert, spawn_scripted, Reply, TestCaGuard};
+        use plx_playback_contract::{
+            Capabilities, ContentTime, DriverEvent, EvidenceSource, Observation, Observed, Playback,
+        };
+        use std::time::{Duration, Instant};
+
+        let _serial = plx_base::testlock::serial();
+        let _session = plx_plex::plex::session::TempSession::new("hero-ephem-teardown-order");
+        if !plx_net::net::global_init() || !plx_net::net::available() || !plx_net::net::threaded_tls_ready() {
+            return;
+        }
+        let cert = std::sync::Arc::new(mint_cert(&["127.0.0.1"]));
+        let _ca = TestCaGuard::install(&cert.pem, "hero-ephem-teardown-order");
+        let decided = r#"{"MediaContainer":{"Metadata":[{"Media":[{"Part":[{"key":"/library/parts/1/file.mkv","decision":"transcode","Stream":[{"streamType":1,"codec":"h264"},{"streamType":2,"codec":"aac"}]}]}]}]}}"#;
+        let obs = spawn_scripted(
+            std::sync::Arc::clone(&cert),
+            [
+                ("/video/:/transcode/universal/decision", Reply::ok(decided.as_bytes().to_vec())),
+                ("/:/timeline", Reply::ok(b"{}".to_vec())),
+                ("/video/:/transcode/universal/stop", Reply::ok(b"{}".to_vec())),
+            ],
+        );
+        let tls_origin = Origin::parse(&format!("https://127.0.0.1:{}", obs.port)).unwrap();
+
+        const CAPS: Capabilities = Capabilities {
+            progressive_uri: true,
+            hls_uri: false,
+            packet_feed: false,
+            pause: true,
+            seek: true,
+            audio_track: true,
+            subtitle_track: true,
+            audio_off: false,
+            subtitle_off: false,
+        };
+
+        let install_ephemeral_active_play = |tag: &str, tok: &str| {
+            plx_plex::plex::reset_servers_for_test();
+            let ephem = plx_plex::plex::register_ephemeral_companion_with_client_id(
+                tag, &tls_origin, tok, None, "cid-order",
+            );
+            let client = plx_plex::plex::client_for(ephem).expect("ephemeral client resolves");
+            client.set_link(plx_plex::plex::probe::Location::Local);
+
+            let (mut ps, mut pa, handle, route) =
+                plx_media::player::adapter::open_fake_uri_for_test(
+                    CAPS,
+                    Vec::<plx_playback_contract::uri::NativeTrackIndex>::new(),
+                );
+            let mut meta = plx_data::stores::metadata::MetadataStore::default();
+            setup_detail(&mut meta, movie_detail(ephem, "101", 0, 600_000));
+            assert_eq!(request_loaded_hero_with(&mut ps, &mut meta, None, Some(0)), Some(0));
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while plx_media::route::pump_play(&mut ps, &mut meta).is_none() {
+                assert!(Instant::now() < deadline, "resolve timed out");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(plx_media::route::cur_sid(&ps), ephem);
+            assert!(plx_plex::plex::client_for(ephem).is_some());
+
+            let attempt = route.contract_id();
+            handle.queue([
+                DriverEvent::Observation {
+                    attempt,
+                    observation: Observation::Playback(Observed {
+                        value: Playback::Playing,
+                        from: EvidenceSource::BackendReport,
+                    }),
+                },
+                DriverEvent::Observation {
+                    attempt,
+                    observation: Observation::Position(Observed {
+                        value: ContentTime::from_millis(12_000),
+                        from: EvidenceSource::BackendReport,
+                    }),
+                },
+            ]);
+            let at = pa.backend_tick();
+            let _ = pa.backend_poll_session_at(&mut ps, at);
+
+            (ephem, client, ps, pa, handle)
+        };
+
+        // 1. stop_player_resources keeps cur_client live during stop_playback, then retires + wipes token.
+        {
+            let before_len = obs.requests.lock().unwrap().len();
+            let (ephem, client, ps, mut pa, _handle) =
+                install_ephemeral_active_play("m-order-stop", "transient-stop-tok");
+            let mut player = plx_media::player::machine::Player::new();
+            player.session = ps;
+            let mut repause_at = -1;
+            let mut pages = plx_ui::dispatch::Dispatcher::<crate::app::bridge::AppHost>::new();
+
+            super::stop_player_resources(&mut player, &mut pa, &mut repause_at, &mut pages);
+            assert!(!plx_plex::plex::is_ephemeral_server(ephem), "retired after stop_player_resources");
+            assert!(plx_plex::plex::client_for(ephem).is_none());
+
+            plx_media::route::drain_scrobble();
+            assert_eq!(client.token_for_test(), "", "token wiped after off-frame stop settles");
+
+            let reqs: Vec<String> = obs.requests.lock().unwrap()[before_len..]
+                .iter()
+                .map(|r| String::from_utf8_lossy(r).into_owned())
+                .collect();
+            assert!(
+                reqs.iter().any(|r| r.starts_with("GET /video/:/transcode/universal/stop?") && r.contains("X-Plex-Token=transient-stop-tok")),
+                "stop_player_resources must preserve cur_client for transcode stop: {reqs:?}"
+            );
+            plx_media::route::reset_player_control_for_test(&player.session);
+        }
+
+        // 2. end_playback_for_exit keeps cur_client live during stop_playback, then retires + wipes token.
+        {
+            let before_len = obs.requests.lock().unwrap().len();
+            let (ephem, client, mut ps, mut pa, _handle) =
+                install_ephemeral_active_play("m-order-exit", "transient-exit-tok");
+
+            crate::app::run::end_playback_for_exit(&mut ps, &mut pa);
+            assert!(!plx_plex::plex::is_ephemeral_server(ephem), "retired after end_playback_for_exit");
+            assert!(plx_plex::plex::client_for(ephem).is_none());
+
+            plx_media::route::drain_scrobble();
+            assert_eq!(client.token_for_test(), "", "token wiped after exit stop settles");
+
+            let reqs: Vec<String> = obs.requests.lock().unwrap()[before_len..]
+                .iter()
+                .map(|r| String::from_utf8_lossy(r).into_owned())
+                .collect();
+            assert!(
+                reqs.iter().any(|r| r.starts_with("GET /video/:/transcode/universal/stop?") && r.contains("X-Plex-Token=transient-exit-tok")),
+                "end_playback_for_exit must preserve cur_client for transcode stop: {reqs:?}"
+            );
+            plx_media::route::reset_player_control_for_test(&ps);
+        }
+
+        // 3. queue_transport::play keeps outgoing cur_client live during stop_for_replacement, then retires + wipes token.
+        {
+            let before_len = obs.requests.lock().unwrap().len();
+            let (ephem, client, mut ps, mut pa, _handle) =
+                install_ephemeral_active_play("m-order-qt", "transient-qt-tok");
+            let perm = plx_plex::plex::register_for_test("perm-qt", "127.0.0.1", 1, "t-perm", "c-qt");
+            let next_row = plx_plex::plex::QueueRow {
+                item_id: 2,
+                sid: perm,
+                rk: "202".into(),
+                kind: "movie".into(),
+                title: "Next".into(),
+                show_title: String::new(),
+                show_rk: String::new(),
+                watched: false,
+                season: 0,
+                index: 0,
+                thumb: String::new(),
+                poster: String::new(),
+                dur_ms: 0,
+                resume_ms: 0,
+                part: String::new(),
+                vcodec: String::new(),
+                acodec: String::new(),
+            };
+            let mut pages = plx_ui::dispatch::Dispatcher::<crate::app::bridge::AppHost>::new();
+            let mut owner = crate::app::runtime_owners::Harness::new(|| 0);
+            let mut bridge = owner.bridge();
+
+            let _ok = super::queue_transport::play(&mut ps, &mut pa, next_row, super::HUD_LINGER_MS, &mut pages, &mut bridge);
+            assert!(!plx_plex::plex::is_ephemeral_server(ephem), "retired after queue_transport replacement stop");
+            assert!(plx_plex::plex::client_for(ephem).is_none());
+
+            plx_media::route::drain_scrobble();
+            assert_eq!(client.token_for_test(), "", "token wiped after replacement stop settles");
+
+            let reqs: Vec<String> = obs.requests.lock().unwrap()[before_len..]
+                .iter()
+                .map(|r| String::from_utf8_lossy(r).into_owned())
+                .collect();
+            assert!(
+                reqs.iter().any(|r| r.starts_with("GET /video/:/transcode/universal/stop?") && r.contains("X-Plex-Token=transient-qt-tok")),
+                "queue_transport::play must preserve cur_client during stop_for_replacement: {reqs:?}"
+            );
+            plx_media::route::cancel_play(&mut ps);
+            assert!(plx_media::route::wait_resolve_workers_for_test(Duration::from_secs(5)));
+            plx_media::route::reset_player_control_for_test(&ps);
+        }
+
         plx_plex::plex::reset_servers_for_test();
     }
 }

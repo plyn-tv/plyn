@@ -935,6 +935,34 @@ class CaptureDriver(unittest.TestCase):
             self.assertEqual(screenshot.read_bytes(), b"new screenshot")
             self.assertEqual(original.read_bytes(), b"original")
 
+    def test_internal_symlink_non_directory_and_post_preflight_symlink_are_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            out = root / "captures"
+            out.mkdir()
+            baseline = out / "baseline.png"
+            baseline.write_bytes(b"baseline")
+            (out / "shot.png").symlink_to(baseline)
+            self.assert_rejected_output(root, out, "shot.png")
+            self.assertEqual(baseline.read_bytes(), b"baseline")
+            (out / "shot.png").unlink()
+
+            (out / "w6").write_text("not a dir")
+            self.assert_rejected_output(root, out, "w6/shot.png")
+            (out / "w6").unlink()
+
+            (out / "loop").symlink_to(out / "loop")
+            self.assert_rejected_output(root, out, "loop/shot.png")
+            (out / "loop").unlink()
+
+            screenshot, _, _ = captures.output_paths(out, "sub/shot.png")
+            (out / "sub").symlink_to(root, target_is_directory=True)
+            source = root / "source.png"
+            source.write_bytes(b"payload")
+            with self.assertRaises(captures.Failure):
+                captures.copy_artifact(source, screenshot, root=out)
+            self.assertFalse((root / "shot.png").exists())
+
     def test_the_wait_is_passed_to_the_read_back(self):
         with mock.patch.object(a11y, "expect_focus", return_value={}) as asked:
             captures.check_focus(pathlib.Path("/nonexistent"), {"file": "a.png", "expect_focus": "nav.watchlist"})

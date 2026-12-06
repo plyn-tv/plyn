@@ -53,7 +53,9 @@ import argparse
 import json
 import os
 import pathlib
+import secrets
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -74,35 +76,102 @@ class Failure(Exception):
 
 
 def output_paths(out_dir, file):
-    """Validate all three destinations without creating anything."""
+    """Validate all three destinations without creating anything or following interior symlinks."""
     if not isinstance(file, str) or "\0" in file:
         raise Failure(f"invalid capture filename: {file!r}")
     path = pathlib.Path(file)
-    if path.is_absolute() or ".." in path.parts or path.suffix != ".png":
+    rel_parts = [p for p in path.parts if p != "."]
+    if not rel_parts or path.is_absolute() or ".." in path.parts or path.suffix != ".png" or path.name in ("", ".", ".."):
         raise Failure(f"capture filename must be a relative .png path without '..': {file!r}")
     try:
+        try:
+            os.lstat(out_dir)
+        except FileNotFoundError:
+            pass
+        else:
+            if not stat.S_ISDIR(os.stat(out_dir).st_mode):
+                raise Failure(f"{file!r}: output directory {out_dir} is not a directory")
         root = out_dir.resolve()
-        paths = tuple((root / path.with_suffix(ext)).resolve() for ext in (".png", ".log", ".out"))
+        cur = root
+        for part in [p for p in path.parent.parts if p != "."]:
+            cur = cur / part
+            try:
+                st = os.lstat(cur)
+            except FileNotFoundError:
+                break
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                raise Failure(f"{file!r}: output directory {cur} is not a directory")
+        paths = tuple(
+            root.joinpath(*(p for p in path.with_suffix(ext).parts if p != "."))
+            for ext in (".png", ".log", ".out")
+        )
         for dest in paths:
             if dest == root or root not in dest.parents:
                 raise Failure(f"{file!r}: output {dest} is outside {root}")
-            if dest.exists() and not dest.is_file():
+            try:
+                st = os.lstat(dest)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
                 raise Failure(f"{file!r}: output {dest} is not a regular file")
+    except Failure:
+        raise
     except (OSError, RuntimeError) as e:
         raise Failure(f"{file!r}: cannot resolve capture output: {e}") from e
     return paths
 
 
-def copy_artifact(source, dest):
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    # Replace the output entry so an existing hard link cannot redirect the write.
-    with tempfile.NamedTemporaryFile(dir=dest.parent, delete=False) as staged:
-        temp = pathlib.Path(staged.name)
+def copy_artifact(source, dest, *, root=None):
+    base_root = root.resolve() if root is not None else dest.parent.resolve()
     try:
-        shutil.copy(source, temp)
-        temp.replace(dest)
+        rel_parts = [p for p in dest.relative_to(base_root).parts if p != "."]
+    except ValueError as e:
+        raise Failure(f"output {dest} is outside {base_root}: {e}") from e
+    if not rel_parts:
+        raise Failure(f"invalid output path: {dest}")
+    try:
+        dfd = os.open(base_root, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError as e:
+        raise Failure(f"cannot open output directory {base_root}: {e}") from e
+    try:
+        for part in rel_parts[:-1]:
+            try:
+                os.mkdir(part, dir_fd=dfd)
+            except FileExistsError:
+                pass
+            next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dfd)
+            os.close(dfd)
+            dfd = next_fd
+        name = rel_parts[-1]
+        try:
+            st = os.lstat(name, dir_fd=dfd)
+        except FileNotFoundError:
+            pass
+        else:
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                raise Failure(f"output {dest} is not a regular file")
+        # Stage and swap exclusively via dir_fd so symlinks/hard links cannot redirect the write.
+        tmp_name = f".{name}.{secrets.token_hex(8)}.tmp"
+        fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dfd)
+        replaced = False
+        try:
+            with os.fdopen(fd, "wb") as dst, open(source, "rb") as src:
+                shutil.copyfileobj(src, dst)
+                os.fchmod(dst.fileno(), stat.S_IMODE(os.fstat(src.fileno()).st_mode))
+            os.replace(tmp_name, name, src_dir_fd=dfd, dst_dir_fd=dfd)
+            replaced = True
+        finally:
+            if not replaced:
+                try:
+                    os.unlink(tmp_name, dir_fd=dfd)
+                except OSError:
+                    pass
+    except Failure:
+        raise
+    except OSError as e:
+        raise Failure(f"cannot write output {dest}: {e}") from e
     finally:
-        temp.unlink(missing_ok=True)
+        os.close(dfd)
 
 
 def step_kind(token):
@@ -206,6 +275,7 @@ def sign_in(sim, runtime, port, timeout=90):
 
 def capture(sim, spec, scenario, out_dir):
     screenshot, events_log, console_log = output_paths(out_dir, spec["file"])
+    out_dir.mkdir(parents=True, exist_ok=True)
     sys.path.insert(0, str(ROOT / "tests"))
     import mock_pms
 
@@ -293,7 +363,7 @@ def capture(sim, spec, scenario, out_dir):
                 raise Failure("no complete shot-N.png appeared")
         finally:
             os.close(fd)
-        copy_artifact(shot, screenshot)
+        copy_artifact(shot, screenshot, root=out_dir)
         events = runtime / "plxnative-events.log"
         refused = a11y.refusals(events.read_text(errors="replace")) if events.exists() else []
         if refused:  # the picture is of a state the walk did not reach
@@ -317,7 +387,7 @@ def capture(sim, spec, scenario, out_dir):
                 # Keep diagnostics even if the screenshot failed before its directory was created.
                 for name, dest in (("plxnative-events.log", events_log), ("sim.out", console_log)):
                     if (runtime / name).is_file():
-                        copy_artifact(runtime / name, dest)
+                        copy_artifact(runtime / name, dest, root=out_dir)
         finally:
             srv.shutdown()
             srv.server_close()  # the listening socket too: a run of 25 captures leaves none behind

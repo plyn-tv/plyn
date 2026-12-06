@@ -852,7 +852,10 @@ def newest_mtime(tree: str, ctime: bool = False, *, trusted=None) -> float:
         return max(st.st_mtime, st.st_ctime) if ctime else st.st_mtime
 
     try:
-        newest = stamp(os.lstat(tree))
+        st_root = os.lstat(tree)
+        if trusted is not None and (not stat.S_ISDIR(st_root.st_mode) or not trusted(st_root, target=tree)):
+            return 0.0
+        newest = stamp(st_root)
     except OSError:
         return 0.0
     for profile in profile_dirs(tree):
@@ -861,7 +864,8 @@ def newest_mtime(tree: str, ctime: bool = False, *, trusted=None) -> float:
             if os.path.dirname(profile) != tree:
                 chain.append(os.path.dirname(profile))
             try:
-                if not all(stat.S_ISDIR(st.st_mode) and trusted(st) for st in map(os.lstat, chain)):
+                if not all(stat.S_ISDIR(st.st_mode) and trusted(st, target=p)
+                           for p, st in ((p, os.lstat(p)) for p in chain)):
                     continue
             except OSError:
                 continue
@@ -869,14 +873,14 @@ def newest_mtime(tree: str, ctime: bool = False, *, trusted=None) -> float:
             d = os.path.join(profile, sub)
             try:
                 st = os.lstat(d)
-                if trusted is not None and (not stat.S_ISDIR(st.st_mode) or not trusted(st)):
+                if trusted is not None and (not stat.S_ISDIR(st.st_mode) or not trusted(st, target=d)):
                     continue
                 newest = max(newest, stamp(st))
                 with os.scandir(d) as it:
                     for e in it:
                         try:
                             st = e.stat(follow_symlinks=False)
-                            if trusted is None or (not stat.S_ISLNK(st.st_mode) and trusted(st)):
+                            if trusted is None or (not stat.S_ISLNK(st.st_mode) and trusted(st, target=e.path)):
                                 newest = max(newest, stamp(st))
                         except OSError:
                             pass

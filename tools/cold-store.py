@@ -65,6 +65,7 @@ next `claim` of that origin and `recover` put back as the index entry. Python st
 the one copy primitive (macOS), replaced by tests.
 """
 import argparse
+import ctypes
 import errno
 import fcntl
 import grp
@@ -150,6 +151,79 @@ def directory_id(st):
     return st.st_dev, st.st_ino
 
 
+class _AttrList(ctypes.Structure):
+    _fields_ = [("bitmapcount", ctypes.c_ushort), ("reserved", ctypes.c_uint16),
+                ("commonattr", ctypes.c_uint32), ("volattr", ctypes.c_uint32),
+                ("dirattr", ctypes.c_uint32), ("fileattr", ctypes.c_uint32),
+                ("forkattr", ctypes.c_uint32)]
+
+
+def _darwin_acl_text_denies_only(text: str) -> bool:
+    """Return True when a macOS `!#acl 1` dump contains zero non-deny entries."""
+    lines = [line for line in text.splitlines() if line.strip()]
+    if not lines or lines[0] != "!#acl 1":
+        return False
+    for line in lines[1:]:
+        fields = line.split(":")
+        if len(fields) < 6 or fields[4] != "deny":
+            return False
+    return True
+
+
+def _darwin_uses_mode_permissions(target) -> bool:
+    """Reject non-deny extended ACLs and volumes mounted with ownership disabled."""
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        if isinstance(target, int):
+            get_acl = libc.acl_get_fd_np
+            get_acl.argtypes = (ctypes.c_int, ctypes.c_int)
+            acl_arg = target
+        elif isinstance(target, (str, bytes)):
+            get_acl = libc.acl_get_link_np
+            get_acl.argtypes = (ctypes.c_char_p, ctypes.c_int)
+            acl_arg = os.fsencode(target)
+        else:
+            return False
+        get_acl.restype = ctypes.c_void_p
+        libc.acl_free.argtypes = (ctypes.c_void_p,)
+        libc.acl_free.restype = ctypes.c_int
+        ctypes.set_errno(0)
+        acl = get_acl(acl_arg, 0x100)  # ACL_TYPE_EXTENDED
+        if acl:
+            try:
+                to_text = libc.acl_to_text
+                to_text.argtypes = (ctypes.c_void_p, ctypes.c_void_p)
+                to_text.restype = ctypes.c_void_p
+                text_ptr = to_text(acl, None)
+                if not text_ptr:
+                    return False
+                try:
+                    raw = ctypes.string_at(text_ptr).decode("utf-8", "replace")
+                finally:
+                    libc.acl_free(text_ptr)
+                if not _darwin_acl_text_denies_only(raw):
+                    return False
+            finally:
+                libc.acl_free(acl)
+        elif ctypes.get_errno() != errno.ENOENT:
+            return False
+        attrs = _AttrList(5, 0, 0, 0x80004000, 0, 0, 0)  # ATTR_VOL_INFO | ATTR_VOL_MOUNTFLAGS
+        buf = (ctypes.c_uint32 * 2)()
+        if isinstance(target, int):
+            get_attrs = libc.fgetattrlist
+            get_attrs.argtypes = (ctypes.c_int, ctypes.POINTER(_AttrList), ctypes.c_void_p,
+                                  ctypes.c_size_t, ctypes.c_uint32)
+            rc = get_attrs(target, ctypes.byref(attrs), buf, ctypes.sizeof(buf), 0)
+        else:
+            get_attrs = libc.getattrlist
+            get_attrs.argtypes = (ctypes.c_char_p, ctypes.POINTER(_AttrList), ctypes.c_void_p,
+                                  ctypes.c_size_t, ctypes.c_uint32)
+            rc = get_attrs(os.fsencode(target), ctypes.byref(attrs), buf, ctypes.sizeof(buf), 0x1)  # FSOPT_NOFOLLOW
+        return rc == 0 and buf[0] == ctypes.sizeof(buf) and not (buf[1] & 0x00200000)  # MNT_IGNORE_OWNERSHIP
+    except (AttributeError, OSError):
+        return False
+
+
 def _has_posix_acl(target) -> bool:
     if not sys.platform.startswith("linux") or not hasattr(os, "listxattr"):
         return False
@@ -191,17 +265,23 @@ def _anchor_raw(path: str) -> str:
 
 def trusted(st, *, sticky=False, target=None):
     """Root and the store's user are trusted; sticky shared dirs protect entries they own;
-    Linux sole-user private groups (umask 0002) are allowed without POSIX ACLs."""
+    Linux sole-user private groups (umask 0002) are allowed without POSIX ACLs, and macOS
+    rejects non-deny extended ACLs and volumes with ownership disabled."""
     uid = os.geteuid()
     if st.st_uid not in (0, uid):
         return False
+    if sys.platform == "darwin":
+        if target is None or not _darwin_uses_mode_permissions(target):
+            return False
     if not st.st_mode & 0o022:
         return True
     if sticky and st.st_mode & stat.S_ISVTX:
         return True
     if (st.st_mode & stat.S_IWGRP) and not (st.st_mode & stat.S_IWOTH) and st.st_uid == uid:
         if _sole_user_private_group(st.st_gid, uid):
-            return target is None or not _has_posix_acl(target)
+            if sys.platform.startswith("linux"):
+                return target is not None and not _has_posix_acl(target)
+            return True
     return False
 
 
@@ -260,21 +340,17 @@ def trusted_root(path):
 def source_stat(parent_fd, name):
     if not name or name in (".", "..") or os.sep in name:
         raise PermissionError("invalid directory entry: %r" % name)
-    st = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
-    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid():
-        raise PermissionError("not a directory owned and controlled by this user: %s" % name)
-    if st.st_mode & 0o022:
-        try:
-            dfd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
-        except OSError as exc:
-            raise PermissionError("cannot inspect directory %s: %s" % (name, exc)) from exc
-        try:
-            st = os.fstat(dfd)
-            if not trusted(st, target=dfd):
-                raise PermissionError("not a directory owned and controlled by this user: %s" % name)
-        finally:
-            os.close(dfd)
-    return st
+    try:
+        dfd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+    except OSError as exc:
+        raise PermissionError("cannot inspect directory %s: %s" % (name, exc)) from exc
+    try:
+        st = os.fstat(dfd)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or not trusted(st, target=dfd):
+            raise PermissionError("not a directory owned and controlled by this user: %s" % name)
+        return st
+    finally:
+        os.close(dfd)
 
 
 def park_source(path):

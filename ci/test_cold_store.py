@@ -649,6 +649,68 @@ class ParkGuards(Rig):
         self.assertTrue(os.path.isdir(path))
         self.assertEqual(parked_store.records(), [])
 
+    def test_sole_user_private_group_and_linux_posix_acl_trust(self):
+        uid = os.geteuid()
+        pw = types.SimpleNamespace(pw_name="alice", pw_uid=uid, pw_gid=2000)
+        gr_sole = types.SimpleNamespace(gr_name="alice", gr_mem=[])
+        with mock.patch.object(cold.pwd, "getpwuid", return_value=pw), \
+                mock.patch.object(cold.grp, "getgrgid", return_value=gr_sole), \
+                mock.patch.object(cold.pwd, "getpwall", return_value=[pw]):
+            self.assertTrue(cold._sole_user_private_group(2000, uid))
+        gr_extra = types.SimpleNamespace(gr_name="alice", gr_mem=["bob"])
+        with mock.patch.object(cold.pwd, "getpwuid", return_value=pw), \
+                mock.patch.object(cold.grp, "getgrgid", return_value=gr_extra):
+            self.assertFalse(cold._sole_user_private_group(2000, uid))
+        other_pw = types.SimpleNamespace(pw_name="bob", pw_uid=uid + 1, pw_gid=2000)
+        with mock.patch.object(cold.pwd, "getpwuid", return_value=pw), \
+                mock.patch.object(cold.grp, "getgrgid", return_value=gr_sole), \
+                mock.patch.object(cold.pwd, "getpwall", return_value=[pw, other_pw]):
+            self.assertFalse(cold._sole_user_private_group(2000, uid))
+
+        d = os.path.join(self.tmp, "upg775")
+        os.makedirs(d)
+        os.chmod(d, 0o775)
+        st = os.lstat(d)
+        with mock.patch.object(cold, "_sole_user_private_group", return_value=True), \
+                mock.patch.object(cold.sys, "platform", "linux"):
+            self.assertFalse(cold.trusted(st, target=None))
+            with mock.patch.object(cold, "_has_posix_acl", return_value=False):
+                self.assertTrue(cold.trusted(st, target=d))
+            with mock.patch.object(cold, "_has_posix_acl", return_value=True):
+                self.assertFalse(cold.trusted(st, target=d))
+
+    def test_darwin_acl_checks_apply_even_without_mode_group_or_other_bits(self):
+        self.assertTrue(cold._darwin_acl_text_denies_only("!#acl 1\n"))
+        self.assertTrue(cold._darwin_acl_text_denies_only(
+            "!#acl 1\ngroup:ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C:everyone:12:deny:delete\n"))
+        self.assertFalse(cold._darwin_acl_text_denies_only(
+            "!#acl 1\nuser:FFFFEEEE-DDDD-CCCC-BBBB-AAAA000001F5:alice:501:allow:add_file\n"))
+        self.assertFalse(cold._darwin_acl_text_denies_only("!#acl 2\n"))
+
+        d = os.path.join(self.tmp, "darwin-strict")
+        os.makedirs(d)
+        os.chmod(d, 0o700)
+        st = os.lstat(d)
+        with mock.patch.object(cold.sys, "platform", "darwin"):
+            self.assertFalse(cold.trusted(st, target=None))
+            with mock.patch.object(cold, "_darwin_uses_mode_permissions", return_value=False) as chk:
+                self.assertFalse(cold.trusted(st, target=d))
+                chk.assert_called_once_with(d)
+            with mock.patch.object(cold, "_darwin_uses_mode_permissions", return_value=False), \
+                    mock.patch.object(cold, "trusted", side_effect=lambda s, *, sticky=False, target=None: (
+                        not (sticky is False and isinstance(target, int))
+                    )):
+                with self.assertRaises(PermissionError):
+                    with cold.trusted_dir(self.tmp) as (_, pfd):
+                        cold.source_stat(pfd, "darwin-strict")
+            with mock.patch.object(cold, "_darwin_uses_mode_permissions", return_value=False):
+                parent_fd = os.open(self.tmp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    with self.assertRaises(PermissionError):
+                        cold.source_stat(parent_fd, "darwin-strict")
+                finally:
+                    os.close(parent_fd)
+
 
     def test_a_live_tree_is_refused_and_untouched(self):
         path = self.tree()

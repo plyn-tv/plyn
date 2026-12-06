@@ -196,7 +196,7 @@
   "browse.auth.insecure": "Nie można połączyć się bezpiecznie z Twoim serwerem Plex (HTTPS). Sprawdź ustawienia serwera.",
   "browse.auth.no_access": "Profil {profile} nie ma dostępu do serwerów",
   "browse.auth.no_source_access": "Profil {profile} nie ma dostępu do tego serwera",
-  "browse.auth.tls_untrusted": "Ten TV nie ufa certyfikatowi serwera. Zaktualizuj PlxNative i spróbuj ponownie.",
+  "browse.auth.tls_untrusted": "Ten TV nie ufa certyfikatowi serwera. Zaktualizuj Plyn i spróbuj ponownie.",
   "browse.kind.episodes": "Odcinki",
   "browse.kind.collections": "Kolekcje",
   "browse.kind.films": "Filmy",
@@ -328,5 +328,11 @@
   "browse.delete.forbidden": "Serwer odmówił usunięcia. Zaloguj się jako właściciel i sprawdź, czy usuwanie multimediów jest włączone.",
   "browse.delete.missing": "Element już nie istnieje na serwerze. Odśwież bibliotekę.",
   "browse.delete.uncertain": "Serwer nie potwierdził usunięcia. Odśwież bibliotekę przed ponowną próbą.",
-  "browse.delete.changed": "Profil lub połączenie uległy zmianie. Otwórz ponownie menu elementu przed usunięciem."
+  "browse.delete.changed": "Profil lub połączenie uległy zmianie. Otwórz ponownie menu elementu przed usunięciem.",
+  "browse.livetv.channel_count": {
+    "one": "{count} kanał",
+    "few": "{count} kanały",
+    "many": "{count} kanałów",
+    "other": "{count} kanału"
+  }
 }

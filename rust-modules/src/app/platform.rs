@@ -143,6 +143,10 @@ pub trait Shell: Sync {
     fn hide_keyboard(&self) {
         plx_shell_sdl::text::stop_input()
     }
+    /// Whether this platform opens SDL audio devices for UI background audio (theme music).
+    fn uses_sdl_audio(&self) -> bool {
+        true
+    }
 }
 
 /// The window the application presents to and reads events from, owned by `App` for the rest of the
@@ -401,6 +405,12 @@ pub(crate) fn publish_composition(
         if composed.resolver.is_some() { "yes" } else { "no" }
     ));
     session.install_uri_preflight_port(composed.resolver);
+    // The side subtitle reader's duplicate read is priced against the link it would run over: the
+    // port measures the Part's throughput through the media plane's own client, on the resolve
+    // worker, so a remux never has to burn a subtitle the link could have carried twice.
+    session.install_side_link_port(plx_media::route::SideLinkPort::new(std::sync::Arc::new(
+        plx_media::route::PartThroughput,
+    )));
     session.install_backends(set);
 }
 
@@ -502,6 +512,9 @@ impl Shell for HostShell {
     fn frame(&self) -> &'static FrameSeam {
         &FrameSeam::NONE
     }
+    fn uses_sdl_audio(&self) -> bool {
+        false
+    }
 }
 
 /// The frame probe of a process with no platform: always unarmed. Test builds only.
@@ -567,6 +580,9 @@ impl Shell for SwapShell {
     fn frame(&self) -> &'static FrameSeam {
         &FrameSeam::NONE
     }
+    fn uses_sdl_audio(&self) -> bool {
+        false
+    }
 }
 
 /// A shell whose system keyboard is its own, not SDL's (the Tizen shape), counting the raises and dismissals
@@ -618,6 +634,9 @@ impl Shell for KeyboardShell {
     }
     fn hide_keyboard(&self) {
         self.hides.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    fn uses_sdl_audio(&self) -> bool {
+        false
     }
 }
 
@@ -680,7 +699,7 @@ mod tests {
         let mt = unsafe { MainThread::assume() };
         assert_eq!(s.init(&mt), Ok(()), "there is no windowing to bring up");
         let ask = OpenAsk {
-            title: c"PlxNative",
+            title: c"Plyn",
             placement: Placement::Panel { size: (1920, 1080), fallback: None },
             high_dpi: false,
         };

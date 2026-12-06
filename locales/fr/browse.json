@@ -186,7 +186,7 @@
   "browse.auth.insecure": "Serveur Plex trouvé, mais connexion HTTPS impossible. Vérifiez qu’il autorise les connexions sécurisées.",
   "browse.auth.no_access": "{profile} n’a pas accès au serveur",
   "browse.auth.no_source_access": "{profile} n’a pas accès à ce serveur",
-  "browse.auth.tls_untrusted": "Cette TV ne fait pas confiance au certificat de sécurité de votre serveur. Mettez PlxNative à jour et réessayez.",
+  "browse.auth.tls_untrusted": "Cette TV ne fait pas confiance au certificat de sécurité de votre serveur. Mettez Plyn à jour et réessayez.",
   "browse.kind.episodes": "Épisodes",
   "browse.kind.collections": "Collections",
   "browse.kind.films": "Films",
@@ -316,5 +316,10 @@
   "browse.delete.forbidden": "Le serveur a refusé la suppression. Connectez-vous en tant que propriétaire et vérifiez que la suppression des médias est activée.",
   "browse.delete.missing": "L'élément n'existe plus sur le serveur. Actualisez la bibliothèque.",
   "browse.delete.uncertain": "Le serveur n'a pas confirmé la suppression. Actualisez la bibliothèque avant de réessayer.",
-  "browse.delete.changed": "Votre profil ou la connexion a changé. Rouvrez le menu de l'élément avant de le supprimer."
+  "browse.delete.changed": "Votre profil ou la connexion a changé. Rouvrez le menu de l'élément avant de le supprimer.",
+  "browse.livetv.channel_count": {
+    "one": "{count} chaîne",
+    "many": "{count} chaînes",
+    "other": "{count} chaînes"
+  }
 }

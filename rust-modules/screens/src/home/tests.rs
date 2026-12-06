@@ -1167,8 +1167,12 @@ fn top_band_bottom() -> f32 {
 /// The shelf column of a page of `rows` shelves: poster shelves all the way down, or (`deck_first`)
 /// with the Continue Watching deck of stills on top, which has a pitch of its own. PRODUCTION's
 /// own geometry (`ShelfColumn`), never a copy of it.
-fn column(rows: usize, deck_first: bool) -> ShelfColumn<impl Fn(usize) -> bool> {
-    ShelfColumn { rows, last_live: false, policy: crate::registry::captions::policy(), is_deck: move |i| deck_first && i == 0 }
+fn column(rows: usize, deck_first: bool) -> ShelfColumn<impl Fn(usize) -> HomeRowKind> {
+    ShelfColumn {
+        rows,
+        policy: crate::registry::captions::policy(),
+        kind_of: move |i| if deck_first && i == 0 { HomeRowKind::Deck } else { HomeRowKind::Poster },
+    }
 }
 fn band_open_of(deck: bool) -> f32 { super::band_open_of(deck, crate::registry::captions::policy()) }
 fn band_h_of(deck: bool) -> f32 { super::band_h_of(deck, crate::registry::captions::policy()) }
@@ -1178,20 +1182,20 @@ fn rest_scroll(row: usize, rows: usize) -> f32 {
 fn shelf_top_settled(row: usize, focus_row: usize, open: f32) -> f32 {
     column(row + 1, false).top(row, Some(focus_row), open)
 }
-fn heading_top(col: &ShelfColumn<impl Fn(usize) -> bool>, row: usize, focus_row: usize, scroll: f32) -> f32 {
+fn heading_top(col: &ShelfColumn<impl Fn(usize) -> HomeRowKind>, row: usize, focus_row: usize, scroll: f32) -> f32 {
     let live = if row == focus_row {
         ui_cards::heading_lift_max(col.style(row))
     } else {
         0.0
     };
     let lift = ui_cards::heading_lift_of(col.style(row), live);
-    heading_y(GRID_TOP_Y + col.top(row, Some(focus_row), band_open_of((col.is_deck)(focus_row))) - scroll, lift)
+    heading_y(GRID_TOP_Y + col.top(row, Some(focus_row), band_open_of((col.kind_of)(focus_row) == HomeRowKind::Deck)) - scroll, lift)
 }
 /// The heading's place on the page without the focus pop's lift (a style's fixed rise stands in it): what the chrome's clearance rule
 /// judges it at (`draw_grid`).
-fn heading_place(col: &ShelfColumn<impl Fn(usize) -> bool>, row: usize, focus_row: usize, scroll: f32) -> f32 {
+fn heading_place(col: &ShelfColumn<impl Fn(usize) -> HomeRowKind>, row: usize, focus_row: usize, scroll: f32) -> f32 {
     let lift = ui_cards::heading_lift_of(col.style(row), 0.0);
-    heading_y(GRID_TOP_Y + col.top(row, Some(focus_row), band_open_of((col.is_deck)(focus_row))) - scroll, lift)
+    heading_y(GRID_TOP_Y + col.top(row, Some(focus_row), band_open_of((col.kind_of)(focus_row) == HomeRowKind::Deck)) - scroll, lift)
 }
 
 #[test]
@@ -2497,9 +2501,11 @@ fn ok_on_a_live_tv_channel_tunes_it_and_holding_it_opens_no_item_menu() {
     let snapshot = plx_data::pms::hubs_snapshot(&state);
     let mut live = plx_data::stores::livetv::LiveTvStore::default();
     live.install_for_test(vec![channel]);
-    let lineup = live.view();
-    let view = snapshot.view().with_shelf(plx_data::livetv::LIVE_TV_HUB, plx_os::i18n::msg::browse_home_live_tv(), lineup.tiles, lineup.revision());
+    let lineup = live.view().for_test_with_recent_tiles(live.view().channels, live.view().tiles);
+    let view = snapshot.view().with_shelf(plx_data::livetv::LIVE_TV_HUB, plx_os::i18n::msg::browse_livetv_recent(), lineup.recent_tiles, lineup.revision());
     let mut s = screen(view);
+    let st = s.row_style(0);
+    assert_eq!((st.w, st.h, st.gap), (plx_ui::cards::RowStyle::CHANNEL.w, plx_ui::cards::RowStyle::CHANNEL.h, plx_ui::cards::RowStyle::CHANNEL.gap));
     assert_eq!(s.grid.shelves[0].band_h(), plx_ui::caption_policy::band_h(&crate::registry::captions::live_tv_policy()));
     s.snap.jump(1.0);
     s.snap_target = 1.0;
@@ -2577,8 +2583,8 @@ fn captured_caption_independent_hosts_keep_labels_bands_and_document_geometry_co
             let policy = crate::registry::caption_policy_of(setting);
             let expected = plx_ui::caption_policy::band_h(&policy);
             assert_eq!(page.grid.shelves[row].band_h(), expected, "independent owner band");
-            let source = HomeCards { home: page, view: snapshot.view(), row, hover: Hover::Focus, paging: false };
-            let label = <HomeCards<'_> as CardSource<TestHost>>::label(&source, 0);
+            let source = HomeCards { home: page, view: snapshot.view(), live: None, wall: None, row, hover: Hover::Focus, paging: false };
+            let label = <HomeCards<'_, '_, '_> as CardSource<TestHost>>::label(&source, 0);
             assert_eq!(label.title.is_some(), setting.title, "label and band use the same capture");
             let open = page.band_open_at(Some(row));
             assert_eq!(open, ui_cards::band_open_for(expected));
@@ -2611,8 +2617,8 @@ fn captured_caption_controlled_home_ignores_ambient_label_and_band_changes() {
         page.layout_grid();
         let row = page.rows.iter().position(|r| r.identity != HomeHubIdentity::ContinueWatching).unwrap();
         assert_eq!(page.grid.shelves[row].band_h(), 0.0, "controlled owner, not ambient policy");
-        let source = HomeCards { home: &page, view: snapshot.view(), row, hover: Hover::Focus, paging: false };
-        let label = <HomeCards<'_> as CardSource<TestHost>>::label(&source, 0);
+        let source = HomeCards { home: &page, view: snapshot.view(), live: None, wall: None, row, hover: Hover::Focus, paging: false };
+        let label = <HomeCards<'_, '_, '_> as CardSource<TestHost>>::label(&source, 0);
         assert!(label.title.is_none() && label.caption.is_none());
     }
     crate::registry::captions::TEST_UNDER_POSTERS.with(|cell| cell.set(None));
@@ -3417,7 +3423,7 @@ fn home_raises_no_damage_coming_back_from_under_a_cover_unless_what_it_draws_cha
     // the catalog landed while covered: Uncover still damages, and the Enter after it has nothing left
     plx_data::pms::seed_recent_window_for_test(&mut state, &adapter, 12, 24, true);
     let next = plx_data::pms::hubs_snapshot(&state);
-    assert_ne!(old.view().generation, next.view().generation, "premise: the catalog changed");
+    assert_ne!(old.view().view_key(), next.view().view_key(), "premise: the catalog changed");
     damage(&mut s, next.view(), ScreenEvent::Cover);
     assert!(damage(&mut s, next.view(), ScreenEvent::Uncover), "a catalog that changed under the cover is redrawn");
     assert!(!damage(&mut s, next.view(), ScreenEvent::Enter(Enter::Restored)));
@@ -4373,7 +4379,7 @@ fn a_catalog_landing_on_an_event_is_laid_out_before_any_tick() {
     plx_data::pms::seed_grid_for_test(&mut state, &adapter, 5, 4);
     let wider = plx_data::pms::hubs_snapshot(&state);
     let ord = StoreId::Hubs.ord();
-    step(&mut s, wider.view(), None, &ScreenEvent::StoreChanged(ord, wider.view().generation));
+    step(&mut s, wider.view(), None, &ScreenEvent::StoreChanged(ord, wider.view().catalog_generation().raw()));
     assert_eq!(s.grid.shelves.len(), 5);
     assert_shelves_laid_out(&s);
 }
@@ -5115,7 +5121,7 @@ fn a_recent_page_keeps_the_focused_card_and_its_drawn_position() {
     let before = drawn_rect(&s, old.view(), Some(key), 0, 18);
     plx_data::pms::seed_recent_window_for_test(&mut state, &adapter, 12, 24, true);
     let next = plx_data::pms::hubs_snapshot(&state);
-    step(&mut s, next.view(), Some(key), &ScreenEvent::StoreChanged(StoreId::Hubs.ord(), next.view().generation));
+    step(&mut s, next.view(), Some(key), &ScreenEvent::StoreChanged(StoreId::Hubs.ord(), next.view().catalog_generation().raw()));
     step(&mut s, next.view(), Some(key), &ScreenEvent::Tick(Tick { ms: 1600, dt_us: 16_667 }));
     assert_eq!(s.rows[0].elems[6], key.elem);
     assert_eq!(s.focused_item(Some(key), &cx(next.view(), Some(key))).unwrap().rk, "19");
@@ -5176,10 +5182,10 @@ fn a_tick_on_the_view_from_before_the_frames_landing_does_not_move_the_landed_wi
     // The ask names the window it was computed from, which is what lets the store refuse it
     // (`an_ask_computed_from_a_window_the_store_has_since_moved_is_refused`, in `plx_data`).
     let landed = plx_data::pms::hubs_snapshot(&state);
-    assert_eq!(asks, vec![(false, captured.view().generation)], "the captured window ends six cards past the focus");
-    assert_ne!(captured.view().generation, landed.view().generation);
+    assert_eq!(asks, vec![(false, captured.view().catalog_generation())], "the captured window ends six cards past the focus");
+    assert_ne!(captured.view().view_key(), landed.view().view_key());
     // the next frame captures the landed window: focus is ten cards into 24, and nothing is due
-    let _ = step(&mut s, landed.view(), focus, &ScreenEvent::StoreChanged(StoreId::Hubs.ord(), landed.view().generation));
+    let _ = step(&mut s, landed.view(), focus, &ScreenEvent::StoreChanged(StoreId::Hubs.ord(), landed.view().catalog_generation().raw()));
     assert_eq!(s.rows[0].elems.len(), 24);
     let again = step(&mut s, landed.view(), focus, &tick).1.into_iter().filter(|fx|
         matches!(fx.fx, Fx::App(AppFx::Store(StoreId::Hubs, StoreCmd::Hubs(HubsCmd::Page { .. }))))).count();
@@ -5245,7 +5251,7 @@ fn returning_to_a_previous_recent_page_does_not_load_the_next_page_again() {
     pop_card(&mut s, old.view(), key, 90);
     plx_data::pms::seed_recent_window_for_test(&mut state, &adapter, 0, 24, true);
     let next = plx_data::pms::hubs_snapshot(&state);
-    step(&mut s, next.view(), Some(key), &ScreenEvent::StoreChanged(StoreId::Hubs.ord(), next.view().generation));
+    step(&mut s, next.view(), Some(key), &ScreenEvent::StoreChanged(StoreId::Hubs.ord(), next.view().catalog_generation().raw()));
     assert_eq!(s.rows[0].elems[17], key.elem);
     for frame in 0..90 {
         let (_, out, _) = step(&mut s, next.view(), Some(key),
@@ -5361,7 +5367,7 @@ fn a_row_whose_page_was_given_up_asks_again_on_the_next_focus_move_or_edge_press
 
 fn holds(out: &[Stamped<TestHost>]) -> Vec<(usize, usize)> {
     out.iter().filter_map(|fx| match &fx.fx {
-        Fx::App(AppFx::Store(StoreId::Hubs, StoreCmd::Hubs(HubsCmd::Hold { lo, hi }))) => Some((*lo, *hi)),
+        Fx::App(AppFx::Store(StoreId::Hubs, StoreCmd::Hubs(HubsCmd::Hold { lo, hi }))) => Some((lo.index(), hi.index())),
         _ => None,
     }).collect()
 }
@@ -5389,6 +5395,273 @@ fn the_screen_holds_the_rows_in_view_and_two_either_side_and_says_so_only_when_t
     let moved = holds(&step(&mut s, snapshot.view(), None, &tick).1);
     assert_eq!(moved.len(), 1, "a moved range is sent once");
     assert!(moved[0].0 > first[0].1, "and it is the rows now in view: {moved:?}");
+}
+
+#[test]
+fn home_pages_regular_and_continue_watching_shelves_when_livetv_with_shelf_has_nonzero_revision() {
+    let _guard = plx_base::testlock::serial();
+    let emitted_pages = |out: &[Stamped<TestHost>]| -> Vec<HubsCmd> {
+        out.iter().filter_map(|fx| match &fx.fx {
+            Fx::App(AppFx::Store(StoreId::Hubs, StoreCmd::Hubs(cmd @ HubsCmd::Page { .. }))) => Some(cmd.clone()),
+            _ => None,
+        }).collect()
+    };
+
+    let mut state = plx_data::pms::PmsState::default();
+    let adapter = Arc::new(plx_data::pms::PmsAdapter::default());
+    plx_data::pms::seed_recent_window_for_test(&mut state, &adapter, 0, 12, true);
+    let snapshot = plx_data::pms::hubs_snapshot(&state);
+    let base_gen = snapshot.view().catalog_generation();
+
+    // Regular shelf with empty borrowed Live TV shelf and non-zero revision (exact production bug).
+    let view = snapshot.view().with_shelf("live.tv.recent", "Recent channels", &[], 3);
+    assert_ne!(view.view_key(), snapshot.view().view_key(), "premise: Live TV revision updates HubsView::view_key");
+    let mut s = screen(view);
+    s.snap.pos = 1.0;
+    s.snap_target = 1.0;
+    s.layout_grid();
+    let focus = Some(FocusKey { entry: s.entry, elem: s.rows[0].elems[10] });
+    let (_, out, _) = step(&mut s, view, focus, &ScreenEvent::Tick(Tick { ms: 16, dt_us: 0 }));
+    let pages = emitted_pages(&out);
+    assert_eq!(pages.len(), 1, "trailing edge of regular shelf emits one page request");
+    let HubsCmd::Page { seen, .. } = pages[0] else { unreachable!() };
+    assert_eq!(seen, base_gen, "regular shelf page must send the store's catalog generation, not the Live TV-shifted view generation");
+
+    // Regular shelf with non-empty borrowed Live TV shelf and non-zero revision.
+    let tiles = vec![Arc::new(PmsMovie {
+        sid: plx_plex::plex::ServerId::from_raw(0),
+        rk: "ch1".into(),
+        title: "Ch 1".into(),
+        ..Default::default()
+    })];
+    let view = snapshot.view().with_shelf("live.tv.recent", "Recent channels", &tiles, 5);
+    let mut s = screen(view);
+    s.snap.pos = 1.0;
+    s.snap_target = 1.0;
+    s.layout_grid();
+    let focus = Some(FocusKey { entry: s.entry, elem: s.rows[0].elems[10] });
+    let (_, out, _) = step(&mut s, view, focus, &ScreenEvent::Tick(Tick { ms: 16, dt_us: 0 }));
+    let pages = emitted_pages(&out);
+    assert_eq!(pages.len(), 1);
+    let HubsCmd::Page { seen, .. } = pages[0] else { unreachable!() };
+    assert_eq!(seen, base_gen, "regular shelf page must ignore non-empty borrowed shelf revision too");
+
+    // Continue Watching end-to-end into controlled_work with a registered server 0.
+    plx_plex::plex::reset_servers_for_test();
+    let _sid = plx_plex::plex::register_for_test("own", "127.0.0.1", 32400, "synthetic", "t");
+    plx_data::pms::seed_continue_window_for_test(&mut state, &adapter, 12, true);
+    let snapshot = plx_data::pms::hubs_snapshot(&state);
+    let base_gen = snapshot.view().catalog_generation();
+    let view = snapshot.view().with_shelf("live.tv.recent", "Recent channels", &[], 2);
+    assert_ne!(view.view_key(), snapshot.view().view_key());
+    let mut s = screen(view);
+    s.snap.pos = 1.0;
+    s.snap_target = 1.0;
+    s.layout_grid();
+    let focus = Some(FocusKey { entry: s.entry, elem: s.rows[0].elems[10] });
+    let (_, out, _) = step(&mut s, view, focus, &ScreenEvent::Tick(Tick { ms: 16, dt_us: 0 }));
+    let mut pages = emitted_pages(&out);
+    assert_eq!(pages.len(), 1);
+    let cmd = pages.remove(0);
+    let HubsCmd::Page { seen, .. } = cmd else { unreachable!() };
+    assert_eq!(seen, base_gen);
+    let mut launched = 0usize;
+    let _ = plx_data::pms::controlled_work(&mut state, &adapter, Some(cmd), 0.0, &mut |_| { launched += 1; true });
+    assert_eq!(launched, 1, "Continue Watching page request must pass the store's catalog_gen guard and launch");
+    let _ = plx_data::pms::run(&mut state, &adapter, HubsCmd::Reset);
+    plx_plex::plex::reset_servers_for_test();
+}
+
+#[test]
+fn livetv_store_change_does_not_reset_pending_pms_shelf_page_request() {
+    let _guard = plx_base::testlock::serial();
+    let mut state = plx_data::pms::PmsState::default();
+    let adapter = Arc::new(plx_data::pms::PmsAdapter::default());
+    plx_data::pms::seed_recent_window_for_test(&mut state, &adapter, 0, 12, true);
+    let snapshot = plx_data::pms::hubs_snapshot(&state);
+    let mut s = screen(snapshot.view());
+    s.snap.pos = 1.0;
+    s.snap_target = 1.0;
+    s.layout_grid();
+    let focus = Some(FocusKey { entry: s.entry, elem: s.rows[0].elems[10] });
+    let tick = |ms| ScreenEvent::Tick(Tick { ms, dt_us: 16_667 });
+    assert_eq!(page_requests(&step(&mut s, snapshot.view(), focus, &tick(0)).1), 1);
+    assert_eq!(page_requests(&step(&mut s, snapshot.view(), focus, &tick(17)).1), 0);
+    step(&mut s, snapshot.view(), focus, &ScreenEvent::StoreChanged(StoreId::LiveTv.ord(), 1));
+    assert_eq!(page_requests(&step(&mut s, snapshot.view(), focus, &tick(34)).1), 0,
+        "Live TV notice must not reset pending PMS shelf page requests");
+}
+
+#[test]
+fn hold_band_uses_catalog_row_indices_when_borrowed_shelf_is_present() {
+    let _guard = plx_base::testlock::serial();
+    let mut state = plx_data::pms::PmsState::default();
+    let adapter = Arc::new(plx_data::pms::PmsAdapter::default());
+    plx_data::pms::seed_grid_for_test(&mut state, &adapter, 60, 12);
+    let snapshot = plx_data::pms::hubs_snapshot(&state);
+    let tiles = vec![Arc::new(PmsMovie {
+        sid: plx_plex::plex::ServerId::from_raw(0),
+        rk: "ch1".into(),
+        title: "Ch 1".into(),
+        ..Default::default()
+    })];
+    let view = snapshot.view().with_shelf("live.tv.recent", "Recent channels", &tiles, 2);
+    let mut s = screen(view);
+    assert_eq!(s.rows.len(), 61);
+    s.snap.pos = 1.0;
+    s.snap_target = 1.0;
+    s.grid.scroll_y.pos = 20_000.0;
+    s.grid.scroll_target = 20_000.0;
+    s.layout_grid();
+    let focus = Some(FocusKey { entry: s.entry, elem: s.rows[59].elems[0] });
+    let tick = ScreenEvent::Tick(Tick { ms: 16, dt_us: 16_667 });
+    let got = holds(&step(&mut s, view, focus, &tick).1);
+    assert_eq!(got.len(), 1, "bottom scroll must emit a Hold band: {got:?}");
+    assert_eq!(got[0].1, 59, "Hold hi must use catalog row indices (0..59), excluding the borrowed Live TV shelf: {got:?}");
+
+    // When only a borrowed Live TV shelf is present (0 catalog rows), no HubsCmd::Hold should be emitted.
+    let empty = plx_data::pms::HubsSnapshot::empty_for_test();
+    let view = empty.view().with_shelf("live.tv.recent", "Recent channels", &tiles, 2);
+    let mut s = screen(view);
+    s.snap.pos = 1.0;
+    s.snap_target = 1.0;
+    s.layout_grid();
+    let focus = Some(FocusKey { entry: s.entry, elem: s.rows[0].elems[0] });
+    assert!(holds(&step(&mut s, view, focus, &tick).1).is_empty(),
+        "a Home with only a borrowed Live TV shelf must not emit HubsCmd::Hold");
+}
+
+#[test]
+fn compensating_catalog_and_extra_revision_moves_still_reproject_home() {
+    let _guard = plx_base::testlock::serial();
+    let mut state = plx_data::pms::PmsState::default();
+    let adapter = Arc::new(plx_data::pms::PmsAdapter::default());
+    plx_data::pms::seed_recent_window_for_test(&mut state, &adapter, 0, 12, true);
+    let snap1 = plx_data::pms::hubs_snapshot(&state);
+    let view1 = snap1.view().with_shelf("live.tv.recent", "Recent channels", &[], 1);
+    let mut s = screen(view1);
+    let before_elems = s.rows[0].elems.clone();
+
+    // Advance catalog_gen by 1 while dropping extra_revision (previously `(G).wrapping_add(1) == G+1`).
+    plx_data::pms::seed_recent_window_for_test(&mut state, &adapter, 12, 12, true);
+    let snap2 = plx_data::pms::hubs_snapshot(&state);
+    assert_ne!(snap2.view().catalog_generation(), snap1.view().catalog_generation());
+    assert!(s.sync_catalog_changed(&cx(snap2.view(), None)),
+        "compensating catalog_gen + extra_revision changes must still re-project");
+    assert_ne!(s.rows[0].elems, before_elems, "new window items must replace old elements");
+
+    // Same catalog_gen, extra toggles None -> Some(0).
+    let tiles = vec![Arc::new(PmsMovie {
+        sid: plx_plex::plex::ServerId::from_raw(0),
+        rk: "ch1".into(),
+        title: "Ch 1".into(),
+        ..Default::default()
+    })];
+    let with_zero = snap2.view().with_shelf("live.tv.recent", "Recent channels", &tiles, 0);
+    assert!(s.sync_catalog_changed(&cx(with_zero, None)),
+        "attaching with_shelf at revision 0 must re-project when extra changes from None to Some(0)");
+    assert_eq!(s.rows.len(), 2);
+}
+
+#[test]
+fn hold_band_anchors_nearest_catalog_row_when_only_extra_shelf_visible_and_forgets_when_catalog_empty() {
+    let _guard = plx_base::testlock::serial();
+    let mut state = plx_data::pms::PmsState::default();
+    let adapter = Arc::new(plx_data::pms::PmsAdapter::default());
+    let tiles = vec![Arc::new(PmsMovie {
+        sid: plx_plex::plex::ServerId::from_raw(0),
+        rk: "ch1".into(),
+        title: "Ch 1".into(),
+        ..Default::default()
+    })];
+
+    plx_data::pms::seed_grid_for_test(&mut state, &adapter, 60, 12);
+    let snap = plx_data::pms::hubs_snapshot(&state);
+    let view = snap.view().with_shelf("live.tv.recent", "Recent channels", &tiles, 2);
+    let mut s = screen(view);
+    s.snap.pos = 1.0;
+    s.snap_target = 1.0;
+    s.free = true;
+    s.layout_grid();
+    let delta = s.grid.shelves[59].base_y() + s.row_style(59).h + s.grid.shelves[59].under_band() + 10.0;
+    s.grid.scroll_y.pos += delta;
+    s.grid.scroll_target = s.grid.scroll_y.pos;
+    s.layout_grid();
+    assert!(s.grid.shelves[59].base_y() + s.row_style(59).h + s.grid.shelves[59].under_band() < 0.0,
+        "premise: all catalog rows are scrolled above the viewport");
+    assert!(s.grid.shelves[60].base_y() < plx_ui::consts::SCR_H,
+        "premise: only the trailing ExtraShelf is on screen");
+    let focus = Some(FocusKey { entry: s.entry, elem: s.rows[60].elems[0] });
+    let got = holds(&step(&mut s, view, focus, &ScreenEvent::Tick(Tick { ms: 16, dt_us: 16_667 })).1);
+    assert_eq!(got.len(), 1, "focused ExtraShelf must anchor a Hold band instead of defaulting to (0, 4): {got:?}");
+    assert_eq!(got[0].1, 59, "anchor must use nearest bottom catalog row 59: {got:?}");
+
+    // When catalog becomes temporarily empty while ExtraShelf remains, HoldBand is forgotten so
+    // returning to the exact same catalog re-emits Hold.
+    plx_data::pms::seed_grid_for_test(&mut state, &adapter, 2, 4);
+    let two = plx_data::pms::hubs_snapshot(&state);
+    let mut s2 = screen(two.view());
+    s2.snap.pos = 1.0;
+    s2.snap_target = 1.0;
+    s2.layout_grid();
+    let first = holds(&step(&mut s2, two.view(), None, &ScreenEvent::Tick(Tick { ms: 16, dt_us: 16_667 })).1);
+    assert_eq!(first, vec![(0, 1)]);
+
+    let empty = plx_data::pms::HubsSnapshot::empty_for_test();
+    let empty_with_extra = empty.view().with_shelf("live.tv.recent", "Recent channels", &tiles, 2);
+    let _ = step(&mut s2, empty_with_extra, None, &ScreenEvent::StoreChanged(StoreId::Hubs.ord(), empty_with_extra.catalog_generation().raw()));
+    assert!(holds(&step(&mut s2, empty_with_extra, None, &ScreenEvent::Tick(Tick { ms: 33, dt_us: 16_667 })).1).is_empty());
+
+    let _ = step(&mut s2, two.view(), None, &ScreenEvent::StoreChanged(StoreId::Hubs.ord(), two.view().catalog_generation().raw()));
+    s2.snap.pos = 1.0;
+    s2.snap_target = 1.0;
+    s2.layout_grid();
+    let restored = holds(&step(&mut s2, two.view(), None, &ScreenEvent::Tick(Tick { ms: 50, dt_us: 16_667 })).1);
+    assert_eq!(restored, vec![(0, 1)], "emptying catalog must forget HoldBand so restoring catalog re-emits Hold");
+}
+
+#[test]
+fn browse_store_change_reprojects_only_on_view_key_change_and_keeps_page_requests() {
+    let _guard = plx_base::testlock::serial();
+    let mut state = plx_data::pms::PmsState::default();
+    let adapter = Arc::new(plx_data::pms::PmsAdapter::default());
+    plx_data::pms::seed_recent_window_for_test(&mut state, &adapter, 0, 12, true);
+    let snap = plx_data::pms::hubs_snapshot(&state);
+    let pinned = snap.view().with_shelf("live.tv.recent", "Recent channels", &[], 1);
+    let mut s = screen(pinned);
+    s.snap.pos = 1.0;
+    s.snap_target = 1.0;
+    s.layout_grid();
+    let focus = Some(FocusKey { entry: s.entry, elem: s.rows[0].elems[10] });
+    let tick = |ms| ScreenEvent::Tick(Tick { ms, dt_us: 16_667 });
+    assert_eq!(page_requests(&step(&mut s, pinned, focus, &tick(0)).1), 1);
+    assert_eq!(page_requests(&step(&mut s, pinned, focus, &tick(17)).1), 0);
+
+    let page_damage = |s: &mut HomeScreen, view: HubsView<'_>, event: &ScreenEvent<TestHost>| {
+        let context = cx(view, focus);
+        let mut out = Vec::new();
+        let mut present = plx_machine::present::Present::new();
+        {
+            let mut fx = Effects::new(&mut out, plx_machine::machine::MachineId::Instance(InstanceId(9)), &mut present);
+            Machine::<TestHost>::step(s, event, &context, &mut fx);
+        }
+        present.page_damaged()
+    };
+
+    // Unrelated Browse update (same view_key) neither invalidates nor re-projects.
+    let epoch_before = s.projection_epoch;
+    assert!(!page_damage(&mut s, pinned, &ScreenEvent::StoreChanged(StoreId::Browse.ord(), 1)),
+        "unchanged view_key on Browse StoreChanged must not raise damage");
+    assert_eq!(s.projection_epoch, epoch_before);
+
+    // Browse toggled live_tv_pinned off (view_key changed without Hubs changing): re-projects,
+    // raises Landing damage, and keeps pending PMS shelf page requests intact.
+    let unpinned = snap.view();
+    assert!(page_damage(&mut s, unpinned, &ScreenEvent::StoreChanged(StoreId::Browse.ord(), 2)),
+        "Browse toggling with_shelf must re-project and invalidate Home");
+    assert!(s.projection_epoch > epoch_before);
+    assert_eq!(page_requests(&step(&mut s, unpinned, focus, &tick(34)).1), 0,
+        "Browse notice must not reset pending PMS shelf page requests");
 }
 
 #[test]
@@ -5546,7 +5819,7 @@ fn a_held_right_over_a_sliding_window_never_moves_the_row_under_the_focus() {
                 offset += 12;
                 plx_data::pms::seed_recent_window_for_test(&mut state, &adapter, offset, 24, true);
                 snap = plx_data::pms::hubs_snapshot(&state);
-                step(&mut s, snap.view(), Some(key), &ScreenEvent::StoreChanged(StoreId::Hubs.ord(), snap.view().generation));
+                step(&mut s, snap.view(), Some(key), &ScreenEvent::StoreChanged(StoreId::Hubs.ord(), snap.view().catalog_generation().raw()));
             }
             if key_due && !key_first { press!(); }
             let (_, out, _) = step(&mut s, snap.view(), Some(key), &ScreenEvent::Tick(Tick { ms, dt_us: 16_667 }));
@@ -5656,7 +5929,7 @@ fn no_landing_ever_leaves_the_focused_card_outside_the_window() {
             for fx in &out {
                 match &fx.fx {
                     Fx::App(AppFx::Store(StoreId::Hubs, StoreCmd::Hubs(HubsCmd::Page { before, seen, .. }))) => {
-                        let current = plx_data::pms::hubs_snapshot(&state).view().generation;
+                        let current = plx_data::pms::hubs_snapshot(&state).view().catalog_generation();
                         if *seen == current && pending.is_none() {
                             pending = Some((frame + 1 + rng.below(300) as u32, *before));
                         }
@@ -5665,8 +5938,8 @@ fn no_landing_ever_leaves_the_focused_card_outside_the_window() {
                     _ => {}
                 }
             }
-            if latest.view().generation != captured.view().generation {
-                step(&mut s, latest.view(), Some(key), &ScreenEvent::StoreChanged(StoreId::Hubs.ord(), latest.view().generation));
+            if latest.view().view_key() != captured.view().view_key() {
+                step(&mut s, latest.view(), Some(key), &ScreenEvent::StoreChanged(StoreId::Hubs.ord(), latest.view().catalog_generation().raw()));
                 // the engine reseats a focus whose element left the page; it must not have to
                 let seated = Focusable::<TestHost>::reconcile(&s, key, &cx(latest.view(), Some(key)));
                 assert_eq!(seated, key, "{at}: the landing took the focused card out of the window");
@@ -6183,7 +6456,10 @@ fn deck_home(items: usize) -> (plx_data::pms::PmsState, std::sync::Arc<plx_data:
 fn publish(state: &mut plx_data::pms::PmsState, adapter: &std::sync::Arc<plx_data::pms::PmsAdapter>,
     focused_hub: Option<usize>) -> bool {
     plx_data::pms::run(state, adapter, plx_data::stores::hubs::HubsCmd::Publish {
-        home_top_visible: true, focused_hub, press_live: false }).changed
+        home_top_visible: true,
+        focused_hub: focused_hub.map(plx_data::pms::CatalogRow::from_index_for_test),
+        press_live: false,
+    }).changed
 }
 
 #[test]
@@ -6374,7 +6650,7 @@ fn assert_element_map_is_the_rows(s: &HomeScreen, view: HubsView<'_>) {
         assert_eq!(projection.elems.len(), hub.items.len().min(MAX_ITEMS), "row {row} has a tile per card");
         for (col, item) in hub.items.iter().take(MAX_ITEMS).enumerate() {
             let item_ref = if item.rk.is_empty() {
-                ItemRef::Slot { generation: view.generation, ordinal: col as u32 }
+                ItemRef::Slot { generation: view.catalog_generation().raw(), ordinal: col as u32 }
             } else {
                 ItemRef::Item { sid: item.sid, rk: &item.rk }
             };
@@ -6677,7 +6953,7 @@ fn home_resting_on(
 fn return_over(s: &mut HomeScreen, state: &plx_data::pms::PmsState, from: u32, frames: u32) -> Vec<(Option<String>, f32)> {
     let snapshot = plx_data::pms::hubs_snapshot(state);
     let view = snapshot.view();
-    let _ = step(s, view, None, &ScreenEvent::StoreChanged(StoreId::Hubs.ord(), view.generation));
+    let _ = step(s, view, None, &ScreenEvent::StoreChanged(StoreId::Hubs.ord(), view.catalog_generation().raw()));
     let _ = step(s, view, None, &ScreenEvent::Uncover);
     (from..from + frames)
         .map(|frame| {
@@ -7326,7 +7602,7 @@ fn live_tv_shelf_is_absent_when_there_are_no_channels() {
     let snapshot = plx_data::pms::hubs_snapshot(&state);
     let live = plx_data::stores::livetv::LiveTvStore::default();
     let lineup = live.view();
-    let view = snapshot.view().with_shelf(plx_data::livetv::LIVE_TV_HUB, plx_os::i18n::msg::browse_home_live_tv(), lineup.tiles, lineup.revision());
+    let view = snapshot.view().with_shelf(plx_data::livetv::LIVE_TV_HUB, plx_os::i18n::msg::browse_livetv_recent(), lineup.recent_tiles, lineup.revision());
     assert_eq!(view.hub_count(), 0);
     assert!(screen(view).rows.is_empty());
 }
@@ -7868,4 +8144,92 @@ fn a_press_is_armed_on_the_hero_when_it_is_live_and_its_owner_is_one_of_this_pag
     assert!(!s.hero_press_armed(&PressRead::default()));
     assert!(!s.hero_press_armed(&press_on(&s, s.rows[0].elems[0])), "a shelf card");
     assert!(!s.hero_press_armed(&PressRead { owner: None, ..press_on(&s, HERO_PLAY_ELEM) }), "no owner");
+}
+
+struct LiveTestHost;
+
+impl Host for LiveTestHost {
+    type Arg = TestArg;
+    type Fx = AppFx;
+    type Msg = super::super::registry::AppMsg;
+    type Elem = u32;
+    type Views<'a> = (
+        HubsView<'a>,
+        Option<plx_data::livetv::LiveTvView<'a>>,
+        Option<plx_ui::fmt::Wall>,
+        &'a crate::registry::ScreenInputs,
+    );
+    type Init = super::super::family::NoInit;
+    type Memory = PageMemory;
+}
+
+impl crate::registry::ScreenInputsLike for LiveTestHost {
+    fn screen_inputs<'a>(cx: &Cx<'a, Self>) -> &'a crate::registry::ScreenInputs { cx.views.3 }
+}
+
+impl HomeLike for LiveTestHost {
+    fn clock_facts<'a>(_cx: &Cx<'a, Self>) -> Option<&'a plx_plex::plex::ClockFacts> { None }
+    fn hubs<'a>(cx: &Cx<'a, Self>) -> HubsView<'a> { cx.views.0 }
+    fn home_livetv<'a>(cx: &Cx<'a, Self>) -> Option<plx_data::livetv::LiveTvView<'a>> { cx.views.1 }
+    fn home_wall(cx: &Cx<'_, Self>) -> Option<plx_ui::fmt::Wall> { cx.views.2 }
+}
+
+#[test]
+fn recent_channels_row_draws_channel_plates_live_caption_and_places_at_bottom_by_default() {
+    let _guard = plx_base::testlock::serial();
+    let mut state = plx_data::pms::PmsState::default();
+    let adapter = std::sync::Arc::new(plx_data::pms::PmsAdapter::default());
+    plx_data::pms::seed_for_test(&mut state, &adapter, 2, plx_data::pms::HubState::Ready);
+    let snapshot = plx_data::pms::hubs_snapshot(&state);
+    let channel = plx_data::livetv::Channel {
+        sid: plx_plex::plex::ServerId::from_raw(1),
+        dvr: "7".into(),
+        channel: "C101".into(),
+        vcn: "101".into(),
+        name: "Family Channel".into(),
+        thumb: "/thumb/ch101".into(),
+        airings: plx_data::livetv::Airings::on_then(
+            plx_data::livetv::LiveAiring::new("Morning Show", 1_000, 4_600),
+            Vec::new(),
+        ),
+    };
+    let mut live = plx_data::stores::livetv::LiveTvStore::default();
+    live.install_for_test(vec![channel]);
+    let base = live.view();
+    let lineup = base.for_test_with_recent_tiles(base.channels, base.tiles);
+    let view = snapshot.view().with_shelf(
+        plx_data::livetv::LIVE_TV_HUB,
+        plx_os::i18n::msg::browse_livetv_recent(),
+        lineup.recent_tiles,
+        lineup.revision(),
+    );
+    let wall = plx_ui::fmt::Wall::from_secs(2_200, 0); // 20m started, 40m left
+    let inputs: &'static crate::registry::ScreenInputs = Box::leak(Box::new(crate::registry::capture_fixture()));
+    let live_cx: Cx<'_, LiveTestHost> = Cx {
+        views: (view, Some(lineup), Some(wall), inputs),
+        tick: Tick { ms: 16, dt_us: 16_000 },
+        measure: &FixtureMeasure,
+        press: PressRead::default(),
+        modal: Default::default(), page_image: Default::default(), hold_hint: Default::default(),
+        focus: FocusRead::default(),
+        owner: InputOwner::Entry(EntryId(7)),
+    };
+    let mut s = HomeScreen::new(EntryId(7), InstanceId(9));
+    s.sync_catalog(&live_cx);
+    s.layout_grid();
+
+    let last = s.rows.len() - 1;
+    assert!(last >= 1 && is_live_hub(&s.rows[last].identity), "Recent channels sits at the bottom by default");
+    let st = s.row_style(last);
+    assert_eq!((st.w, st.h, st.gap), (plx_ui::cards::RowStyle::CHANNEL.w, plx_ui::cards::RowStyle::CHANNEL.h, plx_ui::cards::RowStyle::CHANNEL.gap));
+    assert_eq!((st.w, st.h), (250.0, 140.0));
+
+    let cards = s.cards_with(&live_cx, view, last);
+    assert!(matches!(CardSource::<LiveTestHost>::art(&cards, 0),
+        Art::Channel { sid: 1, logo: "/thumb/ch101", number: "101", name: "Family Channel" }));
+    assert_eq!(CardSource::<LiveTestHost>::progress(&cards, 0), None);
+    let label = CardSource::<LiveTestHost>::label(&cards, 0);
+    assert_eq!(label.title.as_deref(), Some(c"On now: Morning Show"));
+    let expected_line = plx_ui::fmt::airing_line(plx_ui::fmt::Airing::Tile, 1_000, 4_600, wall).unwrap();
+    assert_eq!(label.caption.as_ref().map(|s| s.to_str().unwrap()), Some(expected_line.as_str()));
 }

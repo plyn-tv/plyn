@@ -1368,6 +1368,60 @@ fn a_landing_that_changed_nothing_the_shelf_sees_restarts_the_ladder_and_is_aske
     assert!((gaps[0] - 0.25).abs() < 0.05, "{gaps:?}");
 }
 
+#[test]
+fn page_cancel_is_silent_after_a_leading_landing_brings_offset_to_zero() {
+    let mut r = settled::<Shelf>(30);
+    r.land_focus(101, By::Dir);
+    assert_eq!(page_frame(&mut r, 12, true), Some(PageEdge::Before));
+    assert!(r.sect.has_page_request());
+    // Leading landing brings window offset to 0 and advances page_epoch.
+    r.src.epoch += 1;
+    assert_eq!(cancel_frame(&mut r, 0, true), None, "a landing settles the flight so offset=0 must not trigger CancelPage");
+    assert!(!r.sect.has_page_request());
+}
+
+#[test]
+fn page_cancel_is_silent_after_a_trailing_landing_ends_the_list() {
+    let mut r = settled::<Shelf>(30);
+    r.src.more = true;
+    r.land_focus(129, By::Dir);
+    assert_eq!(page_frame(&mut r, 0, true), Some(PageEdge::After));
+    assert!(r.sect.has_page_request());
+    // Trailing landing finishes the list (`more = false`) and advances page_epoch.
+    r.src.epoch += 1;
+    r.src.more = false;
+    r.land_focus(110, By::Dir);
+    assert_eq!(cancel_frame(&mut r, 0, true), None, "a landing settles the flight so more=false must not trigger CancelPage");
+    assert!(!r.sect.has_page_request());
+}
+
+#[test]
+fn page_ask_fires_after_early_lookahead_want_was_rejected_before_reaching_edge() {
+    let mut r = settled::<Shelf>(11);
+    r.src.more = true;
+    // Focus card 0 (`end` already exceeds `len=11`, so `Want` fires, while focus is outside the
+    // trailing edge zone and pending cell sits past SCR_W): `page_ask` rejects and must not latch.
+    r.land_focus(100, By::Dir);
+    assert_eq!(page_frame(&mut r, 0, true), None, "not at trailing edge yet");
+    assert!(!r.sect.has_page_request(), "rejected Want must not latch ShelfPaging");
+    // Step to card 5 (`5 + PAGE_EDGE_CARDS(6) >= 11`, scroll_x unchanged at 0.0): now at trailing edge.
+    r.land_focus(105, By::Dir);
+    assert_eq!(page_frame(&mut r, 0, true), Some(PageEdge::After), "reaching trailing edge must emit PageEdge::After");
+}
+
+#[test]
+fn page_ask_after_landing_does_not_immediately_repeat_on_the_next_frame() {
+    let mut r = settled::<Shelf>(30);
+    r.src.more = true;
+    r.land_focus(129, By::Dir);
+    // Clock is well past the first rung (250 ms) when a landing settles the flight.
+    r.ms = 4800;
+    assert_eq!(page_frame(&mut r, 0, true), Some(PageEdge::After));
+    r.src.epoch += 1;
+    assert_eq!(page_frame(&mut r, 0, true), Some(PageEdge::After), "landing re-arms at once");
+    assert_eq!(page_frame(&mut r, 0, true), None, "the very next frame (+16 ms) must not repeat prematurely");
+}
+
 // ---- the loading edge: placeholders where the list goes on ------------------------------------
 
 /// How many skeleton cards the shelf paints that are not real cards: every card draws through the
@@ -6024,4 +6078,159 @@ fn focusing_a_tile_moves_no_other_tile_at_any_pop_progress() {
         let popped = Section::place(&r.sect, &r.cx(), &r.src, 102, At::Drawn).expect("the focused card").rect;
         assert!(popped.w > rest[2].w * 1.05, "the focused card did grow (style w={})", style.w);
     }
+}
+
+#[test]
+fn shelf_culls_cards_ghosts_and_pending_outside_cull_rect_except_when_recording_or_discovering() {
+    use crate::frame::backdrop::{self, Sources};
+    use std::{cell::RefCell, rc::Rc};
+    let _guard = plx_base::testlock::serial();
+    // Shelf with animated landings so we have resting cards, focused card, ghosts, and pending tiles.
+    let mut r = Rig::<Shelf> {
+        sect: Shelf::new(ENTRY, RowStyle::HOME).animate_landings(true),
+        src: Cards::new(vec![100, 101, 102, 103], true),
+        view: FixtureView::default(),
+        focus: None,
+        press: 1.0,
+        pressed: None,
+        ms: 0,
+        modal: Default::default(),
+        page_image: Default::default(),
+    };
+    r.land_focus(101, By::Restore);
+    r.run(2);
+    // Remove card 102 to produce a ghost.
+    r.src.elems.retain(|&e| e != 102);
+    r.run(1);
+    assert!(r.sect.has_ghosts(), "premise: a removed card produces a ghost");
+    let ghosts = Cards::new(vec![102], false);
+
+    // Cull rect completely below SHELF_AT (y=200..575 + label band): nothing should paint for root painter.
+    let off_cull = Some([0.0, 900.0, 1920.0, 180.0]);
+    plx_gfx::gfx::with_cull_rect(off_cull, || {
+        let cx = r.cx();
+        let f = DrawFrame::new(&cx, Painter::root());
+        r.src.drawn.borrow_mut().clear();
+        ghosts.drawn.borrow_mut().clear();
+        let (_, ph) = crate::placeholder::capture(|| {
+            r.sect.paint_ghosts(&f, f.painter, &ghosts, SHELF_AT);
+            r.sect.paint_resting(&f, f.painter, &r.src, SHELF_AT);
+            r.sect.paint_focused(&f, f.painter, &r.src, SHELF_AT);
+        });
+        assert!(r.src.drawn.borrow().is_empty(), "resting and focused cards must cull outside CULL_RECT: {:?}", r.src.drawn.borrow());
+        assert!(ghosts.drawn.borrow().is_empty(), "ghosts must cull outside CULL_RECT: {:?}", ghosts.drawn.borrow());
+        assert_eq!(ph.count, 0, "pending cells must cull outside CULL_RECT");
+
+        // Recording painter must NOT cull.
+        let rec_f = DrawFrame::new(&cx, Painter::recording());
+        r.src.drawn.borrow_mut().clear();
+        ghosts.drawn.borrow_mut().clear();
+        r.sect.paint_ghosts(&rec_f, rec_f.painter, &ghosts, SHELF_AT);
+        r.sect.paint_resting(&rec_f, rec_f.painter, &r.src, SHELF_AT);
+        r.sect.paint_focused(&rec_f, rec_f.painter, &r.src, SHELF_AT);
+        assert!(!r.src.drawn.borrow().is_empty(), "recording must not cull");
+        assert!(!ghosts.drawn.borrow().is_empty(), "recording must not cull ghosts");
+
+        // Backdrop discovery walk must NOT cull.
+        let sources = Rc::new(RefCell::new(Sources::default()));
+        sources.borrow_mut().begin(vec![]);
+        let _walk = backdrop::discover(sources);
+        r.src.drawn.borrow_mut().clear();
+        ghosts.drawn.borrow_mut().clear();
+        let (_, ph_disc) = crate::placeholder::capture(|| {
+            r.sect.paint_ghosts(&f, f.painter, &ghosts, SHELF_AT);
+            r.sect.paint_resting(&f, f.painter, &r.src, SHELF_AT);
+            r.sect.paint_focused(&f, f.painter, &r.src, SHELF_AT);
+        });
+        assert!(!r.src.drawn.borrow().is_empty(), "discovering must not cull");
+        assert!(!ghosts.drawn.borrow().is_empty(), "discovering must not cull ghosts");
+        assert!(ph_disc.count > 0, "discovering must still paint pending placeholders");
+    });
+
+    // Cull rect covering only card 101's focused label band keeps focused card 101 alive.
+    let focused_label_cull = Some([0.0, SHELF_AT.y + RowStyle::HOME.h + 20.0, 1920.0, 60.0]);
+    plx_gfx::gfx::with_cull_rect(focused_label_cull, || {
+        let cx = r.cx();
+        let f = DrawFrame::new(&cx, Painter::root());
+        r.src.drawn.borrow_mut().clear();
+        r.sect.paint_focused(&f, f.painter, &r.src, SHELF_AT);
+        assert_eq!(
+            r.src.drawn.borrow().iter().map(|(e, _)| *e).collect::<Vec<_>>(),
+            vec![101],
+            "focused card overlapping label-band CULL_RECT must still draw"
+        );
+    });
+}
+
+#[test]
+fn shelf_label_cull_keeps_unfocused_cast_card_visible_when_cull_rect_overlaps_credit_band() {
+    let _guard = plx_base::testlock::serial();
+    let cast_reach = 116.0;
+    let label_band_cull = Some([0.0, SHELF_AT.y + RowStyle::CAST.h + 70.0, 1920.0, 80.0]);
+
+    let make_rig = |reach: Option<f32>| {
+        let sect = Shelf::new(ENTRY, RowStyle::CAST);
+        let sect = match reach {
+            Some(h) => sect.label_cull(h),
+            None => sect,
+        };
+        let mut r = Rig::<Shelf> {
+            sect,
+            src: Cards::new(vec![100, 101], false),
+            view: FixtureView::default(),
+            focus: None,
+            press: 1.0,
+            pressed: None,
+            ms: 0,
+            modal: Default::default(),
+            page_image: Default::default(),
+        };
+        r.run(2);
+        r
+    };
+
+    let without_reach = make_rig(None);
+    let with_reach = make_rig(Some(cast_reach));
+    plx_gfx::gfx::with_cull_rect(label_band_cull, || {
+        let cx = without_reach.cx();
+        let f = DrawFrame::new(&cx, Painter::root());
+        without_reach.src.drawn.borrow_mut().clear();
+        without_reach.sect.paint_resting(&f, f.painter, &without_reach.src, SHELF_AT);
+        assert!(
+            without_reach.src.drawn.borrow().is_empty(),
+            "without label_cull, unfocused CAST cards must cull when CULL_RECT is past tile + shadow: {:?}",
+            without_reach.src.drawn.borrow()
+        );
+
+        let cx = with_reach.cx();
+        let f = DrawFrame::new(&cx, Painter::root());
+        with_reach.src.drawn.borrow_mut().clear();
+        with_reach.sect.paint_resting(&f, f.painter, &with_reach.src, SHELF_AT);
+        assert_eq!(
+            with_reach.src.drawn.borrow().iter().map(|(e, _)| *e).collect::<Vec<_>>(),
+            vec![100, 101],
+            "with label_cull, unfocused CAST cards overlapping credit-band CULL_RECT must still draw"
+        );
+    });
+}
+
+#[test]
+fn heading_visible_culls_outside_cull_rect_and_keeps_recording_and_discovering() {
+    use crate::frame::backdrop::{self, Sources};
+    use std::{cell::RefCell, rc::Rc};
+    let _guard = plx_base::testlock::serial();
+
+    assert!(super::heading_visible(Painter::root(), 200.0));
+    plx_gfx::gfx::with_cull_rect(Some([0.0, 500.0, 1920.0, 200.0]), || {
+        assert!(!super::heading_visible(Painter::root(), 200.0));
+        // Overlaps via -24..+72 vertical slack.
+        assert!(super::heading_visible(Painter::root(), 440.0));
+        assert!(super::heading_visible(Painter::root().translate(0.0, 300.0), 200.0));
+        assert!(super::heading_visible(Painter::recording(), 200.0));
+
+        let sources = Rc::new(RefCell::new(Sources::default()));
+        sources.borrow_mut().begin(vec![]);
+        let _walk = backdrop::discover(sources);
+        assert!(super::heading_visible(Painter::root(), 200.0));
+    });
 }

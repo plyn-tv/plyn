@@ -85,7 +85,7 @@ impl Shell for TizenShell {
     /// webOS Interface resolution setting does not exist here, so it is the canvas, with no retry).
     fn window(&self, _stored: Option<(std::os::raw::c_int, std::os::raw::c_int)>) -> WindowPlan {
         WindowPlan {
-            title: c"plxnative",
+            title: c"Plyn",
             placement: Placement::Panel {
                 size: (plx_base::surface::LOGICAL_W as std::os::raw::c_int, plx_base::surface::LOGICAL_H as std::os::raw::c_int),
                 fallback: None,
@@ -153,6 +153,9 @@ impl Shell for TizenShell {
         if !self.hosted.on_host(Box::new(crate::ime::hide)) {
             log("surface: the keyboard hide was not queued (the host is stopping or refused it)");
         }
+    }
+    fn uses_sdl_audio(&self) -> bool {
+        false
     }
 }
 

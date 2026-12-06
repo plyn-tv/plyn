@@ -895,7 +895,12 @@ impl RecommendedScreen {
     /// changed key on every loop iteration, and the film's frames depended on how many iterations
     /// a frame took.
     fn send_hold<H: LibraryLike>(&mut self, target: SectionAddress, cx: &Cx<'_, H>, fx: &mut Effects<'_, H>) {
-        if self.shelves.is_empty() { return; }
+        if self.shelves.is_empty() {
+            if let Some((_, band)) = &mut self.hold_sent {
+                band.forget();
+            }
+            return;
+        }
         let origin = run_top(self.scroll.pos);
         let seen = self.run.window(-origin, SCR_H - origin);
         let focused = cx.focus.current.filter(|key| key.entry == self.entry)
@@ -1061,7 +1066,7 @@ impl RecommendedScreen {
                     self.scroll.step(self.scroll_target, K_SCROLL, dt);
                     self.relayout(focused);
                     let hint = self.hint_input(cx);
-                    if let Some(event) = self.hold_hint.step(hint, tick.ms, dt, &mut |ev| fx.note(ev), cx.hold_hint) {
+                    if let Some(event) = self.hold_hint.step(hint, tick.ms, dt, &mut |ev| fx.note(ev), cx.hold_hint, cx.modal) {
                         fx.push(Fx::HoldHint(event));
                     }
                     // The page's own first seat: the first row, once there is one.
@@ -1459,6 +1464,7 @@ impl<H: LibraryLike> Screen<H> for RecommendedScreen {
     // The heartbeat's `route=` word and the focus probe's screen both read this: it is the
     // library family's word, so a scene that greps `route=library` keeps matching.
     fn glides(&self) -> bool { true }
+    fn held_step_ms(&self) -> Option<u32> { Some(crate::registry::CARD_REPEAT_MS) }
     fn name(&self) -> &'static str { "library" }
     /// Its own id namespace: `name()` is the word the Library shares, and an id names its owner.
     fn a11y_ns(&self) -> &'static str { "recommended" }

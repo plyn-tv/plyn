@@ -94,7 +94,7 @@ const SDL: InitHooks = InitHooks {
     gl: GlProfile::Es2,
 };
 
-/// The webOS window ask: the process-shaped title every log, `pidof` recipe and skill already uses, and a
+/// The webOS window ask: the product title (`"Plyn"`), and a
 /// panel at the canvas size unless a webOS 1-3 owner picked a smaller Interface resolution (or the debug
 /// drawable trigger asked for one), retried once at the canvas if the set refuses it.
 fn window(stored: Option<(c_int, c_int)>) -> WindowPlan {
@@ -104,7 +104,7 @@ fn window(stored: Option<(c_int, c_int)>) -> WindowPlan {
 /// The plan for a panel of `size`: the fallback is what keeps a stored size the set will not give from
 /// bricking the launch, so it is part of the plan, not a separate step the caller could forget.
 fn plan_for(size: (c_int, c_int)) -> WindowPlan {
-    WindowPlan { title: c"plxnative", placement: Placement::Panel { size, fallback: window_fallback(size) } }
+    WindowPlan { title: c"Plyn", placement: Placement::Panel { size, fallback: window_fallback(size) } }
 }
 
 /// The canvas the interface is authored at, which is the window a webOS 4+ set always gets.
@@ -195,6 +195,14 @@ impl Shell for WebosShell {
     }
     fn clear_opaque_region(&self) {
         crate::system::clear_opaque_region();
+    }
+    fn show_keyboard(&self) {
+        // LG's first raise fills its keyboard record from one Wayland dispatch and reads it unzeroed if
+        // that dispatch missed the compositor's reply (`docs/search.md`, trap 4). Two pumps leave the
+        // queue and the socket empty first: the first dispatches what is queued, the second what waits.
+        plx_shell_sdl::event::pump();
+        plx_shell_sdl::event::pump();
+        plx_shell_sdl::text::start_input();
     }
     fn pump_bus(&self) {
         crate::system::ls2_pump();
@@ -352,7 +360,7 @@ mod tests {
     fn the_plan_for_a_smaller_panel_carries_the_native_fallback() {
         for size in [(1600, 900), (1280, 720), (960, 540)] {
             let plan = super::plan_for(size);
-            assert_eq!(plan.title, c"plxnative");
+            assert_eq!(plan.title, c"Plyn");
             assert!(
                 matches!(plan.placement, super::Placement::Panel { size: s, fallback: Some(f) } if s == size && f == super::CANVAS),
                 "{size:?}"
@@ -393,6 +401,34 @@ mod tests {
             assert!(plx_base::paths::session_candidates().contains(&migration), "the two spellings agree");
         }
         assert_ne!(SERVICES.libraries, plx_os::tv::Libraries::NONE, "a television has libcurl and EGL");
+    }
+
+    /// **The keyboard rises after two pumps** (`docs/search.md`, trap 4): LG's first raise reads its keyboard
+    /// record unzeroed unless the Wayland connection is drained. Reads the source, like the test below,
+    /// because no host test can run LG's SDL.
+    #[test]
+    fn the_webos_shell_drains_the_connection_before_raising_the_keyboard() {
+        let source = include_str!("port.rs");
+        let body = source
+            .split_once(concat!("fn show_", "keyboard(&self) {"))
+            .expect("the webOS shell raises the keyboard itself")
+            .1
+            .split_once("\n    }\n")
+            .expect("the end of the method")
+            .0;
+        let calls: Vec<&str> = body
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.starts_with("//") && !l.is_empty())
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                "plx_shell_sdl::event::pump();",
+                "plx_shell_sdl::event::pump();",
+                "plx_shell_sdl::text::start_input();"
+            ]
+        );
     }
 
     /// **The two LG hooks are the webOS platform's `SDL`, handed in the order SDL needs.** The shell crate

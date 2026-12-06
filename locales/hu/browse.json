@@ -176,7 +176,7 @@
   "browse.auth.insecure": "A Plex-szerver megvan, de HTTPS-kapcsolat nem jött létre. Ellenőrizze, hogy a szerver engedi-e a biztonságos kapcsolatot.",
   "browse.auth.no_access": "{profile} nem fér hozzá a szerverhez",
   "browse.auth.no_source_access": "{profile} nem fér hozzá ehhez a szerverhez",
-  "browse.auth.tls_untrusted": "Ez a TV nem bízik meg a szerver biztonsági tanúsítványában. Frissítse a PlxNative-ot, és próbálja újra.",
+  "browse.auth.tls_untrusted": "Ez a TV nem bízik meg a szerver biztonsági tanúsítványában. Frissítse a Plynt, és próbálja újra.",
   "browse.kind.episodes": "Epizódok",
   "browse.kind.collections": "Gyűjtemények",
   "browse.kind.films": "Filmek",
@@ -304,5 +304,9 @@
   "browse.delete.forbidden": "A szerver megtagadta a törlést. Jelentkezz be tulajdonosként, és ellenőrizd, hogy a médiatörlés engedélyezve van-e.",
   "browse.delete.missing": "Az elem már nem létezik a szerveren. Frissítsd a könyvtárat.",
   "browse.delete.uncertain": "A szerver nem erősítette meg a törlést. Újabb próbálkozás előtt frissítsd a könyvtárat.",
-  "browse.delete.changed": "A profilod vagy a kapcsolat megváltozott. Törlés előtt nyisd meg újra az elem menüjét."
+  "browse.delete.changed": "A profilod vagy a kapcsolat megváltozott. Törlés előtt nyisd meg újra az elem menüjét.",
+  "browse.livetv.channel_count": {
+    "one": "{count} csatorna",
+    "other": "{count} csatorna"
+  }
 }

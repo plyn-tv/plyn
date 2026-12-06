@@ -8050,7 +8050,7 @@ pub fn external_player_readout(ps: &PlaybackSession) -> ExternalPlayerReadout {
                     has_prev: false,
                     has_next: false,
                     live: req.live.is_some(),
-                    rate_permille: ps.requested_rate_permille,
+                    rate_permille: 1000,
                 };
             }
         }
@@ -8118,7 +8118,8 @@ pub fn external_player_readout(ps: &PlaybackSession) -> ExternalPlayerReadout {
         has_prev,
         has_next,
         live: ps.cur_live.is_some() || ps.request.as_ref().is_some_and(|r| r.live.is_some()),
-        rate_permille: ps.requested_rate_permille,
+        rate_permille: crate::player::effective_playback_rate(ps)
+            .unwrap_or_else(|| crate::player::play_rate_permille(ps)),
     }
 }
 /// The streamed item's Media video/audio codec, so the player picks the H265 Load payload for a

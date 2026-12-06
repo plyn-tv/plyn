@@ -2204,7 +2204,7 @@ fn external_player_readout_maps_idle_preview_resolving_playing_paused_and_stoppe
     assert!(playing.first_frame_shown);
     assert_eq!((playing.pq_id.as_str(), playing.pq_item_id.as_str(), playing.pq_version), ("88", "7002", 6));
     assert_eq!((playing.audio_stream_id, playing.subtitle_stream_id), (201, 301));
-    assert_eq!((playing.has_prev, playing.has_next, playing.rate_permille), (true, true, 1250));
+    assert_eq!((playing.has_prev, playing.has_next, playing.rate_permille), (true, true, 1000));
 
     assert!(ps.ingest_attempt_facts(
         attempt,
@@ -2249,6 +2249,7 @@ fn external_player_readout_maps_idle_preview_resolving_playing_paused_and_stoppe
     assert_eq!((resolving.time_ms, resolving.duration_ms), (30_000, 0));
     assert!(!resolving.first_frame_shown);
     assert!(!resolving.has_prev && !resolving.has_next && !resolving.live);
+    assert_eq!(resolving.rate_permille, 1000);
 
     // Post-plan Resolving (same item already landed, waiting on release queue) keeps session queue/duration/tracks.
     ps.cur_rk = "99".into();
@@ -2278,6 +2279,7 @@ fn external_player_readout_maps_idle_preview_resolving_playing_paused_and_stoppe
         plx_playback_contract::feed::FeedRaw {
             frames: 5,
             playpos_ns: 45_000_000_000,
+            applied_rate_permille: 1250,
             ..plx_playback_contract::feed::FeedRaw::IDLE
         },
     ));
@@ -2294,6 +2296,7 @@ fn external_player_readout_maps_idle_preview_resolving_playing_paused_and_stoppe
     ));
     let feed_paused = external_player_readout(&ps);
     assert_eq!(feed_paused.state, ExternalPlaybackState::Paused);
+    assert_eq!(feed_paused.rate_permille, 1250);
 
     ps.step_readout(crate::player::readout::ReadoutEvent::SessionReset);
     ps.begin_attempt_view(RouteStartAttempt::fixture_n(3), crate::player::attempt_view::Backend::Feed);

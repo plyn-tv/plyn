@@ -242,12 +242,25 @@ const LOG_MODE: u32 = 0o640;
 /// depend on the umask and an append target that survived from a 0600 release is corrected on its
 /// first write.
 pub fn open_log_append(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    open_log_append_checked(path, None)
+}
+
+/// Open a support log at 0640 only if its group is the app's effective group. A new file starts
+/// at 0600 because the filesystem may inherit its group from the parent directory.
+pub fn open_app_group_log_append(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    open_log_append_checked(path, Some(unsafe { libc::getegid() }))
+}
+
+fn open_log_append_checked(
+    path: &std::path::Path,
+    group: Option<u32>,
+) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
     let open = |create: bool| {
         let mut options = std::fs::OpenOptions::new();
         options.append(true).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
         if create {
-            options.create_new(true).mode(LOG_MODE);
+            options.create_new(true).mode(if group.is_some() { 0o600 } else { LOG_MODE });
         }
         options.open(path)
     };
@@ -260,7 +273,11 @@ pub fn open_log_append(path: &std::path::Path) -> std::io::Result<std::fs::File>
         other => other?,
     };
     let meta = file.metadata()?;
-    if !meta.file_type().is_file() || meta.uid() != unsafe { libc::geteuid() } || meta.nlink() != 1 {
+    if !meta.file_type().is_file()
+        || meta.uid() != unsafe { libc::geteuid() }
+        || meta.nlink() != 1
+        || group.is_some_and(|gid| meta.gid() != gid)
+    {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             "unsafe log sink",
@@ -427,6 +444,25 @@ mod log_sink_tests {
     use super::{open_log_append, write_log_line};
     use std::io::Write;
     use std::os::unix::fs::{symlink, PermissionsExt};
+
+    #[test]
+    fn a_support_log_with_the_wrong_group_never_gains_group_read() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = crate::testscratch::process_dir("support-log-group");
+        let path = dir.join("support.log");
+        let wrong_group = std::fs::metadata(&dir).unwrap().gid().wrapping_add(1);
+        let wrong_group = if wrong_group == unsafe { libc::getegid() } {
+            wrong_group.wrapping_add(1)
+        } else {
+            wrong_group
+        };
+        for _ in 0..2 {
+            // First create the sink and then reopen it. Neither path may grant group access.
+            let error = super::open_log_append_checked(&path, Some(wrong_group)).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+            assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o077, 0);
+        }
+    }
 
     #[test]
     fn a_symlink_cannot_redirect_the_rust_log_sink() {

@@ -7895,7 +7895,15 @@ pub fn apply_refreshed_queue(
         return false;
     }
     let item_id = ps.pq_item_id.parse().unwrap_or(0);
-    let Some(idx) = plx_plex::plex::queue_index_of(&rows, item_id, ps.cur_sid, &ps.cur_rk) else {
+    let idx = if item_id > 0 {
+        rows.iter().position(|r| r.item_id == item_id)
+    } else if !ps.cur_rk.is_empty() {
+        rows.iter()
+            .position(|r| plx_plex::plex::same_item((r.sid, &r.rk), (ps.cur_sid, &ps.cur_rk)))
+    } else {
+        None
+    };
+    let Some(idx) = idx else {
         return false;
     };
     if version > 0 {
@@ -7918,7 +7926,7 @@ pub enum ExternalPlaybackState {
     Paused,
 }
 
-/// Pure, single-pass snapshot of the active playback state derived strictly from `&PlaybackSession`.
+/// Pure, single-pass snapshot of the active playback state derived from `&PlaybackSession`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExternalPlayerReadout {
     pub state: ExternalPlaybackState,
@@ -7964,6 +7972,19 @@ fn stopped_readout() -> ExternalPlayerReadout {
     }
 }
 
+fn resolved_machine_id(ps: &PlaybackSession, sid: ServerId) -> String {
+    plx_plex::plex::client_for(sid)
+        .map(|c| c.machine_id().to_owned())
+        .filter(|mid| !mid.is_empty())
+        .unwrap_or_else(|| {
+            if sid.is_set() && ps.machine_sid == sid {
+                ps.machine_id.clone()
+            } else {
+                String::new()
+            }
+        })
+}
+
 /// Normalized player readout for Companion & Watch Party adapters; exposes hero previews as Stopped.
 pub fn external_player_readout(ps: &PlaybackSession) -> ExternalPlayerReadout {
     if ps.preview
@@ -7987,6 +8008,41 @@ pub fn external_player_readout(ps: &PlaybackSession) -> ExternalPlayerReadout {
     if state == ExternalPlaybackState::Stopped {
         return stopped_readout();
     }
+    if raw == crate::player::PlaybackState::Resolving {
+        if let Some(req) = ps.request.as_ref() {
+            let sid = req.sid;
+            let rk = req.rk.clone();
+            let key = if rk.is_empty() {
+                String::new()
+            } else {
+                format!("/library/metadata/{rk}")
+            };
+            return ExternalPlayerReadout {
+                state,
+                continuing: true,
+                sid,
+                machine_id: resolved_machine_id(ps, sid),
+                rk,
+                key,
+                time_ms: ps.requested_resume_ns.max(0) / 1_000_000,
+                duration_ms: 0,
+                first_frame_shown: false,
+                pq_id: req
+                    .adopted_play_queue
+                    .filter(|&id| id > 0)
+                    .map(|id| id.to_string())
+                    .unwrap_or_default(),
+                pq_item_id: String::new(),
+                pq_version: 0,
+                audio_stream_id: 0,
+                subtitle_stream_id: 0,
+                has_prev: false,
+                has_next: false,
+                live: req.live.is_some(),
+                rate_permille: ps.requested_rate_permille,
+            };
+        }
+    }
     let sid = if ps.cur_sid.is_set() {
         ps.cur_sid
     } else {
@@ -8000,11 +8056,7 @@ pub fn external_player_readout(ps: &PlaybackSession) -> ExternalPlayerReadout {
             .map(|r| r.rk.clone())
             .unwrap_or_default()
     };
-    let machine_id = if sid.is_set() && ps.machine_sid == sid {
-        ps.machine_id.clone()
-    } else {
-        String::new()
-    };
+    let machine_id = resolved_machine_id(ps, sid);
     let key = if rk.is_empty() {
         String::new()
     } else {

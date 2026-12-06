@@ -1095,7 +1095,7 @@ impl PlayerAdapter {
         facts.seek_display_ns = Some(target_ns.max(0));
         facts.status = Some(plx_playback_contract::readout::PlaybackState::Seeking);
         let _ = ps.ingest_attempt_facts(route_attempt, super::attempt_view::Backend::Uri, facts);
-        self.nudge_timeline();
+        self.nudge_timeline_after_seek();
         Some(true)
     }
 
@@ -2325,8 +2325,13 @@ impl PlayerAdapter {
         if let Some(runner) = self.timeline.as_ref() { runner.publish(attempt, snapshot); }
     }
 
+    #[allow(dead_code)]
     pub fn nudge_timeline(&self) {
         if let Some(runner) = self.timeline.as_ref() { runner.nudge_active(); }
+    }
+
+    pub fn nudge_timeline_after_seek(&self) {
+        if let Some(runner) = self.timeline.as_ref() { runner.nudge_after_seek(); }
     }
 
     /// Stop and detach without joining on the main thread. Real stop passes this handle to

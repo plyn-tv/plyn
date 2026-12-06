@@ -2127,6 +2127,15 @@ fn apply_refreshed_queue_updates_version_and_up_next_and_refuses_mismatch() {
         4,
         vec![plx_plex::plex::QueueRow { item_id: 7001, sid, rk: "101".into(), kind: "episode".into(), ..Default::default() }],
     ));
+    assert!(
+        !apply_refreshed_queue(
+            &mut ps,
+            "88",
+            4,
+            vec![plx_plex::plex::QueueRow { item_id: 9999, sid, rk: "102".into(), kind: "episode".into(), ..Default::default() }],
+        ),
+        "explicit pq_item_id missing from rows must not fall back to duplicate rk"
+    );
     assert_eq!(ps.pq_version, 1);
 
     let updated = vec![
@@ -2143,15 +2152,14 @@ fn apply_refreshed_queue_updates_version_and_up_next_and_refuses_mismatch() {
 #[test]
 fn external_player_readout_maps_idle_preview_resolving_playing_paused_and_stopped() {
     let _serial = plx_base::testlock::serial();
+    plx_plex::plex::reset_servers_for_test();
     let mut ps = PlaybackSession::IDLE;
     reset_session(&mut ps);
     assert_eq!(external_player_readout(&ps).state, ExternalPlaybackState::Stopped);
 
+    let reg_sid = plx_plex::plex::register_for_test("mach-reg", "127.0.0.1", 32400, "tok", "cid");
     ps.install_backends(plx_playback_contract::BackendSet::URI);
-    let sid = ServerId::from_raw(1);
-    ps.cur_sid = sid;
-    ps.machine_sid = sid;
-    ps.machine_id = "mach-1".into();
+    ps.cur_sid = reg_sid;
     ps.cur_rk = "42".into();
     ps.pq_id = "88".into();
     ps.pq_item_id = "7002".into();
@@ -2169,9 +2177,9 @@ fn external_player_readout_maps_idle_preview_resolving_playing_paused_and_stoppe
     ps.cur_sub_sid = 301;
     ps.requested_rate_permille = 1250;
     ps.queue = vec![
-        plx_plex::plex::QueueRow { item_id: 7001, sid, rk: "41".into(), ..Default::default() },
-        plx_plex::plex::QueueRow { item_id: 7002, sid, rk: "42".into(), ..Default::default() },
-        plx_plex::plex::QueueRow { item_id: 7003, sid, rk: "43".into(), ..Default::default() },
+        plx_plex::plex::QueueRow { item_id: 7001, sid: reg_sid, rk: "41".into(), ..Default::default() },
+        plx_plex::plex::QueueRow { item_id: 7002, sid: reg_sid, rk: "42".into(), ..Default::default() },
+        plx_plex::plex::QueueRow { item_id: 7003, sid: reg_sid, rk: "43".into(), ..Default::default() },
     ];
     let attempt = RouteStartAttempt::fixture();
     ps.begin_attempt_view(attempt, crate::player::attempt_view::Backend::Uri);
@@ -2190,8 +2198,8 @@ fn external_player_readout_maps_idle_preview_resolving_playing_paused_and_stoppe
     let playing = external_player_readout(&ps);
     assert_eq!(playing.state, ExternalPlaybackState::Playing);
     assert!(!playing.continuing);
-    assert_eq!(playing.sid, sid);
-    assert_eq!(playing.machine_id, "mach-1");
+    assert_eq!(playing.sid, reg_sid);
+    assert_eq!(playing.machine_id, "mach-reg");
     assert_eq!(playing.key, "/library/metadata/42");
     assert_eq!((playing.time_ms, playing.duration_ms), (12_345, 120_000));
     assert!(playing.first_frame_shown);
@@ -2211,8 +2219,41 @@ fn external_player_readout_maps_idle_preview_resolving_playing_paused_and_stoppe
     ));
     assert_eq!(external_player_readout(&ps).state, ExternalPlaybackState::Paused);
 
+    // Resolving replacement keeps the incoming request's identity rather than stale outgoing fields.
+    ps.install_backends(plx_playback_contract::BackendSet::FEED);
+    ps.cur_live = Some(plx_plex::plex::livetv::LiveSession {
+        key: "/livetv/sessions/old".into(),
+        rating_key: String::new(),
+    });
+    ps.requested_resume_ns = 30_000_000_000;
+    ps.request = Some(PlaybackRequest {
+        sid: reg_sid,
+        rk: "99".into(),
+        part: String::new(),
+        vcodec: String::new(),
+        acodec: String::new(),
+        title: String::new(),
+        ctx: String::new(),
+        preview: false,
+        live: None,
+        version: None,
+        show_rk: String::new(),
+        adopted_play_queue: Some(555),
+    });
+    ps.step_readout(crate::player::readout::ReadoutEvent::ReleaseQueue { queued: true });
+    let resolving = external_player_readout(&ps);
+    assert_eq!(resolving.state, ExternalPlaybackState::Buffering);
+    assert!(resolving.continuing);
+    assert_eq!(resolving.machine_id, "mach-reg");
+    assert_eq!((resolving.rk.as_str(), resolving.key.as_str()), ("99", "/library/metadata/99"));
+    assert_eq!((resolving.pq_id.as_str(), resolving.pq_item_id.as_str(), resolving.pq_version), ("555", "", 0));
+    assert_eq!((resolving.time_ms, resolving.duration_ms), (30_000, 0));
+    assert!(!resolving.first_frame_shown);
+    assert!(!resolving.has_prev && !resolving.has_next && !resolving.live);
+
     ps.preview = true;
     assert_eq!(external_player_readout(&ps).state, ExternalPlaybackState::Stopped);
+    plx_plex::plex::reset_servers_for_test();
 }
 
 #[test]

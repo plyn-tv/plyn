@@ -98,6 +98,14 @@ impl ReportStop {
         }
     }
 
+    fn clear_and_nudge(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.stopped {
+            state.latest = None;
+            state.urgent = true;
+        }
+    }
+
     fn stop(&self) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.stopped = true;
@@ -189,6 +197,10 @@ impl TimelineRunner {
 
     pub fn nudge_active(&self) {
         self.stop.nudge();
+    }
+
+    pub fn nudge_after_seek(&self) {
+        self.stop.clear_and_nudge();
     }
 
     /// The handle goes to route::scrobble_stop on a real stop so final `stopped` is ordered
@@ -332,5 +344,25 @@ mod tests {
         mail.publish(Some(paused));
         assert!(mail.wait_sample_with(Duration::from_secs(10), debounce) == Some(Some(paused)));
         assert!(t1.elapsed() >= Duration::from_millis(30), "urgent send respects debounce window");
+    }
+
+    #[test]
+    fn clear_and_nudge_drops_stale_pre_seek_sample_until_confirmation_lands() {
+        let mail = ReportStop::new();
+        let pre_seek = TimelineSnapshot::from_content_ns(2_000_000_000, 40_000_000_000, false).unwrap();
+        let post_seek = TimelineSnapshot::from_content_ns(25_000_000_000, 40_000_000_000, false).unwrap();
+
+        mail.publish(Some(pre_seek));
+        mail.clear_and_nudge();
+
+        let mail_worker = mail.clone();
+        let started = Instant::now();
+        let handle = std::thread::spawn(move || {
+            mail_worker.wait_sample_with(Duration::from_secs(10), Duration::from_millis(10))
+        });
+        std::thread::sleep(Duration::from_millis(25));
+        mail.publish(Some(post_seek));
+        assert!(handle.join().unwrap() == Some(Some(post_seek)));
+        assert!(started.elapsed() < Duration::from_millis(500), "confirmed post-seek sample wakes immediately without leaking pre-seek sample");
     }
 }

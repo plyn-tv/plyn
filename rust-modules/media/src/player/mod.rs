@@ -746,7 +746,7 @@ pub fn request_seek(
     // of the target before a worker can observe the seek flag and clears the pipeline's own end of
     // stream.
     ps.step_readout(readout::ReadoutEvent::SeekRequested { target_ns: ns, display_ns: ns });
-    pa.nudge_timeline();
+    pa.nudge_timeline_after_seek();
     pa.feed_command(FeedCommand::Seek {
         epoch: ps.readout().seek_epoch(),
         target_ns: ns,

@@ -745,7 +745,11 @@ fn reload_transcode_start(ps: &mut crate::route::PlaybackSession, pa: &mut super
         "reload_transcode: fresh Load at offset {}s",
         offset_ns / 1_000_000_000
     ));
+    let reload_is_seek = ps.readout().unconfirmed_seek_target().is_some();
     teardown(ps, pa, Teardown::Reload, plx_playback_contract::StopReason::Replace); // keep the session; reload mode
+    if reload_is_seek {
+        ps.step_readout(super::readout::ReadoutEvent::ReloadSeek { target_ns: offset_ns });
+    }
     super::rebase_transcode(ps, pa, offset_ns); // transcode is 0-based at content=offset
     Some(start_bufferfeed_for(ps, pa, ticket))
 }

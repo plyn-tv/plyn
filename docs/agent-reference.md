@@ -2554,12 +2554,12 @@ path. Never run only this one before a release. `tests/README.md` has the tier t
   device-verified on the stable install: no FIFO and nothing on `:8910`. This line used to assert
   the device measurement alone, which could only ever have probed the one port it knew about). The same feature gates `Remote::open` and
   `capture::init` — those are structural surfaces with no path literal, which is also why
-  `dev::any_trigger_present` (the whole-`/tmp` scan behind the picker suppression) lives there
+  `dev::any_trigger_present` (the whole-`/tmp` scan behind automated-boot detection) lives there
   rather than being greppable. The harness is unaffected: `tests/run.py` builds with plain `make`.
   Two behaviours bite:
   `make run` clears ONLY the event log (unlike `tests/run.py`, which glob-clears triggers), so a
-  by-hand run inherits whatever the last session armed; and any non-DIAG trigger left behind also
-  suppresses the who's-watching picker, silently changing which screen you boot to. The
+  by-hand run inherits whatever the last session armed; and any trusted non-DIAG trigger left behind also
+  marks the boot as automated (suppressing onboarding prompts; stored multi-user sessions still show the who's-watching picker unless Automatic Sign-In is enabled). The
   **`tv-session` skill** drives all of this (clear → arm → launch → assert) and owns the
   screen-to-trigger recipes. **`/tmp/plxnative-storepolicy`** gives a developer build the STORE's
   credential policy (`CredentialPolicy::HttpsOnly`, `plex/origin.rs`) for the whole launch: every

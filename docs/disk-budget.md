@@ -235,7 +235,11 @@ all (exit 2).
 **What `--evict` does with a line.** The plan is untrusted: a stale plan, a hand-edited one and one
 from a future planner must all fail safe, so nothing is taken on its word.
 
-1. *What it is.* The path is resolved physically and must be a derived PlxNative build tree, found
+1. *What it is.* The path is resolved physically. GC skips it if any component is owned by
+   someone other than the caller or root, or if another local user can replace a component. A
+   sticky shared ancestor such as `/tmp` is allowed because it protects entries owned by the caller
+   or root. On macOS, paths with extended ACLs or volumes with ownership disabled are also skipped.
+   The path must be a derived PlxNative build tree, found
    again from the machine: a registered checkout's `rust-modules/target*` or an `incremental` dir in
    one; a `target*` under `$PLX_FLEET_DIR`; an interrupted delete's leftover (`.tmp.`, `.restore.`,
    `.old.`, `.tombstone.`) under `<cache>/cargo-seed` or a `.tombstone.` under `<cache>/ffmpeg`; or a
@@ -261,7 +265,8 @@ from a future planner must all fail safe, so nothing is taken on its word.
    fails or prints nothing counts as live. A tree that turned live is **skipped** with the reason
    (`in use, skipped`), not refused: the plan was right when it was written.
 4. *The deletion.* A rename to `<tree>.tombstone.<pid>.<n>`, a sibling of the tree root so that a
-   later sweep finds an interrupted delete, then `rm -rf`. The log (`$PLX_GC_LOG`) gets one line per
+   later sweep finds an interrupted delete, then `rm -rf`. GC reserves the tombstone name before
+   renaming and skips the tree if that name is already taken. The log (`$PLX_GC_LOG`) gets one line per
    removal, `evict: rung R SCOPE freed ~SIZE from OWNER: PATH`.
 
 After every path `--evict` re-reads free space and stops once it is over the plan's `goal_kib`.

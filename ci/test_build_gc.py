@@ -1895,6 +1895,29 @@ def copy_tree(src, dst):
         self.assertFalse(stale.exists(), "left a day-old seed leftover: " + out)
         self.assertTrue(seed.exists(), "took the seed: " + out)
 
+    def test_evict_spares_tmp_tree_beneath_a_shared_writable_parent(self):
+        fixture, _ = self.evict_fixture()
+        tmp_root = Path(fixture[1]["PLX_GC_TMP_ROOTS"])
+        tmp_root.chmod(0o1777)
+        shared = tmp_root / "shared"
+        unsafe = self.make_tree(shared / "cargo-target")
+        shared.chmod(0o777)
+        safe = self.make_tree(tmp_root / "cargo-target")
+        for tree in (unsafe, safe):
+            (tree / "CACHEDIR.TAG").touch()
+            deps = tree / "debug/deps"
+            deps.mkdir(parents=True)
+            (deps / "plxnative_modules-0123456789abcdef.d").touch()
+        plan = self.write_plan(fixture, [
+            ("evict", 0, "tree", 8, "-", 1440, "normal", tree) for tree in (unsafe, safe)
+        ])
+        result = self.run_evict(fixture, plan, extra_env={"PLX_GC_TEST_NOW": str(time.time() + 3 * 86400)})
+        out = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, out)
+        self.assertTrue((unsafe / "sentinel").exists(), out)
+        self.assertFalse(safe.exists(), out)
+        self.assertIn("shared writable directory", out)
+
     def test_evict_never_takes_a_tmp_tree_that_only_looks_old(self):
         # A test fixture's `utime` backdating moves the mtime, never the ctime: that tree is minutes old.
         fixture, _ = self.evict_fixture()

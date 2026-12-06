@@ -19,8 +19,8 @@ on a clock (hourly, and at the end of a session). Between two ticks a fleet of l
 the cargo trees agents leave in `/tmp` were visible to no tool at all. `docs/disk-budget.md` is the design
 record: the measurements, the ladder below, the safety rules and the PR plan. This file is the inventory, the
 pure planner, the read-only questions asked of them and the preflight that drives them; it removes no build
-tree itself (its own deletions are its inventory cache file and its lock). The one path that deletes trees is
-`build-gc.sh --evict`, which takes the plan `reclaim --emit` prints and re-checks every path against the live
+tree itself (its own deletions are its inventory cache file and its lock). It checks and renames paths
+for `build-gc.sh --evict`, which takes the plan `reclaim --emit` prints and re-checks every path against the live
 machine immediately before it renames it away. `make disk` prints `report` after build-gc's own table; `build-gc.sh --auto` takes its order from
 `reclaim`.
 
@@ -285,6 +285,7 @@ if __name__ == "__main__" and sys.argv[1:2] == ["preflight"]:
 
 import argparse
 import ctypes
+import errno
 import fcntl
 import hashlib
 import importlib.util
@@ -870,6 +871,13 @@ def newest_mtime(tree: str, ctime: bool = False) -> float:
     return newest
 
 
+class AttrList(ctypes.Structure):
+    _fields_ = [("bitmapcount", ctypes.c_ushort), ("reserved", ctypes.c_uint16),
+                ("commonattr", ctypes.c_uint32), ("volattr", ctypes.c_uint32),
+                ("dirattr", ctypes.c_uint32), ("fileattr", ctypes.c_uint32),
+                ("forkattr", ctypes.c_uint32)]
+
+
 _PRIVATE = {"fn": None, "attrs": None, "ok": sys.platform == "darwin"}
 
 
@@ -881,11 +889,6 @@ def private_size(path: str, st: os.stat_result) -> int:
         return fallback
     try:
         if _PRIVATE["fn"] is None:
-            class AttrList(ctypes.Structure):
-                _fields_ = [("bitmapcount", ctypes.c_ushort), ("reserved", ctypes.c_uint16),
-                            ("commonattr", ctypes.c_uint32), ("volattr", ctypes.c_uint32),
-                            ("dirattr", ctypes.c_uint32), ("fileattr", ctypes.c_uint32),
-                            ("forkattr", ctypes.c_uint32)]
             fn = ctypes.CDLL(None, use_errno=True).getattrlist
             fn.argtypes = [ctypes.c_char_p, ctypes.POINTER(AttrList), ctypes.c_void_p, ctypes.c_size_t,
                            ctypes.c_uint32]
@@ -1536,9 +1539,12 @@ def cmd_tmp_trees(args, env) -> int:
     wts, _ = worktrees(root)
     checkouts = [w.path for w in wts] + [root]
     dev = os.stat(root).st_dev
-    for path in sorted({real(p) for p in tmp_candidates(env, checkouts)}):
+    # Keep the scanner's spelling. Re-resolving it could turn a substituted ancestor symlink
+    # into a different candidate outside the discovery root.
+    for path in tmp_candidates(env, checkouts):
         try:
-            if os.stat(path).st_dev == dev and has_plx_marker(path):
+            if (os.stat(path).st_dev == dev and os.path.lexists(os.path.join(path, "CACHEDIR.TAG"))
+                    and has_plx_marker(path)):
                 print(path)
         except OSError:
             continue
@@ -1631,6 +1637,70 @@ def cmd_probe(args, env) -> int:
         print("; ".join(reasons))
         return 1
     print("idle")
+    return 0
+
+
+def darwin_uses_mode_permissions(path: str) -> bool:
+    """Reject extended ACLs and volumes mounted with ownership disabled."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    get_acl = libc.acl_get_link_np
+    get_acl.argtypes = (ctypes.c_char_p, ctypes.c_int)
+    get_acl.restype = ctypes.c_void_p
+    ctypes.set_errno(0)
+    acl = get_acl(os.fsencode(path), 0x100)  # ACL_TYPE_EXTENDED
+    if acl:
+        libc.acl_free.argtypes = (ctypes.c_void_p,)
+        libc.acl_free(acl)
+        return False
+    if ctypes.get_errno() != errno.ENOENT:  # libc reports ENOENT for an absent ACL
+        return False
+    attrs = AttrList(5, 0, 0, 0x80004000, 0, 0, 0)  # ATTR_VOL_INFO | ATTR_VOL_MOUNTFLAGS
+    buf = (ctypes.c_uint32 * 2)()  # length, mount flags
+    get_attrs = libc.getattrlist
+    get_attrs.argtypes = (ctypes.c_char_p, ctypes.POINTER(AttrList), ctypes.c_void_p,
+                          ctypes.c_size_t, ctypes.c_uint32)
+    return (get_attrs(os.fsencode(path), ctypes.byref(attrs), buf, ctypes.sizeof(buf), 0) == 0
+            and buf[0] == ctypes.sizeof(buf) and not buf[1] & 0x00200000)  # MNT_IGNORE_OWNERSHIP
+
+
+def check_eviction_path(path: str) -> None:
+    """Check top-down: each trusted parent protects the next entry while it is inspected.
+    Sticky /tmp is safe because the next component must itself be owned by us or root."""
+    parts = path.split(os.sep)[1:]
+    if not path.startswith(os.sep) or any(p in ("", ".", "..") for p in parts):
+        raise ValueError("expected a physical absolute directory path")
+    directory = os.sep
+    for i, part in enumerate([""] + parts):
+        directory = os.path.join(directory, part)
+        st = os.lstat(directory)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid not in (0, os.geteuid()):
+            raise ValueError("not a directory owned by this user or root: %s" % directory)
+        if sys.platform == "darwin" and not darwin_uses_mode_permissions(directory):
+            raise ValueError("cannot establish directory permissions: %s" % directory)
+        if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            if i == len(parts) or not st.st_mode & stat.S_ISVTX:
+                raise ValueError("shared writable directory: %s" % directory)
+
+
+def cmd_eviction_path(args, env) -> int:
+    try:
+        check_eviction_path(args.path)
+        if args.tombstone is not None:
+            # Reserve the destination as a directory we own. rename(2) replaces this empty
+            # directory directly, unlike mv, which can move the source INSIDE a directory.
+            parent, name = os.path.split(args.tombstone)
+            if (not args.path.startswith(parent.rstrip(os.sep) + os.sep) or not parent or not name
+                    or ".tombstone." not in name):
+                raise ValueError("invalid tombstone path")
+            os.mkdir(args.tombstone, 0o700)
+            try:
+                os.rename(args.path, args.tombstone)
+            except OSError:
+                os.rmdir(args.tombstone)
+                raise
+    except (AttributeError, OSError, ValueError) as err:
+        print(err)
+        return 1
     return 0
 
 
@@ -2522,6 +2592,10 @@ def main(argv: Sequence[str]) -> int:
     pp.add_argument("--lane-idle-secs", type=int, default=0,
                     help="a lane or fleet tree's checkout must be unchanged this long (0: not asked)")
 
+    ep = sub.add_parser("eviction-path", help="check a physical eviction path and optionally rename it")
+    ep.add_argument("path")
+    ep.add_argument("--tombstone")
+
     sp = sub.add_parser("settle", help="judge free space re-read after a plan ran")
     sp.add_argument("--plan", required=True, help="the plan file (or - for stdin)")
     sp.add_argument("--free-kib", type=int, required=True)
@@ -2544,7 +2618,8 @@ def main(argv: Sequence[str]) -> int:
     args = ap.parse_args(argv)
     env = dict(os.environ)
     return {"report": cmd_report, "reclaim": cmd_reclaim, "preflight": cmd_preflight, "tmp-trees": cmd_tmp_trees,
-            "probe": cmd_probe, "settle": cmd_settle, "park-candidates": cmd_park_candidates,
+            "probe": cmd_probe, "eviction-path": cmd_eviction_path, "settle": cmd_settle,
+            "park-candidates": cmd_park_candidates,
             "park": cmd_park}[args.action](args, env)
 
 

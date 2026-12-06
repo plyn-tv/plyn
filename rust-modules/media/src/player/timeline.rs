@@ -9,6 +9,7 @@ use crate::route::{RouteStartAttempt, TimelineLease};
 
 const REPORT_INTERVAL: Duration = Duration::from_secs(10);
 const URGENT_DEBOUNCE: Duration = Duration::from_millis(500);
+const SUPPRESSED_RETRY: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct TimelineSnapshot {
@@ -45,6 +46,14 @@ struct MailboxState {
     last_reported_state: Option<plx_plex::plex::TimelineState>,
     urgent: bool,
     last_sent_at: Option<Instant>,
+    retry_after: Option<Instant>,
+}
+
+struct SampleDelivery {
+    snapshot: TimelineSnapshot,
+    was_urgent: bool,
+    prev_reported_state: Option<plx_plex::plex::TimelineState>,
+    prev_sent_at: Option<Instant>,
 }
 
 /// A reporter's private stop and sample mailbox. Resetting a later Engine cannot clear it.
@@ -62,6 +71,7 @@ impl ReportStop {
                 last_reported_state: None,
                 urgent: false,
                 last_sent_at: None,
+                retry_after: None,
             }),
             changed: Condvar::new(),
         })
@@ -114,18 +124,29 @@ impl ReportStop {
         urgent
     }
 
-    /// Consume the latest sample on `interval` or earlier when a state transition / explicit nudge
-    /// arrives (subject to `debounce`). `None` means stopped; `Some(None)` means no fresh
-    /// evidence arrived, so a stalled pump cannot repeat an old playhead.
+    #[cfg(test)]
     fn wait_sample(&self, interval: Duration) -> Option<Option<TimelineSnapshot>> {
         self.wait_sample_with(interval, URGENT_DEBOUNCE)
     }
 
+    #[cfg(test)]
     fn wait_sample_with(
         &self,
         interval: Duration,
         debounce: Duration,
     ) -> Option<Option<TimelineSnapshot>> {
+        self.wait_delivery_with(interval, debounce)
+            .map(|opt| opt.map(|delivery| delivery.snapshot))
+    }
+
+    /// Consume the latest sample on `interval` or earlier when a state transition / explicit nudge
+    /// arrives (subject to `debounce`), backing off cleanly across `retry_after`.
+    /// `None` means stopped; `Some(None)` means no fresh evidence arrived.
+    fn wait_delivery_with(
+        &self,
+        interval: Duration,
+        debounce: Duration,
+    ) -> Option<Option<SampleDelivery>> {
         let periodic_deadline = Instant::now() + interval;
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
@@ -133,25 +154,51 @@ impl ReportStop {
                 return None;
             }
             let now = Instant::now();
-            if now >= periodic_deadline {
-                let sample = state.latest.take();
-                if let Some(s) = sample {
-                    state.urgent = false;
-                    state.last_reported_state = Some(s.state);
-                    state.last_sent_at = Some(now);
+            if let Some(retry_at) = state.retry_after {
+                if now < retry_at {
+                    state = self
+                        .changed
+                        .wait_timeout(state, retry_at.saturating_duration_since(now))
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
+                    continue;
                 }
-                return Some(sample);
+                state.retry_after = None;
+            }
+            if now >= periodic_deadline {
+                let prev_reported_state = state.last_reported_state;
+                let prev_sent_at = state.last_sent_at;
+                let was_urgent = state.urgent;
+                let sample = state.latest.take();
+                return Some(sample.map(|snapshot| {
+                    state.urgent = false;
+                    state.last_reported_state = Some(snapshot.state);
+                    state.last_sent_at = Some(now);
+                    SampleDelivery {
+                        snapshot,
+                        was_urgent,
+                        prev_reported_state,
+                        prev_sent_at,
+                    }
+                }));
             }
             if state.urgent && state.latest.is_some() {
                 let urgent_ready_at = state.last_sent_at.map_or(now, |t| t + debounce);
                 if now >= urgent_ready_at {
+                    let prev_reported_state = state.last_reported_state;
+                    let prev_sent_at = state.last_sent_at;
                     state.urgent = false;
                     let sample = state.latest.take();
-                    if let Some(s) = sample {
-                        state.last_reported_state = Some(s.state);
+                    return Some(sample.map(|snapshot| {
+                        state.last_reported_state = Some(snapshot.state);
                         state.last_sent_at = Some(now);
-                    }
-                    return Some(sample);
+                        SampleDelivery {
+                            snapshot,
+                            was_urgent: true,
+                            prev_reported_state,
+                            prev_sent_at,
+                        }
+                    }));
                 }
                 let wait = urgent_ready_at
                     .min(periodic_deadline)
@@ -169,6 +216,29 @@ impl ReportStop {
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
         }
+    }
+
+    fn requeue_suppressed(&self, delivery: SampleDelivery, retry_delay: Duration) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.stopped {
+            return;
+        }
+        state.last_reported_state = delivery.prev_reported_state;
+        state.last_sent_at = delivery.prev_sent_at;
+        if state.latest.is_none() {
+            state.latest = Some(delivery.snapshot);
+        }
+        if delivery.was_urgent
+            || state.latest.is_some_and(|s| {
+                delivery
+                    .prev_reported_state
+                    .is_some_and(|prev| prev != s.state)
+            })
+        {
+            state.urgent = true;
+        }
+        state.retry_after = Some(Instant::now() + retry_delay);
+        self.changed.notify_all();
     }
 }
 
@@ -216,12 +286,30 @@ impl TimelineRunner {
 
 fn timeline_thread(lease: TimelineLease, stop: Arc<ReportStop>) {
     loop {
-        let Some(sample) = stop.wait_sample(REPORT_INTERVAL) else { return; };
-        let Some(sample) = sample else { continue; };
-        if !crate::route::report_timeline(&lease, sample.state, sample.time_ms, sample.duration_ms) {
+        let Some(delivery) = stop.wait_delivery_with(REPORT_INTERVAL, URGENT_DEBOUNCE) else {
             return;
+        };
+        let Some(delivery) = delivery else { continue; };
+        let sample = delivery.snapshot;
+        match crate::route::report_timeline_detailed(
+            &lease,
+            sample.state,
+            sample.time_ms,
+            sample.duration_ms,
+        ) {
+            crate::route::TimelineReportOutcome::Sent => {
+                super::log(&format!(
+                    "timeline {} t={}s/{}s",
+                    sample.state.as_str(),
+                    sample.time_ms / 1000,
+                    sample.duration_ms / 1000
+                ));
+            }
+            crate::route::TimelineReportOutcome::Suppressed => {
+                stop.requeue_suppressed(delivery, SUPPRESSED_RETRY);
+            }
+            crate::route::TimelineReportOutcome::Retired => return,
         }
-        super::log(&format!("timeline {} t={}s/{}s", sample.state.as_str(), sample.time_ms / 1000, sample.duration_ms / 1000));
     }
 }
 
@@ -356,12 +444,17 @@ mod tests {
         assert!(handle.join().unwrap() == Some(Some(seeked)));
         assert!(t0.elapsed() < Duration::from_millis(500), "confirmed sample wakes nudged wait immediately");
 
-        // A second state edge immediately afterwards is held until the debounce window elapses.
-        let t1 = Instant::now();
+        // A second state edge immediately afterwards is held until the debounce window elapses
+        // from the worker's previous send timestamp.
+        let first_sent_at = mail.state.lock().unwrap().last_sent_at.unwrap();
         let debounce = Duration::from_millis(45);
         mail.publish(Some(paused));
         assert!(mail.wait_sample_with(Duration::from_secs(10), debounce) == Some(Some(paused)));
-        assert!(t1.elapsed() >= Duration::from_millis(30), "urgent send respects debounce window");
+        let second_sent_at = mail.state.lock().unwrap().last_sent_at.unwrap();
+        assert!(
+            second_sent_at.saturating_duration_since(first_sent_at) >= debounce,
+            "urgent send respects debounce window from prior send timestamp"
+        );
     }
 
     #[test]
@@ -406,5 +499,43 @@ mod tests {
         mail.publish(Some(post_seek));
         assert!(handle.join().unwrap() == Some(Some(post_seek)));
         assert!(started.elapsed() < Duration::from_millis(500), "same-state post-seek sample must still wake urgently after an empty periodic tick");
+    }
+
+    #[test]
+    fn requeue_suppressed_preserves_sample_urgency_and_retries_after_backoff() {
+        let mail = ReportStop::new();
+        let playing = TimelineSnapshot::from_content_ns(4_000_000_000, 40_000_000_000, false).unwrap();
+        let paused = TimelineSnapshot::from_content_ns(5_000_000_000, 40_000_000_000, true).unwrap();
+        mail.publish(Some(playing));
+        assert!(mail.wait_sample_with(Duration::ZERO, Duration::from_millis(5)) == Some(Some(playing)));
+        let playing_sent_at = mail.state.lock().unwrap().last_sent_at;
+
+        mail.publish(Some(paused));
+        let delivery = mail
+            .wait_delivery_with(Duration::from_secs(10), Duration::ZERO)
+            .unwrap()
+            .unwrap();
+        assert!(delivery.was_urgent);
+        assert!(delivery.snapshot == paused);
+
+        let started = Instant::now();
+        let retry_delay = Duration::from_millis(45);
+        mail.requeue_suppressed(delivery, retry_delay);
+        {
+            let state = mail.state.lock().unwrap();
+            assert!(matches!(state.last_reported_state, Some(plx_plex::plex::TimelineState::Playing)));
+            assert_eq!(state.last_sent_at, playing_sent_at);
+            assert!(state.urgent);
+            assert!(state.latest == Some(paused));
+        }
+        let retried = mail
+            .wait_delivery_with(Duration::from_secs(10), Duration::ZERO)
+            .unwrap()
+            .unwrap();
+        assert!(retried.snapshot == paused);
+        assert!(
+            started.elapsed() >= Duration::from_millis(35),
+            "suppressed retry must wait out retry backoff before waking urgently"
+        );
     }
 }

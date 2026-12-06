@@ -102,6 +102,9 @@ impl ConnectionFacts {
 /// Slots per segment. A segment is the unit of allocation: one leaked block of sixteen slots
 /// serves the next sixteen slot numbers, so the registry grows without moving any slot.
 const SEGMENT_SLOTS: usize = 16;
+/// Capacity bounds protecting the permanent roster from transient Companion guest churn.
+const EPHEMERAL_SLOT_BUDGET: usize = 4096;
+const PERMANENT_SLOT_RESERVE: usize = 256;
 /// Usable slot numbers: every `u16` except [`ServerId::UNSET`]'s, which is reserved and never
 /// names a slot. This is the id space the code has always allowed, and it is the whole ceiling —
 /// past it a registration is refused and logged, the one exhaustion path left.
@@ -425,6 +428,7 @@ static SEGMENTS: [AtomicPtr<Segment>; SEGMENT_COUNT] =
 /// slot keeps its number (see the module doc), so this is not the number of servers: that is the
 /// count of [`Slot::active`] flags.
 static COUNT: AtomicUsize = AtomicUsize::new(0);
+static EPHEMERAL_COUNT: AtomicUsize = AtomicUsize::new(0);
 /// Set when a registration found the id space spent ([`SLOT_LIMIT`]). Ids are never reused, so
 /// only a new process clears it; the app reads it ([`id_space_exhausted`]) to ask for one.
 static EXHAUSTED: AtomicBool = AtomicBool::new(false);
@@ -1073,8 +1077,10 @@ fn register_ephemeral_inner(
     let _ = pin.is_some_and(plx_net::net::resolve::add);
     let _w = WRITE.lock().unwrap_or_else(|e| e.into_inner());
     let n = COUNT.load(Ordering::Acquire);
-    if n >= SLOT_LIMIT {
-        EXHAUSTED.store(true, Ordering::Release);
+    if EPHEMERAL_COUNT.load(Ordering::Acquire) >= EPHEMERAL_SLOT_BUDGET
+        || n >= SLOT_LIMIT.saturating_sub(PERMANENT_SLOT_RESERVE)
+    {
+        plx_base::eventlog::log("plex: ephemeral companion slot budget exhausted");
         return ServerId::UNSET;
     }
     let id = ServerId(n as u16);
@@ -1091,6 +1097,7 @@ fn register_ephemeral_inner(
     );
     s.ephemeral.store(true, Ordering::Release);
     COUNT.store(n + 1, Ordering::Release);
+    EPHEMERAL_COUNT.fetch_add(1, Ordering::AcqRel);
     plx_base::eventlog::log(&format!(
         "plex: ephemeral companion slot {} registered at {}",
         id.0,
@@ -1694,6 +1701,7 @@ pub fn reset_for_test() {
         s.retired.store(false, Ordering::Release);
     });
     COUNT.store(0, Ordering::Release);
+    EPHEMERAL_COUNT.store(0, Ordering::Release);
     EXHAUSTED.store(false, Ordering::Release);
     ROSTER_GEN.store(1, Ordering::Release);
     FACTS_GEN.store(1, Ordering::Release);
@@ -2962,5 +2970,40 @@ mod tests {
         assert!(!is_ephemeral(guest3));
         assert!(client_for(guest3).is_none());
         assert_eq!(token_of(g3_client), "");
+    }
+
+    #[test]
+    fn ephemeral_companion_budget_exhaustion_preserves_permanent_slots() {
+        let _g = fresh();
+        let tls = Origin::parse("https://guest.example.invalid:32400").unwrap();
+        for i in 0..EPHEMERAL_SLOT_BUDGET {
+            let sid = register_ephemeral_companion_with_client_id(
+                &format!("m-ephem-{i}"),
+                &tls,
+                "transient-tok",
+                None,
+                "cid",
+            );
+            assert!(sid.is_set(), "ephemeral slot {i} should register");
+        }
+        assert_eq!(
+            register_ephemeral_companion_with_client_id(
+                "m-ephem-overflow",
+                &tls,
+                "transient-tok",
+                None,
+                "cid",
+            ),
+            ServerId::UNSET,
+            "ephemeral registration stops at its own budget"
+        );
+        assert!(
+            !id_space_exhausted(),
+            "ephemeral budget must not mark the permanent roster exhausted"
+        );
+        let perm = register_with_client_id("m-perm-after-churn", "127.0.0.1", 32400, "tok", "cid");
+        assert!(perm.is_set(), "permanent server slot remains available");
+        assert!(client_for(perm).is_some());
+        reset_for_test();
     }
 }

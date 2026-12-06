@@ -427,7 +427,7 @@ fn timeline_lease_cannot_cross_engine_teardown() {
 
     begin_engine_teardown(true);
     assert!(
-        timeline_snapshot(&old, plx_plex::plex::TimelineState::Playing, 1_500, 2_000).is_none(),
+        timeline_snapshot(&old, plx_plex::plex::TimelineState::Playing, 1_500, 2_000).is_err(),
         "an old reporter must not sample any field after its Engine is retired"
     );
     reset_player_control_for_test(&ps);
@@ -2143,10 +2143,58 @@ fn apply_refreshed_queue_updates_version_and_up_next_and_refuses_mismatch() {
         plx_plex::plex::QueueRow { item_id: 7002, sid, rk: "102".into(), kind: "episode".into(), ..Default::default() },
         plx_plex::plex::QueueRow { item_id: 7003, sid, rk: "103".into(), kind: "episode".into(), ..Default::default() },
     ];
-    assert!(apply_refreshed_queue(&mut ps, "88", 4, updated));
+    assert!(apply_refreshed_queue(&mut ps, "88", 4, updated.clone()));
     assert_eq!(ps.pq_version, 4);
     assert_eq!(ps.queue.len(), 3);
     assert_eq!(up_next(&ps).map(|u| u.rk.as_str()), Some("103"));
+
+    // Stale or unversioned refreshes never replace a versioned queue, while equal version updates rows.
+    let stale = vec![
+        plx_plex::plex::QueueRow { item_id: 7002, sid, rk: "102".into(), kind: "episode".into(), ..Default::default() },
+    ];
+    assert!(!apply_refreshed_queue(&mut ps, "88", 3, stale.clone()));
+    assert!(!apply_refreshed_queue(&mut ps, "88", 0, stale));
+    assert_eq!((ps.pq_version, ps.queue.len()), (4, 3));
+    assert_eq!(up_next(&ps).map(|u| u.rk.as_str()), Some("103"));
+
+    let reordered_same_version = vec![
+        plx_plex::plex::QueueRow { item_id: 7002, sid, rk: "102".into(), kind: "episode".into(), ..Default::default() },
+        plx_plex::plex::QueueRow { item_id: 7004, sid, rk: "104".into(), kind: "episode".into(), ..Default::default() },
+    ];
+    assert!(apply_refreshed_queue(&mut ps, "88", 4, reordered_same_version));
+    assert_eq!(ps.pq_version, 4);
+    assert_eq!(up_next(&ps).map(|u| u.rk.as_str()), Some("104"));
+}
+
+#[test]
+fn report_timeline_detailed_distinguishes_applying_suppression_from_retired_lease() {
+    let mut ps = PlaybackSession::IDLE;
+    let _g = fresh_registry(&mut ps);
+    drain_scrobble();
+    let (port, rx, _server) = recording_pms_answering(4, r#"{"MediaContainer":{}}"#);
+    let lease = playing_on_port(&mut ps, "logical-suppress", port);
+
+    force_applying_for_test(99);
+    assert_eq!(
+        report_timeline_detailed(&lease, plx_plex::plex::TimelineState::Paused, 12_000, 60_000),
+        TimelineReportOutcome::Suppressed
+    );
+
+    PLAYER_CONTROL.lock().unwrap().phase = ControlPhase::Stable;
+    assert_eq!(
+        report_timeline_detailed(&lease, plx_plex::plex::TimelineState::Paused, 12_000, 60_000),
+        TimelineReportOutcome::Sent
+    );
+    let lines = requests_until_quiet(&rx);
+    assert!(lines.iter().any(|l| l.contains("state=paused")));
+
+    begin_engine_teardown(false);
+    assert_eq!(
+        report_timeline_detailed(&lease, plx_plex::plex::TimelineState::Playing, 15_000, 60_000),
+        TimelineReportOutcome::Retired
+    );
+    leave_recording_pms_case(&mut ps);
+    crate::player::SHARED.reset_session();
 }
 
 #[test]

@@ -134,8 +134,19 @@ impl Client {
         if !queue.opens_on_selected_with_rows_before() {
             return queue;
         }
-        match self.play_queue_window(&queue.id.to_string(), queue.selected_item_id) {
-            Some(rows) => queue.with_window(rows),
+        self.complete_selected_window(queue)
+    }
+
+    pub(super) fn complete_around_selected(&self, queue: PlayQueueResult) -> PlayQueueResult {
+        if !queue.needs_window_completion() {
+            return queue;
+        }
+        self.complete_selected_window(queue)
+    }
+
+    fn complete_selected_window(&self, queue: PlayQueueResult) -> PlayQueueResult {
+        match self.play_queue_window_with_version(&queue.id.to_string(), queue.selected_item_id) {
+            Some((version, rows)) => queue.with_window_and_version(rows, version),
             None => queue,
         }
     }
@@ -681,6 +692,36 @@ mod tests {
             assert!(!ordinary.contains("continuing"), "{ordinary}");
         }
     }
+
+    #[test]
+    fn with_window_and_version_updates_version_on_accept_and_preserves_on_reject() {
+        let sid = ServerId::from_raw(2);
+        let initial: PlayQueueResult = PlayQueueResult::of(
+            serde_json::from_str::<Envelope>(
+                r#"{"MediaContainer":{
+                "playQueueID":12,"playQueueVersion":3,"playQueueSelectedItemID":7002,
+                "playQueueSelectedItemOffset":1,"playQueueTotalCount":4,"Metadata":[
+                {"playQueueItemID":7002,"ratingKey":"102","type":"episode"}]}}"#,
+            )
+            .unwrap()
+            .media_container,
+            sid,
+            "102",
+        );
+        let mismatched = vec![QueueRow { item_id: 9999, sid, rk: "199".into(), ..Default::default() }];
+        let rejected = initial.with_window_and_version(mismatched, 9);
+        assert_eq!((rejected.version, rejected.items.len()), (3, 1));
+        assert_eq!(rejected.items[0].item_id, 7002);
+
+        let completed = vec![
+            QueueRow { item_id: 7001, sid, rk: "101".into(), ..Default::default() },
+            QueueRow { item_id: 7002, sid, rk: "102".into(), ..Default::default() },
+            QueueRow { item_id: 7003, sid, rk: "103".into(), ..Default::default() },
+        ];
+        let accepted = rejected.with_window_and_version(completed, 9);
+        assert_eq!((accepted.version, accepted.items.len()), (9, 3));
+        assert_eq!(accepted.next.as_ref().map(|r| r.rk.as_str()), Some("103"));
+    }
 }
 
 /// What a POST /playQueues gives the app: the two ids the `/:/timeline` report carries, plus the
@@ -706,7 +747,7 @@ pub struct PlayQueueResult {
     /// `playQueueSelectedItemOffset`: how many rows the WHOLE queue holds before the selected one
     /// (0 when the server omitted it). A window that opens on the selected row while this is above
     /// zero has lost the predecessors the server says exist ([`Self::opens_on_selected_with_rows_before`]).
-    before: i64,
+    pub(super) before: i64,
 }
 
 impl PlayQueueResult {
@@ -731,10 +772,21 @@ impl PlayQueueResult {
             && self.items.first().is_some_and(|row| row.item_id == self.selected_item_id)
     }
 
-    /// This result over `rows`, a window read of the same queue around the selected row. Only a
-    /// window that holds the selected row replaces the answer: an expired or mismatched one cannot
-    /// discard the selection.
-    fn with_window(self, rows: Vec<QueueRow>) -> PlayQueueResult {
+    /// True when the returned window lacks rows needed for Previous (`opens_on_selected_with_rows_before`)
+    /// or Next (`remaining > 0` with no following row inside the window).
+    pub(super) fn needs_window_completion(&self) -> bool {
+        self.opens_on_selected_with_rows_before()
+            || (self.remaining > 0 && self.next.is_none() && self.selected_item_id != 0)
+    }
+
+    /// This result over `rows`, a window read of the same queue around the selected row, adopting
+    /// `version` when positive and rows match. Only a window that holds the selected row replaces
+    /// the answer: an expired or mismatched one cannot discard the selection or mix versions.
+    pub(super) fn with_window_and_version(
+        self,
+        rows: Vec<QueueRow>,
+        version: i64,
+    ) -> PlayQueueResult {
         let Some(selected) = self.items.iter().find(|row| row.item_id == self.selected_item_id) else {
             return self;
         };
@@ -743,7 +795,17 @@ impl PlayQueueResult {
             return self;
         }
         let next = next_after(&rows, self.selected_item_id, sid, &rk).cloned();
-        PlayQueueResult { items: rows, next, ..self }
+        let version = if version > 0 { version } else { self.version };
+        PlayQueueResult {
+            items: rows,
+            next,
+            version,
+            ..self
+        }
+    }
+
+    fn with_window(self, rows: Vec<QueueRow>) -> PlayQueueResult {
+        self.with_window_and_version(rows, 0)
     }
 
     /// The WHOLE response→result mapping, kept out of `create_play_queue` so the host tests grade

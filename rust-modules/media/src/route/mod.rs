@@ -30,6 +30,7 @@ pub use server_selection::arm_start_selection_for_test;
 mod track_memory;
 
 pub use decision::*;
+pub(crate) use decision::{report_timeline_detailed, TimelineReportOutcome};
 /// The playback backends a composition supplies, for the layers (screens) that read the set the
 /// session was told and may not name the contract crate.
 pub use plx_playback_contract::BackendSet;

@@ -571,6 +571,8 @@ pub struct PlayerAdapter {
     timeline: Option<timeline::TimelineRunner>,
     /// Preserves an armed urgent timeline wakeup across `Teardown::Reload` (reload-based seeks).
     timeline_urgent_carry: bool,
+    /// True after a URI `SeekLanded { position: None }` until fresh `Observation::Position` arrives.
+    uri_seek_awaiting_position: Option<AttemptId>,
     repair: Option<(u64, std::sync::mpsc::Receiver<Result<(), plx_os::tv::native_video::Failure>>)>,
     release: super::release::NativeRelease,
     /// Effects produced by an addressed URI release while the backend poll has no session
@@ -655,6 +657,7 @@ impl PlayerAdapter {
             abr_inbox: None,
             timeline: None,
             timeline_urgent_carry: false,
+            uri_seek_awaiting_position: None,
             repair: None,
             release: super::release::NativeRelease::new(),
             release_fx: Vec::new(),
@@ -1092,6 +1095,7 @@ impl PlayerAdapter {
                 | plx_playback_contract::Fx::CommandRefused { .. })) {
             return Some(false);
         }
+        self.uri_seek_awaiting_position = None;
         let mut facts = *ps.attempt_view().facts();
         facts.ended = Some(false);
         facts.seek_pending_ns = Some(target_ns.max(0));
@@ -1399,6 +1403,7 @@ impl PlayerAdapter {
         self.pending_uri_subtitle = None;
         self.refused_uri_audio = None;
         self.refused_uri_subtitle = None;
+        self.uri_seek_awaiting_position = None;
         self.clear_uri_captions();
     }
 
@@ -1576,6 +1581,7 @@ impl PlayerAdapter {
                 } => {
                     if let Some(route_attempt) = self.uri_route_attempt.filter(|route|
                         route.contract_id() == attempt) {
+                        self.uri_seek_awaiting_position = position.is_none().then_some(attempt);
                         let mut facts = *ps.attempt_view().facts();
                         facts.seek_pending_ns = None;
                         facts.seek_display_ns = None;
@@ -1599,6 +1605,7 @@ impl PlayerAdapter {
                 } => {
                     if let Some(route_attempt) = self.uri_route_attempt.filter(|route|
                         route.contract_id() == attempt) {
+                        self.uri_seek_awaiting_position = None;
                         let mut facts = *ps.attempt_view().facts();
                         facts.seek_pending_ns = None;
                         facts.seek_display_ns = None;
@@ -1719,6 +1726,7 @@ impl PlayerAdapter {
                         self.uri_route_attempt = None;
                         self.uri_offer_id = None;
                         self.uri_stop_requested = false;
+                        self.uri_seek_awaiting_position = None;
                         self.pending_uri_audio = None;
                         self.pending_uri_subtitle = None;
                         self.refused_uri_audio = None;
@@ -1755,6 +1763,10 @@ impl PlayerAdapter {
     fn publish_uri_timeline(&self, ps: &crate::route::PlaybackSession) {
         if ps.attempt_view().backend() != Some(super::attempt_view::Backend::Uri) { return; }
         let Some(attempt) = ps.attempt_view().attempt() else { return; };
+        if self.uri_seek_awaiting_position == Some(attempt.contract_id()) {
+            self.publish_timeline(attempt, None);
+            return;
+        }
         let facts = ps.attempt_view().facts();
         let snapshot = match (facts.position_ns, facts.duration_ns, facts.status) {
             (Some(position), Some(duration), Some(status)) if matches!(status,
@@ -1769,7 +1781,7 @@ impl PlayerAdapter {
 
     /// Map only addressed URI reports into the session's sparse readout. Playing and clock
     /// remain service reports; neither claims panel presentation or a Feed TX start flag.
-    fn publish_uri_observation(&self, ps: &mut crate::route::PlaybackSession,
+    fn publish_uri_observation(&mut self, ps: &mut crate::route::PlaybackSession,
         attempt: AttemptId, observation: plx_playback_contract::Observation) {
         let Some(route_attempt) = self.uri_route_attempt.filter(|route|
             route.contract_id() == attempt) else { return; };
@@ -1798,6 +1810,9 @@ impl PlayerAdapter {
                 if let Some(ns) = i64::try_from(observed.value.as_millis()).ok()
                     .and_then(|ms| ms.checked_mul(1_000_000)) {
                     facts.position_ns = Some(ns);
+                    if self.uri_seek_awaiting_position == Some(attempt) {
+                        self.uri_seek_awaiting_position = None;
+                    }
                 }
             }
             plx_playback_contract::Observation::Failed(failure) => {
@@ -2080,6 +2095,7 @@ impl PlayerAdapter {
         common: &mut dyn FnMut()) {
         if scope == plx_playback_contract::feed::ResetScope::Stop {
             self.timeline_urgent_carry = false;
+            self.uri_seek_awaiting_position = None;
         }
         match self.physical.feed() {
             Some(feed) => feed.reset(scope, common),
@@ -2709,6 +2725,108 @@ mod uri_stop_refusal_tests {
         crate::player::stop_playback(&mut ps, &mut adapter);
         assert_ne!(crate::player::ended(&ps), Some(true),
             "the finished URI play's end of stream outlived its stop: the next play's page would exit at once");
+    }
+
+    #[test]
+    fn uri_seek_landed_without_position_waits_for_fresh_position_before_clearing_gate() {
+        let _serial = plx_base::testlock::serial();
+        let caps = Capabilities { progressive_uri: true, hls_uri: false, packet_feed: false,
+            pause: true, seek: true, audio_track: false, subtitle_track: false,
+            audio_off: false, subtitle_off: false };
+        let mut adapter = PlayerAdapter::new_fed(unsafe { MainThread::assume() });
+        let (driver, handle) = plx_playback_contract::test_support::FakeUriDriver::new(caps);
+        assert!(adapter.install_uri_driver(Box::new(driver)).is_ok());
+
+        let route = crate::route::RouteStartAttempt::fixture();
+        let attempt = route.contract_id();
+        adapter.bind_uri_attempt(route, crate::route::backend_policy::OfferId::URI_ORIGINAL);
+        let mut ps = crate::route::PlaybackSession::IDLE;
+        ps.begin_attempt_view(route, super::super::attempt_view::Backend::Uri);
+        let _ = ps.ingest_attempt_facts(route, super::super::attempt_view::Backend::Uri,
+            super::super::attempt_view::AttemptFacts {
+                position_ns: Some(60_000_000_000),
+                duration_ns: Some(600_000_000_000),
+                ..Default::default()
+            });
+
+        handle.queue([
+            DriverEvent::Observation {
+                attempt,
+                observation: Observation::Playback(Observed {
+                    value: Playback::ReadyAwaitPlay,
+                    from: EvidenceSource::BackendReport,
+                }),
+            },
+            DriverEvent::Observation {
+                attempt,
+                observation: Observation::Playback(Observed {
+                    value: Playback::Playing,
+                    from: EvidenceSource::BackendReport,
+                }),
+            },
+        ]);
+        let at = adapter.backend_tick();
+        let _ = adapter.backend_send_at(&mut ps, Intent::Start {
+            backend: BackendKind::Uri,
+            attempt,
+            source: SourceKey::new(1),
+            requirements: Requirements {
+                source: SourceKind::ProgressiveUri,
+                video: Fidelity::Exact,
+                audio: Fidelity::Exact,
+                audio_track: TrackChoice::Unspecified,
+                subtitle_track: TrackChoice::Unspecified,
+            },
+            initial: InitialPlayback { position: None, paused: false },
+        }, crate::player::attempt_metrics::Origin::Fresh, at);
+        let at = adapter.backend_tick();
+        let _ = adapter.backend_poll_session_at(&mut ps, at);
+
+        assert_eq!(adapter.seek_uri(&mut ps, 300_000_000_000), Some(true));
+        let seek_cmd = handle.dispatched().into_iter().rev()
+            .find_map(|(_, cid, op)| matches!(op, Operation::Seek(_)).then_some(cid))
+            .expect("dispatched Seek command");
+        handle.queue([DriverEvent::SeekLanded { attempt, command: seek_cmd, position: None }]);
+        let at = adapter.backend_tick();
+        let poll1 = adapter.backend_poll_session_at(&mut ps, at);
+        assert!(poll1.playback.iter().any(|fx| matches!(
+            fx,
+            plx_playback_contract::Fx::AcceptedSeekLanded { position: None, .. }
+        )));
+        assert_eq!(
+            adapter.uri_seek_awaiting_position,
+            Some(attempt),
+            "SeekLanded without position retains stale 60s position and must keep the timeline gate closed"
+        );
+
+        handle.queue([DriverEvent::Observation {
+            attempt,
+            observation: Observation::Position(Observed {
+                value: plx_playback_contract::ContentTime::from_millis(300_000),
+                from: EvidenceSource::BackendReport,
+            }),
+        }]);
+        let at = adapter.backend_tick();
+        let _ = adapter.backend_poll_session_at(&mut ps, at);
+        assert_eq!(adapter.uri_seek_awaiting_position, None);
+        assert_eq!(ps.attempt_view().facts().position_ns, Some(300_000_000_000));
+
+        assert_eq!(adapter.seek_uri(&mut ps, 420_000_000_000), Some(true));
+        let seek_cmd2 = handle.dispatched().into_iter().rev()
+            .find_map(|(_, cid, op)| matches!(op, Operation::Seek(_)).then_some(cid))
+            .expect("second Seek command");
+        handle.queue([DriverEvent::SeekLanded {
+            attempt,
+            command: seek_cmd2,
+            position: Some(Observed {
+                value: plx_playback_contract::ContentTime::from_millis(420_000),
+                from: EvidenceSource::BackendReport,
+            }),
+        }]);
+        let at = adapter.backend_tick();
+        let _ = adapter.backend_poll_session_at(&mut ps, at);
+        assert_eq!(adapter.uri_seek_awaiting_position, None);
+        assert_eq!(ps.attempt_view().facts().position_ns, Some(420_000_000_000));
     }
 }
 

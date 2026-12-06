@@ -7894,6 +7894,9 @@ pub fn apply_refreshed_queue(
     if expected_pq_id.is_empty() || ps.pq_id != expected_pq_id {
         return false;
     }
+    if ps.pq_version > 0 && (version <= 0 || version < ps.pq_version) {
+        return false;
+    }
     let item_id = ps.pq_item_id.parse().unwrap_or(0);
     let idx = if item_id > 0 {
         rows.iter().position(|r| r.item_id == item_id)
@@ -15771,34 +15774,50 @@ pub fn begin_timeline_reporting(ps: &PlaybackSession) -> Option<TimelineLease> {
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TimelineReportOutcome {
+    Sent,
+    Suppressed,
+    Retired,
+}
+
 /// Linearize one worker sample against route replacement and engine teardown. No network work is
-/// done while the mutex is held. `None` permanently invalidates this reporter after its Engine is
-/// retired; transient Applying/Resolving phases skip a hybrid report without borrowing Session.
-/// The sample also carries the id the previous report went out under, so [`report_timeline`] can
-/// tell whether the reporting identity moved since.
+/// done while the mutex is held. `Err(Retired)` permanently invalidates this reporter after its
+/// Engine is retired; `Err(Suppressed)` skips a transient Applying/Resolving phase without killing
+/// the worker. The sample also carries the id the previous report went out under, so
+/// [`report_timeline_detailed`] can tell whether the reporting identity moved since.
 fn timeline_snapshot(
     lease: &TimelineLease,
     state: plx_plex::plex::TimelineState,
     time_ms: i64,
     duration_ms: i64,
-) -> Option<TimelineSnapshot> {
+) -> Result<TimelineSnapshot, TimelineReportOutcome> {
     let control = PLAYER_CONTROL.lock().unwrap_or_else(|e| e.into_inner());
     if control.engine_epoch != lease.engine_epoch {
-        return None;
+        return Err(TimelineReportOutcome::Retired);
+    }
+    if matches!(
+        control.phase,
+        ControlPhase::Idle | ControlPhase::Stopping | ControlPhase::Failed(_)
+    ) {
+        return Err(TimelineReportOutcome::Retired);
     }
     if !matches!(
         control.phase,
         ControlPhase::Stable | ControlPhase::OriginalTrial(OriginalTrialPhase::AwaitingFrame(_))
     ) {
-        return None;
+        return Err(TimelineReportOutcome::Suppressed);
     }
-    let projection = control.timeline.as_ref()?;
+    let projection = control
+        .timeline
+        .as_ref()
+        .ok_or(TimelineReportOutcome::Retired)?;
     let session = if control.active.id.is_empty() {
         projection.logical_session.clone()
     } else {
         control.active.id.clone()
     };
-    Some(TimelineSnapshot {
+    Ok(TimelineSnapshot {
         sid: projection.sid,
         live: projection.live.clone(),
         rating_key: projection.rating_key.clone(),
@@ -15863,33 +15882,34 @@ fn take_reported_session(sid: ServerId, rating_key: &str) -> Option<String> {
 /// ([`retired_report_session`]), then this report goes out and its id is recorded
 /// ([`ReportedTimeline`]). On termination the reporter publishes the stop, retires its row,
 /// and exits. All POSTs and their record updates are ordered inside one `TIMELINE_EFFECT` hold.
-pub fn report_timeline(
+pub(crate) fn report_timeline_detailed(
     lease: &TimelineLease,
     state: plx_plex::plex::TimelineState,
     t_ms: i64,
     d_ms: i64,
-) -> bool {
+) -> TimelineReportOutcome {
     // This lease belongs to a replacement Engine only after every stop synchronously announced
     // before its publication has joined the old reporter and attempted old `stopped`. Old leases
     // captured an earlier generation and never wait on the stop worker which is joining them.
     TIMELINE_STOP_FENCE.wait(lease.required_stop);
     let _effect = TIMELINE_EFFECT.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(report) = timeline_snapshot(lease, state, t_ms, d_ms) else {
-        return false;
+    let report = match timeline_snapshot(lease, state, t_ms, d_ms) {
+        Ok(report) => report,
+        Err(outcome) => return outcome,
     };
     if crate::player::server_stop_for(&report.playback) {
-        return false;
+        return TimelineReportOutcome::Retired;
     }
     let c = match plx_plex::plex::client_for(report.sid) {
         Some(c) => c,
-        None => return true,
+        None => return TimelineReportOutcome::Sent,
     };
     if let Some(live) = &report.live {
         // Watched time, not a position: a live session has no duration and nothing to resume.
         if !c.live_timeline(live, report.state, report.time_ms, &report.session) {
             plx_base::eventlog::log(&format!("livetv: timeline post failed state={}", report.state.as_str()));
         }
-        return true;
+        return TimelineReportOutcome::Sent;
     }
     if let Some(retired) = retired_report_session(report.reported_session.as_deref(), &report.session) {
         // One attempt, like every report here: a failure is logged below and the next tick does
@@ -15917,7 +15937,7 @@ pub fn report_timeline(
             // The effect lane orders this retirement with a reload's reporter and the final stop.
             drop(take_reported_session(report.sid, &report.rating_key));
         }
-        return false;
+        return TimelineReportOutcome::Retired;
     }
     // FAILURES ONLY. The reporter thread logs `timeline <state> t=…s/…s` for every tick whichever
     // way the POST went (`player::threads`), so a report the server never took looks exactly like
@@ -15931,7 +15951,19 @@ pub fn report_timeline(
             report.time_ms / 1000,
         ));
     }
-    true
+    TimelineReportOutcome::Sent
+}
+
+pub fn report_timeline(
+    lease: &TimelineLease,
+    state: plx_plex::plex::TimelineState,
+    t_ms: i64,
+    d_ms: i64,
+) -> bool {
+    matches!(
+        report_timeline_detailed(lease, state, t_ms, d_ms),
+        TimelineReportOutcome::Sent
+    )
 }
 
 // ---------------------------------------------------------------------------------------

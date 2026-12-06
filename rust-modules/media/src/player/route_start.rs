@@ -1507,7 +1507,7 @@ pub(super) fn begin_teardown(ps: &mut crate::route::PlaybackSession, pa: &mut Pl
     if !feed_live {
         let uri_attempt = (ps.attempt_view().backend() == Some(super::attempt_view::Backend::Uri))
             .then(|| ps.attempt_view().attempt()).flatten();
-        let mut uri_report_th = uri_attempt.and_then(|attempt| pa.stop_timeline(attempt));
+        let mut uri_report_th = uri_attempt.and_then(|attempt| pa.stop_timeline_for(attempt, for_reload));
         // An Engine-less flight (a resume, or a rollback no Engine waits on) has no Engine to take down with it, and an app-switch suspend
         // keeps the session for the foreground restore, which reserves its own start transaction:
         // drop the flight as a live Engine's suspend would (`Stable`, landing discarded, only its

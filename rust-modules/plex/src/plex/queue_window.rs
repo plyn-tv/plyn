@@ -52,6 +52,9 @@ fn adopt_result(
     if expected_id <= 0 || mc.play_queue_id != expected_id {
         return None;
     }
+    let total_count = mc.play_queue_total_count;
+    let selected_offset = mc.play_queue_selected_item_offset;
+    let orig_selected_id = mc.play_queue_selected_item_id;
     let target_rk = rating_key.filter(|rk| !rk.is_empty());
     let mut queue = PlayQueueResult::of(mc, sid, target_rk.unwrap_or_default());
     if queue.items.is_empty() {
@@ -64,8 +67,26 @@ fn adopt_result(
                 .iter()
                 .position(|row| same_item((row.sid, &row.rk), (sid, rk)))?;
             let item_id = queue.items[pos].item_id;
+            let whole_offset = (total_count > 0 && selected_offset >= 0 && orig_selected_id != 0)
+                .then(|| {
+                    queue
+                        .items
+                        .iter()
+                        .position(|row| row.item_id == orig_selected_id)
+                        .and_then(|orig_pos| {
+                            let offset = selected_offset + (pos as i64 - orig_pos as i64);
+                            (0 <= offset && offset < total_count).then_some(offset)
+                        })
+                })
+                .flatten();
             queue.selected_item_id = item_id;
-            queue.remaining = (queue.items.len() - 1 - pos) as i64;
+            if let Some(offset) = whole_offset {
+                queue.remaining = (total_count - offset - 1).max(0);
+                queue.before = offset;
+            } else {
+                queue.remaining = (queue.items.len() - 1 - pos) as i64;
+                queue.before = pos as i64;
+            }
             queue.next = next_after(&queue.items, item_id, sid, rk).cloned();
         }
     } else if queue.selected_item_id == 0
@@ -108,7 +129,7 @@ impl Client {
     pub fn adopt_play_queue(&self, id: i64, rating_key: Option<&str>) -> Option<PlayQueueResult> {
         let query = adopt_query(id)?;
         let queue = adopt_result(self.get_json(&query)?, id, self.id(), rating_key)?;
-        Some(self.complete_before(queue))
+        Some(self.complete_around_selected(queue))
     }
 }
 
@@ -168,10 +189,16 @@ mod tests {
         assert_eq!((q.id, q.version, q.selected_item_id, q.remaining), (42, 7, 7002, 2));
         assert_eq!(q.next.as_ref().map(|r| r.rk.as_str()), Some("103"));
 
-        // Re-selects requested ratingKey when present at another queue row.
+        // Re-selects requested ratingKey when present at another queue row, keeping whole-queue remaining/next.
         let reselected = adopt_result(parse(), 42, sid, Some("101")).unwrap();
-        assert_eq!((reselected.selected_item_id, reselected.remaining), (7001, 2));
+        assert_eq!((reselected.selected_item_id, reselected.remaining), (7001, 3));
         assert_eq!(reselected.next.as_ref().map(|r| r.rk.as_str()), Some("102"));
+        assert!(!reselected.needs_window_completion());
+
+        let trailing = adopt_result(parse(), 42, sid, Some("103")).unwrap();
+        assert_eq!((trailing.selected_item_id, trailing.remaining), (7003, 1));
+        assert!(trailing.next.is_none());
+        assert!(trailing.needs_window_completion());
 
         // Refuses mismatched queue ID or missing ratingKey.
         assert!(adopt_result(parse(), 99, sid, Some("102")).is_none());

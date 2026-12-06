@@ -42,9 +42,13 @@ pub(super) fn play(
     if !plx_media::player::stop_for_replacement(ps, pa) {
         return false;
     }
+    retire_session_ephemerals(ps, Some(row.sid));
     let requested = plx_media::route::request_play_queue_item(ps, bridge.metadata_mut(), start_caps(), &row, &context);
     bridge.start_store_jobs();
-    if !requested { return false; }
+    if !requested {
+        retire_session_ephemerals(ps, None);
+        return false;
+    }
     bridge.metadata_run(plx_data::stores::metadata::MetadataCmd::RetirePlaying);
     bridge.metadata_run(plx_data::stores::metadata::MetadataCmd::RequestDetail {
             sid: row.sid,

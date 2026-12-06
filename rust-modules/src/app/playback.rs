@@ -512,6 +512,8 @@ pub(super) fn start_playback_with<R: PlaybackResources>(
     let entering = resources.prepare_start(ps, pa, resume_ns);
     if entering {
         enter_player(pages, bridge, from, ret);
+    } else {
+        retire_session_ephemerals(ps, None);
     }
     // A NEW session starts on the scrubber. The cursor is per-session state that nothing
     // else clears: the auto-hide re-park later in the loop only runs while the route is
@@ -598,28 +600,127 @@ fn tune_live_channel(
     }
 }
 
-/// Legacy card launches resolve media data without creating an invisible Detail screen.
-pub(crate) fn request_loaded_hero(ps: &mut plx_media::route::PlaybackSession, meta: &mut plx_data::stores::metadata::MetadataStore) -> Option<i64> {
-    let d = meta.view().current()?.clone();
-    if d.kind == "show" || !d.seasons.is_empty() {
-        let ep = d.play_episode()?;
-        request_episode(ps, meta, &d, ep, None).then(|| plx_data::metadata::resume_ns(ep.resume_ms, ep.dur_ms))
-    } else {
-        plx_media::route::request_play(ps, meta, start_caps(), plx_media::route::item_sid(d.sid), &d.rk, &d.part,
-            &d.vcodec, &d.acodec, &d.title, "", None, d.episodes_show_rk())
-            .then(|| plx_data::metadata::resume_ns(d.resume_ms, d.dur_ms))
+/// Retire a transient Companion guest slot if it is still live.
+pub(crate) fn retire_ephemeral_if_live(sid: plx_plex::plex::ServerId) {
+    if plx_plex::plex::is_ephemeral_server(sid) {
+        plx_plex::plex::retire_ephemeral_server(sid);
     }
+}
+
+/// Snapshot the session's current and in-flight server IDs before a replacement request overwrites `ps.request`.
+pub(crate) fn snapshot_session_sids(
+    ps: &plx_media::route::PlaybackSession,
+) -> [plx_plex::plex::ServerId; 2] {
+    [
+        plx_media::route::cur_sid(ps),
+        plx_media::route::request_sid(ps).unwrap_or(plx_plex::plex::ServerId::UNSET),
+    ]
+}
+
+/// Retire any ephemeral guest slots in `prior` that differ from `keep`.
+pub(crate) fn retire_outgoing_ephemerals(
+    prior: [plx_plex::plex::ServerId; 2],
+    keep: Option<plx_plex::plex::ServerId>,
+) {
+    for sid in prior {
+        if Some(sid) != keep {
+            retire_ephemeral_if_live(sid);
+        }
+    }
+}
+
+/// Retire any live ephemeral guest slot currently bound to `ps` (playing or resolving) unless it matches `keep`.
+pub(crate) fn retire_session_ephemerals(
+    ps: &plx_media::route::PlaybackSession,
+    keep: Option<plx_plex::plex::ServerId>,
+) {
+    retire_outgoing_ephemerals(snapshot_session_sids(ps), keep);
+}
+
+/// Legacy card launches resolve media data without creating an invisible Detail screen.
+#[allow(dead_code)]
+pub(crate) fn request_loaded_hero(
+    ps: &mut plx_media::route::PlaybackSession,
+    meta: &mut plx_data::stores::metadata::MetadataStore,
+) -> Option<i64> {
+    request_loaded_hero_with(ps, meta, None, None)
+}
+
+/// Resolve the currently loaded `Detail` item for playback, with optional adopted `play_queue_id`
+/// and explicit `offset_ns` override (`Some(0)` forces 0; `None` uses PMS `viewOffset`).
+pub(crate) fn request_loaded_hero_with(
+    ps: &mut plx_media::route::PlaybackSession,
+    meta: &mut plx_data::stores::metadata::MetadataStore,
+    play_queue_id: Option<i64>,
+    offset_ns: Option<i64>,
+) -> Option<i64> {
+    let d = meta.view().current()?.clone();
+    let prior = snapshot_session_sids(ps);
+    let new_sid = plx_media::route::item_sid(d.sid);
+    let (started, default_resume) = if d.kind == "show" || !d.seasons.is_empty() {
+        let ep = d.play_episode()?;
+        let started = request_episode_with(ps, meta, &d, ep, None, play_queue_id);
+        (started, plx_data::metadata::resume_ns(ep.resume_ms, ep.dur_ms))
+    } else {
+        let started = if let Some(pq_id) = play_queue_id.filter(|&id| id > 0) {
+            plx_media::route::request_play_adopted_queue(
+                ps,
+                meta,
+                start_caps(),
+                new_sid,
+                &d.rk,
+                &d.part,
+                &d.vcodec,
+                &d.acodec,
+                &d.title,
+                "",
+                d.episodes_show_rk(),
+                pq_id,
+            )
+        } else {
+            plx_media::route::request_play(
+                ps,
+                meta,
+                start_caps(),
+                new_sid,
+                &d.rk,
+                &d.part,
+                &d.vcodec,
+                &d.acodec,
+                &d.title,
+                "",
+                None,
+                d.episodes_show_rk(),
+            )
+        };
+        (started, plx_data::metadata::resume_ns(d.resume_ms, d.dur_ms))
+    };
+    if !started {
+        return None;
+    }
+    retire_outgoing_ephemerals(prior, Some(new_sid));
+    Some(offset_ns.map_or(default_resume, |ns| ns.max(0)))
 }
 
 pub(crate) fn request_loaded_episode(ps: &mut plx_media::route::PlaybackSession, meta: &mut plx_data::stores::metadata::MetadataStore, rk: &str,
     version: Option<plx_plex::plex::MediaId>) -> bool {
     let Some(d) = meta.view().current().cloned() else { return false };
     let Some(ep) = d.episodes.position(rk).and_then(|i| d.episodes.get(i)).cloned() else { return false };
-    request_episode(ps, meta, &d, &ep, version)
+    let prior = snapshot_session_sids(ps);
+    let ok = request_episode(ps, meta, &d, &ep, version);
+    if ok {
+        retire_outgoing_ephemerals(prior, Some(plx_media::route::item_sid(d.sid)));
+    }
+    ok
 }
 
 fn request_episode(ps: &mut plx_media::route::PlaybackSession, meta: &mut plx_data::stores::metadata::MetadataStore, d: &plx_data::metadata::Detail, ep: &plx_data::metadata::Episode,
     version: Option<plx_plex::plex::MediaId>) -> bool {
+    request_episode_with(ps, meta, d, ep, version, None)
+}
+
+fn request_episode_with(ps: &mut plx_media::route::PlaybackSession, meta: &mut plx_data::stores::metadata::MetadataStore, d: &plx_data::metadata::Detail, ep: &plx_data::metadata::Episode,
+    version: Option<plx_plex::plex::MediaId>, play_queue_id: Option<i64>) -> bool {
     meta.run(plx_data::stores::metadata::MetadataCmd::SetNowPlaying(Some(plx_data::metadata::NowPlaying {
         is_episode: true, is_real_episode: true, is_movie: false, title: d.title.clone(), ep_title: ep.title.clone(),
         season: ep.season, index: ep.index, summary: ep.summary.clone(),
@@ -628,8 +729,38 @@ fn request_episode(ps: &mut plx_media::route::PlaybackSession, meta: &mut plx_da
     })));
     let title = if ep.title.is_empty() { &d.title } else { &ep.title };
     let context = plx_ui::fmt::episode_context(&d.title, ep.season, ep.index);
-    plx_media::route::request_play(ps, meta, start_caps(), plx_media::route::item_sid(d.sid), &ep.rk, &ep.part,
-        &ep.vcodec, &ep.acodec, title, &context, version, d.episodes_show_rk())
+    let sid = plx_media::route::item_sid(d.sid);
+    if let Some(pq_id) = play_queue_id.filter(|&id| id > 0).filter(|_| version.is_none()) {
+        plx_media::route::request_play_adopted_queue(
+            ps,
+            meta,
+            start_caps(),
+            sid,
+            &ep.rk,
+            &ep.part,
+            &ep.vcodec,
+            &ep.acodec,
+            title,
+            &context,
+            d.episodes_show_rk(),
+            pq_id,
+        )
+    } else {
+        plx_media::route::request_play(
+            ps,
+            meta,
+            start_caps(),
+            sid,
+            &ep.rk,
+            &ep.part,
+            &ep.vcodec,
+            &ep.acodec,
+            title,
+            &context,
+            version,
+            d.episodes_show_rk(),
+        )
+    }
 }
 
 /// Leaving playback (Stop / BACK / EOS / Info's jump-to-detail): retire every in-player panel.
@@ -1095,6 +1226,7 @@ fn stop_player_resources(
         &mut PlayerForegroundActuator { pa: &mut *pa, repause_at },
     );
     let ps = &mut player.session;
+    retire_session_ephemerals(ps, None);
     ps.finish_metric_request(plx_media::player::attempt_metrics::RequestOutcome::Cancelled);
     pa.sync_request_metrics(ps);
     plx_media::route::cancel_play(ps); // BACK during a load: supersede, drop the landing
@@ -1389,9 +1521,11 @@ pub(super) fn play_item_now_with<R: PlaybackResources>(
     if mm.rk.is_empty() {
         return;
     }
+    let prior = snapshot_session_sids(ps);
     if !resources.request_movie(ps, bridge.metadata_mut(), mm, version) {
         return;
     }
+    retire_outgoing_ephemerals(prior, Some(plx_media::route::item_sid(mm.sid)));
     // resolve OFF the SDL loop — pump_play starts it
     // Fetch OFF the loop too — pump_detail lands it. Nothing here reads current(): every
     // start_playback argument comes from `mm` (the catalog row), and the in-player track
@@ -2334,5 +2468,190 @@ mod uri_subtitle_off_tests {
         assert!(!plx_media::route::play_pending(), "nothing was re-resolved");
         assert_eq!(pa.backend_snapshot().phase, plx_playback_contract::Phase::Active, "the play goes on");
         plx_media::route::reset_player_control_for_test(&ps);
+    }
+}
+
+#[cfg(test)]
+mod request_loaded_hero_with_tests {
+    use super::*;
+    use crate::app::bridge::test_support::Pms;
+    use plx_data::metadata::{Detail, Episode, Season};
+    use plx_plex::plex::{Origin, ServerId};
+    use std::sync::Mutex;
+
+    static RECORDED_PATHS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    fn record_pq_pms(path: &str) -> (&'static str, String) {
+        RECORDED_PATHS.lock().unwrap().push(path.to_owned());
+        if path.starts_with("/playQueues/777") {
+            ("200 OK", r#"{"MediaContainer":{"playQueueID":777,"playQueueSelectedItemID":1,"Metadata":[]}}"#.into())
+        } else {
+            ("404 Not Found", String::new())
+        }
+    }
+
+    fn setup_detail(meta: &mut plx_data::stores::metadata::MetadataStore, detail: Detail) {
+        plx_data::metadata::set_current_for_test(meta.state_mut(), Some(detail));
+    }
+
+    fn movie_detail(sid: ServerId, rk: &str, resume_ms: i64, dur_ms: i64) -> Detail {
+        Detail {
+            sid,
+            rk: rk.into(),
+            kind: "movie".into(),
+            title: "Film".into(),
+            part: "/library/parts/1/file.mkv".into(),
+            vcodec: "h264".into(),
+            acodec: "aac".into(),
+            resume_ms,
+            dur_ms,
+            ..Default::default()
+        }
+    }
+
+    fn show_detail(sid: ServerId, rk: &str, ep_resume_ms: i64, ep_dur_ms: i64) -> Detail {
+        Detail {
+            sid,
+            rk: rk.into(),
+            kind: "show".into(),
+            is_show: true,
+            title: "Series".into(),
+            seasons: vec![Season {
+                rk: "s1".into(),
+                index: 1,
+                title: "Season 1".into(),
+                leaf_count: 1,
+                viewed_leaf_count: 0,
+            }],
+            episodes: vec![Episode {
+                rk: "ep1".into(),
+                title: "Pilot".into(),
+                season: 1,
+                index: 1,
+                part: "/library/parts/2/ep1.mkv".into(),
+                vcodec: "h264".into(),
+                acodec: "aac".into(),
+                resume_ms: ep_resume_ms,
+                dur_ms: ep_dur_ms,
+                ..Default::default()
+            }]
+            .into(),
+            ..Default::default()
+        }
+    }
+
+    fn cancel_and_join(ps: &mut plx_media::route::PlaybackSession) {
+        plx_media::route::cancel_play(ps);
+        assert!(plx_media::route::wait_resolve_workers_for_test(std::time::Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn offset_overrides_and_none_fallback_work_for_movies_and_shows() {
+        let _serial = plx_base::testlock::serial();
+        let _session = plx_plex::plex::session::TempSession::new("hero-with-offset");
+        plx_plex::plex::reset_servers_for_test();
+        let sid = plx_plex::plex::register_for_test("hero-offset", "127.0.0.1", 1, "t", "c-hero-offset");
+        let mut meta = plx_data::stores::metadata::MetadataStore::default();
+        let mut ps = plx_media::route::PlaybackSession::default();
+
+        // Movie with saved viewOffset = 60s (10% of 600s).
+        setup_detail(&mut meta, movie_detail(sid, "10", 60_000, 600_000));
+        assert_eq!(request_loaded_hero_with(&mut ps, &mut meta, None, Some(0)), Some(0));
+        cancel_and_join(&mut ps);
+
+        assert_eq!(
+            request_loaded_hero_with(&mut ps, &mut meta, None, Some(123_000_000_000)),
+            Some(123_000_000_000)
+        );
+        cancel_and_join(&mut ps);
+
+        assert_eq!(
+            request_loaded_hero_with(&mut ps, &mut meta, None, None),
+            Some(60_000_000_000)
+        );
+        cancel_and_join(&mut ps);
+
+        // Show with episode viewOffset = 90s.
+        setup_detail(&mut meta, show_detail(sid, "20", 90_000, 1_800_000));
+        assert_eq!(request_loaded_hero_with(&mut ps, &mut meta, None, Some(0)), Some(0));
+        cancel_and_join(&mut ps);
+
+        assert_eq!(
+            request_loaded_hero_with(&mut ps, &mut meta, None, None),
+            Some(90_000_000_000)
+        );
+        cancel_and_join(&mut ps);
+
+        // No current detail returns None.
+        plx_data::metadata::set_current_for_test(meta.state_mut(), None);
+        assert_eq!(request_loaded_hero_with(&mut ps, &mut meta, None, Some(0)), None);
+        plx_plex::plex::reset_servers_for_test();
+    }
+
+    #[test]
+    fn play_queue_id_adopts_server_playqueue() {
+        let _serial = plx_base::testlock::serial();
+        let _session = plx_plex::plex::session::TempSession::new("hero-with-pq");
+        assert!(plx_net::net::global_init() && plx_net::net::available());
+        RECORDED_PATHS.lock().unwrap().clear();
+        let pms = Pms::serve(record_pq_pms);
+        plx_plex::plex::reset_servers_for_test();
+        let sid = plx_plex::plex::register_for_test("hero-pq", "127.0.0.1", pms.port, "t", "c-hero-pq");
+        plx_plex::plex::client_for(sid).unwrap().set_link(plx_plex::plex::probe::Location::Local);
+        let mut meta = plx_data::stores::metadata::MetadataStore::default();
+        let mut ps = plx_media::route::PlaybackSession::default();
+        setup_detail(&mut meta, movie_detail(sid, "10", 60_000, 600_000));
+
+        assert_eq!(request_loaded_hero_with(&mut ps, &mut meta, Some(777), Some(0)), Some(0));
+        assert!(plx_media::route::wait_resolve_workers_for_test(std::time::Duration::from_secs(5)));
+        plx_media::route::cancel_play(&mut ps);
+        let seen = RECORDED_PATHS.lock().unwrap().clone();
+        assert!(
+            seen.iter().any(|p| p.starts_with("/playQueues/777")),
+            "expected GET /playQueues/777 from request_play_adopted_queue, got {seen:?}"
+        );
+        plx_plex::plex::reset_servers_for_test();
+    }
+
+    #[test]
+    fn ephemeral_slots_retire_on_replacement_stop_and_exit() {
+        let _serial = plx_base::testlock::serial();
+        let _session = plx_plex::plex::session::TempSession::new("hero-with-ephem");
+        plx_plex::plex::reset_servers_for_test();
+        let perm = plx_plex::plex::register_for_test("perm", "127.0.0.1", 1, "t", "c-perm");
+        let tls = Origin::parse("https://127.0.0.1:32443").unwrap();
+        let ephem1 = plx_plex::plex::register_ephemeral_companion_with_client_id(
+            "m-ephem-1", &tls, "transient-1", None, "c-ephem",
+        );
+        let ephem2 = plx_plex::plex::register_ephemeral_companion_with_client_id(
+            "m-ephem-2", &tls, "transient-2", None, "c-ephem",
+        );
+        assert!(plx_plex::plex::is_ephemeral_server(ephem1));
+        assert!(plx_plex::plex::is_ephemeral_server(ephem2));
+        assert!(!plx_plex::plex::is_ephemeral_server(perm));
+
+        let mut meta = plx_data::stores::metadata::MetadataStore::default();
+        let mut ps = plx_media::route::PlaybackSession::default();
+        setup_detail(&mut meta, movie_detail(ephem1, "10", 0, 600_000));
+        assert_eq!(request_loaded_hero_with(&mut ps, &mut meta, None, Some(0)), Some(0));
+        assert_eq!(plx_media::route::request_sid(&ps), Some(ephem1));
+        assert!(plx_plex::plex::is_ephemeral_server(ephem1));
+
+        // Replacing ephem1 with ephem2 retires ephem1 while keeping ephem2 live.
+        setup_detail(&mut meta, movie_detail(ephem2, "11", 0, 600_000));
+        assert_eq!(request_loaded_hero_with(&mut ps, &mut meta, None, Some(0)), Some(0));
+        assert!(plx_media::route::wait_resolve_workers_for_test(std::time::Duration::from_secs(5)));
+        assert!(!plx_plex::plex::is_ephemeral_server(ephem1), "replaced ephemeral slot must retire");
+        assert!(plx_plex::plex::is_ephemeral_server(ephem2), "incoming ephemeral slot stays live");
+
+        // Exiting playback retires ephem2 (and never touches permanent servers).
+        let mt = unsafe { plx_base::task::MainThread::assume() };
+        let mut pa = plx_media::player::adapter::PlayerAdapter::new(mt);
+        crate::app::run::end_playback_for_exit(&mut ps, &mut pa);
+        assert!(!plx_plex::plex::is_ephemeral_server(ephem2), "exit must retire active/resolving ephemeral slot");
+        assert!(plx_plex::plex::client_for(perm).is_some(), "permanent slot untouched");
+        plx_media::route::cancel_play(&mut ps);
+        assert!(plx_media::route::wait_resolve_workers_for_test(std::time::Duration::from_secs(5)));
+        plx_plex::plex::reset_servers_for_test();
     }
 }

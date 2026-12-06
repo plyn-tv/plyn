@@ -808,7 +808,7 @@ fn handle_transport(app: &mut super::App, fr: &super::run::Frame, play: bool) ->
 }
 
 fn handle_stop(app: &mut super::App) -> bool {
-    app.menu_play_await = None;
+    super::input::retire_menu_play_await(&mut app.menu_play_await);
     if plx_media::player::state(&app.player.session) != plx_media::player::PlaybackState::Idle
         || super::bridge::player(&app.pages).is_some()
     {
@@ -840,35 +840,11 @@ fn handle_track(app: &mut super::App, sid: i64, audio: bool) -> Result<(), socke
     };
     use plx_appkit::track_menu::TrackCommit;
     let commit = if audio {
-        let Some(i) = item.audio.iter().position(|stream| stream.id == sid) else {
-            return Err(socket::ApiError::NoTrack { sid });
-        };
-        let ordinal = plx_data::metadata::audio_ordinal(&item.audio, i);
-        TrackCommit::Audio {
-            carried: plx_media::route::CarriedAudio::from_stream(&item.audio[i], ordinal),
-            memo: None,
-        }
-    } else if sid == 0 {
-        TrackCommit::Subtitle {
-            render_ordinal: -1,
-            stream_id: 0,
-            sidecar_key: None,
-            sidecar_codec: String::new(),
-            memo: None,
-        }
+        TrackCommit::audio_for_stream_id(item, sid)
     } else {
-        let Some(i) = item.subs.iter().position(|stream| stream.id == sid) else {
-            return Err(socket::ApiError::NoTrack { sid });
-        };
-        let stream = &item.subs[i];
-        TrackCommit::Subtitle {
-            render_ordinal: plx_data::metadata::sub_render_ordinal(&item.subs, i),
-            stream_id: sid,
-            sidecar_key: stream.sidecar_renderable().then(|| stream.key.clone()),
-            sidecar_codec: stream.codec.clone(),
-            memo: None,
-        }
-    };
+        TrackCommit::subtitle_for_stream_id(item, sid)
+    }
+    .ok_or_else(|| socket::ApiError::NoTrack { sid })?;
     let mut bridge = bridge;
     super::playback::commit_track(
         &mut app.player.session,

@@ -2305,10 +2305,15 @@ fn retry_refused_foreground(app: &mut App) {
 fn did_foreground_with_link(app: &mut App) -> ForegroundActivation {
     let now = clock::now();
     let stands = link_session_stands(app);
-    let (event, env) = super::deeplink::link_inputs(
-        &app.pages, app.window_activity.allow_present(true), stands, now);
-    let out = app.deeplink.step(event, &env);
-    let input = if out.leaves_playback {
+    let (outs, leaves_playback) = super::deeplink::step_with_driver(
+        &app.pages,
+        &mut app.deeplink,
+        Some(&mut app.deeplink_preflight),
+        app.window_activity.allow_present(true),
+        stands,
+        now,
+    );
+    let input = if leaves_playback {
         ForegroundInput::DidForegroundSuperseded
     } else {
         ForegroundInput::DidForeground
@@ -2322,7 +2327,13 @@ fn did_foreground_with_link(app: &mut App) -> ForegroundActivation {
             repause_at: &mut app.repause_at,
         },
     );
-    super::deeplink::perform(out, &mut app.pages, &mut app.menu_play_await, now);
+    super::deeplink::perform_all(
+        outs,
+        &mut app.pages,
+        &mut app.menu_play_await,
+        Some(&mut app.deeplink_preflight),
+        now,
+    );
     activation
 }
 
@@ -2541,6 +2552,7 @@ pub(crate) unsafe fn playback_tick(app: &mut App, fr: &mut Frame) {
             app.player.session.finish_metric_request(
                 plx_media::player::attempt_metrics::RequestOutcome::Ended);
             app.adapters.player.sync_request_metrics(&mut app.player.session);
+            super::playback::retire_session_ephemerals(&app.player.session, None);
             plx_media::player::stop_playback(&mut app.player.session, &mut app.adapters.player);
         }
         // Up Next countdown elapsed → start the queued episode on its own. Beside the EOS
@@ -3163,8 +3175,15 @@ pub(crate) unsafe fn update(app: &mut App, fr: &mut Frame) {
         // failure, or the ceiling) says the wait is over. A title the launch asked for
         // (`deeplink`) arms the same wait once Home is up.
         let stands = link_session_stands(app);
-        super::deeplink::frame(&mut app.pages, &mut app.deeplink, &mut app.menu_play_await,
-            app.window_activity.allow_present(true), stands, fr.now);
+        super::deeplink::frame_with_driver(
+            &mut app.pages,
+            &mut app.deeplink,
+            &mut app.menu_play_await,
+            Some(&mut app.deeplink_preflight),
+            app.window_activity.allow_present(true),
+            stands,
+            fr.now,
+        );
         if app.menu_play_await.is_some() {
             #[cfg(feature = "devtriggers")]
             let api_wait = app.menu_play_await.as_ref().is_some_and(super::input::MenuPlayAwait::is_api);
@@ -3979,6 +3998,7 @@ pub(crate) fn end_playback_for_exit(
     ps.finish_metric_request(plx_media::player::attempt_metrics::RequestOutcome::Cancelled);
     pa.sync_request_metrics(ps);
     plx_media::player::report::abandon_pending(ps);
+    super::playback::retire_session_ephemerals(ps, None);
     if pa.playback_needs_teardown(ps) || pa.parked_uri_owes_stop(ps) {
         plx_media::player::stop_playback(ps, pa);
     }
@@ -4295,6 +4315,7 @@ pub(in crate::app) mod lifecycle_regression_tests {
             #[cfg(feature = "devtriggers")]
             api_waiting: Default::default(),
             deeplink: Default::default(),
+            deeplink_preflight: Default::default(),
             prev: Default::default(),
             refresh_hubs: Default::default(),
             return_hold: Default::default(),

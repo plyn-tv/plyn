@@ -64,11 +64,72 @@ use super::bridge::AppHost;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Action { Open, Play }
 
+/// Off-frame HTTPS `/identity` preflight target for a `transient-...` Companion guest server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TransientPreflight {
+    pub(crate) machine_id: String,
+    pub(crate) origin: plx_plex::plex::Origin,
+    pub(crate) token: String,
+    pub(crate) pin: Option<plx_plex::plex::ResolvePin>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Link {
     pub(crate) server: Option<String>,
     pub(crate) rk: String,
     pub(crate) action: Action,
+    pub(crate) offset_ns: Option<i64>,
+    pub(crate) play_queue_id: Option<i64>,
+    pub(crate) preflight: Option<TransientPreflight>,
+    pub(crate) dismiss_non_consent_modals: bool,
+}
+
+impl Link {
+    pub(crate) fn simple(server: Option<String>, rk: String, action: Action) -> Self {
+        Self {
+            server,
+            rk,
+            action,
+            offset_ns: None,
+            play_queue_id: None,
+            preflight: None,
+            dismiss_non_consent_modals: false,
+        }
+    }
+
+    /// Build a Companion `playMedia` launch link. When `preflight` is `Some(target)`, enforces
+    /// `server.as_deref() == Some(target.machine_id.as_str())`, TLS origin, and `transient-` token.
+    #[allow(dead_code)]
+    pub(crate) fn for_companion_play(
+        server: Option<String>,
+        rk: String,
+        offset_ns: Option<i64>,
+        play_queue_id: Option<i64>,
+        preflight: Option<TransientPreflight>,
+        dismiss_non_consent_modals: bool,
+    ) -> Option<Self> {
+        if rk.is_empty() || server.as_deref().is_some_and(str::is_empty) {
+            return None;
+        }
+        if let Some(target) = &preflight {
+            if server.as_deref() != Some(target.machine_id.as_str())
+                || target.machine_id.is_empty()
+                || !target.origin.is_tls()
+                || !target.token.starts_with("transient-")
+            {
+                return None;
+            }
+        }
+        Some(Self {
+            server,
+            rk,
+            action: Action::Play,
+            offset_ns,
+            play_queue_id,
+            preflight,
+            dismiss_non_consent_modals,
+        })
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -100,7 +161,7 @@ pub(crate) fn parse(raw: &str) -> Parsed {
         Some("play") => Action::Play,
         _ => Action::Open,
     };
-    Parsed::Link(Link { server, rk, action })
+    Parsed::Link(Link::simple(server, rk, action))
 }
 
 /// How long a link waits for its server to appear in the roster once Home is up: shared servers
@@ -112,9 +173,27 @@ const SERVER_WAIT_MS: u32 = 15_000;
 /// hold is `CW_RETURN_HOLD_MS` (300 ms); this bounds an engine that never dies.
 const LEAVE_WAIT_MS: u32 = 5_000;
 
-/// What one frame brings the link: a payload that arrived (already read by pure [`parse`]), or
-/// nothing new.
-pub(crate) enum LinkEvent { Arrived(Parsed), Frame }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PreflightReq {
+    pub(crate) gen: u32,
+    pub(crate) target: TransientPreflight,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PreflightOutcome {
+    /// Off-frame TLS `/identity` succeeded for `target.machine_id` (no slot registered yet).
+    Verified,
+    /// Validation or TLS `/identity` failed.
+    Failed(String),
+}
+
+/// What one frame brings the link: a payload that arrived (already read by pure [`parse`]), an
+/// off-frame preflight completion, or nothing new.
+pub(crate) enum LinkEvent {
+    Arrived(Parsed),
+    Preflight { gen: u32, outcome: PreflightOutcome },
+    Frame,
+}
 
 /// The roster facts [`DeepLink::step`] may ask about: a synchronous read port. Production's
 /// [`GlobalRoster`] is the only code that reads the servers registry for the link; tests pass a
@@ -145,6 +224,10 @@ pub(crate) struct LinkEnv<'a> {
     pub(crate) root: Root,
     /// A surface (the consent question, a menu) is up over the stack.
     pub(crate) surface_up: bool,
+    /// `AppArg::FirstRunConsent` is currently up (must never be auto-dismissed).
+    pub(crate) consent_up: bool,
+    /// Opening/open modal surfaces that are not `FirstRunConsent`.
+    pub(crate) dismissible_surfaces: Vec<plx_machine::machine::EntryId>,
     pub(crate) nav_pending: bool,
     /// Home is the settled top with nothing above it.
     pub(crate) home_settled: bool,
@@ -154,22 +237,58 @@ pub(crate) struct LinkEnv<'a> {
     pub(crate) roster: &'a dyn LinkRoster,
 }
 
-/// What a step asks for: existing effect values, plus the one app-loop write.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ArmTarget {
+    /// Already-known permanent server slot in roster.
+    Server(ServerId),
+    /// Verified transient guest server to register on the main thread when arming.
+    Transient(TransientPreflight),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LinkArm {
+    pub(crate) target: ArmTarget,
+    pub(crate) rk: String,
+    pub(crate) open: bool,
+    pub(crate) offset_ns: Option<i64>,
+    pub(crate) play_queue_id: Option<i64>,
+}
+
+/// What a step asks for: existing effect values, plus the app-loop outputs.
 #[derive(Default)]
 pub(crate) struct LinkOut {
     pub(crate) fx: Vec<Fx<AppHost>>,
-    /// The wait that lands the item: `(server, ratingKey, open instead of play)`. `MenuPlayAwait`
-    /// is an inline driver with no effect value, so this stays an app-loop write.
-    pub(crate) arm: Option<(ServerId, String, bool)>,
+    /// The wait that lands the item (`MenuPlayAwait::for_external_launch`).
+    pub(crate) arm: Option<LinkArm>,
     /// This step emitted `PlayerReq::Exit`: the link is ending playback, so a DID foreground that
     /// is being composed with it must not restore the film (`ForegroundInput::DidForegroundSuperseded`).
     pub(crate) leaves_playback: bool,
+    /// Start off-frame HTTPS `/identity` check for a `transient-...` guest server.
+    pub(crate) preflight: Option<PreflightReq>,
+    /// Cancel any prior in-flight `MenuPlayAwait` when a new `Parsed::Link` arrives.
+    pub(crate) cancel_await: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum PreflightPhase {
+    #[default]
+    None,
+    Requested { gen: u32 },
+    Verified,
 }
 
 /// The link not yet handed to the menu-play wait. Owned by `App`; the state is private, so only
 /// [`DeepLink::step`] writes it.
-#[derive(Default)]
-pub(crate) struct DeepLink(LinkState);
+pub(crate) struct DeepLink {
+    state: LinkState,
+    next_preflight_gen: u32,
+}
+
+impl Default for DeepLink {
+    fn default() -> Self {
+        Self { state: LinkState::Idle, next_preflight_gen: 1 }
+    }
+}
 
 #[derive(Default)]
 enum LinkState {
@@ -178,67 +297,166 @@ enum LinkState {
     /// Parsed, waiting to act. `server_deadline` is set the first frame Home is the root and
     /// bounds the wait for the link's server; `crossed_sign_in` is set when the root was the
     /// sign-in screen while the link waited.
-    Waiting { link: Link, server_deadline: Option<u32>, crossed_sign_in: bool },
+    Waiting {
+        link: Link,
+        server_deadline: Option<u32>,
+        crossed_sign_in: bool,
+        preflight: PreflightPhase,
+    },
     /// The link asked playback to end (one `Exit`, emitted on entering this state) and waits for
     /// the session to be gone. `leave_deadline` bounds an engine that never dies.
-    Leaving { link: Link, crossed_sign_in: bool, leave_deadline: u32 },
+    Leaving {
+        link: Link,
+        crossed_sign_in: bool,
+        leave_deadline: u32,
+        preflight_verified: bool,
+    },
 }
 
 fn expired(now: u32, deadline: u32) -> bool { now.wrapping_sub(deadline) < u32::MAX / 2 }
 
 fn log_line(line: impl Into<String>) -> Fx<AppHost> { Fx::Log(LogLine(line.into())) }
 
+fn mint_gen(next: &mut u32) -> u32 {
+    let gen = if *next == 0 { 1 } else { *next };
+    *next = gen.wrapping_add(1);
+    if *next == 0 {
+        *next = 1;
+    }
+    gen
+}
+
+fn invalid_transient_target(link: &Link) -> Option<&'static str> {
+    let target = link.preflight.as_ref()?;
+    if link.action == Action::Open {
+        return Some("deeplink: not opened (transient server supports play only)");
+    }
+    if link.server.as_deref() != Some(target.machine_id.as_str())
+        || target.machine_id.is_empty()
+        || !target.origin.is_tls()
+        || !target.token.starts_with("transient-")
+    {
+        return Some("deeplink: not opened (invalid transient preflight target)");
+    }
+    None
+}
+
 impl DeepLink {
     /// One frame of the link. Pure: no IO, no globals; every line and request is returned.
     pub(crate) fn step(&mut self, event: LinkEvent, env: &LinkEnv) -> LinkOut {
         let mut out = LinkOut::default();
-        if let LinkEvent::Arrived(parsed) = event {
-            match parsed {
+        match event {
+            LinkEvent::Arrived(parsed) => match parsed {
                 // A launch without a link (the launcher's own icon) leaves one still waiting alone.
                 Parsed::None => {}
                 Parsed::Bad => out.fx.push(log_line("deeplink: not opened (bad ratingKey)")),
                 Parsed::Link(link) => {
+                    out.cancel_await = true;
+                    if let Some(reason) = invalid_transient_target(&link) {
+                        self.state = LinkState::Idle;
+                        out.fx.push(log_line(reason));
+                        return out;
+                    }
                     out.fx.push(log_line(format!(
                         "deeplink: {:?} rk={} server={}", link.action, link.rk,
                         if link.server.is_some() { "named" } else { "current" })));
-                    self.0 = match std::mem::take(&mut self.0) {
+                    self.state = match std::mem::take(&mut self.state) {
                         // A newer link replaces the one on its way out; the Exit is not sent twice.
-                        LinkState::Leaving { crossed_sign_in, leave_deadline, .. } =>
-                            LinkState::Leaving { link, crossed_sign_in, leave_deadline },
-                        _ => LinkState::Waiting { link, server_deadline: None, crossed_sign_in: false },
+                        LinkState::Leaving { crossed_sign_in, leave_deadline, .. } => LinkState::Leaving {
+                            link,
+                            crossed_sign_in,
+                            leave_deadline,
+                            preflight_verified: false,
+                        },
+                        _ => LinkState::Waiting {
+                            link,
+                            server_deadline: None,
+                            crossed_sign_in: false,
+                            preflight: PreflightPhase::None,
+                        },
                     };
                 }
+            },
+            LinkEvent::Preflight { gen, outcome } => {
+                if let LinkState::Waiting { preflight, .. } = &mut self.state {
+                    if *preflight == (PreflightPhase::Requested { gen }) {
+                        match outcome {
+                            PreflightOutcome::Verified => {
+                                *preflight = PreflightPhase::Verified;
+                            }
+                            PreflightOutcome::Failed(reason) => {
+                                self.state = LinkState::Idle;
+                                out.fx.push(log_line(format!(
+                                    "deeplink: not opened (transient server /identity failed: {reason})"
+                                )));
+                                return out;
+                            }
+                        }
+                    }
+                }
             }
+            LinkEvent::Frame => {}
         }
-        if matches!(self.0, LinkState::Leaving { .. }) {
+        if matches!(self.state, LinkState::Leaving { .. }) {
             return self.leaving(env, out);
         }
-        let LinkState::Waiting { link, server_deadline, crossed_sign_in } = &mut self.0 else { return out };
+        let LinkState::Waiting { link, server_deadline, crossed_sign_in, preflight } = &mut self.state else {
+            return out;
+        };
         match env.root {
             Root::Login => {
                 *crossed_sign_in = true;
                 *server_deadline = None;
+                *preflight = PreflightPhase::None;
                 return out;
             }
             Root::Other => {
                 *server_deadline = None;
+                *preflight = PreflightPhase::None;
                 return out;
             }
             Root::Home => {}
         }
         if link.server.is_none() && *crossed_sign_in {
-            self.0 = LinkState::Idle;
+            self.state = LinkState::Idle;
             out.fx.push(log_line("deeplink: dropped (signed in after the link arrived; it names no server)"));
             return out;
         }
         let deadline = *server_deadline.get_or_insert(env.now.wrapping_add(SERVER_WAIT_MS));
-        let sid = match link.server.as_deref() {
-            Some(machine) => env.roster.by_machine(machine),
-            None => env.roster.current(),
+        let lookup_machine = link
+            .preflight
+            .as_ref()
+            .map(|t| t.machine_id.as_str())
+            .or(link.server.as_deref());
+        let resolved = if let Some(machine) = lookup_machine {
+            if let Some(perm_sid) = env.roster.by_machine(machine) {
+                Some(ArmTarget::Server(perm_sid))
+            } else if let Some(target) = link.preflight.clone() {
+                match *preflight {
+                    PreflightPhase::None => {
+                        let gen = mint_gen(&mut self.next_preflight_gen);
+                        *preflight = PreflightPhase::Requested { gen };
+                        out.preflight = Some(PreflightReq { gen, target });
+                        return out;
+                    }
+                    PreflightPhase::Requested { .. } => {
+                        if expired(env.now, deadline) {
+                            self.state = LinkState::Idle;
+                            out.fx.push(log_line("deeplink: not opened (server not available)"));
+                        }
+                        return out;
+                    }
+                    PreflightPhase::Verified => Some(ArmTarget::Transient(target)),
+                }
+            } else {
+                None
+            }
+        } else {
+            env.roster.current().map(ArmTarget::Server)
         };
-        let Some(sid) = sid else {
+        let Some(target) = resolved else {
             if expired(env.now, deadline) {
-                self.0 = LinkState::Idle;
+                self.state = LinkState::Idle;
                 out.fx.push(log_line("deeplink: not opened (server not available)"));
             }
             return out;
@@ -254,14 +472,25 @@ impl DeepLink {
         // The resolve above came first, so a link that can never open never stops the viewer's
         // film. Leaving early is good, even over the player's own overlays: the ritual closes them.
         if env.session_stands {
-            let LinkState::Waiting { link, crossed_sign_in, .. } = std::mem::take(&mut self.0) else { return out };
-            self.0 = LinkState::Leaving {
-                link, crossed_sign_in, leave_deadline: env.now.wrapping_add(LEAVE_WAIT_MS) };
+            let LinkState::Waiting { link, crossed_sign_in, preflight, .. } = std::mem::take(&mut self.state) else {
+                return out;
+            };
+            self.state = LinkState::Leaving {
+                link,
+                crossed_sign_in,
+                leave_deadline: env.now.wrapping_add(LEAVE_WAIT_MS),
+                preflight_verified: matches!(preflight, PreflightPhase::Verified),
+            };
             out.fx.push(Fx::App(AppFx::Player(PlayerReq::Exit)));
             out.leaves_playback = true;
             return out;
         }
         if env.surface_up {
+            if link.dismiss_non_consent_modals && !env.consent_up {
+                for &id in &env.dismissible_surfaces {
+                    out.fx.push(Fx::Nav(NavOp::Dismiss(id)));
+                }
+            }
             return out;
         }
         // Home alone underneath, so BACK off the page lands there: unwind whatever stands above it
@@ -272,62 +501,105 @@ impl DeepLink {
             }
             return out;
         }
-        let LinkState::Waiting { link, .. } = std::mem::take(&mut self.0) else { return out };
-        out.fx.push(Fx::App(AppFx::Store(
-            plx_data::stores::StoreId::Metadata,
-            plx_data::stores::StoreCmd::Metadata(plx_data::stores::metadata::MetadataCmd::RequestDetail {
-                sid, rk: link.rk.clone() }),
-        )));
-        out.arm = Some((sid, link.rk, link.action == Action::Open));
+        let LinkState::Waiting { link, .. } = std::mem::take(&mut self.state) else { return out };
+        let open = link.action == Action::Open;
+        if let ArmTarget::Server(sid) = target {
+            out.fx.push(Fx::App(AppFx::Store(
+                plx_data::stores::StoreId::Metadata,
+                plx_data::stores::StoreCmd::Metadata(plx_data::stores::metadata::MetadataCmd::RequestDetail {
+                    sid, rk: link.rk.clone() }),
+            )));
+            out.arm = Some(LinkArm {
+                target: ArmTarget::Server(sid),
+                rk: link.rk,
+                open,
+                offset_ns: link.offset_ns,
+                play_queue_id: link.play_queue_id,
+            });
+        } else {
+            out.arm = Some(LinkArm {
+                target,
+                rk: link.rk,
+                open: false,
+                offset_ns: link.offset_ns,
+                play_queue_id: link.play_queue_id,
+            });
+        }
         out
     }
 
     /// A frame in `Leaving`: back to `Waiting` once the session is gone and the stack has
     /// settled, or give up past the deadline. Emits nothing else, so there is never a second Exit.
     fn leaving(&mut self, env: &LinkEnv, mut out: LinkOut) -> LinkOut {
-        let LinkState::Leaving { link, crossed_sign_in, leave_deadline } = std::mem::take(&mut self.0) else {
+        let LinkState::Leaving { link, crossed_sign_in, leave_deadline, preflight_verified } = std::mem::take(&mut self.state) else {
             return out;
         };
         if !env.session_stands && !env.nav_pending {
-            self.0 = LinkState::Waiting { link, server_deadline: None, crossed_sign_in };
+            self.state = LinkState::Waiting {
+                link,
+                server_deadline: None,
+                crossed_sign_in,
+                preflight: if preflight_verified { PreflightPhase::Verified } else { PreflightPhase::None },
+            };
         } else if expired(env.now, leave_deadline) {
             out.fx.push(log_line("deeplink: not opened (playback did not end)"));
         } else {
-            self.0 = LinkState::Leaving { link, crossed_sign_in, leave_deadline };
+            self.state = LinkState::Leaving {
+                link,
+                crossed_sign_in,
+                leave_deadline,
+                preflight_verified,
+            };
         }
         out
     }
 
     #[cfg(test)]
     pub(crate) fn leaving_for_test(link: Link, leave_deadline: u32) -> Self {
-        DeepLink(LinkState::Leaving { link, crossed_sign_in: false, leave_deadline })
+        DeepLink {
+            state: LinkState::Leaving {
+                link,
+                crossed_sign_in: false,
+                leave_deadline,
+                preflight_verified: false,
+            },
+            next_preflight_gen: 1,
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn waiting_for_test(link: Link, server_deadline: Option<u32>, crossed_sign_in: bool) -> Self {
-        DeepLink(LinkState::Waiting { link, server_deadline, crossed_sign_in })
+        DeepLink {
+            state: LinkState::Waiting {
+                link,
+                server_deadline,
+                crossed_sign_in,
+                preflight: PreflightPhase::None,
+            },
+            next_preflight_gen: 1,
+        }
     }
 
     /// The route rig's "settled" check.
     #[cfg(test)]
-    pub(crate) fn is_idle(&self) -> bool { matches!(self.0, LinkState::Idle) }
+    pub(crate) fn is_idle(&self) -> bool { matches!(self.state, LinkState::Idle) }
 
     #[cfg(test)]
-    pub(crate) fn is_leaving(&self) -> bool { matches!(self.0, LinkState::Leaving { .. }) }
+    pub(crate) fn is_leaving(&self) -> bool { matches!(self.state, LinkState::Leaving { .. }) }
 
     #[cfg(test)]
     fn leaving_rk(&self) -> Option<&str> {
-        match &self.0 { LinkState::Leaving { link, .. } => Some(&link.rk), _ => None }
+        match &self.state { LinkState::Leaving { link, .. } => Some(&link.rk), _ => None }
     }
 
     #[cfg(test)]
     fn is_crossed(&self) -> bool {
-        matches!(self.0, LinkState::Waiting { crossed_sign_in: true, .. })
+        matches!(self.state, LinkState::Waiting { crossed_sign_in: true, .. })
     }
 
     #[cfg(test)]
     fn server_deadline(&self) -> Option<u32> {
-        match self.0 { LinkState::Waiting { server_deadline, .. } => server_deadline, _ => None }
+        match self.state { LinkState::Waiting { server_deadline, .. } => server_deadline, _ => None }
     }
 }
 
@@ -351,7 +623,7 @@ pub(crate) fn session_stands(player_mounted: bool, awaiting_load: bool, engine_l
 /// link wins, and a payload without a `plex` object (a second tile press, the launcher sending
 /// `launch` twice) does not displace one that came before it. With no link, a bad one is reported,
 /// else a link-less launch is `Arrived(None)`; no payload at all is a plain frame.
-fn fold_arrivals(raws: &[String]) -> LinkEvent {
+fn fold_all_arrivals(raws: &[String], external: impl IntoIterator<Item = Link>) -> LinkEvent {
     let mut folded: Option<Parsed> = None;
     for raw in raws {
         let parsed = parse(raw);
@@ -361,56 +633,207 @@ fn fold_arrivals(raws: &[String]) -> LinkEvent {
             (_, other) => Some(other),
         };
     }
+    for link in external {
+        folded = Some(Parsed::Link(link));
+    }
     folded.map_or(LinkEvent::Frame, LinkEvent::Arrived)
+}
+
+#[cfg(test)]
+fn fold_arrivals(raws: &[String]) -> LinkEvent {
+    fold_all_arrivals(raws, std::iter::empty())
+}
+
+fn link_env(
+    pages: &plx_ui::dispatch::Dispatcher<AppHost>,
+    foreground: bool,
+    session_stands: bool,
+    now: u32,
+) -> LinkEnv<'static> {
+    let root = match pages.nav.tabs.stack.entries.first().map(|e| &e.arg) {
+        Some(AppArg::Login) => Root::Login,
+        Some(AppArg::Home) => Root::Home,
+        _ => Root::Other,
+    };
+    let dismissible_surfaces = pages
+        .nav
+        .modals
+        .surfaces
+        .iter()
+        .filter(|s| {
+            !super::bridge::is_first_run_consent(&s.entry.arg)
+                && matches!(
+                    s.phase,
+                    plx_ui::containers::modal::Phase::Opening | plx_ui::containers::modal::Phase::Open
+                )
+        })
+        .map(|s| s.entry.id)
+        .collect();
+    LinkEnv {
+        now,
+        foreground,
+        root,
+        surface_up: pages.surface_up(),
+        consent_up: super::bridge::consent_up(pages),
+        dismissible_surfaces,
+        nav_pending: pages.has_pending_navigation(),
+        home_settled: super::bridge::top_settled_on(pages, &AppArg::Home),
+        session_stands,
+        roster: &GlobalRoster,
+    }
 }
 
 /// **The one function that reads the outside world for the link:** the launch slot (a payload that
 /// arrived, read by pure [`parse`]), the window, the nav stack and the roster port.
+#[allow(dead_code)]
 pub(crate) fn link_inputs(
     pages: &plx_ui::dispatch::Dispatcher<AppHost>,
     foreground: bool,
     session_stands: bool,
     now: u32,
 ) -> (LinkEvent, LinkEnv<'static>) {
-    let event = fold_arrivals(&plx_os::tv::launch::take_all());
-    let root = match pages.nav.tabs.stack.entries.first().map(|e| &e.arg) {
-        Some(AppArg::Login) => Root::Login,
-        Some(AppArg::Home) => Root::Home,
-        _ => Root::Other,
-    };
-    (event, LinkEnv {
-        now,
-        foreground,
-        root,
-        surface_up: pages.surface_up(),
-        nav_pending: pages.has_pending_navigation(),
-        home_settled: super::bridge::top_settled_on(pages, &AppArg::Home),
-        session_stands,
-        roster: &GlobalRoster,
-    })
+    let event = fold_all_arrivals(&plx_os::tv::launch::take_all(), std::iter::empty());
+    (event, link_env(pages, foreground, session_stands, now))
+}
+
+/// Drain all off-frame preflight completions, OS launch payloads, and queued external links for one
+/// frame, stepping [`DeepLink::step`] for each without touching IO or the main-thread registry.
+pub(crate) fn step_with_driver(
+    pages: &plx_ui::dispatch::Dispatcher<AppHost>,
+    link: &mut DeepLink,
+    mut driver: Option<&mut super::adapters::deeplink_preflight::DeeplinkPreflightDriver>,
+    foreground: bool,
+    session_stands: bool,
+    now: u32,
+) -> (Vec<LinkOut>, bool) {
+    let completions = driver.as_deref_mut().map_or_else(Vec::new, |d| d.drain_completions());
+    let external = driver.map_or_else(Vec::new, |d| d.drain_external_links());
+    let os_raws = plx_os::tv::launch::take_all();
+    let arrived = fold_all_arrivals(&os_raws, external);
+    let env = link_env(pages, foreground, session_stands, now);
+
+    let mut outs = Vec::with_capacity(completions.len() + 1);
+    let mut leaves_playback = false;
+    let mut stepped = false;
+
+    for (gen, outcome) in completions {
+        let out = link.step(LinkEvent::Preflight { gen, outcome }, &env);
+        leaves_playback |= out.leaves_playback;
+        outs.push(out);
+        stepped = true;
+    }
+
+    if !matches!(arrived, LinkEvent::Frame) || !stepped {
+        let out = link.step(arrived, &env);
+        leaves_playback |= out.leaves_playback;
+        outs.push(out);
+    }
+
+    (outs, leaves_playback)
 }
 
 /// Hand a step's output to the executors that already exist. It makes no decisions: a structural
-/// op goes through `Dispatcher::request`, any other effect through `Dispatcher::emit`, and the
-/// wait is the one app-loop write.
-pub(crate) fn perform(
+/// op goes through `Dispatcher::request`, any other effect through `Dispatcher::emit`, off-frame
+/// preflight requests go to `driver.start`, and ephemeral guest slots register on the main thread
+/// only when arming `MenuPlayAwait`.
+pub(crate) fn perform_with_driver(
     out: LinkOut,
     pages: &mut plx_ui::dispatch::Dispatcher<AppHost>,
     menu_play_await: &mut Option<super::input::MenuPlayAwait>,
+    driver: Option<&mut super::adapters::deeplink_preflight::DeeplinkPreflightDriver>,
     now: u32,
 ) {
+    if out.cancel_await {
+        super::input::retire_menu_play_await(menu_play_await);
+    }
     for fx in out.fx {
         match fx {
             Fx::Nav(op) => pages.request(MachineId::Nav, op),
             other => pages.emit(MachineId::Nav, other),
         }
     }
-    if let Some((sid, rk, open)) = out.arm {
-        *menu_play_await = Some(super::input::MenuPlayAwait::for_link(sid, rk, open, now));
+    if let Some(req) = out.preflight {
+        if let Some(driver) = driver {
+            driver.start(req);
+        } else {
+            plx_base::eventlog::log("deeplink: preflight requested with no driver");
+        }
+    }
+    if let Some(arm) = out.arm {
+        super::input::retire_menu_play_await(menu_play_await);
+        let sid = match arm.target {
+            ArmTarget::Server(sid) => sid,
+            ArmTarget::Transient(target) => {
+                let sid = plx_plex::plex::id_of_machine(&target.machine_id).unwrap_or_else(|| {
+                    plx_plex::plex::register_ephemeral_companion(
+                        &target.machine_id,
+                        &target.origin,
+                        &target.token,
+                        target.pin.as_ref(),
+                    )
+                });
+                if !sid.is_set() {
+                    plx_base::eventlog::log("deeplink: not opened (ephemeral slot budget exhausted)");
+                    return;
+                }
+                pages.emit(
+                    MachineId::Nav,
+                    Fx::App(AppFx::Store(
+                        plx_data::stores::StoreId::Metadata,
+                        plx_data::stores::StoreCmd::Metadata(
+                            plx_data::stores::metadata::MetadataCmd::RequestDetail {
+                                sid,
+                                rk: arm.rk.clone(),
+                            },
+                        ),
+                    )),
+                );
+                sid
+            }
+        };
+        *menu_play_await = Some(super::input::MenuPlayAwait::for_external_launch(
+            sid,
+            arm.rk,
+            arm.open,
+            arm.offset_ns,
+            arm.play_queue_id,
+            now,
+        ));
     }
 }
 
+pub(crate) fn perform_all(
+    outs: Vec<LinkOut>,
+    pages: &mut plx_ui::dispatch::Dispatcher<AppHost>,
+    menu_play_await: &mut Option<super::input::MenuPlayAwait>,
+    mut driver: Option<&mut super::adapters::deeplink_preflight::DeeplinkPreflightDriver>,
+    now: u32,
+) {
+    let last_cancel = outs.iter().rposition(|o| o.cancel_await);
+    for (idx, mut out) in outs.into_iter().enumerate() {
+        if last_cancel.is_some_and(|c| idx < c) {
+            out.arm = None;
+        }
+        perform_with_driver(out, pages, menu_play_await, driver.as_deref_mut(), now);
+    }
+}
+
+/// One frame of the link with an optional off-frame preflight driver, run just before `menu_play_tick`.
+pub(crate) fn frame_with_driver(
+    pages: &mut plx_ui::dispatch::Dispatcher<AppHost>,
+    link: &mut DeepLink,
+    menu_play_await: &mut Option<super::input::MenuPlayAwait>,
+    mut driver: Option<&mut super::adapters::deeplink_preflight::DeeplinkPreflightDriver>,
+    foreground: bool,
+    session_stands: bool,
+    now: u32,
+) {
+    let (outs, _) = step_with_driver(pages, link, driver.as_deref_mut(), foreground, session_stands, now);
+    perform_all(outs, pages, menu_play_await, driver, now);
+}
+
 /// One frame of the link, run just before `menu_play_tick`: read, step, perform.
+#[allow(dead_code)]
 pub(crate) fn frame(
     pages: &mut plx_ui::dispatch::Dispatcher<AppHost>,
     link: &mut DeepLink,
@@ -419,9 +842,7 @@ pub(crate) fn frame(
     session_stands: bool,
     now: u32,
 ) {
-    let (event, env) = link_inputs(pages, foreground, session_stands, now);
-    let out = link.step(event, &env);
-    perform(out, pages, menu_play_await, now);
+    frame_with_driver(pages, link, menu_play_await, None, foreground, session_stands, now);
 }
 
 #[cfg(test)]
@@ -429,7 +850,7 @@ mod tests {
     use super::*;
 
     fn link(server: Option<&str>, rk: &str, action: Action) -> Parsed {
-        Parsed::Link(Link { server: server.map(str::to_owned), rk: rk.to_owned(), action })
+        Parsed::Link(Link::simple(server.map(str::to_owned), rk.to_owned(), action))
     }
 
     /// The cold-launch argument exactly as SAM wrote it on the television (webOS 9.2.2).
@@ -502,6 +923,8 @@ mod tests {
             foreground: true,
             root: Root::Home,
             surface_up: false,
+            consent_up: false,
+            dismissible_surfaces: Vec::new(),
             nav_pending: false,
             home_settled: true,
             session_stands: false,
@@ -513,6 +936,7 @@ mod tests {
         fx.iter().map(|f| match f {
             Fx::Log(LogLine(line)) => format!("log:{line}"),
             Fx::Nav(NavOp::SelectTab(AppArg::Home)) => "select-home".to_owned(),
+            Fx::Nav(NavOp::Dismiss(id)) => format!("dismiss:{id:?}"),
             Fx::App(AppFx::Player(PlayerReq::Exit)) => "exit".to_owned(),
             Fx::App(AppFx::Store(
                 plx_data::stores::StoreId::Metadata,
@@ -524,7 +948,7 @@ mod tests {
 
     fn waiting(server: Option<&str>, crossed: bool) -> DeepLink {
         DeepLink::waiting_for_test(
-            Link { server: server.map(str::to_owned), rk: "7".into(), action: Action::Open }, None, crossed)
+            Link::simple(server.map(str::to_owned), "7".into(), Action::Open), None, crossed)
     }
 
     #[test]
@@ -561,7 +985,7 @@ mod tests {
         let mut link = waiting(Some("abc"), true);
         let out = link.step(LinkEvent::Frame, &env(&KNOWN));
         assert_eq!(fx_names(&out.fx), ["request-detail:7"]);
-        assert!(matches!(out.arm, Some((_, ref rk, true)) if rk == "7") && link.is_idle());
+        assert!(matches!(out.arm, Some(LinkArm { target: ArmTarget::Server(_), ref rk, open: true, .. }) if rk == "7") && link.is_idle());
     }
 
     #[test]
@@ -616,7 +1040,7 @@ mod tests {
         let mut link = waiting(None, false);
         let out = link.step(LinkEvent::Frame, &env(&KNOWN));
         assert_eq!(fx_names(&out.fx), ["request-detail:7"]);
-        assert!(matches!(out.arm, Some((_, ref rk, true)) if rk == "7") && link.is_idle());
+        assert!(matches!(out.arm, Some(LinkArm { target: ArmTarget::Server(_), ref rk, open: true, .. }) if rk == "7") && link.is_idle());
     }
 
     #[test]
@@ -624,7 +1048,7 @@ mod tests {
         let mut link = DeepLink::default();
         let mut e = env(&KNOWN);
         e.root = Root::Other;
-        let arrived = LinkEvent::Arrived(Parsed::Link(Link { server: None, rk: "9".into(), action: Action::Play }));
+        let arrived = LinkEvent::Arrived(Parsed::Link(Link::simple(None, "9".into(), Action::Play)));
         let out = link.step(arrived, &e);
         assert_eq!(fx_names(&out.fx), ["log:deeplink: Play rk=9 server=current"]);
         assert!(!link.is_idle());
@@ -661,8 +1085,8 @@ mod tests {
     #[test]
     fn link_step_an_arrival_while_leaving_replaces_the_link_without_a_second_exit() {
         let mut link = DeepLink::leaving_for_test(
-            Link { server: None, rk: "7".into(), action: Action::Open }, 1_000 + LEAVE_WAIT_MS);
-        let arrived = LinkEvent::Arrived(Parsed::Link(Link { server: None, rk: "9".into(), action: Action::Play }));
+            Link::simple(None, "7".into(), Action::Open), 1_000 + LEAVE_WAIT_MS);
+        let arrived = LinkEvent::Arrived(Parsed::Link(Link::simple(None, "9".into(), Action::Play)));
         let out = link.step(arrived, &standing(&KNOWN));
         assert_eq!(fx_names(&out.fx), ["log:deeplink: Play rk=9 server=current"]);
         assert!(!out.leaves_playback && link.is_leaving() && link.leaving_rk() == Some("9"));
@@ -671,7 +1095,7 @@ mod tests {
     #[test]
     fn link_step_leaving_waits_while_the_session_or_the_stack_moves() {
         let mut link = DeepLink::leaving_for_test(
-            Link { server: None, rk: "7".into(), action: Action::Open }, 1_000 + LEAVE_WAIT_MS);
+            Link::simple(None, "7".into(), Action::Open), 1_000 + LEAVE_WAIT_MS);
         let mut e = env(&KNOWN);
         e.nav_pending = true;
         assert!(fx_names(&link.step(LinkEvent::Frame, &e).fx).is_empty() && link.is_leaving());
@@ -683,7 +1107,7 @@ mod tests {
     #[test]
     fn link_step_leaving_returns_to_waiting_once_the_session_is_gone() {
         let mut link = DeepLink::leaving_for_test(
-            Link { server: None, rk: "7".into(), action: Action::Open }, 1_000 + LEAVE_WAIT_MS);
+            Link::simple(None, "7".into(), Action::Open), 1_000 + LEAVE_WAIT_MS);
         let out = link.step(LinkEvent::Frame, &env(&KNOWN));
         assert!(fx_names(&out.fx).is_empty() && out.arm.is_none() && !out.leaves_playback);
         assert!(!link.is_leaving() && !link.is_idle());
@@ -739,6 +1163,7 @@ mod tests {
             LinkEvent::Arrived(Parsed::Link(link)) => link.rk,
             LinkEvent::Arrived(Parsed::Bad) => "bad".into(),
             LinkEvent::Arrived(Parsed::None) => "none".into(),
+            LinkEvent::Preflight { .. } => "preflight".into(),
             LinkEvent::Frame => "frame".into(),
         };
         assert_eq!(rk_of(fold_arrivals(&[])), "frame");
@@ -756,5 +1181,194 @@ mod tests {
         assert!(session_stands(false, false, true, false));
         assert!(!session_stands(false, false, true, true), "a preview is not a session");
         assert!(!session_stands(false, false, false, false));
+    }
+
+    fn transient_target(machine: &str) -> TransientPreflight {
+        TransientPreflight {
+            machine_id: machine.into(),
+            origin: plx_plex::plex::Origin::parse("https://127.0.0.1:32443").unwrap(),
+            token: "transient-guest-tok".into(),
+            pin: None,
+        }
+    }
+
+    #[test]
+    fn parse_keeps_companion_fields_at_defaults() {
+        let raw = r#"{"parameters":{"plex":{"server":"abc","ratingKey":"55","action":"play"}}}"#;
+        let Parsed::Link(parsed) = parse(raw) else { panic!("expected link") };
+        assert_eq!(parsed.offset_ns, None);
+        assert_eq!(parsed.play_queue_id, None);
+        assert_eq!(parsed.preflight, None);
+        assert!(!parsed.dismiss_non_consent_modals);
+    }
+
+    #[test]
+    fn for_companion_play_and_step_reject_invalid_transient_shapes() {
+        let target = transient_target("m-guest");
+        assert!(Link::for_companion_play(None, "7".into(), None, None, Some(target.clone()), true).is_none());
+        assert!(Link::for_companion_play(Some("m-other".into()), "7".into(), None, None, Some(target.clone()), true).is_none());
+        let mut non_tls = target.clone();
+        non_tls.origin = plx_plex::plex::Origin::http("127.0.0.1", 32400);
+        assert!(Link::for_companion_play(Some("m-guest".into()), "7".into(), None, None, Some(non_tls.clone()), true).is_none());
+        let mut bad_tok = target.clone();
+        bad_tok.token = "real-token".into();
+        assert!(Link::for_companion_play(Some("m-guest".into()), "7".into(), None, None, Some(bad_tok.clone()), true).is_none());
+        assert!(Link::for_companion_play(Some("m-guest".into()), "7".into(), Some(0), Some(99), Some(target.clone()), true).is_some());
+
+        // Step rejects absent/mismatched server, Action::Open, non-TLS, and non-transient token on arrival.
+        for bad in [
+            Link { server: None, rk: "7".into(), action: Action::Play, offset_ns: None, play_queue_id: None, preflight: Some(target.clone()), dismiss_non_consent_modals: true },
+            Link { server: Some("other".into()), rk: "7".into(), action: Action::Play, offset_ns: None, play_queue_id: None, preflight: Some(target.clone()), dismiss_non_consent_modals: true },
+            Link { server: Some("m-guest".into()), rk: "7".into(), action: Action::Open, offset_ns: None, play_queue_id: None, preflight: Some(target.clone()), dismiss_non_consent_modals: true },
+            Link { server: Some("m-guest".into()), rk: "7".into(), action: Action::Play, offset_ns: None, play_queue_id: None, preflight: Some(non_tls), dismiss_non_consent_modals: true },
+            Link { server: Some("m-guest".into()), rk: "7".into(), action: Action::Play, offset_ns: None, play_queue_id: None, preflight: Some(bad_tok), dismiss_non_consent_modals: true },
+        ] {
+            let mut dl = DeepLink::default();
+            let out = dl.step(LinkEvent::Arrived(Parsed::Link(bad)), &standing(&EMPTY));
+            assert!(out.cancel_await);
+            assert!(out.preflight.is_none());
+            assert!(out.arm.is_none());
+            assert!(!out.leaves_playback, "invalid transient link must never stop active playback");
+            assert!(dl.is_idle());
+        }
+    }
+
+    #[test]
+    fn known_permanent_server_bypasses_transient_preflight() {
+        let mut dl = DeepLink::default();
+        let target = transient_target("abc");
+        let link = Link::for_companion_play(Some("abc".into()), "42".into(), Some(0), Some(11), Some(target), true).unwrap();
+        let out = dl.step(LinkEvent::Arrived(Parsed::Link(link)), &env(&KNOWN));
+        assert!(out.preflight.is_none(), "known machine must bypass caller preflight");
+        assert!(matches!(
+            out.arm,
+            Some(LinkArm { target: ArmTarget::Server(_), ref rk, open: false, offset_ns: Some(0), play_queue_id: Some(11) }) if rk == "42"
+        ));
+        assert!(dl.is_idle());
+    }
+
+    #[test]
+    fn transient_preflight_waits_for_identity_then_leaves_playback_without_rechecking() {
+        let mut dl = DeepLink::default();
+        let target = transient_target("m-guest");
+        let link = Link::for_companion_play(Some("m-guest".into()), "77".into(), Some(0), Some(55), Some(target.clone()), true).unwrap();
+
+        // Starts preflight without stopping active playback.
+        let out = dl.step(LinkEvent::Arrived(Parsed::Link(link)), &standing(&EMPTY));
+        assert!(out.cancel_await);
+        assert!(!out.leaves_playback);
+        let req = out.preflight.expect("preflight requested");
+        assert_eq!(req.gen, 1);
+
+        // Stale gen ignored.
+        let stale = dl.step(LinkEvent::Preflight { gen: 99, outcome: PreflightOutcome::Verified }, &standing(&EMPTY));
+        assert!(!stale.leaves_playback && stale.arm.is_none() && !dl.is_leaving());
+
+        // Matching gen verified -> stops standing playback, preserves preflight_verified across Leaving.
+        let verified = dl.step(LinkEvent::Preflight { gen: req.gen, outcome: PreflightOutcome::Verified }, &standing(&EMPTY));
+        assert!(verified.leaves_playback && dl.is_leaving());
+        assert_eq!(fx_names(&verified.fx), ["exit"]);
+
+        // Session finishes leaving -> returns to Waiting with preflight still verified.
+        let left = dl.step(LinkEvent::Frame, &env(&EMPTY));
+        assert!(!dl.is_leaving() && !dl.is_idle() && left.preflight.is_none());
+
+        // Next frame arms Transient without a second preflight request.
+        let armed = dl.step(LinkEvent::Frame, &env(&EMPTY));
+        assert!(armed.preflight.is_none());
+        assert_eq!(
+            armed.arm,
+            Some(LinkArm {
+                target: ArmTarget::Transient(target),
+                rk: "77".into(),
+                open: false,
+                offset_ns: Some(0),
+                play_queue_id: Some(55),
+            })
+        );
+        assert!(dl.is_idle());
+    }
+
+    #[test]
+    fn failed_preflight_drops_without_stopping_playback() {
+        let mut dl = DeepLink::default();
+        let target = transient_target("m-guest");
+        let link = Link::for_companion_play(Some("m-guest".into()), "77".into(), None, None, Some(target), false).unwrap();
+        let out = dl.step(LinkEvent::Arrived(Parsed::Link(link)), &standing(&EMPTY));
+        let gen = out.preflight.unwrap().gen;
+        let failed = dl.step(LinkEvent::Preflight { gen, outcome: PreflightOutcome::Failed("mismatch".into()) }, &standing(&EMPTY));
+        assert!(!failed.leaves_playback && failed.arm.is_none() && dl.is_idle());
+        assert_eq!(fx_names(&failed.fx), ["log:deeplink: not opened (transient server /identity failed: mismatch)"]);
+    }
+
+    #[test]
+    fn crossing_login_or_other_resets_preflight_and_ignores_stale_gen() {
+        let mut dl = DeepLink::default();
+        let target = transient_target("m-guest");
+        let link = Link::for_companion_play(Some("m-guest".into()), "77".into(), None, None, Some(target), false).unwrap();
+        let out = dl.step(LinkEvent::Arrived(Parsed::Link(link)), &env(&EMPTY));
+        let gen1 = out.preflight.unwrap().gen;
+
+        let mut login = env(&EMPTY);
+        login.root = Root::Login;
+        let _ = dl.step(LinkEvent::Frame, &login);
+
+        // Stale gen1 arriving on Home after crossing Login must be ignored, and a fresh gen2 requested.
+        let out = dl.step(LinkEvent::Preflight { gen: gen1, outcome: PreflightOutcome::Verified }, &env(&EMPTY));
+        assert!(out.arm.is_none());
+        let gen2 = out.preflight.expect("fresh preflight after Login reset").gen;
+        assert_ne!(gen1, gen2);
+
+        let armed = dl.step(LinkEvent::Preflight { gen: gen2, outcome: PreflightOutcome::Verified }, &env(&EMPTY));
+        assert!(matches!(armed.arm, Some(LinkArm { target: ArmTarget::Transient(_), .. })));
+    }
+
+    #[test]
+    fn arrival_while_leaving_cancels_await_and_clears_preflight_verified() {
+        let mut dl = DeepLink::default();
+        let target1 = transient_target("m-guest-1");
+        let link1 = Link::for_companion_play(Some("m-guest-1".into()), "10".into(), None, None, Some(target1), false).unwrap();
+        let g1 = dl.step(LinkEvent::Arrived(Parsed::Link(link1)), &standing(&EMPTY)).preflight.unwrap().gen;
+        let exit_out = dl.step(LinkEvent::Preflight { gen: g1, outcome: PreflightOutcome::Verified }, &standing(&EMPTY));
+        assert!(exit_out.leaves_playback && dl.is_leaving());
+
+        // Supersede with link2 while leaving.
+        let target2 = transient_target("m-guest-2");
+        let link2 = Link::for_companion_play(Some("m-guest-2".into()), "20".into(), None, None, Some(target2), false).unwrap();
+        let sup = dl.step(LinkEvent::Arrived(Parsed::Link(link2)), &standing(&EMPTY));
+        assert!(sup.cancel_await && !sup.leaves_playback && dl.is_leaving() && dl.leaving_rk() == Some("20"));
+
+        // Leaving finishes -> Waiting with preflight_verified == false -> requests fresh preflight for link2.
+        let _ = dl.step(LinkEvent::Frame, &env(&EMPTY));
+        let req2 = dl.step(LinkEvent::Frame, &env(&EMPTY)).preflight.expect("link2 must run its own preflight");
+        assert_eq!(req2.target.machine_id, "m-guest-2");
+    }
+
+    #[test]
+    fn dismiss_non_consent_modals_dismisses_modals_but_never_consent() {
+        let modal_id = plx_machine::machine::EntryId(42);
+        let link = Link::for_companion_play(Some("abc".into()), "7".into(), None, None, None, true).unwrap();
+
+        // Consent up: must not dismiss anything.
+        let mut dl = DeepLink::default();
+        let mut e = env(&KNOWN);
+        e.surface_up = true;
+        e.consent_up = true;
+        e.dismissible_surfaces = vec![modal_id];
+        let out = dl.step(LinkEvent::Arrived(Parsed::Link(link.clone())), &e);
+        assert!(out.arm.is_none());
+        assert!(!fx_names(&out.fx).iter().any(|s| s.starts_with("dismiss:")));
+
+        // Non-consent modal up: emits NavOp::Dismiss for each dismissible surface.
+        e.consent_up = false;
+        let out = dl.step(LinkEvent::Frame, &e);
+        assert!(out.arm.is_none());
+        assert_eq!(fx_names(&out.fx), [format!("dismiss:{modal_id:?}")]);
+
+        // Surface dismissed: lands!
+        e.surface_up = false;
+        e.dismissible_surfaces.clear();
+        let out = dl.step(LinkEvent::Frame, &e);
+        assert!(matches!(out.arm, Some(LinkArm { target: ArmTarget::Server(_), ref rk, .. }) if rk == "7"));
     }
 }

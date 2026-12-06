@@ -712,7 +712,8 @@ world-readable `/tmp` on the TV across many runs.
   not ours), on the OPENED descriptor, and only create a missing name, with `O_EXCL`: a co-resident
   app in gid 5000 that can link names in the sticky `/tmp` could otherwise `link(2)` one of our 0600
   files (the `auth.json` session fallback shares the directory) onto a sink name when
-  `fs.protected_hardlinks` is off, and the next open would pass every other check and widen it. The
+  `fs.protected_hardlinks` is off, and the next open would pass every other check and truncate or
+  append to it. The
   panic hook's crash-log write goes through the same open (`eventlog::append_record`), and
   `paths::ensure_runtime_dir` `fchmod`s a `/tmp/<app id>` root it has opened `O_NOFOLLOW` and
   confirmed is a directory it owns, never by path.

@@ -458,8 +458,8 @@ mod log_sink_tests {
     /// **The hard-link confused deputy.** A co-resident app in the shared gid can `link(2)` one of
     /// OUR files onto a sink name in the shared, sticky `/tmp` (when `fs.protected_hardlinks` is
     /// off, which the television's kernel config does not promise). The open then lands on an inode
-    /// that passes `O_NOFOLLOW`, `S_ISREG` and "owned by us" because it IS ours; widening its mode
-    /// would publish a file that was 0600 on purpose (the `auth.json` session fallback lives in the
+    /// that passes `O_NOFOLLOW`, `S_ISREG` and "owned by us" because it IS ours; writing through it
+    /// would append to or corrupt a private 0600 file (the `auth.json` session fallback lives in the
     /// same runtime directory). `st_nlink != 1` is the only thing that tells it from a real sink, and
     /// it has to be asked of the OPENED descriptor.
     #[test]

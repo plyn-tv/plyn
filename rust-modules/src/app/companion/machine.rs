@@ -1971,4 +1971,286 @@ mod tests {
         let fx = m.step(CompanionEvent::Shutdown { now_ms: 1_100 });
         assert_eq!(fx, vec![CompanionEffect::StopListeners]);
     }
+
+    #[test]
+    fn overflow_safe_deadlines_command_id_monotonicity_and_waiter_cap() {
+        let mut m = CompanionMachine::new();
+        let near_max = u64::MAX - 5;
+        m.step(CompanionEvent::SetIdentity {
+            now_ms: near_max,
+            identity: sample_identity(),
+        });
+        m.step(CompanionEvent::SetPolicy {
+            now_ms: near_max,
+            remote_control_on: true,
+            session_ready: true,
+            foreground: true,
+        });
+        m.step(CompanionEvent::HttpBound {
+            now_ms: near_max,
+            port: 32501,
+        });
+        assert_eq!(m.next_wake_ms(), Some(u64::MAX));
+
+        let lan = LanIp::from_ip("192.168.1.25".parse::<IpAddr>().unwrap()).unwrap();
+        let fx = http_get(
+            &mut m,
+            near_max,
+            1,
+            Some(lan),
+            "/player/timeline/subscribe?protocol=http&port=32400&commandID=10",
+            "X-Plex-Client-Identifier: ctrl-max\r\n",
+        );
+        assert!(fx
+            .iter()
+            .any(|e| matches!(e, CompanionEffect::PostSubscriberTimeline { .. })));
+
+        // Park wait=1 at commandID=10
+        let fx = http_get(
+            &mut m,
+            near_max,
+            2,
+            None,
+            "/player/timeline/poll?wait=1&commandID=10",
+            "X-Plex-Client-Identifier: ctrl-max\r\n",
+        );
+        assert!(fx.is_empty());
+        assert_eq!(m.next_wake_ms(), Some(u64::MAX));
+
+        // Equal or decreased commandID must keep 10 and NOT wake parked waiter
+        let fx = http_get(
+            &mut m,
+            near_max,
+            3,
+            None,
+            "/player/playback/play?commandID=10",
+            "X-Plex-Client-Identifier: ctrl-max\r\n",
+        );
+        assert!(!fx
+            .iter()
+            .any(|e| matches!(e, CompanionEffect::HttpReply { conn_id: 2, .. })));
+        let fx = http_get(
+            &mut m,
+            near_max,
+            4,
+            None,
+            "/player/playback/pause?commandID=5",
+            "X-Plex-Client-Identifier: ctrl-max\r\n",
+        );
+        assert!(!fx
+            .iter()
+            .any(|e| matches!(e, CompanionEffect::HttpReply { conn_id: 2, .. })));
+        assert_eq!(m.controller_command_id("ctrl-max"), Some(10));
+
+        // Increase wakes parked waiter with new commandID=11
+        let fx = http_get(
+            &mut m,
+            near_max,
+            5,
+            None,
+            "/player/playback/play?commandID=11",
+            "X-Plex-Client-Identifier: ctrl-max\r\n",
+        );
+        assert!(fx.iter().any(|e| {
+            if let CompanionEffect::HttpReply { conn_id: 2, reply } = e {
+                String::from_utf8_lossy(&reply.body).contains("commandID=\"11\"")
+            } else {
+                false
+            }
+        }));
+
+        // Controller eviction with equal last_seen_ms ties stays bounded
+        let mut m2 = boot_active_machine();
+        for i in 0..(MAX_COMPANION_CONTROLLERS + 4) {
+            http_get(
+                &mut m2,
+                500,
+                100 + i as u64,
+                None,
+                "/player/playback/play?commandID=1",
+                &format!("X-Plex-Client-Identifier: tie-{i}\r\n"),
+            );
+        }
+        assert_eq!(m2.controller_command_id("tie-0"), None);
+        assert!(m2
+            .controller_command_id(&format!("tie-{}", MAX_COMPANION_CONTROLLERS + 3))
+            .is_some());
+
+        // MAX_PENDING_POLL_WAITERS overflow flushes oldest (min deadline) immediately
+        let mut m3 = boot_active_machine();
+        for i in 0..MAX_PENDING_POLL_WAITERS {
+            let fx = http_get(
+                &mut m3,
+                1_000 + i as u64,
+                200 + i as u64,
+                None,
+                "/player/timeline/poll?wait=1&commandID=1",
+                &format!("X-Plex-Client-Identifier: w-{i}\r\n"),
+            );
+            assert!(fx.is_empty());
+        }
+        assert_eq!(m3.active_waiter_count(), MAX_PENDING_POLL_WAITERS);
+
+        let fx = http_get(
+            &mut m3,
+            2_000,
+            999,
+            None,
+            "/player/timeline/poll?wait=1&commandID=1",
+            "X-Plex-Client-Identifier: w-overflow\r\n",
+        );
+        assert_eq!(m3.active_waiter_count(), MAX_PENDING_POLL_WAITERS);
+        assert!(matches!(
+            fx.as_slice(),
+            [CompanionEffect::HttpReply {
+                conn_id: 200,
+                reply: HttpResponse { status: 200, .. }
+            }]
+        ));
+    }
+
+    #[test]
+    fn teardown_preserves_command_ids_and_sustained_ticks_stay_quiet() {
+        let mut m = boot_active_machine();
+
+        // Proxy wait=1 waiter at commandID=14
+        let poll = br#"<MediaContainer commandID="14"><Command id="pw1" clientIdentifier="proxy-c" type="timeline" command="poll" wait="1"/></MediaContainer>"#;
+        let fx = m.step(CompanionEvent::ProxyEnvelope {
+            now_ms: 100,
+            xml_bytes: poll.to_vec(),
+        });
+        assert!(fx.is_empty());
+        assert_eq!(m.controller_command_id("proxy-c"), Some(14));
+
+        // Active -> Disabled via RemoteControl::Off preserves last_command_id and flushes proxy waiter with disconnected="1"
+        let fx = m.step(CompanionEvent::SetPolicy {
+            now_ms: 200,
+            remote_control_on: false,
+            session_ready: true,
+            foreground: true,
+        });
+        assert!(fx.iter().any(|e| {
+            if let CompanionEffect::ProxyReply {
+                proxy_cmd_id: Some(pid),
+                reply,
+                ..
+            } = e
+            {
+                let body = String::from_utf8_lossy(&reply.body);
+                pid == "pw1"
+                    && body.contains("commandID=\"14\"")
+                    && body.contains("disconnected=\"1\"")
+            } else {
+                false
+            }
+        }));
+        assert_eq!(m.controller_command_id("proxy-c"), Some(14));
+
+        // ProxyEnvelope while Disabled emits 503 without executing commands
+        let play = br#"<MediaContainer commandID="15"><Command id="pw2" clientIdentifier="proxy-c" context="/player/playback/play"/></MediaContainer>"#;
+        let fx = m.step(CompanionEvent::ProxyEnvelope {
+            now_ms: 250,
+            xml_bytes: play.to_vec(),
+        });
+        assert!(matches!(
+            fx.as_slice(),
+            [CompanionEffect::ProxyReply {
+                proxy_cmd_id: Some(_),
+                reply: HttpResponse { status: 503, .. },
+                ..
+            }]
+        ));
+
+        // Re-enable still remembers commandID=14
+        m.step(CompanionEvent::SetPolicy {
+            now_ms: 300,
+            remote_control_on: true,
+            session_ready: true,
+            foreground: true,
+        });
+        m.step(CompanionEvent::HttpBound {
+            now_ms: 310,
+            port: 32501,
+        });
+        let fx = http_get(
+            &mut m,
+            320,
+            10,
+            None,
+            "/player/timeline/poll?wait=0",
+            "X-Plex-Client-Identifier: proxy-c\r\n",
+        );
+        assert!(fx.iter().any(|e| {
+            if let CompanionEffect::HttpReply { conn_id: 10, reply } = e {
+                String::from_utf8_lossy(&reply.body).contains("commandID=\"14\"")
+            } else {
+                false
+            }
+        }));
+
+        // Sustained playback ticks > 5 seconds at 1000 and 2000 permille do NOT trigger false seek edges
+        let mut t = TimelineState::stopped();
+        t.state = TimelinePlaybackState::Playing;
+        t.rk = "55".to_owned();
+        t.time_ms = 10_000;
+        t.duration_ms = 120_000;
+        m.step(CompanionEvent::PlayerReadout {
+            now_ms: 1_000,
+            timeline: t.clone(),
+        });
+        http_get(
+            &mut m,
+            1_000,
+            11,
+            None,
+            "/player/timeline/poll?wait=1&commandID=1",
+            "X-Plex-Client-Identifier: tick-c\r\n",
+        );
+        for frame in 1..=350u64 {
+            t.time_ms += 16;
+            let fx = m.step(CompanionEvent::PlayerReadout {
+                now_ms: 1_000 + frame * 16,
+                timeline: t.clone(),
+            });
+            assert!(fx.is_empty(), "1x frame {frame} (>5s) falsely woke poll");
+        }
+
+        // Rate change triggers immediate edge
+        t.rate_permille = 2000;
+        let fx = m.step(CompanionEvent::PlayerReadout {
+            now_ms: 7_000,
+            timeline: t.clone(),
+        });
+        assert!(fx
+            .iter()
+            .any(|e| matches!(e, CompanionEffect::HttpReply { conn_id: 11, .. })));
+
+        // > 5 seconds at 2000 permille also stays quiet
+        http_get(
+            &mut m,
+            7_000,
+            12,
+            None,
+            "/player/timeline/poll?wait=1&commandID=2",
+            "X-Plex-Client-Identifier: tick-c\r\n",
+        );
+        for frame in 1..=350u64 {
+            t.time_ms += 32;
+            let fx = m.step(CompanionEvent::PlayerReadout {
+                now_ms: 7_000 + frame * 16,
+                timeline: t.clone(),
+            });
+            assert!(fx.is_empty(), "2x frame {frame} (>5s) falsely woke poll");
+        }
+
+        // Playing -> Paused triggers edge
+        t.state = TimelinePlaybackState::Paused;
+        let fx = m.step(CompanionEvent::PlayerReadout {
+            now_ms: 13_000,
+            timeline: t,
+        });
+        assert!(fx
+            .iter()
+            .any(|e| matches!(e, CompanionEffect::HttpReply { conn_id: 12, .. })));
+    }
 }

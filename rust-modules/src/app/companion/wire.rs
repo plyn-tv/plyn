@@ -2330,4 +2330,328 @@ mod tests {
             assert!(LanIp::parse(bad).is_none(), "expected reject IP: {bad}");
         }
     }
+
+    #[test]
+    fn http_smuggling_origin_and_query_boundary_cases() {
+        for bad_origin in [
+            "https://plex.tv:8443",
+            "https://user@plex.tv",
+            "https://app.plex.tv.",
+            "https://app.plex.tv.:443",
+            "https://.plex.tv",
+            "https://a..plex.tv",
+            "https://-bad.plex.tv",
+            "https://bad-.plex.tv",
+            "https://app.plex.tv/sub",
+            "https://app.plex.tv?x=1",
+            "https://app.plex.tv#frag",
+        ] {
+            assert!(
+                !is_allowed_origin(bad_origin),
+                "origin should be rejected: {bad_origin}"
+            );
+            let raw = format!("GET /resources HTTP/1.1\r\nOrigin: {bad_origin}\r\n\r\n");
+            let err = parse_http_head(raw.as_bytes()).unwrap_err();
+            assert_eq!(err.status, 403, "origin {bad_origin}");
+            assert_eq!(err.cors_origin, None, "origin {bad_origin}");
+        }
+
+        // Leading/trailing OWS trimmed on valid Origin
+        let ok = parse_http_head(
+            b"GET /resources HTTP/1.1\r\norigin:   https://app.plex.tv   \r\n\r\n",
+        )
+        .unwrap();
+        assert_eq!(ok.cors_origin.as_deref(), Some("https://app.plex.tv"));
+
+        // Duplicate Origin with mixed case -> 403 fail closed
+        let dup = parse_http_head(
+            b"GET /resources HTTP/1.1\r\norigin: https://app.plex.tv\r\nORIGIN: https://evil.com\r\n\r\n",
+        )
+        .unwrap_err();
+        assert_eq!(dup.status, 403);
+        assert_eq!(dup.cors_origin, None);
+
+        // Duplicate Content-Length: identical allowed, differing rejected
+        assert_eq!(
+            parse_content_length(
+                b"POST /resources HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\n",
+            ),
+            Ok(5)
+        );
+        assert_eq!(
+            parse_content_length(
+                b"POST /resources HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n",
+            ),
+            Err(WireError::BadContentLength)
+        );
+        let cl_conflict = parse_http_head(
+            b"POST /resources HTTP/1.1\r\nOrigin: https://app.plex.tv\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n",
+        )
+        .unwrap_err();
+        assert_eq!(cl_conflict.status, 400);
+        assert_eq!(
+            cl_conflict.cors_origin.as_deref(),
+            Some("https://app.plex.tv")
+        );
+
+        assert_eq!(
+            parse_content_length(b"POST / HTTP/1.1\r\nContent-Length: -1\r\n\r\n"),
+            Err(WireError::BadContentLength)
+        );
+        assert_eq!(
+            parse_content_length(b"POST / HTTP/1.1\r\nContent-Length: +5\r\n\r\n"),
+            Err(WireError::BadContentLength)
+        );
+        assert_eq!(
+            parse_content_length(
+                format!(
+                    "POST / HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+                    MAX_HTTP_BODY_BYTES + 1
+                )
+                .as_bytes(),
+            ),
+            Err(WireError::TooLarge)
+        );
+        assert_eq!(
+            parse_content_length(b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"),
+            Err(WireError::TransferEncodingUnsupported)
+        );
+
+        // Oversized head and head-end scanner bounds
+        let mut exact_head = vec![b'A'; MAX_HTTP_HEAD_BYTES - 4];
+        exact_head.extend_from_slice(b"\r\n\r\n");
+        assert_eq!(find_http_head_end(&exact_head), Some(MAX_HTTP_HEAD_BYTES));
+
+        let mut over_head = vec![b'A'; MAX_HTTP_HEAD_BYTES - 3];
+        over_head.extend_from_slice(b"\r\n\r\n");
+        assert_eq!(find_http_head_end(&over_head), None);
+        assert_eq!(
+            parse_http_head(&vec![b'A'; MAX_HTTP_HEAD_BYTES + 1])
+                .unwrap_err()
+                .status,
+            400
+        );
+
+        // Smuggling / malformed request-line and header-name shapes
+        for bad_req in [
+            b"GET  /resources HTTP/1.1\r\n\r\n".as_slice(),
+            b"GET /resources HTTP/1.1 \r\n\r\n".as_slice(),
+            b"GET http://127.0.0.1/resources HTTP/1.1\r\n\r\n".as_slice(),
+            b"GET /resources HTTP/1.1\r\nOrigin : https://app.plex.tv\r\n\r\n".as_slice(),
+            b"GET /resources HTTP/1.1\r\nX-Fold:\r\n continued\r\n\r\n".as_slice(),
+        ] {
+            assert_eq!(parse_http_head(bad_req).unwrap_err().status, 400);
+        }
+
+        // Percent-decoding & query bounds
+        assert_eq!(parse_query("q=%ZZ"), Err(WireError::InvalidQuery));
+        assert_eq!(parse_query("q=%A"), Err(WireError::InvalidQuery));
+        assert_eq!(parse_query("q=%C0%AF"), Err(WireError::InvalidUtf8));
+        assert_eq!(
+            parse_query("a=1+2&b=1%2B2").unwrap(),
+            vec![
+                ("a".to_owned(), "1 2".to_owned()),
+                ("b".to_owned(), "1+2".to_owned())
+            ]
+        );
+        let too_many_params = (0..=MAX_QUERY_PARAMS)
+            .map(|i| format!("k{i}=1"))
+            .collect::<Vec<_>>()
+            .join("&");
+        assert_eq!(parse_query(&too_many_params), Err(WireError::TooLarge));
+    }
+
+    #[test]
+    fn play_media_transient_and_param_boundaries() {
+        for bad_query in [
+            "ratingKey=99&machineIdentifier=srv-1&protocol=https&address=127.0.0.1:8080&token=transient-abc",
+            "ratingKey=99&machineIdentifier=srv-1&protocol=https&address=[::1]:80&token=transient-abc",
+            "ratingKey=99&machineIdentifier=srv-1&protocol=https&address=192.168.1.10&port=0&token=transient-abc",
+            "ratingKey=99&machineIdentifier=srv-1&protocol=https&address=192.168.1.10&port=65536&token=transient-abc",
+            "ratingKey=99&machineIdentifier=srv-1&protocol=https&address=192.168.1.10&port=&token=transient-abc",
+            "ratingKey=99&machineIdentifier=srv-1&protocol=https&address=192.168.1.10%23frag&token=transient-abc",
+            "ratingKey=99&machineIdentifier=srv-1&protocol=https&address=192.168.1.10%09evil&token=transient-abc",
+            "ratingKey=99&machineIdentifier=srv-1&protocol=https&address=192.168.1.10%00&token=transient-abc",
+            "ratingKey=99&machineIdentifier=srv-1&protocol=https&address=192.168.1.10&token=transient-ab%0ac",
+            "ratingKey=99&machineIdentifier=srv%7f1&protocol=https&address=192.168.1.10&token=transient-abc",
+            "ratingKey=99&offset=-1",
+            "ratingKey=99&offset=9223372036854775807",
+            "ratingKey=99&offset=9223372036855",
+            "ratingKey=99&playQueueID=0",
+            "ratingKey=99&playQueueID=-5",
+            "ratingKey=99&type=Music",
+            "ratingKey=99&type=Photo",
+            "ratingKey=123456789012345678901",
+            "ratingKey=12abc",
+        ] {
+            let q = parse_query(bad_query).unwrap();
+            assert!(
+                decode_endpoint(Method::Get, "/player/playback/playMedia", &q).is_err(),
+                "should reject playMedia query: {bad_query}"
+            );
+        }
+
+        // Public IPv6 literal with HTTPS is permitted for transient-... per SPEC_PR3 §3.5
+        let q = parse_query(
+            "ratingKey=99&machineIdentifier=srv-1&protocol=https&address=2001:4860:4860::8888&token=transient-abc",
+        )
+        .unwrap();
+        let CompanionEndpoint::Playback(PlaybackWireCmd::PlayMedia(pm)) =
+            decode_endpoint(Method::Get, "/player/playback/playMedia", &q)
+                .unwrap()
+                .unwrap()
+        else {
+            panic!("expected PlayMedia");
+        };
+        let t = pm.transient.unwrap();
+        assert_eq!(t.origin.base(), "https://[2001:4860:4860::8888]:32400");
+        assert!(t.pin.is_none());
+
+        // containerKey=/playQueues/123?own=1 and max non-overflowing offset
+        let q = parse_query(
+            "ratingKey=12345678901234567890&offset=9223372036854&containerKey=/playQueues/123?own=1",
+        )
+        .unwrap();
+        let CompanionEndpoint::Playback(PlaybackWireCmd::PlayMedia(pm)) =
+            decode_endpoint(Method::Get, "/player/playback/playMedia", &q)
+                .unwrap()
+                .unwrap()
+        else {
+            panic!("expected PlayMedia");
+        };
+        assert_eq!(pm.offset_ns, Some(9_223_372_036_854_000_000));
+        assert_eq!(pm.play_queue_id, Some(123));
+
+        // playQueueID=0 via containerKey yields None rather than 0
+        let q = parse_query("ratingKey=99&containerKey=/playQueues/0").unwrap();
+        let CompanionEndpoint::Playback(PlaybackWireCmd::PlayMedia(pm)) =
+            decode_endpoint(Method::Get, "/player/playback/playMedia", &q)
+                .unwrap()
+                .unwrap()
+        else {
+            panic!("expected PlayMedia");
+        };
+        assert_eq!(pm.play_queue_id, None);
+
+        // subscribe port boundaries
+        assert!(decode_endpoint(
+            Method::Get,
+            "/player/timeline/subscribe",
+            &parse_query("protocol=http&port=1023").unwrap(),
+        )
+        .is_err());
+        assert_eq!(
+            decode_endpoint(
+                Method::Get,
+                "/player/timeline/subscribe",
+                &parse_query("protocol=http&port=1024").unwrap(),
+            )
+            .unwrap()
+            .unwrap(),
+            CompanionEndpoint::TimelineSubscribe { port: 1024 }
+        );
+        assert_eq!(
+            decode_endpoint(
+                Method::Get,
+                "/player/timeline/subscribe",
+                &parse_query("protocol=http&port=65535").unwrap(),
+            )
+            .unwrap()
+            .unwrap(),
+            CompanionEndpoint::TimelineSubscribe { port: 65535 }
+        );
+        assert!(decode_endpoint(
+            Method::Get,
+            "/player/timeline/subscribe",
+            &parse_query("protocol=http&port=65536").unwrap(),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn lan_ip_and_xml_proxy_edge_cases() {
+        for ok in [
+            "::ffff:192.168.1.5",
+            "169.254.1.1",
+            "fe80::1",
+            "fd12::1",
+            "[::1]",
+        ] {
+            assert!(LanIp::parse(ok).is_some(), "expected LAN IP: {ok}");
+        }
+        assert_eq!(
+            LanIp::parse("::ffff:192.168.1.5")
+                .unwrap()
+                .format_authority(32400),
+            "192.168.1.5:32400"
+        );
+        for bad in [
+            "100.64.0.1",
+            "::ffff:8.8.8.8",
+            "::ffff:0.0.0.0",
+            "0.0.0.0",
+            "255.255.255.255",
+            "ff02::1",
+            "fec0::1",
+            "2001:4860:4860::8888",
+        ] {
+            assert!(LanIp::parse(bad).is_none(), "expected reject IP: {bad}");
+        }
+
+        // XML escaping on ratingKey, machineIdentifier, playQueueID, and negative timestamp clamp
+        let mut t = TimelineState::stopped();
+        t.state = TimelinePlaybackState::Playing;
+        t.rk = "1\"<>&'\x01".to_owned();
+        t.machine_id = "m\"<>&'".to_owned();
+        t.pq_id = "pq\"<>&'".to_owned();
+        t.time_ms = -500;
+        t.duration_ms = -10;
+        let xml = format_timeline_xml(1, &t, Some("video"), false);
+        assert!(xml.contains("time=\"0\""));
+        assert!(xml.contains("duration=\"0\""));
+        assert!(xml.contains("ratingKey=\"1&quot;&lt;&gt;&amp;&apos;\""));
+        assert!(xml.contains("machineIdentifier=\"m&quot;&lt;&gt;&amp;&apos;\""));
+        assert!(xml.contains("playQueueID=\"pq&quot;&lt;&gt;&amp;&apos;\""));
+
+        // Proxy XML comments, entities, commandID precedence, invalid clientIdentifier, and max commands
+        let proxy_xml = br#"<?xml version="1.0" encoding="utf-8"?>
+<MediaContainer commandID="5">
+  <!-- comment containing <Command id="evil" clientIdentifier="bad" context="/player/playback/stop"/> -->
+  <Command id="p1" commandID="12" clientIdentifier="ctrl-1" context="/player/application/setText" text="&amp;quot;&#65;&#x42;"/>
+  <Command id="p2" clientIdentifier="ctrl-2" context="/player/playback/pause"/>
+</MediaContainer>"#;
+        let cmds = parse_proxy_envelope(proxy_xml).unwrap();
+        assert_eq!(cmds.len(), 2);
+        assert_eq!(cmds[0].command_id, 12);
+        assert_eq!(
+            cmds[0].params,
+            vec![("text".to_owned(), "&quot;AB".to_owned())]
+        );
+        assert_eq!(cmds[1].command_id, 5);
+
+        assert_eq!(
+            parse_proxy_envelope(
+                br#"<MediaContainer><Command id="p1" clientIdentifier="bad&#10;id" context="/player/playback/play"/></MediaContainer>"#,
+            ),
+            Err(WireError::InvalidHeader)
+        );
+        assert_eq!(
+            parse_proxy_envelope(
+                br#"<MediaContainer><Command id="p1" clientIdentifier="" context="/player/playback/play"/></MediaContainer>"#,
+            ),
+            Err(WireError::InvalidHeader)
+        );
+
+        let mut many = String::from("<MediaContainer commandID=\"1\">");
+        for i in 0..=MAX_PROXY_COMMANDS {
+            many.push_str(&format!(
+                "<Command id=\"p{i}\" clientIdentifier=\"c1\" context=\"/player/playback/play\"/>"
+            ));
+        }
+        many.push_str("</MediaContainer>");
+        assert_eq!(
+            parse_proxy_envelope(many.as_bytes()),
+            Err(WireError::TooLarge)
+        );
+    }
 }

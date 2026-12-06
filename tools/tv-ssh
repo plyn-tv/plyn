@@ -40,6 +40,7 @@ TV_PASSWORD="${TV_PASS:-alpine}"   # TV_PASS: the override capture-screen.sh alw
 user=root
 TIMEOUT="${PLX_TV_SSH_TIMEOUT:-8}"
 
+# Exit 78 (EX_CONFIG): TV host key could not be verified — callers must not retry Wake-on-LAN.
 die() { printf 'tv-ssh: %s\n' "$1" >&2; exit "${2:-255}"; }
 
 mode="${1:-}"
@@ -116,10 +117,10 @@ if [ "$rc" -eq 0 ]; then
   exec "$mode" "${extra[@]}" "${COMMON[@]}" "${KEY[@]}" -o "LogLevel=$FINAL_LOG" "${args[@]}"
 fi
 
-if [ "$rc" -eq 255 ] && printf '%s\n' "$probe_err" | grep -qxF 'Host key verification failed.'; then
+if [ "$rc" -eq 255 ] && printf '%s\n' "$probe_err" | tr -d '\r' | grep -qxF 'Host key verification failed.'; then
   msg="verify the TV host key through a trusted channel and update SSH known_hosts (see docs/building.md)"
   if [ -n "${PLX_VERBOSE:-}" ]; then msg="$msg: $probe_err"; fi
-  die "$msg"
+  die "$msg" 78
 fi
 
 # Only a REFUSED login key falls back to the password. A password cannot help with a host we

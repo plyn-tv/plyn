@@ -40,8 +40,8 @@ FAKE_SSH = r"""#!/bin/sh
 printf 'ssh' >> "$FAKE_LOG"; for a in "$@"; do printf ' [%s]' "$a" >> "$FAKE_LOG"; done; echo >> "$FAKE_LOG"
 case "$FAKE_MODE" in
   unknown-host|changed-host)
-    echo "No trusted key for $FAKE_HOST" >&2
-    echo "Host key verification failed." >&2
+    printf 'No trusted key for %s\r\n' "$FAKE_HOST" >&2
+    printf 'Host key verification failed.\r\n' >&2
     exit 255 ;;
   unreachable)
     echo "ssh: connect to host $FAKE_HOST port 22: Operation timed out" >&2; exit 255 ;;
@@ -172,7 +172,7 @@ class TvSshTests(unittest.TestCase):
                 with self.subTest(mode=mode, args=args):
                     self.log.write_text("")
                     proc = self.run_wrapper(mode, *args, stdin="test-payload")
-                    self.assertEqual(proc.returncode, 255)
+                    self.assertEqual(proc.returncode, 78)
                     self.assertIn("verify the TV host key", proc.stderr)
                     self.assertEqual(len(self.calls()), 1, self.calls())
                     self.assertTrue(self.calls()[0].startswith("ssh "))
@@ -320,6 +320,58 @@ class TvSshTests(unittest.TestCase):
     def test_exit_status_of_the_remote_command_is_propagated(self):
         proc = self.run_wrapper("key-ok", "ssh", "tv", "false", extra_env={"FAKE_REMOTE_RC": "7"})
         self.assertEqual(proc.returncode, 7)
+
+    def test_wake_tv_and_crash_report_fail_fast_on_unverified_host_key(self):
+        write_exe(self.bin / "sshpass", FAKE_SSHPASS)
+        for tool in ("sed", "head", "printf", "tr"):
+            found = shutil.which(tool)
+            if found and not (self.bin / tool).exists():
+                (self.bin / tool).symlink_to(found)
+        write_exe(self.bin / "make", """#!/bin/sh
+printf 'debug\\ncom.beb.plxnative.debug\\n/tmp/app\\n/tmp/run\\n'
+""")
+        base_env = {
+            "PATH": str(self.bin),
+            "HOME": str(self.dir),
+            "FAKE_LOG": str(self.log),
+            "FAKE_HOST": HOST,
+            "TV_HOST": HOST,
+            "TV": HOST,
+            "TV_MAC": "aa:bb:cc:dd:ee:ff",
+            "WAKE_TIMEOUT": "1",
+        }
+
+        wake_sh = str(ROOT / ".agents" / "skills" / "wake-tv" / "wake-tv.sh")
+        for subcmd in ("status", "wake"):
+            self.log.write_text("")
+            env = dict(base_env, FAKE_MODE="unknown-host")
+            proc = subprocess.run(["bash", wake_sh, subcmd], capture_output=True, text=True, env=env, timeout=15)
+            self.assertEqual(proc.returncode, 78, (subcmd, proc.stdout, proc.stderr))
+            self.assertIn("verify the TV host key", proc.stderr)
+            self.assertNotIn("Waking the TV...", proc.stdout)
+            self.assertEqual(len(self.calls()), 1, self.calls())
+
+        # Verify unreachable still runs normal down/wake paths (not aborted by set -e).
+        env_down = dict(base_env, FAKE_MODE="unreachable")
+        proc_status = subprocess.run(["bash", wake_sh, "status"], capture_output=True, text=True, env=env_down, timeout=15)
+        self.assertEqual(proc_status.returncode, 1, proc_status.stderr)
+        self.assertIn("TV: DOWN", proc_status.stdout)
+
+        crash_sh = str(ROOT / "tools" / "crash-report.sh")
+        self.log.write_text("")
+        proc_crash = subprocess.run(
+            ["bash", crash_sh, "--collect"],
+            capture_output=True, text=True, env=dict(base_env, FAKE_MODE="unknown-host"), timeout=15,
+        )
+        self.assertEqual(proc_crash.returncode, 78, proc_crash.stderr)
+        self.assertIn("host key is not verified", proc_crash.stderr)
+
+        proc_sleep = subprocess.run(
+            ["bash", crash_sh, "--collect"],
+            capture_output=True, text=True, env=dict(base_env, FAKE_MODE="unreachable"), timeout=15,
+        )
+        self.assertEqual(proc_sleep.returncode, 2, proc_sleep.stderr)
+        self.assertIn("TV is unreachable", proc_sleep.stdout)
 
 
 class MakefileTests(unittest.TestCase):

@@ -235,19 +235,27 @@ $REMOTE_BODY"
 REMOTE_BODY='
 unsafe() { echo "act=unsafe"; exit 2; }
 lock_stat() {
-  # BusyBox/GNU on Linux, BSD stat on macOS (host selftest). Neither follows a final symlink.
-  stat -c "%u:%a:%d:%i:%h" "$1" 2>/dev/null && return 0
-  # BSD exposes the special bits (including sticky) separately from permissions.
-  bsd=$(stat -f "%u:%OMp%03OLp:%d:%i:%l" "$1" 2>/dev/null) || return 1
-  uid=${bsd%%:*}; fields=${bsd#*:}
-  printf "%s:%s\n" "$uid" "${fields#0}"
+  # BusyBox/GNU on Linux (`tools/stream-screen.py` already uses BusyBox `stat -c` on webOS 4.5),
+  # BSD stat on macOS (host selftest). Neither follows a final symlink. Zero-pad mode to 4 digits.
+  _s=$(stat -c "%u:%a:%d:%i:%h" "$1" 2>/dev/null) || {
+    _s=$(stat -f "%u:%OMp%03OLp:%d:%i:%l" "$1" 2>/dev/null) || return 1
+  }
+  _u=${_s%%:*}; _r=${_s#*:}
+  _m=${_r%%:*}; _tail=${_r#*:}
+  while [ "${#_m}" -lt 4 ]; do _m="0$_m"; done
+  printf "%s:%s:%s\n" "$_u" "$_m" "$_tail"
 }
+stat_devino() { _r=${1#*:*:}; printf "%s\n" "${_r%:*}"; }
 state_ok() {
   [ ! -L "$1" ] || return 1
   [ -e "$1" ] || return 0
-  [ -f "$1" ] || return 1
-  case "$(lock_stat "$1")" in
-    "$U":[0-7][0145][0145]:*:*:1|"$U":[0-7][0145]:*:*:1|"$U":[0145]:*:*:1) return 0 ;;
+  if [ ! -f "$1" ]; then
+    [ ! -e "$1" ] && [ ! -L "$1" ] && return 0
+    return 1
+  fi
+  _st=$(lock_stat "$1") || { [ ! -e "$1" ] && [ ! -L "$1" ] && return 0; return 1; }
+  case "$_st" in
+    "$U":0[0-7][0145][0145]:*:*:1) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -262,68 +270,142 @@ L="./$NAME"
 # A sticky directory (such as /tmp) protects a trusted child from replacement.
 # A non-writable parent does too. Reject anything owned by a different user.
 case "$(lock_stat .)" in
-  "$U":1[0-7][0-7][0-7]:*|"$U":[0-7][0145][0145]:*) ;;
+  "$U":1[0-7][0-7][0-7]:*|"$U":0[0-7][0145][0145]:*) ;;
   *) unsafe ;;
 esac
 
 EX=0
 MK=0
-if [ "$MODE" = acquire ]; then
-  mkdir "$L" 2>/dev/null && MK=1
-fi
+ACT=""
 O=./owner
 P=./previous
-if [ -e "$L" ] || [ -L "$L" ]; then
-  [ ! -L "$L" ] && [ -d "$L" ] || unsafe
-  INFO=$(lock_stat "$L") || unsafe
-  case "$INFO" in "$U":7[0145][0145]:*) ;; *) unsafe ;; esac
-  # Pin the checked directory. A concurrent release can unlink it while we enter;
-  # verify that we entered the same inode before touching relative state paths.
-  cd -P "$L" && [ "$(lock_stat .)" = "$INFO" ] || unsafe
-  case "$INFO" in "$U":700:*) ;; *) chmod 700 . || unsafe ;; esac
-  state_ok "$O" && state_ok "$P" || unsafe
-  # An owner-less lock can be an acquire in flight. Keep the existing grace period.
-  if [ "$MODE" = acquire ] && [ "$MK" = 0 ] && [ ! -f "$O" ]; then sleep 1; fi
-else
-  [ "$MODE" != acquire ] || unsafe
-  MK=2
-  O=/dev/null
-fi
+_try=0
+while [ "$_try" -lt 2 ]; do
+  _try=$((_try + 1))
+  MK=0
+  if [ "$MODE" = acquire ]; then
+    mkdir "$L" 2>/dev/null && MK=1
+  fi
+  if [ -e "$L" ] || [ -L "$L" ]; then
+    [ ! -L "$L" ] || unsafe
+    if [ ! -d "$L" ]; then
+      if [ ! -e "$L" ] && [ ! -L "$L" ]; then
+        [ "$MODE" = acquire ] && [ "$_try" -lt 2 ] && continue
+        [ "$MODE" != acquire ] && { MK=2; O=/dev/null; break; }
+      fi
+      unsafe
+    fi
+    INFO=$(lock_stat "$L") || {
+      if [ ! -e "$L" ] && [ ! -L "$L" ]; then
+        [ "$MODE" = acquire ] && [ "$_try" -lt 2 ] && continue
+        [ "$MODE" != acquire ] && { MK=2; O=/dev/null; break; }
+      fi
+      unsafe
+    }
+    case "$INFO" in "$U":07[0145][0145]:*) ;; *) unsafe ;; esac
+    # Pin the checked directory. A concurrent release can unlink it while we enter;
+    # verify that we entered the same dev:ino (tolerant of concurrent chmod 700).
+    if ! cd -P "$L" 2>/dev/null; then
+      if [ ! -e "$L" ] && [ ! -L "$L" ]; then
+        [ "$MODE" = acquire ] && [ "$_try" -lt 2 ] && continue
+        [ "$MODE" != acquire ] && { MK=2; O=/dev/null; break; }
+      fi
+      unsafe
+    fi
+    CUR=$(lock_stat . 2>/dev/null || true)
+    if [ -z "$CUR" ] || [ "$(stat_devino "$CUR")" != "$(stat_devino "$INFO")" ]; then
+      unsafe
+    fi
+    case "$CUR" in "$U":07[0145][0145]:*) ;; *) unsafe ;; esac
+    # Reject any unexpected entry inside $L before reading or releasing state files.
+    for _e in * .*; do
+      [ -e "$_e" ] || [ -L "$_e" ] || continue
+      case "$_e" in .|..|owner|previous) ;; *) unsafe ;; esac
+    done
+    case "$CUR" in
+      "$U":0700:*) ;;
+      *) chmod 700 . 2>/dev/null || {
+           if [ ! -e "../$NAME" ] && [ ! -L "../$NAME" ]; then
+             cd -P .. || unsafe
+             [ "$MODE" = acquire ] && [ "$_try" -lt 2 ] && continue
+             [ "$MODE" != acquire ] && { MK=2; O=/dev/null; break; }
+           fi
+           unsafe
+         } ;;
+    esac
+    if ! { state_ok "$O" && state_ok "$P"; }; then
+      if [ ! -e "../$NAME" ] && [ ! -L "../$NAME" ]; then
+        cd -P .. || unsafe
+        [ "$MODE" = acquire ] && [ "$_try" -lt 2 ] && continue
+        [ "$MODE" != acquire ] && { MK=2; O=/dev/null; break; }
+      fi
+      unsafe
+    fi
+    _lnow=$(lock_stat "../$NAME" 2>/dev/null || true)
+    if [ -z "$_lnow" ] || [ "$(stat_devino "$_lnow")" != "$(stat_devino "$CUR")" ]; then
+      cd -P .. || unsafe
+      [ "$MODE" = acquire ] && [ "$_try" -lt 2 ] && continue
+      [ "$MODE" != acquire ] && { MK=2; O=/dev/null; break; }
+      unsafe
+    fi
+    # An owner-less lock can be an acquire in flight. Keep the existing grace period.
+    if [ "$MODE" = acquire ] && [ "$MK" = 0 ] && [ ! -f "$O" ]; then
+      sleep 1
+      _lnow=$(lock_stat "../$NAME" 2>/dev/null || true)
+      if [ -z "$_lnow" ] || [ "$(stat_devino "$_lnow")" != "$(stat_devino "$CUR")" ]; then
+        cd -P .. || unsafe
+        if [ "$_try" -lt 2 ]; then continue; fi
+        ACT=held; EX=1; break
+      fi
+    fi
+    break
+  else
+    if [ "$MODE" = acquire ]; then
+      if [ "$_try" -lt 2 ]; then continue; fi
+      ACT=held; EX=1; break
+    fi
+    MK=2
+    O=/dev/null
+    break
+  fi
+done
 w() { printf "%s\n" "$OWNER" > "$O" || unsafe; }
 CT=$(sed -n "s/^token=//p" "$O" 2>/dev/null)
 CE=$(sed -n "s/^expires=//p" "$O" 2>/dev/null)
 [ -n "$CE" ] || CE=0
-case "$MODE" in
-  acquire)
-    if   [ "$MK" = 1 ];            then ACT=acquired
-    elif [ "$CT" = "$TOK" ];       then ACT=renewed
-    elif [ "$FORCE" = 1 ];         then ACT=broken
-    elif [ "$NOW" -gt "$CE" ];     then ACT=stolen
-    else                                ACT=held; EX=1
-    fi
-    if [ "$ACT" != held ]; then
-      if [ "$ACT" != acquired ] && [ -f "$O" ]; then cp "$O" "$P" || unsafe; fi
-      w
-    fi ;;
-  renew)
-    if   [ "$MK" = 2 ];      then ACT=absent;  EX=1
-    elif [ "$CT" = "$TOK" ]; then w; ACT=renewed
-    else                          ACT=notmine; EX=1
-    fi ;;
-  release)
-    if   [ "$MK" = 2 ];      then ACT=absent
-    elif [ "$CT" = "$TOK" ] || [ "$FORCE" = 1 ]; then
-      rm -f "$O" "$P" && rmdir "../$NAME" || unsafe
-      ACT=released
-    else                          ACT=notmine; EX=1
-    fi ;;
-  status)
-    if   [ "$MK" = 2 ];        then ACT=free
-    elif [ ! -f "$O" ];        then ACT=held
-    elif [ "$NOW" -gt "$CE" ]; then ACT=expired
-    else                            ACT=held
-    fi ;;
-esac
+if [ -z "$ACT" ]; then
+  case "$MODE" in
+    acquire)
+      if   [ "$MK" = 1 ];            then ACT=acquired
+      elif [ "$CT" = "$TOK" ];       then ACT=renewed
+      elif [ "$FORCE" = 1 ];         then ACT=broken
+      elif [ "$NOW" -gt "$CE" ];     then ACT=stolen
+      else                                ACT=held; EX=1
+      fi
+      if [ "$ACT" != held ]; then
+        if [ "$ACT" != acquired ] && [ -f "$O" ]; then cp "$O" "$P" || unsafe; fi
+        w
+      fi ;;
+    renew)
+      if   [ "$MK" = 2 ];      then ACT=absent;  EX=1
+      elif [ "$CT" = "$TOK" ]; then w; ACT=renewed
+      else                          ACT=notmine; EX=1
+      fi ;;
+    release)
+      if   [ "$MK" = 2 ];      then ACT=absent
+      elif [ "$CT" = "$TOK" ] || [ "$FORCE" = 1 ]; then
+        rm -f "$O" "$P" && rmdir "../$NAME" || unsafe
+        ACT=released
+      else                          ACT=notmine; EX=1
+      fi ;;
+    status)
+      if   [ "$MK" = 2 ];        then ACT=free
+      elif [ ! -f "$O" ];        then ACT=held
+      elif [ "$NOW" -gt "$CE" ]; then ACT=expired
+      else                            ACT=held
+      fi ;;
+  esac
+fi
 echo "act=$ACT"
 echo "@@owner"
 case "$ACT" in free|absent|released) ;; *) cat "$O" 2>/dev/null ;; esac
@@ -549,6 +631,7 @@ cmd_renew() {
   RESP="$(remote_op renew $(( ttl * 60 )) 0)"; parse_resp
   case "$ACT" in
     renewed) lease_write "$(fld expires "$OWNER_BLK")"; ok "lease renewed — $(fmt_dur $((ttl*60))) from now" ;;
+    unsafe)  bad "TV lock state is unsafe or inaccessible"; exit 2 ;;
     *) bad "cannot renew (act=$ACT) — the lease is no longer yours"; exit 1 ;;
   esac
 }
@@ -969,6 +1052,33 @@ cmd_selftest() {
   mkdir -m 777 "$d/unsafe.lock"
   RESP="$(REMOTE_LOCK="$d/unsafe.lock"; remote_op status 0 0)"; t "reject a writable lock directory" unsafe
 
+  mkdir -m 700 "$d/mode0060.lock"
+  : > "$d/mode0060.lock/owner" && chmod 0060 "$d/mode0060.lock/owner"
+  RESP="$(REMOTE_LOCK="$d/mode0060.lock"; remote_op status 0 0)"; t "reject 0060 state file" unsafe
+
+  mkdir -m 700 "$d/mode0660.lock"
+  : > "$d/mode0660.lock/owner" && chmod 0660 "$d/mode0660.lock/owner"
+  RESP="$(REMOTE_LOCK="$d/mode0660.lock"; remote_op status 0 0)"; t "reject 0660 state file" unsafe
+
+  mkdir -m 700 "$d/hardlink.lock"
+  : > "$d/hardlink-outside" && chmod 600 "$d/hardlink-outside"
+  ln "$d/hardlink-outside" "$d/hardlink.lock/owner"
+  RESP="$(REMOTE_LOCK="$d/hardlink.lock"; remote_op status 0 0)"; t "reject hard-linked state file" unsafe
+
+  mkdir -m 700 "$d/stray.lock"
+  printf 'token=other\nexpires=9999999999\n' > "$d/stray.lock/owner" && chmod 600 "$d/stray.lock/owner"
+  : > "$d/stray.lock/extra" && chmod 600 "$d/stray.lock/extra"
+  RESP="$(REMOTE_LOCK="$d/stray.lock"; remote_op status 0 0)"; t "reject unexpected file inside lock dir" unsafe
+  RESP="$(REMOTE_LOCK="$d/stray.lock"; TOKEN=bbb remote_op acquire 600 1)"; t "acquire refuses unexpected file inside lock dir" unsafe
+  if [ -f "$d/stray.lock/owner" ]; then
+    printf '  \033[32m✓\033[0m unexpected file refusal preserves ./owner\n'
+  else
+    printf '  \033[31m✗\033[0m unexpected file refusal deleted ./owner\n'; fails=$((fails+1))
+  fi
+
+  mkdir -m 777 "$d/worldparent"
+  RESP="$(REMOTE_LOCK="$d/worldparent/tv.lock"; remote_op status 0 0)"; t "reject writable parent dir" unsafe
+
   mkdir -m 700 "$d/invalid.lock"
   mkfifo "$d/invalid.lock/previous"
   RESP="$(REMOTE_LOCK="$d/invalid.lock"; remote_op status 0 0)"; t "reject a non-regular state entry" unsafe
@@ -976,14 +1086,60 @@ cmd_selftest() {
   ln -s missing "$d/invalid.lock/owner"
   RESP="$(REMOTE_LOCK="$d/invalid.lock"; remote_op status 0 0)"; t "reject a symlink state entry" unsafe
 
+  # Simulate concurrent release removing the lock mid-state_ok on both status and acquire.
+  local real_stat; real_stat="$(command -v stat)"
+  mkdir -m 700 "$d/shimbin"
+  cat > "$d/shimbin/stat" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do
+  if [ "\$_arg" = "./owner" ] && [ -n "\${PLX_RACE_TRIGGER:-}" ] && [ -f "\$PLX_RACE_TRIGGER" ]; then
+    rm -f "\$PLX_RACE_TRIGGER" "\$PLX_RACE_DIR/owner" "\$PLX_RACE_DIR/previous"
+    rmdir "\$PLX_RACE_DIR" 2>/dev/null || true
+    break
+  fi
+done
+exec "$real_stat" "\$@"
+EOF
+  chmod 755 "$d/shimbin/stat"
+  mkdir -m 700 "$d/race-status.lock"
+  printf 'token=other\nexpires=9999999999\n' > "$d/race-status.lock/owner" && chmod 600 "$d/race-status.lock/owner"
+  : > "$d/race-status.trigger"
+  RESP="$(PATH="$d/shimbin:$PATH" PLX_RACE_TRIGGER="$d/race-status.trigger" PLX_RACE_DIR="$d/race-status.lock" \
+    REMOTE_LOCK="$d/race-status.lock" remote_op status 0 0)"; t "concurrent release mid-status returns free" free
+
+  mkdir -m 700 "$d/race-acquire.lock"
+  printf 'token=other\nexpires=9999999999\n' > "$d/race-acquire.lock/owner" && chmod 600 "$d/race-acquire.lock/owner"
+  : > "$d/race-acquire.trigger"
+  RESP="$(PATH="$d/shimbin:$PATH" PLX_RACE_TRIGGER="$d/race-acquire.trigger" PLX_RACE_DIR="$d/race-acquire.lock" \
+    REMOTE_LOCK="$d/race-acquire.lock" TOKEN=ccc remote_op acquire 600 0)"; t "concurrent release mid-acquire retries and acquires" acquired
+  rm -rf "$d/race-acquire.lock"
+
   local unsafe_rc=0
   TV=selftest.invalid PLX_TV_LOCK_PATH="$d/invalid.lock" PLX_TV_LOCK_STATE="$d/unsafe-state" \
     PLX_TV_LOCK_BYPASS=0 "${BASH_SOURCE[0]}" require --quiet >"$d/unsafe-require" 2>&1 || unsafe_rc=$?
   if [ "$unsafe_rc" = 1 ] && grep -q "TV lock state is unsafe" "$d/unsafe-require"; then
-    printf '  ✓ require refuses unsafe state\n'
+    printf '  \033[32m✓\033[0m require refuses unsafe state\n'
   else
-    printf '  ✗ require did not refuse unsafe state\n'; fails=$((fails+1))
+    printf '  \033[31m✗\033[0m require did not refuse unsafe state\n'; fails=$((fails+1))
   fi
+
+  # All mutating commands (acquire, renew, release, break) exit 2 when remote state is unsafe.
+  local ucmd_rc ucmd
+  TV=selftest.invalid PLX_TV_LOCK_LOCAL="$d" PLX_TV_LOCK_PATH="$d/unsafe-cmd.lock" \
+    PLX_TV_LOCK_STATE="$d/unsafe-cmd-state" PLX_TV_LOCK_LANE="$d/lane-unsafe" \
+    PLX_TV_LOCK_BYPASS=0 "${BASH_SOURCE[0]}" acquire --why "unsafe cmd setup" --ttl 7 >/dev/null 2>&1
+  chmod 777 "$d/unsafe-cmd.lock"
+  for ucmd in acquire renew release break; do
+    ucmd_rc=0
+    TV=selftest.invalid PLX_TV_LOCK_LOCAL="$d" PLX_TV_LOCK_PATH="$d/unsafe-cmd.lock" \
+      PLX_TV_LOCK_STATE="$d/unsafe-cmd-state" PLX_TV_LOCK_LANE="$d/lane-unsafe" \
+      PLX_TV_LOCK_BYPASS=0 "${BASH_SOURCE[0]}" "$ucmd" >"$d/unsafe-$ucmd.out" 2>&1 || ucmd_rc=$?
+    if [ "$ucmd_rc" = 2 ] && grep -q "TV lock state is unsafe" "$d/unsafe-$ucmd.out"; then
+      printf '  \033[32m✓\033[0m %s exits 2 on unsafe state\n' "$ucmd"
+    else
+      printf '  \033[31m✗\033[0m %s did not exit 2 on unsafe state (got rc=%s)\n' "$ucmd" "$ucmd_rc"; fails=$((fails+1))
+    fi
+  done
 
   # The partial-acquire window: a lock directory with no owner file is an acquire IN FLIGHT, and
   # the grace path must not read it as a corpse and hand the set to two lanes at once.

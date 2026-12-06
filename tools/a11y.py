@@ -65,6 +65,7 @@ import os
 import pathlib
 import re
 import secrets
+import stat
 import sys
 import time
 
@@ -263,8 +264,10 @@ def send(fifo, token):
     if not token or any(c.isspace() for c in token):
         raise ValueError(f"a FIFO token is one non-empty word with no whitespace: {token!r}")
     data = (token + "\n").encode()
-    fd = os.open(fifo, os.O_RDWR)
+    fd = os.open(fifo, os.O_RDWR | os.O_NOFOLLOW)
     try:
+        if not stat.S_ISFIFO(os.fstat(fd).st_mode):
+            raise OSError(f"not a FIFO: {fifo}")
         written = os.write(fd, data)
     finally:
         os.close(fd)

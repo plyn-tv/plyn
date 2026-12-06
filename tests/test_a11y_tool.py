@@ -12,6 +12,8 @@ import os
 import pathlib
 import re
 import shutil
+import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -122,6 +124,22 @@ SMUGGLED = ["back press:home.continue.card.0", "back\tpress:x", "back\rpress:x",
 
 
 class Send(unittest.TestCase):
+    @unittest.skipUnless(HAS_FIFO, "needs os.mkfifo")
+    def test_send_rejects_non_fifo_and_symlink(self):
+        with tempfile.TemporaryDirectory() as runtime:
+            fifo = pathlib.Path(runtime, a11y.FIFO_NAME)
+            fifo.write_bytes(b"unchanged")
+            with self.assertRaisesRegex(OSError, "not a FIFO"):
+                a11y.send(fifo, "down")
+            self.assertEqual(fifo.read_bytes(), b"unchanged")
+
+            fifo.unlink()
+            real_fifo = fifo.with_name("real-fifo")
+            os.mkfifo(real_fifo)
+            fifo.symlink_to(real_fifo)
+            with self.assertRaises(OSError):
+                a11y.send(fifo, "down")
+
     def test_a_token_with_whitespace_or_nothing_is_refused(self):
         for bad in ["", "two words", "tab\tbed", "line\nbreak", " lead"] + SMUGGLED:
             with self.assertRaises(ValueError, msg=repr(bad)):
@@ -160,6 +178,26 @@ class Send(unittest.TestCase):
         a11y.send(fifo, "state:abc")
         a11y.send(fifo, "down")
         self.assertEqual(os.read(reader, 4096), b"state:abc\ndown\n")
+
+
+@unittest.skipUnless(hasattr(os, "geteuid"), "needs Unix directory permissions")
+class SimRuntime(unittest.TestCase):
+    def test_private_creation_and_refusal_of_unsafe_existing_paths(self):
+        with tempfile.TemporaryDirectory() as parent:
+            runtime = pathlib.Path(parent, "nested", "runtime")
+            command = [sys.executable, str(ROOT / "tools" / "sim_runtime.py"), str(runtime)]
+            subprocess.run(command, check=True)
+            self.assertEqual(stat.S_IMODE(runtime.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(runtime.parent.stat().st_mode), 0o700)
+            subprocess.run(command, check=True)
+
+            runtime.chmod(0o775)
+            self.assertNotEqual(subprocess.run(command, capture_output=True).returncode, 0)
+            self.assertEqual(stat.S_IMODE(runtime.stat().st_mode), 0o775)
+
+            runtime.rmdir()
+            runtime.symlink_to(parent, target_is_directory=True)
+            self.assertNotEqual(subprocess.run(command, capture_output=True).returncode, 0)
 
 
 @unittest.skipUnless(HAS_FIFO, "needs os.mkfifo")

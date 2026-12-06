@@ -8078,13 +8078,7 @@ pub fn external_player_readout(ps: &PlaybackSession) -> ExternalPlayerReadout {
         format!("/library/metadata/{rk}")
     };
     let active_seek_ns = if uri_backend {
-        if raw == crate::player::PlaybackState::Seeking
-            || crate::player::seek_pending(ps).is_some()
-        {
-            crate::player::seek_display_ns(ps).or_else(|| crate::player::seek_pending(ps))
-        } else {
-            None
-        }
+        crate::player::seek_display_ns(ps).or_else(|| crate::player::seek_pending(ps))
     } else {
         ps.readout().unconfirmed_seek_target()
     };

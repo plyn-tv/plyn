@@ -2266,6 +2266,70 @@ fn external_player_readout_maps_idle_preview_resolving_playing_paused_and_stoppe
     ));
     assert_eq!(external_player_readout(&ps).state, ExternalPlaybackState::Paused);
 
+    // Position-less SeekLanded retains seek_display_ns while clearing seek_pending_ns; both Playing
+    // and Paused readouts report the seek target until post-seek Position clears seek_display_ns.
+    assert!(ps.ingest_attempt_facts(
+        attempt,
+        crate::player::attempt_view::Backend::Uri,
+        crate::player::attempt_view::AttemptFacts {
+            status: Some(crate::player::PlaybackState::Playing),
+            position_ns: Some(15_000_000_000),
+            duration_ns: Some(120_000_000_000),
+            playing_observed: Some(true),
+            seek_display_ns: Some(75_000_000_000),
+            ..Default::default()
+        }
+    ));
+    let uri_playing_post_seek = external_player_readout(&ps);
+    assert_eq!(uri_playing_post_seek.state, ExternalPlaybackState::Playing);
+    assert_eq!(uri_playing_post_seek.time_ms, 75_000);
+
+    assert!(ps.ingest_attempt_facts(
+        attempt,
+        crate::player::attempt_view::Backend::Uri,
+        crate::player::attempt_view::AttemptFacts {
+            status: Some(crate::player::PlaybackState::Paused),
+            position_ns: Some(15_000_000_000),
+            duration_ns: Some(120_000_000_000),
+            playing_observed: Some(true),
+            seek_display_ns: Some(90_000_000_000),
+            ..Default::default()
+        }
+    ));
+    let uri_paused_post_seek = external_player_readout(&ps);
+    assert_eq!(uri_paused_post_seek.state, ExternalPlaybackState::Paused);
+    assert_eq!(uri_paused_post_seek.time_ms, 90_000);
+
+    assert!(ps.ingest_attempt_facts(
+        attempt,
+        crate::player::attempt_view::Backend::Uri,
+        crate::player::attempt_view::AttemptFacts {
+            status: Some(crate::player::PlaybackState::Playing),
+            position_ns: Some(15_000_000_000),
+            duration_ns: Some(120_000_000_000),
+            playing_observed: Some(true),
+            seek_display_ns: Some(90_000_000_000),
+            ..Default::default()
+        }
+    ));
+    let uri_resumed_before_pos = external_player_readout(&ps);
+    assert_eq!(uri_resumed_before_pos.state, ExternalPlaybackState::Playing);
+    assert_eq!(uri_resumed_before_pos.time_ms, 90_000);
+
+    assert!(ps.ingest_attempt_facts(
+        attempt,
+        crate::player::attempt_view::Backend::Uri,
+        crate::player::attempt_view::AttemptFacts {
+            status: Some(crate::player::PlaybackState::Playing),
+            position_ns: Some(90_500_000_000),
+            duration_ns: Some(120_000_000_000),
+            playing_observed: Some(true),
+            seek_display_ns: None,
+            ..Default::default()
+        }
+    ));
+    assert_eq!(external_player_readout(&ps).time_ms, 90_500);
+
     // Resolving replacement keeps the incoming request's identity rather than stale outgoing fields.
     ps.install_backends(plx_playback_contract::BackendSet::FEED);
     ps.cur_live = Some(plx_plex::plex::livetv::LiveSession {

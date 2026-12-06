@@ -1581,14 +1581,16 @@ impl PlayerAdapter {
                 } => {
                     if let Some(route_attempt) = self.uri_route_attempt.filter(|route|
                         route.contract_id() == attempt) {
-                        self.uri_seek_awaiting_position = position.is_none().then_some(attempt);
                         let mut facts = *ps.attempt_view().facts();
                         facts.seek_pending_ns = None;
-                        facts.seek_display_ns = None;
                         if let Some(position) = position {
+                            self.uri_seek_awaiting_position = None;
+                            facts.seek_display_ns = None;
                             facts.position_ns = position.value.as_millis()
                                 .checked_mul(1_000_000)
                                 .and_then(|ns| i64::try_from(ns).ok());
+                        } else {
+                            self.uri_seek_awaiting_position = Some(attempt);
                         }
                         facts.status = Some(match self.backend.snapshot().playback.map(|p| p.value) {
                             Some(Playback::Playing) => plx_playback_contract::readout::PlaybackState::Playing,
@@ -1758,24 +1760,38 @@ impl PlayerAdapter {
         result
     }
 
-    /// The existing attempt-bound reporter consumes normalized URI clocks too. Missing native
-    /// position or a non-playing state clears its mailbox, so it cannot repeat an old playhead.
-    fn publish_uri_timeline(&self, ps: &crate::route::PlaybackSession) {
-        if ps.attempt_view().backend() != Some(super::attempt_view::Backend::Uri) { return; }
-        let Some(attempt) = ps.attempt_view().attempt() else { return; };
-        if self.uri_seek_awaiting_position == Some(attempt.contract_id()) {
-            self.publish_timeline(attempt, None);
-            return;
-        }
+    fn uri_timeline_snapshot(
+        &self,
+        ps: &crate::route::PlaybackSession,
+        attempt: crate::route::RouteStartAttempt,
+    ) -> Option<timeline::TimelineSnapshot> {
         let facts = ps.attempt_view().facts();
-        let snapshot = match (facts.position_ns, facts.duration_ns, facts.status) {
+        if self.uri_seek_awaiting_position == Some(attempt.contract_id()) {
+            return match (facts.seek_display_ns, facts.duration_ns, facts.status) {
+                (
+                    Some(target),
+                    Some(duration),
+                    Some(plx_playback_contract::readout::PlaybackState::Paused),
+                ) => timeline::TimelineSnapshot::from_content_ns(target, duration, true),
+                _ => None,
+            };
+        }
+        match (facts.position_ns, facts.duration_ns, facts.status) {
             (Some(position), Some(duration), Some(status)) if matches!(status,
                 plx_playback_contract::readout::PlaybackState::Playing
                 | plx_playback_contract::readout::PlaybackState::Paused) =>
                 timeline::TimelineSnapshot::from_content_ns(position, duration,
                     status == plx_playback_contract::readout::PlaybackState::Paused),
             _ => None,
-        };
+        }
+    }
+
+    /// The existing attempt-bound reporter consumes normalized URI clocks too. Missing native
+    /// position or a non-playing state clears its mailbox, so it cannot repeat an old playhead.
+    fn publish_uri_timeline(&self, ps: &crate::route::PlaybackSession) {
+        if ps.attempt_view().backend() != Some(super::attempt_view::Backend::Uri) { return; }
+        let Some(attempt) = ps.attempt_view().attempt() else { return; };
+        let snapshot = self.uri_timeline_snapshot(ps, attempt);
         self.publish_timeline(attempt, snapshot);
     }
 
@@ -1810,8 +1826,14 @@ impl PlayerAdapter {
                 if let Some(ns) = i64::try_from(observed.value.as_millis()).ok()
                     .and_then(|ms| ms.checked_mul(1_000_000)) {
                     facts.position_ns = Some(ns);
-                    if self.uri_seek_awaiting_position == Some(attempt) {
-                        self.uri_seek_awaiting_position = None;
+                    if self.uri_seek_awaiting_position == Some(attempt)
+                        || (facts.seek_pending_ns.is_none()
+                            && facts.playing_observed == Some(true))
+                    {
+                        if self.uri_seek_awaiting_position == Some(attempt) {
+                            self.uri_seek_awaiting_position = None;
+                        }
+                        facts.seek_display_ns = None;
                     }
                 }
             }
@@ -2782,6 +2804,8 @@ mod uri_stop_refusal_tests {
         let at = adapter.backend_tick();
         let _ = adapter.backend_poll_session_at(&mut ps, at);
 
+        // Playing SeekLanded without position: retains seek_display_ns and prior position_ns,
+        // clears timeline mailbox until Observation::Position, and reports target in readouts.
         assert_eq!(adapter.seek_uri(&mut ps, 300_000_000_000), Some(true));
         let seek_cmd = handle.dispatched().into_iter().rev()
             .find_map(|(_, cid, op)| matches!(op, Operation::Seek(_)).then_some(cid))
@@ -2793,40 +2817,166 @@ mod uri_stop_refusal_tests {
             fx,
             plx_playback_contract::Fx::AcceptedSeekLanded { position: None, .. }
         )));
-        assert_eq!(
-            adapter.uri_seek_awaiting_position,
-            Some(attempt),
-            "SeekLanded without position retains stale 60s position and must keep the timeline gate closed"
+        assert_eq!(adapter.uri_seek_awaiting_position, Some(attempt));
+        assert_eq!(ps.attempt_view().facts().position_ns, Some(60_000_000_000));
+        assert_eq!(ps.attempt_view().facts().seek_display_ns, Some(300_000_000_000));
+        assert!(
+            adapter.uri_timeline_snapshot(&ps, route).is_none(),
+            "Playing SeekLanded without position must clear timeline mailbox until Observation::Position"
         );
+        let playing_readout = crate::route::external_player_readout(&ps);
+        assert_eq!(playing_readout.state, crate::route::ExternalPlaybackState::Playing);
+        assert_eq!(playing_readout.time_ms, 300_000);
+        assert_eq!(super::super::intended_pos_known_ns(&ps), Some(300_000_000_000));
 
         handle.queue([DriverEvent::Observation {
             attempt,
             observation: Observation::Position(Observed {
-                value: plx_playback_contract::ContentTime::from_millis(300_000),
+                value: plx_playback_contract::ContentTime::from_millis(300_500),
                 from: EvidenceSource::BackendReport,
             }),
         }]);
         let at = adapter.backend_tick();
         let _ = adapter.backend_poll_session_at(&mut ps, at);
         assert_eq!(adapter.uri_seek_awaiting_position, None);
-        assert_eq!(ps.attempt_view().facts().position_ns, Some(300_000_000_000));
+        assert_eq!(ps.attempt_view().facts().seek_display_ns, None);
+        assert_eq!(ps.attempt_view().facts().position_ns, Some(300_500_000_000));
+        let live_snap = adapter.uri_timeline_snapshot(&ps, route).expect("live clock timeline");
+        assert!(live_snap.state == plx_plex::plex::TimelineState::Playing);
+        assert_eq!((live_snap.time_ms, live_snap.duration_ms), (300_500, 600_000));
+        assert_eq!(crate::route::external_player_readout(&ps).time_ms, 300_500);
+        assert_eq!(super::super::intended_pos_known_ns(&ps), Some(300_500_000_000));
+
+        // Paused SeekLanded without position: publishes Paused snapshot at seek_display_ns while
+        // keeping uri_seek_awaiting_position armed, then resumes cleanly via Playing -> Position.
+        assert_eq!(adapter.backend_transport_control(&mut ps, true), Some(true));
+        handle.queue([DriverEvent::Observation {
+            attempt,
+            observation: Observation::Playback(Observed {
+                value: Playback::Paused,
+                from: EvidenceSource::BackendReport,
+            }),
+        }]);
+        let at = adapter.backend_tick();
+        let _ = adapter.backend_poll_session_at(&mut ps, at);
 
         assert_eq!(adapter.seek_uri(&mut ps, 420_000_000_000), Some(true));
         let seek_cmd2 = handle.dispatched().into_iter().rev()
             .find_map(|(_, cid, op)| matches!(op, Operation::Seek(_)).then_some(cid))
             .expect("second Seek command");
-        handle.queue([DriverEvent::SeekLanded {
+        handle.queue([DriverEvent::SeekLanded { attempt, command: seek_cmd2, position: None }]);
+        let at = adapter.backend_tick();
+        let _ = adapter.backend_poll_session_at(&mut ps, at);
+        assert_eq!(adapter.uri_seek_awaiting_position, Some(attempt));
+        assert_eq!(ps.attempt_view().facts().position_ns, Some(300_500_000_000));
+        assert_eq!(ps.attempt_view().facts().seek_display_ns, Some(420_000_000_000));
+        let paused_snap = adapter.uri_timeline_snapshot(&ps, route)
+            .expect("paused SeekLanded without position publishes paused seek target");
+        assert!(paused_snap.state == plx_plex::plex::TimelineState::Paused);
+        assert_eq!((paused_snap.time_ms, paused_snap.duration_ms), (420_000, 600_000));
+        let paused_readout = crate::route::external_player_readout(&ps);
+        assert_eq!(paused_readout.state, crate::route::ExternalPlaybackState::Paused);
+        assert_eq!(paused_readout.time_ms, 420_000);
+        assert_eq!(super::super::intended_pos_known_ns(&ps), Some(420_000_000_000));
+
+        // Resuming after the paused seek keeps uri_seek_awaiting_position armed and clears the
+        // timeline mailbox until the first post-seek Observation::Position lands.
+        assert_eq!(adapter.backend_transport_control(&mut ps, false), Some(true));
+        handle.queue([DriverEvent::Observation {
             attempt,
-            command: seek_cmd2,
-            position: Some(Observed {
-                value: plx_playback_contract::ContentTime::from_millis(420_000),
+            observation: Observation::Playback(Observed {
+                value: Playback::Playing,
+                from: EvidenceSource::BackendReport,
+            }),
+        }]);
+        let at = adapter.backend_tick();
+        let _ = adapter.backend_poll_session_at(&mut ps, at);
+        assert_eq!(adapter.uri_seek_awaiting_position, Some(attempt));
+        assert_eq!(ps.attempt_view().facts().seek_display_ns, Some(420_000_000_000));
+        assert!(
+            adapter.uri_timeline_snapshot(&ps, route).is_none(),
+            "resume before post-seek Position must not publish stale 300.5s clock"
+        );
+        let resumed_readout = crate::route::external_player_readout(&ps);
+        assert_eq!(resumed_readout.state, crate::route::ExternalPlaybackState::Playing);
+        assert_eq!(resumed_readout.time_ms, 420_000);
+
+        handle.queue([DriverEvent::Observation {
+            attempt,
+            observation: Observation::Position(Observed {
+                value: plx_playback_contract::ContentTime::from_millis(420_500),
                 from: EvidenceSource::BackendReport,
             }),
         }]);
         let at = adapter.backend_tick();
         let _ = adapter.backend_poll_session_at(&mut ps, at);
         assert_eq!(adapter.uri_seek_awaiting_position, None);
-        assert_eq!(ps.attempt_view().facts().position_ns, Some(420_000_000_000));
+        assert_eq!(ps.attempt_view().facts().seek_display_ns, None);
+        assert_eq!(ps.attempt_view().facts().position_ns, Some(420_500_000_000));
+        let resumed_live_snap = adapter.uri_timeline_snapshot(&ps, route)
+            .expect("live clock timeline after post-resume Position");
+        assert!(resumed_live_snap.state == plx_plex::plex::TimelineState::Playing);
+        assert_eq!((resumed_live_snap.time_ms, resumed_live_snap.duration_ms), (420_500, 600_000));
+
+        // SeekLanded with position clears both uri_seek_awaiting_position and seek_display_ns.
+        assert_eq!(adapter.seek_uri(&mut ps, 480_000_000_000), Some(true));
+        let seek_cmd3 = handle.dispatched().into_iter().rev()
+            .find_map(|(_, cid, op)| matches!(op, Operation::Seek(_)).then_some(cid))
+            .expect("third Seek command");
+        handle.queue([DriverEvent::SeekLanded {
+            attempt,
+            command: seek_cmd3,
+            position: Some(Observed {
+                value: plx_playback_contract::ContentTime::from_millis(480_000),
+                from: EvidenceSource::BackendReport,
+            }),
+        }]);
+        let at = adapter.backend_tick();
+        let _ = adapter.backend_poll_session_at(&mut ps, at);
+        assert_eq!(adapter.uri_seek_awaiting_position, None);
+        assert_eq!(ps.attempt_view().facts().seek_display_ns, None);
+        assert_eq!(ps.attempt_view().facts().position_ns, Some(480_000_000_000));
+    }
+
+    #[test]
+    fn uri_startup_resume_retains_seek_display_until_post_playing_position() {
+        let _serial = plx_base::testlock::serial();
+        let mut adapter = PlayerAdapter::new_fed(unsafe { MainThread::assume() });
+        let route = crate::route::RouteStartAttempt::fixture();
+        let attempt = route.contract_id();
+        adapter.bind_uri_attempt(route, crate::route::backend_policy::OfferId::URI_ORIGINAL);
+        let mut ps = crate::route::PlaybackSession::IDLE;
+        ps.begin_attempt_view(route, super::super::attempt_view::Backend::Uri);
+        let _ = ps.ingest_attempt_facts(route, super::super::attempt_view::Backend::Uri,
+            super::super::attempt_view::AttemptFacts {
+                duration_ns: Some(600_000_000_000),
+                seek_display_ns: Some(120_000_000_000),
+                ..Default::default()
+            });
+
+        // Early Position before Playing keeps seek_display_ns.
+        adapter.publish_uri_observation(&mut ps, attempt, Observation::Position(Observed {
+            value: plx_playback_contract::ContentTime::from_millis(0),
+            from: EvidenceSource::BackendReport,
+        }));
+        assert_eq!(ps.attempt_view().facts().position_ns, Some(0));
+        assert_eq!(ps.attempt_view().facts().seek_display_ns, Some(120_000_000_000));
+        assert_eq!(super::super::intended_pos_known_ns(&ps), Some(120_000_000_000));
+
+        // Playing alone keeps seek_display_ns until the first post-Playing Position arrives.
+        adapter.publish_uri_observation(&mut ps, attempt, Observation::Playback(Observed {
+            value: Playback::Playing,
+            from: EvidenceSource::BackendReport,
+        }));
+        assert_eq!(ps.attempt_view().facts().seek_display_ns, Some(120_000_000_000));
+
+        adapter.publish_uri_observation(&mut ps, attempt, Observation::Position(Observed {
+            value: plx_playback_contract::ContentTime::from_millis(120_500),
+            from: EvidenceSource::BackendReport,
+        }));
+        assert_eq!(ps.attempt_view().facts().seek_display_ns, None);
+        assert_eq!(ps.attempt_view().facts().position_ns, Some(120_500_000_000));
+        assert_eq!(super::super::intended_pos_known_ns(&ps), Some(120_500_000_000));
     }
 }
 

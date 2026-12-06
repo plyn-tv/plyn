@@ -1074,7 +1074,6 @@ fn register_ephemeral_inner(
     {
         return ServerId::UNSET;
     }
-    let _ = pin.is_some_and(plx_net::net::resolve::add);
     let _w = WRITE.lock().unwrap_or_else(|e| e.into_inner());
     let n = COUNT.load(Ordering::Acquire);
     if EPHEMERAL_COUNT.load(Ordering::Acquire) >= EPHEMERAL_SLOT_BUDGET
@@ -1083,6 +1082,7 @@ fn register_ephemeral_inner(
         plx_base::eventlog::log("plex: ephemeral companion slot budget exhausted");
         return ServerId::UNSET;
     }
+    let _ = pin.is_some_and(plx_net::net::resolve::add);
     let id = ServerId(n as u16);
     let s = slot_for_write(n);
     s.probe.store(PROBE_UNKNOWN, Ordering::Release);
@@ -2974,7 +2974,15 @@ mod tests {
 
     #[test]
     fn ephemeral_companion_budget_exhaustion_preserves_permanent_slots() {
+        struct ClearPins;
+        impl Drop for ClearPins {
+            fn drop(&mut self) {
+                plx_net::net::resolve::clear();
+            }
+        }
         let _g = fresh();
+        plx_net::net::resolve::clear();
+        let _clear = ClearPins;
         let tls = Origin::parse("https://guest.example.invalid:32400").unwrap();
         for i in 0..EPHEMERAL_SLOT_BUDGET {
             let sid = register_ephemeral_companion_with_client_id(
@@ -2986,16 +2994,25 @@ mod tests {
             );
             assert!(sid.is_set(), "ephemeral slot {i} should register");
         }
+        let overflow_origin =
+            Origin::parse("https://192-168-0-99.h4sh.plex.direct:32400").unwrap();
+        let overflow_pin = ResolvePin::for_origin(&overflow_origin, "192.168.0.99")
+            .expect("valid overflow resolve pin");
         assert_eq!(
             register_ephemeral_companion_with_client_id(
                 "m-ephem-overflow",
-                &tls,
+                &overflow_origin,
                 "transient-tok",
-                None,
+                Some(&overflow_pin),
                 "cid",
             ),
             ServerId::UNSET,
             "ephemeral registration stops at its own budget"
+        );
+        assert_eq!(
+            plx_net::net::resolve::lookup(overflow_origin.host(), overflow_origin.port()),
+            None,
+            "budget-rejected ephemeral registration must not add a resolve pin"
         );
         assert!(
             !id_space_exhausted(),

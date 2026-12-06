@@ -12,18 +12,11 @@
 //! everything; a typed trigger (a value that needs an upper layer's type to parse into) lives next
 //! to the one lower-layer module that consumes it, parsed from [`read`].
 //!
-//! It must not exist in a public build. `/tmp` is the SHARED system `/tmp` in the production jail
-//! too (mode 1777, both jail profiles), so on an ordinary user's TV every one of those files is a
-//! behaviour switch any co-resident process can throw. Three are outright takeovers:
-//! `plxnative-token` beats the signed-in session (`app.rs`'s boot gate), `plxnative-servers` hands
-//! the app a whole additional server — an address AND the token to trust it with — and
-//! `plxnative-url` replaces the stream the player feeds. A table arms the same switches, so it exists in the same
-//! builds and no others.
-//!
-//! So every read goes through here, and here is `#[cfg]`-gated on the `devtriggers` feature. In a
-//! `--no-default-features` build [`flag`] is `false` and [`read`] is `None` at COMPILE time, so
-//! no trigger can be armed. Storage and diagnostics still use runtime files; none are developer
-//! triggers.
+//! The runtime root can be shared with other local UIDs. Only regular files owned by
+//! the application UID or root (the TV harness runs over root SSH) can arm a trigger.
+//! Group/other writable files, symlinks and hard links are refused. Content reads validate
+//! the opened descriptor before consuming bytes. In public builds the entire input surface
+//! is compiled out: without the `devtriggers` feature [`flag`] is false and [`read`] is None.
 //!
 //! That does NOT keep a trigger's NAME out of the binary. A branch behind `flag`/`read` usually
 //! folds away, but not reliably: once the answer is carried through a struct field (the
@@ -34,8 +27,8 @@
 //! `#[cfg(feature = "devtriggers")]`. Never rely on constant folding for this.
 //!
 //! A platform with no writable runtime root arms triggers from a table instead ([`set_preset`], `devtriggers` only): the
-//! file is consulted first, the table second, and every reader that takes the trigger's PATH instead of going through
-//! [`flag`]/[`read`] has to consult it too, as must the scans that list what is armed.
+//! authorized file is consulted first, the table second. Bounded readers use [`open`] and
+//! [`preset_value`]; the scans also include presets.
 //!
 //! **Never open a `/tmp` path directly.** The grep that audits this (`/tmp/plxnative-` outside
 //! `dev` and the unconditional log sinks, `ci/check-deps.sh`'s `tmppath`) is the only thing
@@ -88,11 +81,46 @@ pub fn listed(_triggers: &[String], _name: &str) -> bool {
 #[cfg(feature = "devtriggers")]
 pub fn flag(name: &str) -> bool {
     crate::step::assert_io_allowed("developer trigger flag");
-    path(name).exists() || preset::value(name).is_some()
+    trusted_file(&path(name)) || preset::value(name).is_some()
 }
 #[cfg(not(feature = "devtriggers"))]
 pub fn flag(_name: &str) -> bool {
     false
+}
+
+#[cfg(feature = "devtriggers")]
+fn trusted_metadata(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let uid = unsafe { libc::geteuid() };
+    meta.is_file() && (meta.uid() == uid || meta.uid() == 0)
+        && meta.mode() & 0o022 == 0 && meta.nlink() == 1
+}
+
+/// Check whether a directory entry can count as a trigger without consuming its contents.
+#[cfg(feature = "devtriggers")]
+pub fn trusted_file(path: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| trusted_metadata(&meta))
+}
+
+#[cfg(feature = "devtriggers")]
+fn open_trusted(path: &std::path::Path) -> std::io::Result<Option<std::fs::File>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    // Pre-filter special files before opening. Recheck on the descriptor so a replaced
+    // entry cannot pass on the strength of its predecessor's metadata.
+    if !trusted_file(path) {
+        return Ok(None);
+    }
+    let file = std::fs::OpenOptions::new().read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)?;
+    Ok(trusted_metadata(&file.metadata()?).then_some(file))
+}
+
+/// Open an authorized trigger for callers with their own bounded decoder.
+#[cfg(feature = "devtriggers")]
+pub fn open(name: &str) -> std::io::Result<Option<std::fs::File>> {
+    crate::step::assert_io_allowed("developer trigger read");
+    open_trusted(&path(name))
 }
 
 /// [`flag`], answered ONCE for the whole process.
@@ -137,11 +165,12 @@ pub use __latched_flag as latched_flag;
 /// empty file must not read the same as an absent one.
 #[cfg(feature = "devtriggers")]
 pub fn read(name: &str) -> Option<String> {
-    crate::step::assert_io_allowed("developer trigger read");
-    std::fs::read_to_string(path(name))
-        .ok()
-        .map(|s| s.trim().to_string())
-        .or_else(|| preset::value(name).map(str::to_string))
+    use std::io::Read;
+    open(name).ok().flatten().and_then(|mut file| {
+        let mut value = String::new();
+        file.read_to_string(&mut value).ok()?;
+        Some(value.trim().to_owned())
+    }).or_else(|| preset_value(name).map(str::to_owned))
 }
 #[cfg(not(feature = "devtriggers"))]
 pub fn read(_name: &str) -> Option<String> {
@@ -218,6 +247,12 @@ pub fn set_preset(table: &[(&'static str, String)]) -> Result<(), PresetRefused>
     preset::set(table)
 }
 
+/// Read only the platform preset, for callers that have already checked the file.
+#[cfg(feature = "devtriggers")]
+pub fn preset_value(name: &str) -> Option<&'static str> {
+    preset::value(name)
+}
+
 /// The bare names of the preset table (empty until [`set_preset`], and for a table of none), in the order they were
 /// given. The one accessor the application's trigger scans need: those scans list FILES, and a preset arms a trigger
 /// as a file does, so they list these too. The values stay behind [`read`].
@@ -271,8 +306,7 @@ pub fn no_wan() -> Option<NoWan> {
 /// issue #74 D.1's budget (the pump's `deferring` line, then, past `NATIVE_LOAD_BUDGET`, the
 /// failure read-out) becomes observable on a real television on demand, rather than only on a
 /// k5lp set that happens to hang there for real. Deliberately NOT `DIAG`: it changes playback
-/// behaviour (a real Load attempt now waits), so arming it must suppress the who's-watching
-/// picker like every other automation trigger.
+/// behaviour (a real Load attempt now waits), so it counts as an automation trigger.
 #[cfg(feature = "devtriggers")]
 pub fn holdload_delay_ms() -> Option<u64> {
     let raw = read("holdload")?;
@@ -299,7 +333,11 @@ pub fn holdload_delay_ms() -> Option<u64> {
 /// NB the file now goes in the install's own root: `$(make -s print-rundir)/sample.h264`.
 #[cfg(feature = "devtriggers")]
 pub fn read_sample(name: &str) -> Option<Vec<u8>> {
-    std::fs::read(crate::paths::in_runtime_dir(name)).ok()
+    use std::io::Read;
+    let mut file = open_trusted(&crate::paths::in_runtime_dir(name)).ok().flatten()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    Some(bytes)
 }
 #[cfg(not(feature = "devtriggers"))]
 pub fn read_sample(_name: &str) -> Option<Vec<u8>> {
@@ -320,8 +358,7 @@ pub const ENABLED: bool = cfg!(feature = "devtriggers");
 /// `path` in module `super`"). A shipping release build is unchanged: `cfg(test)` is false there,
 /// and the fn is gone exactly as before.
 ///
-/// `pub(crate)` so `dev::scenarios`, which hands a trigger's PATH (not its content) to the
-/// recorder's own parser, goes through the same door instead of re-spelling the prefix.
+/// For trigger writers and cleanup. Readers must use [`open`], [`read`] or [`flag`].
 #[cfg(any(feature = "devtriggers", test, feature = "test-support"))]
 pub fn path(name: &str) -> std::path::PathBuf {
     #[cfg(any(test, feature = "test-support"))]
@@ -411,6 +448,29 @@ mod tests {
             Some(""),
             "an empty trigger must not read as absent"
         );
+    }
+
+    #[cfg(feature = "devtriggers")]
+    #[test]
+    fn trigger_files_must_be_regular_and_not_writable_by_other_users() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        super::with_private_triggers(|| {
+            let path = super::path("devtest-insecure");
+            let target = super::path("devtest-source");
+            std::fs::write(&target, "value").unwrap();
+            symlink(&target, &path).unwrap();
+            assert_eq!((super::flag("devtest-insecure"), super::read("devtest-insecure")), (false, None));
+            std::fs::remove_file(&path).unwrap();
+            std::fs::write(&path, "value").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
+            assert_eq!((super::flag("devtest-insecure"), super::read("devtest-insecure")), (false, None));
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!((super::flag("devtest-insecure"), super::read("devtest-insecure").as_deref()), (true, Some("value")));
+            let alias = super::path("devtest-alias");
+            std::fs::hard_link(&path, &alias).unwrap();
+            assert_eq!((super::flag("devtest-alias"), super::read("devtest-alias")), (false, None));
+        });
     }
 
     /// A private trigger root is private: the write lands outside the shared runtime root, is

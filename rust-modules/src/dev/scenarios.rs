@@ -3130,14 +3130,13 @@ pub(crate) fn rec_trigger() -> Result<Option<String>, &'static str> {
     mode_trigger("rec").map_err(|_| "invalid recorder trigger")
 }
 
-/// A MODE trigger read by its path, because the recorder's reader is strict about the file (no symlink, bounded): the
-/// file first, exactly as before, and, when there is no file, the platform's preset (`devtrig::read` answers the preset
-/// when the file it would read is absent, which is the only case `mode_value` answers `None` for).
+/// Decode the authorized file on the same descriptor, preserving the recorder's size bound.
 #[cfg(feature = "devtriggers")]
 pub(crate) fn mode_trigger(name: &str) -> Result<Option<String>, plx_ui::rec::RecError> {
-    match plx_ui::rec::mode_value(&plx_base::devtrig::path(name))? {
-        Some(value) => Ok(Some(value)),
-        None => Ok(plx_base::devtrig::read(name)),
+    match plx_base::devtrig::open(name) {
+        Ok(Some(file)) => plx_ui::rec::mode_from_file(file).map(Some),
+        Ok(None) => Ok(plx_base::devtrig::preset_value(name).map(str::to_owned)),
+        Err(_) => Err(plx_ui::rec::RecError::Io("cannot open recorder trigger".into())),
     }
 }
 #[cfg(not(feature = "devtriggers"))]
@@ -3160,16 +3159,12 @@ pub(crate) fn recplay_trigger() -> Result<Option<String>, &'static str> {
 /// release build); `Some(Err)` when it is present but unreadable. See [`rec_trigger`].
 #[cfg(feature = "devtriggers")]
 pub(crate) fn app_init_value() -> Option<Result<serde_json::Value, &'static str>> {
-    plx_base::devtrig::flag("app-init").then(|| {
-        let file = plx_base::devtrig::path("app-init");
-        // The file first, as before; with none, the platform's preset text through the same bound and decode.
-        let initial = if std::fs::symlink_metadata(&file).is_ok() {
-            plx_ui::rec::initial_value(&file)
-        } else {
-            plx_ui::rec::initial_from_bytes(plx_base::devtrig::read("app-init").unwrap_or_default().as_bytes())
-        };
-        initial.map_err(|_| "invalid explicit initial input")
-    })
+    let initial = match plx_base::devtrig::open("app-init") {
+        Ok(Some(file)) => plx_ui::rec::initial_from_file(file),
+        Ok(None) => plx_ui::rec::initial_from_bytes(plx_base::devtrig::preset_value("app-init")?.as_bytes()),
+        Err(_) => return Some(Err("cannot open explicit initial input")),
+    };
+    Some(initial.map_err(|_| "invalid explicit initial input"))
 }
 #[cfg(not(feature = "devtriggers"))]
 pub(crate) fn app_init_value() -> Option<Result<serde_json::Value, &'static str>> {

@@ -268,9 +268,12 @@ fn drain(rig: &mut Bridge, d: &mut Dispatcher<AppHost>, records: Vec<SessionEnve
 }
 
 /// **The stored-session boot, up to the handoff `follow_auth_landing` consumes.** `ResumeStored`
-/// (boot.rs) seats the stored profile and emits `Ready`.
+/// (boot.rs) seats the stored profile and emits `Ready`. These fixtures exercise the
+/// handoff after an authorized boot, so opt in to automatic sign-in for multi-user records.
 fn resume(stored: &Session) -> (crate::app::runtime_owners::Harness, Dispatcher<AppHost>) {
-    let (runtime, retained) = crate::app::bridge::BridgeRetained::for_session_test(SessionInit::captured(stored.clone()));
+    let mut stored = stored.clone();
+    stored.prefs.auto_sign_in = true;
+    let (runtime, retained) = crate::app::bridge::BridgeRetained::for_session_test(SessionInit::captured(stored));
     let mut harness = crate::app::runtime_owners::Harness::from_parts(runtime, retained);
     let mut rig = harness.bridge();
     let mut d = Dispatcher::<AppHost>::new();
@@ -383,7 +386,8 @@ fn boot_and_the_auth_landing_set_the_same_nine_cells_for_a_managed_profile_and_f
 #[test]
 fn stored_boot_restores_the_seated_profiles_own_values() {
     let _serial = plx_base::testlock::serial();
-    let stored = with_own_values(record("managed-kid", &["managed-other"]), "managed-kid", STORED);
+    let mut stored = with_own_values(record("managed-kid", &["managed-other"]), "managed-kid", STORED);
+    stored.prefs.auto_sign_in = true;
     let _fixture = Fixture::new("a0c-stored-boot-own", &stored);
     assert_eq!(session::peek().prefs.subtitle_size, SubtitleSize::Medium, "the legacy key chose nothing");
 
@@ -632,7 +636,7 @@ fn boot_auto_sign_in_restores_the_seated_profile() {
     let _serial = plx_base::testlock::serial();
     let mut stored = with_own_values(record("profile-b", &["profile-a"]), "profile-b", OTHER);
     stored.prefs.auto_sign_in = true;
-    assert!(!stored.boot_shows_picker(false, false), "auto sign-in on and seated in the roster: no picker");
+    assert!(!stored.boot_shows_picker(false), "auto sign-in on and seated in the roster: no picker");
     let _fixture = Fixture::new("a0c-boot-auto", &stored);
 
     crate::app::boot::restore_player_preferences(&session::load(), false);
@@ -701,7 +705,7 @@ fn boot_picker_restores_only_after_the_pick() {
     let _serial = plx_base::testlock::serial();
     let stored = with_own_values(with_own_values(record("profile-a", &["profile-b"]), "profile-a", STORED),
         "profile-b", OTHER);
-    assert!(stored.boot_shows_picker(false, false), "auto sign-in off on a multi-user Home: the picker");
+    assert!(stored.boot_shows_picker(false), "auto sign-in off on a multi-user Home: the picker");
     let _fixture = Fixture::new("a0c-boot-picker", &stored);
 
     crate::app::boot::restore_player_preferences(&session::load(), false);
@@ -1079,7 +1083,7 @@ fn trailer_decision_follows_the_seat() {
     {
         let mut stored = with_own_trailer(record("profile-b", &["profile-a"]), "profile-b", false, true);
         stored.prefs.auto_sign_in = true;
-        assert!(!stored.boot_shows_picker(false, false), "auto sign-in on and seated in the roster: no picker");
+        assert!(!stored.boot_shows_picker(false), "auto sign-in on and seated in the roster: no picker");
         let _fixture = Fixture::new("p1c-boot-auto", &stored);
         crate::app::boot::restore_player_preferences(&session::load(), false);
         assert!(hero_may_autoplay(), "process start: nobody is seated, the TV's key says on");
@@ -1095,7 +1099,7 @@ fn trailer_decision_follows_the_seat() {
     // 2. The boot picker.
     {
         let stored = with_own_trailer(record("profile-a", &["profile-b"]), "profile-b", false, true);
-        assert!(stored.boot_shows_picker(false, false), "auto sign-in off on a multi-user Home: the picker");
+        assert!(stored.boot_shows_picker(false), "auto sign-in off on a multi-user Home: the picker");
         let _fixture = Fixture::new("p1c-boot-picker", &stored);
         crate::app::boot::restore_player_preferences(&session::load(), false);
         assert!(hero_may_autoplay(), "process start: the TV's on");

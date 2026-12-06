@@ -1627,11 +1627,6 @@ ev_line() {
   if [ ! -e "$_path" ]; then printf '  already gone     %s\n' "$_path"; return 0; fi
   if [ ! -d "$_path" ]; then ev_refuse "$_path" "not a directory"; return 0; fi
   _real=$(ev_phys "$_path") || { ev_refuse "$_path" "cannot be resolved"; return 0; }
-  # Establish that another local user cannot replace this path before we classify or probe it.
-  if ! _why=$(ev_py eviction-path "$_real" 2>&1); then
-    ev_skip "$_path" "$(printf '%s\n' "$_why" | head -n 1)"
-    return 0
-  fi
   if ! ev_classify "$_real"; then
     ev_refuse "$_path" "not a derived PlxNative build tree: not under a checkout's rust-modules/target*, the fleet dir, the cache's leftovers or a /tmp cargo tree of ours"
     return 0
@@ -1645,6 +1640,11 @@ ev_line() {
   esac
   if ! ev_allowed "$EV_CLASS" "$_rung" "$_scope" "$_mode" "$_real"; then
     if [ -n "$EV_SPARE" ]; then ev_skip "$_path" "spared: $EV_WHY"; else ev_refuse "$_path" "$EV_WHY"; fi
+    return 0
+  fi
+  # Walk the unresolved plan path top-down so another local user cannot redirect it via an ancestor symlink.
+  if ! _why=$(ev_py eviction-path "$_path" --expect-real "$_real" 2>&1); then
+    ev_skip "$_path" "$(printf '%s\n' "$_why" | head -n 1)"
     return 0
   fi
 

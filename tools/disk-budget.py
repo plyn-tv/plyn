@@ -287,8 +287,10 @@ import argparse
 import ctypes
 import errno
 import fcntl
+import grp
 import hashlib
 import importlib.util
+import pwd
 import re
 import shutil
 import signal
@@ -1534,19 +1536,22 @@ def cmd_reclaim(args, env) -> int:
 
 def cmd_tmp_trees(args, env) -> int:
     """The PlxNative cargo trees outside any checkout and the fleet dir, on the build's volume: the one
-    discovery `build-gc.sh --evict` uses to know what a /tmp path may be. One realpath per line."""
+    discovery `build-gc.sh --evict` uses to know what a /tmp path may be. One physical path per line."""
     root = real(args.root)
     wts, _ = worktrees(root)
     checkouts = [w.path for w in wts] + [root]
     dev = os.stat(root).st_dev
-    # Keep the scanner's spelling. Re-resolving it could turn a substituted ancestor symlink
-    # into a different candidate outside the discovery root.
+    seen = set()
     for path in tmp_candidates(env, checkouts):
         try:
-            if (os.stat(path).st_dev == dev and os.path.lexists(os.path.join(path, "CACHEDIR.TAG"))
-                    and has_plx_marker(path)):
-                print(path)
-        except OSError:
+            resolved = check_eviction_path(path)
+            if resolved in seen:
+                continue
+            if (os.stat(resolved).st_dev == dev and os.path.lexists(os.path.join(resolved, "CACHEDIR.TAG"))
+                    and has_plx_marker(resolved)):
+                seen.add(resolved)
+                print(resolved)
+        except (OSError, ValueError):
             continue
     return 0
 
@@ -1640,61 +1645,165 @@ def cmd_probe(args, env) -> int:
     return 0
 
 
+def _darwin_acl_text_denies_only(text: str) -> bool:
+    """Return True when a macOS `!#acl 1` dump contains zero non-deny entries."""
+    lines = [line for line in text.splitlines() if line.strip()]
+    if not lines or lines[0] != "!#acl 1":
+        return False
+    for line in lines[1:]:
+        fields = line.split(":")
+        if len(fields) < 6 or fields[4] != "deny":
+            return False
+    return True
+
+
 def darwin_uses_mode_permissions(path: str) -> bool:
-    """Reject extended ACLs and volumes mounted with ownership disabled."""
+    """Reject non-deny extended ACLs and volumes mounted with ownership disabled."""
     libc = ctypes.CDLL(None, use_errno=True)
     get_acl = libc.acl_get_link_np
     get_acl.argtypes = (ctypes.c_char_p, ctypes.c_int)
     get_acl.restype = ctypes.c_void_p
+    libc.acl_free.argtypes = (ctypes.c_void_p,)
+    libc.acl_free.restype = ctypes.c_int
     ctypes.set_errno(0)
     acl = get_acl(os.fsencode(path), 0x100)  # ACL_TYPE_EXTENDED
     if acl:
-        libc.acl_free.argtypes = (ctypes.c_void_p,)
-        libc.acl_free(acl)
-        return False
-    if ctypes.get_errno() != errno.ENOENT:  # libc reports ENOENT for an absent ACL
+        try:
+            to_text = libc.acl_to_text
+            to_text.argtypes = (ctypes.c_void_p, ctypes.c_void_p)
+            to_text.restype = ctypes.c_void_p
+            text_ptr = to_text(acl, None)
+            if not text_ptr:
+                return False
+            try:
+                raw = ctypes.string_at(text_ptr).decode("utf-8", "replace")
+            finally:
+                libc.acl_free(text_ptr)
+            if not _darwin_acl_text_denies_only(raw):
+                return False
+        finally:
+            libc.acl_free(acl)
+    elif ctypes.get_errno() != errno.ENOENT:  # libc reports ENOENT for an absent ACL
         return False
     attrs = AttrList(5, 0, 0, 0x80004000, 0, 0, 0)  # ATTR_VOL_INFO | ATTR_VOL_MOUNTFLAGS
     buf = (ctypes.c_uint32 * 2)()  # length, mount flags
     get_attrs = libc.getattrlist
     get_attrs.argtypes = (ctypes.c_char_p, ctypes.POINTER(AttrList), ctypes.c_void_p,
                           ctypes.c_size_t, ctypes.c_uint32)
-    return (get_attrs(os.fsencode(path), ctypes.byref(attrs), buf, ctypes.sizeof(buf), 0) == 0
+    return (get_attrs(os.fsencode(path), ctypes.byref(attrs), buf, ctypes.sizeof(buf), 0x1) == 0  # FSOPT_NOFOLLOW
             and buf[0] == ctypes.sizeof(buf) and not buf[1] & 0x00200000)  # MNT_IGNORE_OWNERSHIP
 
 
-def check_eviction_path(path: str) -> None:
-    """Check top-down: each trusted parent protects the next entry while it is inspected.
-    Sticky /tmp is safe because the next component must itself be owned by us or root."""
-    parts = path.split(os.sep)[1:]
-    if not path.startswith(os.sep) or any(p in ("", ".", "..") for p in parts):
+def _has_posix_acl(path: str) -> bool:
+    if not sys.platform.startswith("linux") or not hasattr(os, "listxattr"):
+        return False
+    try:
+        names = os.listxattr(path, follow_symlinks=False)
+    except OSError as exc:
+        if exc.errno in (getattr(errno, "ENOTSUP", 95), getattr(errno, "EOPNOTSUPP", 95), errno.ENOSYS):
+            return False
+        return True
+    return "system.posix_acl_access" in names
+
+
+def _sole_user_private_group(gid: int, uid: int) -> bool:
+    try:
+        pw = pwd.getpwuid(uid)
+        gr = grp.getgrgid(gid)
+    except KeyError:
+        return False
+    if pw.pw_gid != gid or gr.gr_name != pw.pw_name:
+        return False
+    if any(m != pw.pw_name for m in gr.gr_mem):
+        return False
+    try:
+        for entry in pwd.getpwall():
+            if entry.pw_gid == gid and entry.pw_uid != uid:
+                return False
+    except OSError:
+        return False
+    return True
+
+
+def check_eviction_path(path: str) -> str:
+    """Walk the unresolved path top-down so only trusted-owner symlinks inside trusted ancestors
+    (such as macOS /tmp -> private/tmp) resolve; sticky shared ancestors are allowed while leaf
+    targets must be non-symlink directories owned by this user or root without shared writes."""
+    if not os.path.isabs(path) or ".." in path.split(os.sep):
+        raise ValueError("expected an absolute directory path without '..'")
+    raw_parts = [p for p in path.split(os.sep)[1:] if p not in ("", ".")]
+    if not raw_parts:
         raise ValueError("expected a physical absolute directory path")
-    directory = os.sep
-    for i, part in enumerate([""] + parts):
-        directory = os.path.join(directory, part)
+    uid = os.geteuid()
+
+    def _check_dir(directory: str, *, is_leaf: bool) -> None:
         st = os.lstat(directory)
-        if not stat.S_ISDIR(st.st_mode) or st.st_uid not in (0, os.geteuid()):
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid not in (0, uid):
             raise ValueError("not a directory owned by this user or root: %s" % directory)
         if sys.platform == "darwin" and not darwin_uses_mode_permissions(directory):
             raise ValueError("cannot establish directory permissions: %s" % directory)
         if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
-            if i == len(parts) or not st.st_mode & stat.S_ISVTX:
-                raise ValueError("shared writable directory: %s" % directory)
+            if not is_leaf and (st.st_mode & stat.S_ISVTX):
+                return
+            if ((st.st_mode & stat.S_IWGRP) and not (st.st_mode & stat.S_IWOTH) and st.st_uid == uid
+                    and _sole_user_private_group(st.st_gid, uid) and not _has_posix_acl(directory)):
+                return
+            raise ValueError("shared writable directory: %s" % directory)
+
+    _check_dir(os.sep, is_leaf=False)
+    cur = os.sep
+    pending = list(raw_parts)
+    links = 0
+    while pending:
+        part = pending.pop(0)
+        if part in ("", "."):
+            continue
+        if part == "..":
+            cur = os.path.dirname(cur)
+            continue
+        candidate = os.path.join(cur, part)
+        st = os.lstat(candidate)
+        is_leaf = not pending
+        if stat.S_ISLNK(st.st_mode):
+            if is_leaf:
+                raise ValueError("symlink at eviction target: %s" % candidate)
+            if st.st_uid not in (0, uid):
+                raise ValueError("untrusted symlink in eviction path: %s" % candidate)
+            links += 1
+            if links > 40:
+                raise ValueError("too many symlinks in eviction path: %s" % path)
+            target = os.readlink(candidate)
+            if os.path.isabs(target):
+                cur = os.sep
+                tparts = [p for p in target.split(os.sep)[1:] if p not in ("", ".")]
+            else:
+                tparts = [p for p in target.split(os.sep) if p not in ("", ".")]
+            pending = tparts + pending
+            continue
+        _check_dir(candidate, is_leaf=is_leaf)
+        cur = candidate
+    if cur == os.sep:
+        raise ValueError("expected a physical non-root directory path")
+    return cur
 
 
 def cmd_eviction_path(args, env) -> int:
     try:
-        check_eviction_path(args.path)
+        resolved = check_eviction_path(args.path)
+        if args.expect_real is not None and resolved != args.expect_real:
+            raise ValueError("eviction path resolved unexpectedly: %s" % args.path)
         if args.tombstone is not None:
             # Reserve the destination as a directory we own. rename(2) replaces this empty
             # directory directly, unlike mv, which can move the source INSIDE a directory.
+            if not os.path.isabs(args.tombstone) or os.path.normpath(args.tombstone) != args.tombstone:
+                raise ValueError("invalid tombstone path")
             parent, name = os.path.split(args.tombstone)
-            if (not args.path.startswith(parent.rstrip(os.sep) + os.sep) or not parent or not name
+            if (not resolved.startswith(parent.rstrip(os.sep) + os.sep) or not parent or not name
                     or ".tombstone." not in name):
                 raise ValueError("invalid tombstone path")
             os.mkdir(args.tombstone, 0o700)
             try:
-                os.rename(args.path, args.tombstone)
+                os.rename(resolved, args.tombstone)
             except OSError:
                 os.rmdir(args.tombstone)
                 raise
@@ -2595,6 +2704,7 @@ def main(argv: Sequence[str]) -> int:
     ep = sub.add_parser("eviction-path", help="check a physical eviction path and optionally rename it")
     ep.add_argument("path")
     ep.add_argument("--tombstone")
+    ep.add_argument("--expect-real")
 
     sp = sub.add_parser("settle", help="judge free space re-read after a plan ran")
     sp.add_argument("--plan", required=True, help="the plan file (or - for stdin)")

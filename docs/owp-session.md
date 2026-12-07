@@ -202,7 +202,10 @@ whether the player page is up):
 - A room command runs through the player's own doors (the transport pause, `request_seek`,
   `set_play_rate`), never through the keys. `CommandTracker` answers `CommandDone` when the reads confirm it,
   or after 10 s (`COMMAND_LIMIT_MS`, as Plezy's `landingTimeout`): a seek and a speed change are full
-  reloads, 1.6 to 2.3 s on a webOS 7 set.
+  reloads, 1.6 to 2.3 s on a webOS 7 set. Until a reload shows its picture the reads say no first frame is
+  shown, so the SDK reports the player loading, not buffering, and the room does not stall for a reload
+  (SDK.md §16: `firstFrameShown` may stay false while the app's start-up work runs). A stall with the
+  picture up is still buffering.
 - A seek is timed from the command to the reads that confirm it. A seek the SDK runs while the room's
   timeline is running, once the viewer's offset no longer holds this player before its file's start, aims
   ahead by the last landing time at the room's speed, less the SDK's 250 ms seek lead, and never past the

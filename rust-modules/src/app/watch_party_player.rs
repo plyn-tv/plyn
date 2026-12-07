@@ -93,7 +93,7 @@ impl PlayerPort for LivePlayer<'_> {
                 paused,
                 buffering: !shown || rebuffering,
                 duration_ms: plx_media::player::duration_ns(ps).filter(|ns| *ns > 0).map(|ns| ns / 1_000_000),
-                first_frame_shown: plx_media::player::seen_frame(ps).unwrap_or(false),
+                first_frame_shown: shown && plx_media::player::seen_frame(ps).unwrap_or(false),
                 seek_accuracy_ms: 0,
             },
             progress: Progress {

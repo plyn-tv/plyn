@@ -57,6 +57,7 @@ fn the_room_s_commands_run_through_the_player_s_own_doors() {
     assert_eq!(player.run(PlayerAction::Seek { position_ms: 30_000 }), Ok(Some(Expect::Settled)));
     assert_eq!(player.observe().reads.position_ms, 30_000);
     assert!(!player.observe().progress.settled, "a seek in flight is not settled");
+    assert!(!player.observe().reads.first_frame_shown, "a reload in flight shows no frame of its own yet");
     assert_eq!(player.run(PlayerAction::SetRate { rate: 1.04 }), Ok(None), "a nudge that rounds to the current speed reloads nothing");
     let offer = plx_media::player::speed_offer(player.session);
     let uri = player.session.attempt_view().backend() == Some(plx_media::player::attempt_view::Backend::Uri);

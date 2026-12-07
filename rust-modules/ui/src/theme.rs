@@ -1027,11 +1027,11 @@ pub const WASH_LIVE_TV_W: f32 = 0.5;
 /// [`crate::route_screen::RouteGround`] uses that instead.
 pub const ROUTE_GROUND_FALLBACK: [[f32; 4]; 4] =
     [ATMOS_WARM_GREY, ATMOS_CHARCOAL, ATMOS_UMBER, ATMOS_ASH];
-/// The subtitle style page's sample picture (`Settings > Audio & Subtitles > Subtitle style`): a
-/// neutral frame generated in code rather than a shipped photograph, so the package carries no
-/// image and the page no credit. Dark at the top, as most film frames are, and lightest at the
-/// bottom left, under the caption, so the outline is judged against a bright ground too. Corner
-/// order is `Painter::ambient`'s: top-left, top-right, bottom-right, bottom-left.
+/// The subtitle style page's ground (`Settings > Audio & Subtitles > Subtitle style`) where a scene has
+/// no picture of its own: a neutral frame drawn in code, under the same sample caption. Dark at the
+/// top, as most film frames are, and lightest at the bottom left, under the caption, so the outline
+/// is judged against a bright ground too. Corner order is `Painter::ambient`'s: top-left, top-right,
+/// bottom-right, bottom-left.
 pub const SUBTITLE_SAMPLE_GROUND: [[f32; 4]; 4] = [SAMPLE_SLATE, SAMPLE_NIGHT, SAMPLE_STONE, SAMPLE_PALE_STONE];
 /// Warm amber Continue-Watching progress fill (Plex-specific; no player equivalent). `#fab82e`.
 pub const RESUME_FILL: [f32; 4] = with_a(AMBER_300, 0.95);

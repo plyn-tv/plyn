@@ -1881,6 +1881,7 @@ impl Bridge<'_> {
         } else { Vec::new() };
         if *next.deletable != deletable { next.deletable = std::sync::Arc::new(deletable); }
         next.resolution_offered = plx_os::tv::device::ui_resolution_offered();
+        next.system_face = plx_media::player::text_style::system_face_letters();
         if self.retained.screen_grant_key != Some(key) {
             let session = &grant_session;
             let mut grants = plx_screens::inputs::GrantInputs { offers: grant::offers(),

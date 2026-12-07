@@ -29,7 +29,7 @@ use plx_ui::theme;
 use plx_ui::widgets::Art;
 use std::convert::Infallible;
 
-pub const SHAPE: &str = "SubtitleStyleV1{field:u8,gap:u16,size:u16,font:u8,tone:u8,scene:u8,ratio:u8,selected:u32,busy:bool,status:str}";
+pub const SHAPE: &str = "SubtitleStyleV1{field:u8,gap:u32,size:u32,font:u8,tone:u8,scene:u8,ratio:u8,selected:u32,busy:bool,status:str}";
 
 /// The panel's rows, in order (the first [`SAVED_FIELDS`] are saved settings, the rest only change the picture).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -373,6 +373,20 @@ impl SubtitleStylePage {
         }
     }
 
+    /// A step made while a write was in flight waits for that write's receipt (`flush`). A page that leaves
+    /// first asks for all of it now, in order behind the write in flight, its receipts unread: the app answers
+    /// a receipt nobody reads without fault, and the rows that would have said a failure are gone.
+    fn send_rest(&mut self, fx: &mut Effects<'_, InnerHost>) {
+        if !(self.dirty || !self.queue.is_empty()) || self.txn.stale(&self.inputs.profile) {
+            return;
+        }
+        self.dirty = false;
+        self.queue.clear();
+        for value in self.changes() {
+            self.txn.save_local(&mut self.state.io, value, fx);
+        }
+    }
+
     fn seat(&self, fx: &mut Effects<'_, InnerHost>) {
         fx.push(Fx::Deliver(MachineId::Instance(InstanceId(0)), Delivery::Screen(ScreenEvent::Enter(Enter::Fresh {
             focus: FocusTarget::Elem(self.menu.seat(self.entry)),
@@ -389,7 +403,7 @@ impl SubtitleStylePage {
     fn font_note(&self) -> Option<String> {
         let code = self.txn.prefs()?.subtitle_language.as_deref().filter(|code| !code.is_empty())?;
         let code = plx_plex::plex::languages::canonical(code);
-        plx_media::player::text_style::falls_back(self.font, code)
+        plx_media::player::text_style::falls_back(self.font, code, self.inputs.system_face)
             .then(|| plx_os::i18n::msg::widgets_tracks_style_font_fallback(plx_plex::plex::languages::label(code)))
     }
 
@@ -428,7 +442,10 @@ impl SubtitleStylePage {
                     self.changed(field, fx);
                 }
             }
-            Out::Dismiss => self.pop(fx),
+            Out::Dismiss => {
+                self.send_rest(fx);
+                self.pop(fx);
+            }
             Out::Picked(Field::Position | Field::Size) | Out::Stay | Out::Moved | Out::Edge => {}
         }
     }
@@ -446,6 +463,11 @@ impl Machine<InnerHost> for SubtitleStylePage {
     type Ev = ScreenEvent<InnerHost>;
     fn step(&mut self, ev: &Self::Ev, cx: &Cx<'_, InnerHost>, fx: &mut Effects<'_, InnerHost>) -> Handled {
         self.inputs = cx.views.inputs.clone();
+        if let ScreenEvent::WillLeave(plx_machine::machine::Leave::ForGood) = ev {
+            // the Settings surface closed over the page (HOME, EXIT): what BACK would have written still is
+            self.send_rest(fx);
+            return Handled::Yes;
+        }
         if let ScreenEvent::Tick(_) = ev {
             if self.txn.stale(&self.inputs.profile) {
                 // The profile changed under the page: nothing here can be saved any more.
@@ -453,6 +475,7 @@ impl Machine<InnerHost> for SubtitleStylePage {
                 self.txn.pending = None;
                 self.state.io.busy = false;
                 self.queue.clear();
+                self.dirty = false;
                 self.pop(fx);
                 return Handled::Yes;
             }
@@ -721,6 +744,50 @@ pub(super) mod tests {
         assert_eq!(super::super::tests::preference_commands(&out), 1, "one write");
     }
 
+    /// **A step made while a write is in flight is not lost when the page leaves first**: BACK asks for what the
+    /// receipt would have sent, so the last size stepped is the one written.
+    #[test]
+    fn leaving_with_a_write_in_flight_still_writes_the_last_step() {
+        let mut page = page();
+        let mut out = Vec::new();
+        let mut present = plx_machine::present::Present::new();
+        let mut fx = Effects::new(&mut out, MachineId::Instance(InstanceId(0)), &mut present);
+        page.run(Out::Stepped(Field::Size, 1), &mut fx);
+        assert!(page.state.io.busy, "the first step's write is in flight");
+        page.run(Out::Stepped(Field::Size, 1), &mut fx);
+        page.run(Out::Stepped(Field::Font, 1), &mut fx);
+        let (size, font) = (page.size, page.font);
+        page.run(Out::Dismiss, &mut fx);
+        drop(fx);
+        use plx_media::route::Choice;
+        let chosen = |want: &dyn Fn(&Choice) -> bool| {
+            out.iter().any(|e| matches!(&e.fx, Fx::App(AppFx::Preferences(PreferenceCmd::Choose(c, _))) if want(c)))
+        };
+        assert!(chosen(&|c| matches!(c, Choice::SubtitleSize(s) if *s == size)), "the last size is written");
+        assert!(chosen(&|c| matches!(c, Choice::SubtitleFont(f) if *f == font)), "and the font");
+        assert!(out.iter().any(|e| matches!(e.fx, Fx::Nav(plx_machine::machine::NavOp::Pop))), "BACK pops the page");
+        let writes = super::super::tests::preference_commands(&out);
+        let leave = ScreenEvent::WillLeave(plx_machine::machine::Leave::ForGood);
+        let mut more = Vec::new();
+        let mut present = plx_machine::present::Present::new();
+        Machine::<InnerHost>::step(&mut page, &leave, &context(1), &mut Effects::new(&mut more, MachineId::Instance(InstanceId(0)), &mut present));
+        assert_eq!((writes, super::super::tests::preference_commands(&more)), (3, 0), "the teardown after BACK writes nothing twice");
+
+        // the Settings surface closed over the page with a step waiting: the teardown writes it
+        let mut page = self::page();
+        let mut out = Vec::new();
+        let mut fx = Effects::new(&mut out, MachineId::Instance(InstanceId(0)), &mut present);
+        page.run(Out::Stepped(Field::Position, 1), &mut fx);
+        page.run(Out::Stepped(Field::Position, 1), &mut fx);
+        let position = page.position;
+        Machine::<InnerHost>::step(&mut page, &leave, &context(1), &mut fx);
+        drop(fx);
+        assert!(
+            out.iter().any(|e| matches!(&e.fx, Fx::App(AppFx::Preferences(PreferenceCmd::Choose(Choice::SubtitlePosition(p), _))) if *p == position)),
+            "the last position is written"
+        );
+    }
+
     /// **A write that fails says so** in a note under the saved settings (the rows read what is in force), and the
     /// next write that lands takes the note away.
     #[test]
@@ -786,7 +853,11 @@ pub(super) mod tests {
                 assert_eq!(page.font_note(), said.then(|| note.clone()), "{code:?} {font:?}");
             }
             page.font = SubtitleFont::LgDisplay;
-            assert_eq!(page.font_note(), None, "{code:?}: the set's face is unread in a test");
+            page.inputs.system_face = None;
+            assert_eq!(page.font_note(), None, "{code:?}: nothing is said of the set's face unread");
+            // the host's reading of a face that draws Latin, Greek and Cyrillic only
+            page.inputs.system_face = Some(plx_media::player::text_style::Drawn { scripts: 0, cjk: false });
+            assert_eq!(page.font_note(), said.then(|| note.clone()), "{code:?}: the set's face as read");
         }
     }
 

@@ -681,7 +681,7 @@
   },
   "settings.subtitle_style.font.inter": {
     "value": "Inter (default)",
-    "description": "Subtitle style page, Font tab: the app's own typeface, the default."
+    "description": "Subtitle font option (the Font row of the Subtitle style page and the player's Font picker): the app's own typeface, the default."
   },
   "settings.subtitle_style.font.lg_display": {
     "value": "LG Display (the TV's own)",
@@ -693,7 +693,7 @@
   },
   "settings.subtitle_style.font.arimo": {
     "value": "Arimo (Arial style)",
-    "description": "Subtitle style page, Font tab: the Arimo typeface, shaped like Arial (the classic subtitle look)."
+    "description": "Subtitle font option (the Font row of the Subtitle style page and the player's Font picker): the Arimo typeface, shaped like Arial (the classic subtitle look)."
   },
   "settings.subtitle_style.title": {
     "value": "Subtitle style",

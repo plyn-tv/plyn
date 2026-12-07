@@ -145,7 +145,7 @@ macro_rules! packed_by_index {
 }
 packed_by_index!(DetailAutoplay = 0, MarkerSkipMode = 1, DolbyVisionMode = 0, InstantDpadSeeking = 0, RemoteControl = 0, UriEngine = 0, NextEpisodeMode = 0, SkipInterval = 1, DeckPress = 0, SubtitleTone = 0, SubtitleFont = 0, HdrOverlayBrightness = 1);
 
-/// Packed as its percentage, so any size round-trips; its seed is Medium's.
+/// Packed as its px, so any size round-trips; its seed is Medium's.
 impl Packed for SubtitleSize {
     const SEED: u16 = SubtitleSize::Medium.px();
     fn to_bits(self) -> u16 { self.px() }

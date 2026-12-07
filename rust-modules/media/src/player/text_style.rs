@@ -450,12 +450,20 @@ pub fn read_system_face() {
     }
 }
 
+/// **What the television's face draws, as read at boot** ([`read_system_face`]): `None` on a host, before
+/// the read and where the file is unreadable. A process-global read, so the app's host takes it into the
+/// screens' captured inputs (`ScreenInputs::system_face`) and a machine is handed the value; the globals
+/// rule of `ci/check-deps.sh` names it.
+pub fn system_face_letters() -> Option<Drawn> {
+    SYSTEM_FACE.get().copied()
+}
+
 impl FontFace {
-    /// What this face maps: a shipped face's table ([`Self::drawn`]), the television's as read at boot,
-    /// `None` before that read or where it failed.
-    pub fn letters(&self) -> Option<Drawn> {
+    /// What this face maps: a shipped face's table ([`Self::drawn`]), and for the television's own the
+    /// `system` reading the caller was handed ([`system_face_letters`], `None` before the read or where it failed).
+    pub fn letters(&self, system: Option<Drawn>) -> Option<Drawn> {
         match self.files {
-            FaceFiles::System(_) => SYSTEM_FACE.get().copied(),
+            FaceFiles::System(_) => system,
             FaceFiles::Builtin | FaceFiles::Bundled(_) => self.drawn,
         }
     }
@@ -463,10 +471,11 @@ impl FontFace {
 
 /// Whether a subtitle in the language `tag` is drawn in the bundled Noto faces rather than in the face
 /// of `font`, because that face lacks its letters: what the player's Style menu and the subtitle style
-/// page say beside the face. `false` when the face draws them, when the language is unknown, and when
+/// page say beside the face. `system` is what the television's own face draws, as the caller was handed it
+/// ([`system_face_letters`]). `false` when the face draws them, when the language is unknown, and when
 /// what the face draws is not known (the television's face before its read).
-pub fn falls_back(font: SubtitleFont, tag: &str) -> bool {
-    match (letters_of(tag), FontFace::of(font).letters()) {
+pub fn falls_back(font: SubtitleFont, tag: &str, system: Option<Drawn>) -> bool {
+    match (letters_of(tag), FontFace::of(font).letters(system)) {
         (Some(letters), Some(drawn)) => !drawn.draws(letters),
         _ => false,
     }
@@ -929,7 +938,9 @@ mod tests {
                     &read
                 }
                 FaceFiles::System(_) => {
-                    assert_eq!(face.letters(), None, "unread on a host");
+                    assert_eq!(face.letters(None), None, "unread: nothing known");
+                    let read = Drawn::named(&["Thai"], true);
+                    assert_eq!(face.letters(Some(read)), Some(read), "the reading it is handed");
                     continue;
                 }
             };
@@ -937,16 +948,18 @@ mod tests {
                 let name = plx_plex::plex::languages::label(code);
                 assert!(name.chars().all(|c| c.is_whitespace() || coverage.contains(c as u32)), "{font:?} lacks a letter of {code}'s name {name:?}");
             }
-            assert_eq!(face.letters(), Some(Drawn::of_coverage(coverage)), "{font:?}");
+            assert_eq!(face.letters(None), Some(Drawn::of_coverage(coverage)), "{font:?}");
         }
         for (i, f) in manifest["faces"].as_array().unwrap().iter().enumerate() {
             let noto = plx_base::fontcov::of_file(&pkg.join("fonts/subs").join(f["file"].as_str().unwrap())).expect("a Noto face");
             assert!(Drawn::of_coverage(&noto).draws(Letters::Script(i)), "{} lacks its own common letters", SCRIPT_LANGUAGES[i].0);
         }
-        assert!(falls_back(SubtitleFont::Arimo, "ara") && !falls_back(SubtitleFont::Arimo, "heb"));
-        assert!(falls_back(SubtitleFont::Inter, "jpn") && !falls_back(SubtitleFont::Inter, "fin"));
-        assert!(!falls_back(SubtitleFont::LgDisplay, "ara"), "the television's face, unread, is not claimed");
-        assert!(!falls_back(SubtitleFont::Inter, ""), "no language, nothing to say");
+        assert!(falls_back(SubtitleFont::Arimo, "ara", None) && !falls_back(SubtitleFont::Arimo, "heb", None));
+        assert!(falls_back(SubtitleFont::Inter, "jpn", None) && !falls_back(SubtitleFont::Inter, "fin", None));
+        assert!(!falls_back(SubtitleFont::LgDisplay, "ara", None), "the television's face, unread, is not claimed");
+        let thai = Some(Drawn::named(&["Thai"], false));
+        assert!(falls_back(SubtitleFont::LgDisplay, "ara", thai) && !falls_back(SubtitleFont::LgDisplay, "tha", thai), "read: what it draws");
+        assert!(!falls_back(SubtitleFont::Inter, "", None), "no language, nothing to say");
     }
 
     /// Every face draws Inter's cap height at a size, and the line pitch is the same for every face.

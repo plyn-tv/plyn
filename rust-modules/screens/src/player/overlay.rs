@@ -326,7 +326,7 @@ impl PlayerOverlayScreen {
             OverlayKind::Tracks { tab } => Panel::Tracks(plx_base::diag::spans::span("tmnew", || {
                 plx_appkit::track_menu::TrackMenuState::new_with_preferences(ps, meta, tab, subtitle_yours_langs(ps, meta), offer_search,
                                     inputs.preference::<plx_plex::plex::session::SubtitleSizePref>(), inputs.preference::<plx_plex::plex::session::SubtitlePositionPref>(),
-                                    inputs.preference::<plx_plex::plex::session::SubtitleFontPref>(), anchor)
+                                    inputs.preference::<plx_plex::plex::session::SubtitleFontPref>(), inputs.system_face, anchor)
             })),
             // A quality entry is the ordinary menu under Force Direct Play, which offers no
             // Quality section so there is no rung to land on, and so is a Speed entry when the

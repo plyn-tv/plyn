@@ -10088,6 +10088,21 @@ impl PersonOwnerGateFixture {
         self.assertIn(base + "alias.rs:1", out)
 
     @_grades("globals")
+    def test_globals_ledger_sees_the_television_face_reader(self):
+        """The television face's boot reading is a process-global: a machine takes it from `ScreenInputs`."""
+        r = self._plant_many({
+            "_check_deps_tv_face_direct.rs": "fn read() { plx_media::player::text_style::system_face_letters(); }\n",
+            "_check_deps_tv_face_bare.rs": "use plx_media::player::text_style::system_face_letters;\nfn read() { system_face_letters(); }\n",
+            "_check_deps_tv_face_alias.rs": "use plx_media::player::text_style::system_face_letters as hidden;\nfn read() { hidden(); }\n",
+        }, "screens")
+        out = r.stdout + r.stderr
+        self.assertNotEqual(r.returncode, 0, out)
+        base = "rust-modules/screens/src/_check_deps_tv_face_"
+        self.assertIn(base + "direct.rs::read::", out)
+        self.assertIn(base + "bare.rs::read::system_face_letters", out)
+        self.assertIn(base + "alias.rs:1", out)
+
+    @_grades("globals")
     def test_globals_ledger_sees_the_registry_readers_the_old_closed_list_missed(self):
         """RED: the server registry's roster readers (`server_ids`, `server_roster_gen`, `server_facts_gen`,
         `server_probe_result`), the session cache's two readers (`session::peek_settled`, `session::current_gen`)

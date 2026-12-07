@@ -566,6 +566,10 @@ pub struct TrackCore {
     position: SubtitlePosition,
     /// The caption typeface the Font rows read out and check.
     font: SubtitleFont,
+    /// What the television's own face draws, as the host captured it
+    /// (`plx_media::player::text_style::system_face_letters`): what the font note says of LG Display.
+    /// `None` says nothing of that face.
+    system_face: Option<plx_media::player::text_style::Drawn>,
     /// The renderer of the ACTIVE subtitle, captured when the root is (re)built — what the Style
     /// page's Size and Position lock reads.
     renderer: SubRenderer,
@@ -1392,7 +1396,7 @@ impl TrackCore {
     /// them (`None` when the face draws them, when nothing is known of the face, or with no subtitle on).
     fn fallback_language(&self, font: SubtitleFont) -> Option<&str> {
         let (tag, name) = self.sub_sig.as_ref()?.lang.as_ref()?;
-        plx_media::player::text_style::falls_back(font, tag).then_some(if name.is_empty() { tag } else { name })
+        plx_media::player::text_style::falls_back(font, tag, self.system_face).then_some(if name.is_empty() { tag } else { name })
     }
 
     /// The plain-language reason a `Disabled` pair is drawn dim (owner direction, 2026-09-29): every
@@ -1578,7 +1582,7 @@ impl TrackMenuState {
         offer_search: bool,
     ) -> Self {
         Self::new_with_preferences(ps, meta, tab, yours, offer_search,
-            SubtitleSize::Medium, SubtitlePosition::LOW, SubtitleFont::Inter,
+            SubtitleSize::Medium, SubtitlePosition::LOW, SubtitleFont::Inter, None,
             crate::player_hud::classic::ctrl_row_hit_rect())
     }
 
@@ -1595,6 +1599,7 @@ impl TrackMenuState {
         size: SubtitleSize,
         position: SubtitlePosition,
         font: SubtitleFont,
+        system_face: Option<plx_media::player::text_style::Drawn>,
         anchor: Rect,
     ) -> Self {
         let core = TrackCore {
@@ -1608,6 +1613,7 @@ impl TrackMenuState {
             size,
             position,
             font,
+            system_face,
             renderer: SubRenderer::Text,
             takes_colour: true,
             sub_sig: None,
@@ -5359,6 +5365,7 @@ mod focus_tests {
             size: SubtitleSize::Medium,
             position: SubtitlePosition::LOW,
             font: SubtitleFont::Inter,
+            system_face: None,
             renderer: SubRenderer::Text,
             takes_colour: true,
             sub_sig: None,
@@ -5942,7 +5949,7 @@ mod style_page_tests {
         s.codec = "srt".into();
         let store = store_with(vec![s]);
         let mut menu = TrackMenuState::new_with_preferences(&ps, store.view(), 1, vec!["ara".into()], false,
-            SubtitleSize::Medium, SubtitlePosition::LOW, SubtitleFont::Arimo, crate::player_hud::classic::ctrl_row_hit_rect());
+            SubtitleSize::Medium, SubtitlePosition::LOW, SubtitleFont::Arimo, None, crate::player_hud::classic::ctrl_row_hit_rect());
         focus_id(&mut menu, TrackRow::Style);
         menu.on_ok(store.view());
         let page_notes = |menu: &TrackMenuState| -> Vec<String> {
@@ -5976,7 +5983,7 @@ mod style_page_tests {
             s.codec = "srt".into();
             let store = store_with(vec![s]);
             let mut menu = TrackMenuState::new_with_preferences(&ps, store.view(), 1, vec!["ara".into()], false,
-                SubtitleSize::Medium, SubtitlePosition::LOW, SubtitleFont::Inter, crate::player_hud::classic::ctrl_row_hit_rect());
+                SubtitleSize::Medium, SubtitlePosition::LOW, SubtitleFont::Inter, None, crate::player_hud::classic::ctrl_row_hit_rect());
             focus_id(&mut menu, TrackRow::Style);
             menu.on_ok(store.view());
             let mut judge = |menu: &TrackMenuState| {
@@ -7494,7 +7501,7 @@ mod classic_placement_tests {
         let store = item(3);
         let st = TrackMenuState::new_with_preferences(&ps, store.view(), tab, vec!["eng".into()], false,
             plx_plex::plex::session::SubtitleSize::Medium, plx_plex::plex::session::SubtitlePosition::LOW,
-            plx_plex::plex::session::SubtitleFont::Inter, anchor);
+            plx_plex::plex::session::SubtitleFont::Inter, None, anchor);
         (st, store)
     }
 
@@ -7572,9 +7579,9 @@ mod classic_placement_tests {
         let ps = plx_media::route::PlaybackSession::IDLE;
         let meta = plx_data::stores::metadata::MetadataStore::default();
         let mut a = TrackMenuState::new_with_preferences(&ps, meta.view(), 0, Vec::new(), false,
-            SubtitleSize::Large, SubtitlePosition::LOW, SubtitleFont::Arimo, crate::player_hud::classic::ctrl_row_hit_rect());
+            SubtitleSize::Large, SubtitlePosition::LOW, SubtitleFont::Arimo, None, crate::player_hud::classic::ctrl_row_hit_rect());
         let b = TrackMenuState::new_with_preferences(&ps, meta.view(), 0, Vec::new(), false,
-            SubtitleSize::Small, SubtitlePosition::LOW, SubtitleFont::Inter, crate::player_hud::classic::ctrl_row_hit_rect());
+            SubtitleSize::Small, SubtitlePosition::LOW, SubtitleFont::Inter, None, crate::player_hud::classic::ctrl_row_hit_rect());
         a.update(0.016, &plx_ui::fixture::FixtureMeasure, &ps, meta.view());
         assert_eq!(a.size, SubtitleSize::Large);
         assert_eq!(b.size, SubtitleSize::Small);

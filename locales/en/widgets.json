@@ -752,7 +752,7 @@
   },
   "widgets.tracks.style_size": {
     "value": "Size",
-    "description": "Subtitle style page (Settings > Audio & Subtitles, and Style in the player's Subtitles menu): tab label for the caption size, read out as a percentage of the normal size."
+    "description": "Subtitle style page (Settings > Audio & Subtitles, and Style in the player's Subtitles menu): the row for the caption size, read out in pixels (\"44 px\")."
   },
   "widgets.tracks.style_font": {
     "value": "Font",
@@ -802,7 +802,7 @@
   },
   "widgets.tracks.tone_yellow": {
     "value": "Yellow",
-    "description": "Subtitle color option (the Color tab of the Subtitle style page): bright yellow text, chosen for readability. Sits beside White and the grays."
+    "description": "Subtitle color option (the Color row of the Subtitle style page and the Color picker of the player's Style page): bright yellow text, chosen for readability. Sits beside White and the grays."
   },
   "widgets.tracks.tone_silver": {
     "value": "Silver",

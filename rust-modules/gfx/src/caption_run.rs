@@ -13,9 +13,12 @@
 //! Japanese sample under Arimo) is refused here by the face's own cmap
 //! (`plx_base::fontcov`), and the caller draws Inter, where libass would have fallen back per letter.
 //!
-//! Main thread only (it uploads textures). Lines are cached by (file, size, text) and faces by
-//! (file, size), both bounded, so a preview that redraws without changing costs no shaping and no
-//! file access; the oldest line texture is deleted and the oldest face closed past their bounds.
+//! Main thread only (it uploads textures). Lines are cached by (file, size, text), faces by
+//! (file, size) and each file's cmap by file, so a preview that redraws without changing costs no
+//! shaping and no file access; the oldest line texture is deleted and the oldest face closed past
+//! their bounds. What a change still costs on the frame: a size the kept faces do not hold opens the
+//! face file again (the facade opens a face at one pixel size, `plx_ass_text_open`), once per Left or
+//! Right press on Size; a face's first line reads its cmap once. Neither was timed on the set.
 
 use std::cell::RefCell;
 use std::os::raw::c_uint;

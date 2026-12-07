@@ -480,7 +480,7 @@ pub(crate) fn watch_party_step(command: &str, relay: Option<&str>, name: Option<
     use plx_owp::party::Request;
     let Some(name) = name.filter(|name| !name.is_empty()) else { return WatchPartyStep::Wait };
     let Some(base) = relay.filter(|base| !base.is_empty()) else {
-        return WatchPartyStep::Refuse("it needs /tmp/plxnative-owprelay: rooms stay off the public relays until the privacy text ships");
+        return WatchPartyStep::Refuse("it needs /tmp/plxnative-owprelay: a developer build never reaches the public relays");
     };
     let request = match command.split_once(' ') {
         Some(("join", code)) if !code.trim().is_empty() => Request::Join { code: code.trim().to_owned(), create: false },

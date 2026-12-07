@@ -291,6 +291,17 @@ sends `MakeHost`. The host also has Let everyone control and Lock room, as switc
 board 07 points them there), and End room, last and red; everyone has Leave room. A guest's page opens on its
 way back (Watch with the room, the mismatch's Play anyway, Search again) or on Leave room.
 
+In the player, the room's latest line takes the HUD's `title.kicker` slot (`Frame::room_line`) for `LINE_MS`
+(4 s), then gives it back. On an episode it stands in for the season and episode line while the show's name stays
+the title, so nothing under it moves. The feed (`app/watch_party_feed.rs`) makes a line of another person's play,
+pause, seek, rate and media, of a new host ("You are now the host" for the viewer), and of a press of the viewer's
+own that the relay refused as `forbidden` ("Only the host can control playback"). The viewer's own presses, joins
+and leaves make none. A seek by the same person within `LINE_MS` of the last keeps its line and moves its
+position, so a held arrow does not restart it. Each line has a serial: the player raises the HUD for a new one as
+for a local press (`LineShown::follow`), and a line already there when the player opens is not news. While the room
+waits on someone, the slot says "Waiting for Anna…" once no line is up, and the HUD shows the transport spinner
+(`LineShown::busy`). A refused press is the HUD's alone: it neither sets nor clears the page's failure.
+
 The pieces the pages share with the rest of the app sit in `plx_ui`: `error_flash`, the wrong-PIN blink the
 profile pad already had (1.4 s, four lit halves, `DANGER` dimmed to 0.16 between them), now read by the pad and
 the room code alike; `code_boxes`, the six boxes of a room code in two threes around a dash, the caret's box

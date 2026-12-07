@@ -66,5 +66,19 @@
   "watch_party.status_you_host": "Ets l'amfitrió",
   "watch_party.status_hosted": "Amfitrió: {name}",
   "watch_party.status_connected": "connectat",
-  "watch_party.status_reconnecting": "s'està reconnectant…"
+  "watch_party.status_reconnecting": "s'està reconnectant…",
+  "watch_party.line_play": "{name} ha iniciat la reproducció",
+  "watch_party.line_play_room": "Reproducció iniciada",
+  "watch_party.line_pause": "{name} ha posat en pausa",
+  "watch_party.line_pause_room": "Reproducció en pausa",
+  "watch_party.line_seek": "{name} ha saltat a {position}",
+  "watch_party.line_seek_room": "Salt a {position}",
+  "watch_party.line_rate": "{name} ha posat la velocitat a {speed}",
+  "watch_party.line_rate_room": "Velocitat a {speed}",
+  "watch_party.line_media": "{name} ha iniciat {title}",
+  "watch_party.line_media_room": "Ara es reprodueix {title}",
+  "watch_party.line_host": "{name} ara és l'amfitrió",
+  "watch_party.line_host_you": "Ara ets l'amfitrió",
+  "watch_party.line_forbidden": "Només l'amfitrió pot controlar la reproducció",
+  "watch_party.line_waiting": "S'està esperant {name}…"
 }

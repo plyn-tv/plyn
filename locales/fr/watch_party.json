@@ -66,5 +66,19 @@
   "watch_party.status_you_host": "Vous êtes l’hôte",
   "watch_party.status_hosted": "Hôte : {name}",
   "watch_party.status_connected": "connecté",
-  "watch_party.status_reconnecting": "reconnexion…"
+  "watch_party.status_reconnecting": "reconnexion…",
+  "watch_party.line_play": "{name} a lancé la lecture",
+  "watch_party.line_play_room": "Lecture lancée",
+  "watch_party.line_pause": "{name} a mis en pause",
+  "watch_party.line_pause_room": "Lecture en pause",
+  "watch_party.line_seek": "{name} a sauté à {position}",
+  "watch_party.line_seek_room": "Passage à {position}",
+  "watch_party.line_rate": "{name} a réglé la vitesse sur {speed}",
+  "watch_party.line_rate_room": "Vitesse réglée sur {speed}",
+  "watch_party.line_media": "{name} a lancé {title}",
+  "watch_party.line_media_room": "Lecture en cours : {title}",
+  "watch_party.line_host": "{name} est maintenant l’hôte",
+  "watch_party.line_host_you": "Vous êtes maintenant l’hôte",
+  "watch_party.line_forbidden": "Seul l’hôte peut contrôler la lecture",
+  "watch_party.line_waiting": "En attente de {name}…"
 }

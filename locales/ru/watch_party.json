@@ -67,5 +67,19 @@
   "watch_party.status_you_host": "Вы организатор",
   "watch_party.status_hosted": "Организатор: {name}",
   "watch_party.status_connected": "подключено",
-  "watch_party.status_reconnecting": "переподключение…"
+  "watch_party.status_reconnecting": "переподключение…",
+  "watch_party.line_play": "{name} запускает воспроизведение",
+  "watch_party.line_play_room": "Воспроизведение началось",
+  "watch_party.line_pause": "{name} ставит на паузу",
+  "watch_party.line_pause_room": "Воспроизведение приостановлено",
+  "watch_party.line_seek": "{name} перематывает на {position}",
+  "watch_party.line_seek_room": "Перемотка на {position}",
+  "watch_party.line_rate": "{name} устанавливает скорость {speed}",
+  "watch_party.line_rate_room": "Установлена скорость {speed}",
+  "watch_party.line_media": "{name} включает «{title}»",
+  "watch_party.line_media_room": "Воспроизводится «{title}»",
+  "watch_party.line_host": "{name} теперь организатор",
+  "watch_party.line_host_you": "Теперь вы — организатор",
+  "watch_party.line_forbidden": "Управлять воспроизведением может только организатор",
+  "watch_party.line_waiting": "Ожидание: {name}…"
 }

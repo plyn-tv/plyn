@@ -65,5 +65,19 @@
   "watch_party.status_you_host": "Ön a házigazda",
   "watch_party.status_hosted": "Házigazda: {name}",
   "watch_party.status_connected": "csatlakozva",
-  "watch_party.status_reconnecting": "újracsatlakozás…"
+  "watch_party.status_reconnecting": "újracsatlakozás…",
+  "watch_party.line_play": "{name} elindította a lejátszást",
+  "watch_party.line_play_room": "A lejátszás elindult",
+  "watch_party.line_pause": "{name} szüneteltette a lejátszást",
+  "watch_party.line_pause_room": "A lejátszás szünetel",
+  "watch_party.line_seek": "{name} ide ugrott: {position}",
+  "watch_party.line_seek_room": "Ugrás ide: {position}",
+  "watch_party.line_rate": "{name} a sebességet {speed} értékre állította",
+  "watch_party.line_rate_room": "Sebesség beállítva: {speed}",
+  "watch_party.line_media": "{name} elindította: {title}",
+  "watch_party.line_media_room": "Most megy: {title}",
+  "watch_party.line_host": "{name} lett a házigazda",
+  "watch_party.line_host_you": "Mostantól ön a házigazda",
+  "watch_party.line_forbidden": "Csak a házigazda vezérelheti a lejátszást",
+  "watch_party.line_waiting": "Várakozás: {name}…"
 }

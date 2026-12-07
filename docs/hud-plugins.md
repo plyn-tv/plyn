@@ -372,7 +372,8 @@ Other subsystems the plan touches
   names, the synopsis) may set `w` and `max_lines`. The kicker mixes the two ("S2, E3 · " is the app's,
   the episode title the server's): only the server tail elides, and lint checks that the app prefix fits,
   as `Section::accessory_app_prefix` does for tables. The facts run drops whole chips tail first (classic's
-  `ChipRow`, F23), so it never elides either.
+  `ChipRow`, F23), so it never elides either. In a Watch Party room the kicker carries the room's line for a
+  while instead (`docs/owp-session.md`, "The interface").
 - D11. **The chapter strip is a `cards::Shelf`.** Rule 4 names the Shelf for strips of tiles (F25), and
   what the strip needs (pop, scroll to keep focus visible, cull, stops, placement) is exactly the Shelf's
   contract. Its private scroll and pop (F24) go. Consequences, all visible in classic's chapters state and

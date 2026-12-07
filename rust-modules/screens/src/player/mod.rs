@@ -144,6 +144,7 @@ impl BackMotion {
 }
 
 pub struct PlayerScreen {
+    room_line: plx_appkit::watch_party::LineShown,
     auto_skip: plx_appkit::skip_policy::OfferTimer,
     drawn_watch: Option<plx_appkit::skip_policy::OfferId>,
     declined_pair: Option<plx_appkit::skip_policy::OfferId>,
@@ -235,6 +236,7 @@ impl PlayerScreen {
             row: HudMotion::new(),
             up_next: Countdown::default(),
             auto_skip: Default::default(), drawn_watch: None, declined_pair: None,
+            room_line: Default::default(),
             slot: ControlSlot::Discs(player_hud::Controls::NONE),
             busy: plx_appkit::player_hud::Busy::None,
             presentation: Default::default(),
@@ -404,7 +406,7 @@ impl PlayerScreen {
             up: &self.up_next,
             open: self.hud.sections.bits(),
             slot: self.draw_slot(),
-            busy: self.busy,
+            busy: self.room_line.busy(self.busy),
             focus: self.hud.nav.focus,
             btn: self.hud.nav.btn,
             tab: self.hud.nav.tab,
@@ -412,6 +414,7 @@ impl PlayerScreen {
             transport: self.middle_up(),
             measure,
             meta,
+            room_line: self.room_line.shown(now),
         };
         let receipt = plx_appkit::player_hud::render::draw_with_receipt(&self.compiled, &frame, df, &mut self.row, plx_ui::Painter::root());
         let watch = if receipt.offer_drawn && self.watch_visible() {
@@ -753,6 +756,10 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Machine<H> for PlayerScreen 
     /// was a field of the loop's pointer machine whose producer had become unreachable.
     fn step(&mut self, ev: &Self::Ev, cx: &Cx<'_, H>, fx: &mut Effects<'_, H>) -> Handled {
         self.set_presentation(H::screen_inputs(cx).player_presentation.clone());
+        if self.room_line.follow(&H::screen_inputs(cx).watch_party, cx.tick.ms) {
+            self.hud.extend(cx.tick.ms, input::HUD_LINGER_MS);
+            fx.invalidate(plx_machine::present::Provenance::Input);
+        }
         if self.repair_alert.visible() {
             match ev {
                 ScreenEvent::FocusMoved { to, .. } => {

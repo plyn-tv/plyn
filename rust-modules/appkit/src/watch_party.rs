@@ -1,6 +1,7 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 
 pub const CLOCK_SLACK_MS: i64 = 250;
+pub const LINE_MS: i64 = 4000;
 pub const CODE_LETTERS: &str = "23456789ABCDEFGHJKMNPQRSTUVWXYZ";
 pub const CODE_LENGTH: usize = 6;
 
@@ -88,6 +89,7 @@ pub enum Asked {
     Decline,
     SearchAgain,
     Notice,
+    Press,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,6 +144,24 @@ impl WatchPartyReq {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineKind {
+    Play,
+    Pause,
+    Seek { position_ms: i64 },
+    Rate { permille: i64 },
+    Media,
+    Host { you: bool },
+    Forbidden,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoomLine {
+    pub serial: u32,
+    pub kind: LineKind,
+    pub by: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RoomClock {
     pub position_ms: i64,
@@ -181,9 +201,81 @@ pub struct PartyView {
     pub name: String,
     pub notice_due: bool,
     pub offered: bool,
+    pub line: Option<RoomLine>,
+}
+
+pub fn speed_text(permille: i64) -> String {
+    format!("{}×", plx_os::i18n::current().decimal(permille / 10, 2).trim_end_matches('0').trim_end_matches(['.', ',']))
+}
+
+pub fn line_text(line: &RoomLine, title: &str) -> String {
+    use plx_os::i18n::msg;
+    let by = line.by.as_deref().filter(|name| !name.is_empty());
+    match (line.kind, by) {
+        (LineKind::Play, Some(name)) => msg::watch_party_line_play(name),
+        (LineKind::Play, None) => msg::watch_party_line_play_room().to_owned(),
+        (LineKind::Pause, Some(name)) => msg::watch_party_line_pause(name),
+        (LineKind::Pause, None) => msg::watch_party_line_pause_room().to_owned(),
+        (LineKind::Seek { position_ms }, Some(name)) => msg::watch_party_line_seek(name, &plx_ui::fmt::clock(position_ms)),
+        (LineKind::Seek { position_ms }, None) => msg::watch_party_line_seek_room(&plx_ui::fmt::clock(position_ms)),
+        (LineKind::Rate { permille }, Some(name)) => msg::watch_party_line_rate(name, &speed_text(permille)),
+        (LineKind::Rate { permille }, None) => msg::watch_party_line_rate_room(&speed_text(permille)),
+        (LineKind::Media, Some(name)) => msg::watch_party_line_media(name, title),
+        (LineKind::Media, None) => msg::watch_party_line_media_room(title),
+        (LineKind::Host { you: true }, _) => msg::watch_party_line_host_you().to_owned(),
+        (LineKind::Host { you: false }, Some(name)) => msg::watch_party_line_host(name),
+        (LineKind::Host { you: false }, None) => String::new(),
+        (LineKind::Forbidden, _) => msg::watch_party_line_forbidden().to_owned(),
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LineShown {
+    last: Option<RoomLine>,
+    text: String,
+    until: u32,
+    waiting: Option<String>,
+}
+
+impl LineShown {
+    pub fn follow(&mut self, view: &PartyView, now: u32) -> bool {
+        self.waiting = view.waiting_text();
+        let Some(line) = view.line.as_ref() else { return false };
+        let Some(last) = self.last.replace(line.clone()) else { return false };
+        if last == *line {
+            return false;
+        }
+        let title = view.media.as_ref().map_or("", |media| media.title.as_str());
+        self.text = line_text(line, title);
+        let raised = last.serial != line.serial || now < self.until;
+        if raised {
+            self.until = now.wrapping_add(LINE_MS as u32).max(1);
+        }
+        last.serial != line.serial
+    }
+
+    pub fn shown(&self, now: u32) -> Option<&str> {
+        let live = self.until != 0 && (self.until.wrapping_sub(now) as i32) > 0;
+        if live && !self.text.is_empty() {
+            return Some(self.text.as_str());
+        }
+        self.waiting.as_deref()
+    }
+
+    pub fn busy(&self, busy: crate::player_hud::Busy) -> crate::player_hud::Busy {
+        match busy {
+            crate::player_hud::Busy::None if self.waiting.is_some() => crate::player_hud::Busy::Transport,
+            crate::player_hud::Busy::None | crate::player_hud::Busy::Readout(..) | crate::player_hud::Busy::Transport => busy,
+        }
+    }
 }
 
 impl PartyView {
+    pub fn waiting_text(&self) -> Option<String> {
+        let first = self.waiting_on.first().filter(|_| self.in_room())?;
+        Some(plx_os::i18n::msg::watch_party_line_waiting(first))
+    }
+
     pub fn in_room(&self) -> bool {
         matches!(self.phase, Phase::Room | Phase::Reconnecting)
     }

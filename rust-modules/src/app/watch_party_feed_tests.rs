@@ -117,3 +117,72 @@ fn only_an_asked_call_that_failed_is_a_failure_and_a_new_ask_clears_it() {
     feed.refuse(Asked::Lock, "forbidden");
     assert_eq!(feed.failure(), Some(Failure { asked: Asked::Lock, refusal: Refusal::NotAllowed }));
 }
+
+#[test]
+fn others_actions_become_lines_and_consecutive_seeks_keep_theirs() {
+    use plx_appkit::watch_party::{LineKind, LINE_MS};
+    let room = plx_owp::json::read(r#"{"positionMs":754000,"rate":1.5}"#).expect("a room").value;
+    let by = |kind: &str, by_me: bool, name: &str| PartyEvent::Action {
+        kind: kind.to_owned(),
+        by_peer_id: Some(format!("peer-{name}")),
+        by: Some(named(&format!("peer-{name}"), name)),
+        by_me,
+        room: room.clone(),
+    };
+    let action = |kind: &str, by_me: bool| by(kind, by_me, "Ann");
+    let mut feed = PartyFeed::default();
+    feed.absorb_lines(&[], &[action("pause", true)], None, 1_000);
+    assert_eq!(feed.line(), None, "the viewer's own press is not news");
+    feed.absorb_lines(&[], &[action("pause", false)], None, 1_000);
+    let first = feed.line().cloned().expect("a line");
+    assert_eq!((first.kind, first.by.as_deref()), (LineKind::Pause, Some("Ann")));
+    feed.absorb_lines(&[], &[action("seek", false)], None, 2_000);
+    let seek = feed.line().cloned().expect("a line");
+    assert_eq!(seek.kind, LineKind::Seek { position_ms: 754_000 });
+    assert_ne!(seek.serial, first.serial);
+    feed.absorb_lines(&[], &[action("seek", false)], None, 2_000 + LINE_MS - 1);
+    assert_eq!(feed.line().map(|line| line.serial), Some(seek.serial), "a seek on the heels of the last keeps its line");
+    feed.absorb_lines(&[], &[action("seek", false)], None, 2_000 + 2 * LINE_MS - 2);
+    assert_eq!(feed.line().map(|line| line.serial), Some(seek.serial), "each seek holds the line open from itself");
+    feed.absorb_lines(&[], &[action("seek", false)], None, 2_000 + 3 * LINE_MS - 2);
+    let later = feed.line().map(|line| line.serial);
+    assert_ne!(later, Some(seek.serial), "a seek after a full quiet line is a line of its own");
+    feed.absorb_lines(&[], &[by("seek", false, "Ben")], None, 2_000 + 3 * LINE_MS - 1);
+    assert_ne!(feed.line().map(|line| line.serial), later, "and so is someone else's");
+    feed.absorb_lines(&[], &[action("rate", false)], None, 20_000);
+    assert_eq!(feed.line().map(|line| line.kind), Some(LineKind::Rate { permille: 1500 }));
+    feed.absorb_lines(&[], &[action("stall", false)], None, 21_000);
+    assert_eq!(feed.line().map(|line| line.kind), Some(LineKind::Rate { permille: 1500 }), "an unknown action says nothing");
+}
+
+#[test]
+fn only_a_refused_press_says_only_the_host_controls() {
+    use plx_appkit::watch_party::{Asked, LineKind};
+    let mut feed = PartyFeed::default();
+    feed.ask(7, Asked::Press);
+    feed.ask(8, Asked::Lock);
+    feed.ask(9, Asked::Press);
+    let refused = Outcome::Failed(PartyError::new("forbidden", "only the host"));
+    feed.absorb_lines(&[(8, refused.clone())], &[], None, 1_000);
+    assert_eq!(feed.line(), None, "a refused switch is the page's");
+    feed.absorb_lines(&[(9, Outcome::Failed(PartyError::new("room_full", "full")))], &[], None, 1_000);
+    assert_eq!(feed.line(), None, "a press refused for another reason is not the host's rule");
+    feed.absorb_lines(&[(7, refused)], &[], None, 1_000);
+    assert_eq!(feed.line().map(|line| line.kind), Some(LineKind::Forbidden));
+}
+
+#[test]
+fn a_press_neither_clears_nor_sets_the_page_s_failure() {
+    use plx_appkit::watch_party::{Asked, Failure, Refusal};
+    let mut feed = PartyFeed::default();
+    let locked = Some(Failure { asked: Asked::Lock, refusal: Refusal::NotAllowed });
+    feed.refuse(Asked::Lock, "forbidden");
+    feed.ask(10, Asked::Press);
+    assert_eq!(feed.failure(), locked);
+    feed.absorb(&[(10, Outcome::Failed(PartyError::new("forbidden", "only the host")))]);
+    assert_eq!(feed.failure(), locked);
+    feed.ask(11, Asked::Press);
+    feed.refuse(Asked::Lock, "forbidden");
+    feed.absorb(&[(11, Outcome::Failed(PartyError::new("room_full", "full")))]);
+    assert_eq!(feed.failure(), locked);
+}

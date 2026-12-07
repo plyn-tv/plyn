@@ -287,5 +287,94 @@
   "watch_party.status_reconnecting": {
     "value": "reconnecting…",
     "description": "Under the room's code, after who hosts, while the connection is being restored."
+  },
+  "watch_party.line_play": {
+    "value": "{name} pressed play",
+    "description": "A line in the player while in a room: another person pressed play. {name} is that person.",
+    "args": {
+      "name": "str"
+    }
+  },
+  "watch_party.line_play_room": {
+    "value": "Playback started",
+    "description": "A line in the player while in a room: playback started by itself."
+  },
+  "watch_party.line_pause": {
+    "value": "{name} paused",
+    "description": "A line in the player: another person paused.",
+    "args": {
+      "name": "str"
+    }
+  },
+  "watch_party.line_pause_room": {
+    "value": "Playback paused",
+    "description": "A line in the player: playback paused by itself."
+  },
+  "watch_party.line_seek": {
+    "value": "{name} jumped to {position}",
+    "description": "A line in the player: another person moved playback. {position} is like 12:34.",
+    "args": {
+      "name": "str",
+      "position": "str"
+    }
+  },
+  "watch_party.line_seek_room": {
+    "value": "Jumped to {position}",
+    "description": "A line in the player: playback moved. {position} is like 12:34.",
+    "args": {
+      "position": "str"
+    }
+  },
+  "watch_party.line_rate": {
+    "value": "{name} set the speed to {speed}",
+    "description": "A line in the player: another person changed the speed. {speed} is like 1.5×.",
+    "args": {
+      "name": "str",
+      "speed": "str"
+    }
+  },
+  "watch_party.line_rate_room": {
+    "value": "Speed set to {speed}",
+    "description": "A line in the player: the speed changed. {speed} is like 1.5×.",
+    "args": {
+      "speed": "str"
+    }
+  },
+  "watch_party.line_media": {
+    "value": "{name} started {title}",
+    "description": "A line in the player: another person started a title. {title} is its name.",
+    "args": {
+      "name": "str",
+      "title": "str"
+    }
+  },
+  "watch_party.line_media_room": {
+    "value": "Now playing {title}",
+    "description": "A line in the player: the room started a title.",
+    "args": {
+      "title": "str"
+    }
+  },
+  "watch_party.line_host": {
+    "value": "{name} is now the host",
+    "description": "A line in the player: another person became the host.",
+    "args": {
+      "name": "str"
+    }
+  },
+  "watch_party.line_host_you": {
+    "value": "You are now the host",
+    "description": "A line in the player: the viewer became the host."
+  },
+  "watch_party.line_forbidden": {
+    "value": "Only the host can control playback",
+    "description": "A line in the player when a guest's press is refused because only the host controls playback."
+  },
+  "watch_party.line_waiting": {
+    "value": "Waiting for {name}…",
+    "description": "A line in the player while the room waits for a person to catch up, beside the busy mark.",
+    "args": {
+      "name": "str"
+    }
   }
 }

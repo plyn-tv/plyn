@@ -66,5 +66,19 @@
   "watch_party.status_you_host": "Eres el anfitrión",
   "watch_party.status_hosted": "Anfitrión: {name}",
   "watch_party.status_connected": "conectado",
-  "watch_party.status_reconnecting": "reconectando…"
+  "watch_party.status_reconnecting": "reconectando…",
+  "watch_party.line_play": "{name} pulsó reproducir",
+  "watch_party.line_play_room": "Reproducción iniciada",
+  "watch_party.line_pause": "{name} pausó",
+  "watch_party.line_pause_room": "Reproducción pausada",
+  "watch_party.line_seek": "{name} saltó a {position}",
+  "watch_party.line_seek_room": "Salto a {position}",
+  "watch_party.line_rate": "{name} estableció la velocidad en {speed}",
+  "watch_party.line_rate_room": "Velocidad establecida en {speed}",
+  "watch_party.line_media": "{name} inició {title}",
+  "watch_party.line_media_room": "Reproduciendo {title}",
+  "watch_party.line_host": "{name} ahora es el anfitrión",
+  "watch_party.line_host_you": "Ahora eres el anfitrión",
+  "watch_party.line_forbidden": "Solo el anfitrión puede controlar la reproducción",
+  "watch_party.line_waiting": "Esperando a {name}…"
 }

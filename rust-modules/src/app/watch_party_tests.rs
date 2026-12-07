@@ -452,6 +452,21 @@ mod room_player {
     }
 
     #[test]
+    fn a_new_host_is_a_line_and_the_first_one_is_not() {
+        use plx_appkit::watch_party::LineKind;
+        let mut party = rig(Some(BASE));
+        guest_with_choice(&mut party, 1000);
+        let mut player = FakePlayer::on("m1", "11");
+        party.pump_with(1100, &mut player);
+        party.drain_feed();
+        assert_eq!(party.view(1100).line, None, "Ben hosted from the start");
+        promote(&mut party, 1200, &mut player);
+        party.drain_feed();
+        let line = party.view(1200).line.expect("a line");
+        assert_eq!((line.kind, line.by.as_deref()), (LineKind::Host { you: true }, Some("Ann")));
+    }
+
+    #[test]
     fn a_player_on_another_file_or_in_a_room_without_a_choice_is_never_attached() {
         let mut host = rig(Some(BASE));
         create_and_join(&mut host, 1000);
@@ -858,6 +873,18 @@ mod room_presses {
         let mut free = rig(Some(BASE));
         assert!(!free.route(1000, Press::Pause));
         assert!(free.take_outcomes().is_empty());
+    }
+
+    #[test]
+    fn a_guest_s_refused_press_is_the_line_that_only_the_host_controls() {
+        use plx_appkit::watch_party::LineKind;
+        let mut guest = WatchParty::guest_for_test("host");
+        guest.drain_feed();
+        assert_eq!(guest.view(1000).line, None);
+        assert!(guest.route(1000, Press::Pause));
+        guest.drain_feed();
+        assert_eq!(guest.view(1000).line.map(|line| line.kind), Some(LineKind::Forbidden));
+        assert_eq!(guest.view(1000).failure, None, "the page keeps its own failures");
     }
 
     #[test]

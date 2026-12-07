@@ -66,5 +66,19 @@
   "watch_party.status_you_host": "Vi ste domaćin",
   "watch_party.status_hosted": "Domaćin: {name}",
   "watch_party.status_connected": "povezano",
-  "watch_party.status_reconnecting": "ponovno povezivanje…"
+  "watch_party.status_reconnecting": "ponovno povezivanje…",
+  "watch_party.line_play": "{name} je pokrenuo reprodukciju",
+  "watch_party.line_play_room": "Reprodukcija je pokrenuta",
+  "watch_party.line_pause": "{name} je pauzirao",
+  "watch_party.line_pause_room": "Reprodukcija je pauzirana",
+  "watch_party.line_seek": "{name} je skočio na {position}",
+  "watch_party.line_seek_room": "Skok na {position}",
+  "watch_party.line_rate": "{name} je postavio brzinu na {speed}",
+  "watch_party.line_rate_room": "Brzina postavljena na {speed}",
+  "watch_party.line_media": "{name} je pokrenuo {title}",
+  "watch_party.line_media_room": "Sada se reproducira {title}",
+  "watch_party.line_host": "{name} je sada domaćin",
+  "watch_party.line_host_you": "Sada ste vi domaćin",
+  "watch_party.line_forbidden": "Samo domaćin može upravljati reprodukcijom",
+  "watch_party.line_waiting": "Čeka se {name}…"
 }

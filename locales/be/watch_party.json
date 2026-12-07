@@ -67,5 +67,19 @@
   "watch_party.status_you_host": "Вы арганізатар",
   "watch_party.status_hosted": "Арганізатар: {name}",
   "watch_party.status_connected": "падключана",
-  "watch_party.status_reconnecting": "перападключэнне…"
+  "watch_party.status_reconnecting": "перападключэнне…",
+  "watch_party.line_play": "{name} запускае прайграванне",
+  "watch_party.line_play_room": "Прайграванне пачалося",
+  "watch_party.line_pause": "{name} ставіць на паўзу",
+  "watch_party.line_pause_room": "Прайграванне прыпынена",
+  "watch_party.line_seek": "{name} перамотвае на {position}",
+  "watch_party.line_seek_room": "Перамотка на {position}",
+  "watch_party.line_rate": "{name} задае хуткасць {speed}",
+  "watch_party.line_rate_room": "Зададзена хуткасць {speed}",
+  "watch_party.line_media": "{name} уключае «{title}»",
+  "watch_party.line_media_room": "Прайграецца «{title}»",
+  "watch_party.line_host": "{name} цяпер арганізатар",
+  "watch_party.line_host_you": "Цяпер вы — арганізатар",
+  "watch_party.line_forbidden": "Кіраваць прайграваннем можа толькі арганізатар",
+  "watch_party.line_waiting": "Чаканне: {name}…"
 }

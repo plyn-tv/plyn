@@ -65,5 +65,19 @@
   "watch_party.status_you_host": "Du bist Host",
   "watch_party.status_hosted": "Host: {name}",
   "watch_party.status_connected": "verbunden",
-  "watch_party.status_reconnecting": "neu verbinden …"
+  "watch_party.status_reconnecting": "neu verbinden …",
+  "watch_party.line_play": "{name} hat auf Abspielen gedrückt",
+  "watch_party.line_play_room": "Wiedergabe gestartet",
+  "watch_party.line_pause": "{name} hat pausiert",
+  "watch_party.line_pause_room": "Wiedergabe pausiert",
+  "watch_party.line_seek": "{name} ist zu {position} gesprungen",
+  "watch_party.line_seek_room": "Zu {position} gesprungen",
+  "watch_party.line_rate": "{name} hat die Geschwindigkeit auf {speed} gesetzt",
+  "watch_party.line_rate_room": "Geschwindigkeit auf {speed} gesetzt",
+  "watch_party.line_media": "{name} hat {title} gestartet",
+  "watch_party.line_media_room": "Jetzt läuft {title}",
+  "watch_party.line_host": "{name} ist jetzt der Host",
+  "watch_party.line_host_you": "Du bist jetzt der Host",
+  "watch_party.line_forbidden": "Nur der Host kann die Wiedergabe steuern",
+  "watch_party.line_waiting": "Warten auf {name} …"
 }

@@ -235,6 +235,7 @@ impl WatchParty {
             .map(|state| super::watch_party_view::view_of(state, now_ms, tick, attached))
             .unwrap_or_default();
         view.failure = self.feed.failure();
+        view.line = self.feed.line().cloned();
         view
     }
 
@@ -260,6 +261,8 @@ impl WatchParty {
     pub(crate) fn drain_feed(&mut self) {
         let outcomes = self.take_outcomes();
         let events = self.take_events();
+        let state = self.party.as_ref().map(Party::state);
+        self.feed.absorb_lines(&outcomes, &events, state, self.now_ms);
         self.feed.absorb(&outcomes);
         for line in super::watch_party_feed::lines(&outcomes, &events, self.state()) {
             plx_base::eventlog::log(&line);
@@ -376,7 +379,9 @@ impl WatchParty {
         if let Request::Seek { position_ms } = &request {
             self.pressed.push_back(*position_ms);
         }
-        self.call(tick, request);
+        if let Some(call) = self.call(tick, request) {
+            self.feed.ask(call, Asked::Press);
+        }
         true
     }
 

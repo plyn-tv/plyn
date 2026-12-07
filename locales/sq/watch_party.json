@@ -65,5 +65,19 @@
   "watch_party.status_you_host": "Ti je organizatori",
   "watch_party.status_hosted": "Organizatori: {name}",
   "watch_party.status_connected": "lidhur",
-  "watch_party.status_reconnecting": "po rilidhet…"
+  "watch_party.status_reconnecting": "po rilidhet…",
+  "watch_party.line_play": "{name} nisi luajtjen",
+  "watch_party.line_play_room": "Luajtja nisi",
+  "watch_party.line_pause": "{name} ndaloi",
+  "watch_party.line_pause_room": "Luajtja u ndal",
+  "watch_party.line_seek": "{name} kaloi te {position}",
+  "watch_party.line_seek_room": "Kaloi te {position}",
+  "watch_party.line_rate": "{name} vendosi shpejtësinë {speed}",
+  "watch_party.line_rate_room": "Shpejtësia u vendos {speed}",
+  "watch_party.line_media": "{name} nisi {title}",
+  "watch_party.line_media_room": "Po luhet {title}",
+  "watch_party.line_host": "{name} tani është organizatori",
+  "watch_party.line_host_you": "Tani ti je organizatori",
+  "watch_party.line_forbidden": "Vetëm organizatori mund të kontrollojë luajtjen",
+  "watch_party.line_waiting": "Në pritje të {name}…"
 }

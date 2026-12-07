@@ -65,5 +65,19 @@
   "watch_party.status_you_host": "Jij bent de host",
   "watch_party.status_hosted": "Host: {name}",
   "watch_party.status_connected": "verbonden",
-  "watch_party.status_reconnecting": "opnieuw verbinden…"
+  "watch_party.status_reconnecting": "opnieuw verbinden…",
+  "watch_party.line_play": "{name} heeft op afspelen gedrukt",
+  "watch_party.line_play_room": "Afspelen gestart",
+  "watch_party.line_pause": "{name} heeft gepauzeerd",
+  "watch_party.line_pause_room": "Afspelen gepauzeerd",
+  "watch_party.line_seek": "{name} is naar {position} gesprongen",
+  "watch_party.line_seek_room": "Naar {position} gesprongen",
+  "watch_party.line_rate": "{name} heeft de snelheid op {speed} gezet",
+  "watch_party.line_rate_room": "Snelheid ingesteld op {speed}",
+  "watch_party.line_media": "{name} heeft {title} gestart",
+  "watch_party.line_media_room": "Speelt nu: {title}",
+  "watch_party.line_host": "{name} is nu de host",
+  "watch_party.line_host_you": "Jij bent nu de host",
+  "watch_party.line_forbidden": "Alleen de host kan het afspelen bedienen",
+  "watch_party.line_waiting": "Wachten op {name}…"
 }

@@ -6807,7 +6807,8 @@ mod screen_input_publication_tests {
         let _serial = plx_base::testlock::serial();
         let mut owner = crate::app::runtime_owners::Harness::new(|| 0);
         let mut bridge = owner.bridge();
-        assert!(!bridge.publish_watch_party(1000), "no party is the default view");
+        bridge.publish_watch_party(1000);
+        assert!(!bridge.publish_watch_party(1000), "an unchanged view outside a room publishes nothing");
         *bridge.watch_party = crate::app::watch_party::WatchParty::in_room_for_test();
         let revision = bridge.retained.screen_inputs.revision;
         assert!(bridge.publish_watch_party(1000));

@@ -626,6 +626,17 @@ impl CompanionMachine {
         self.waiters.len()
     }
 
+    pub(crate) fn proxy_waiter_count(&self) -> usize {
+        self.waiters
+            .entries
+            .iter()
+            .filter(|w| match w.target {
+                ReplyTarget::Proxy { .. } => true,
+                ReplyTarget::Http { .. } | ReplyTarget::None => false,
+            })
+            .count()
+    }
+
     #[allow(dead_code)]
     pub(crate) fn subscriber_count(&self) -> usize {
         self.subscribers.len()
@@ -1410,6 +1421,21 @@ impl CompanionMachine {
                     });
                 }
                 CompanionEndpoint::TimelineUnsubscribe => {
+                    if req.peer_ip.is_none() {
+                        emit_reply(
+                            req.target,
+                            403,
+                            "Forbidden",
+                            "text/plain; charset=utf-8",
+                            &self.identity.client_id,
+                            req.cors_origin,
+                            false,
+                            false,
+                            Vec::new(),
+                            fx,
+                        );
+                        continue;
+                    }
                     self.subscribers.remove(&client_id);
                     emit_reply(
                         req.target,
@@ -3041,5 +3067,94 @@ mod tests {
         });
         assert!(fx.is_empty());
         assert_eq!(m.active_waiter_count(), 0);
+    }
+
+    #[test]
+    fn proxy_waiter_count_excludes_lan_http_waiters_and_remote_unsubscribe_is_forbidden() {
+        let mut m = boot_active_machine();
+        let lan = LanIp::from_ip(IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 50))).unwrap();
+
+        // Register a LAN HTTP subscriber ("sub-c") and park a LAN HTTP wait=1 poll ("http-c").
+        let fx_sub = http_get(
+            &mut m,
+            150,
+            10,
+            Some(lan),
+            "/player/timeline/subscribe?port=32550&commandID=1",
+            "X-Plex-Client-Identifier: sub-c\r\n",
+        );
+        assert!(fx_sub.iter().any(|e| matches!(
+            e,
+            CompanionEffect::HttpReply {
+                conn_id: 10,
+                reply: HttpResponse { status: 200, .. },
+            }
+        )));
+        assert_eq!(m.subscriber_count(), 1);
+
+        let fx_http_poll = http_get(
+            &mut m,
+            160,
+            11,
+            Some(lan),
+            "/player/timeline/poll?wait=1&commandID=2",
+            "X-Plex-Client-Identifier: http-c\r\n",
+        );
+        assert!(fx_http_poll.is_empty());
+        assert_eq!(m.active_waiter_count(), 1);
+        assert_eq!(m.proxy_waiter_count(), 0);
+
+        // Park one PMS proxy wait=1 poll ("proxy-c") and verify proxy_waiter_count() counts only it.
+        let sid_1 = ServerId::from_raw(7);
+        let proxy_poll = br#"<MediaContainer><Command commandID="5" path="/player/timeline/poll" query="wait=1&amp;commandID=5" clientIdentifier="proxy-c"/></MediaContainer>"#;
+        assert!(m
+            .step(CompanionEvent::ProxyEnvelope {
+                now_ms: 170,
+                origin_sid: sid_1,
+                origin_epoch: 1,
+                xml_bytes: proxy_poll.to_vec(),
+            })
+            .is_empty());
+        assert_eq!(m.active_waiter_count(), 2);
+        assert_eq!(m.proxy_waiter_count(), 1);
+
+        // Remote ProxyEnvelope /player/timeline/unsubscribe cannot remove LAN subscriber ("sub-c").
+        let remote_unsub = br#"<MediaContainer><Command commandID="6" path="/player/timeline/unsubscribe" clientIdentifier="sub-c"/></MediaContainer>"#;
+        let fx_remote = m.step(CompanionEvent::ProxyEnvelope {
+            now_ms: 180,
+            origin_sid: sid_1,
+            origin_epoch: 1,
+            xml_bytes: remote_unsub.to_vec(),
+        });
+        assert!(matches!(
+            fx_remote.as_slice(),
+            [CompanionEffect::ProxyReply {
+                origin_sid,
+                origin_epoch: 1,
+                is_disconnect: false,
+                proxy_cmd_id: Some(pid),
+                reply: HttpResponse { status: 403, .. },
+                ..
+            }] if *origin_sid == sid_1 && pid == "6"
+        ));
+        assert_eq!(m.subscriber_count(), 1);
+
+        // LAN HTTP /player/timeline/unsubscribe removes "sub-c" cleanly.
+        let fx_lan_unsub = http_get(
+            &mut m,
+            190,
+            12,
+            Some(lan),
+            "/player/timeline/unsubscribe?commandID=7",
+            "X-Plex-Client-Identifier: sub-c\r\n",
+        );
+        assert!(matches!(
+            fx_lan_unsub.as_slice(),
+            [CompanionEffect::HttpReply {
+                conn_id: 12,
+                reply: HttpResponse { status: 200, .. },
+            }]
+        ));
+        assert_eq!(m.subscriber_count(), 0);
     }
 }

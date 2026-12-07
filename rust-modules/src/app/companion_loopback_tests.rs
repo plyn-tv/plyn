@@ -2188,26 +2188,27 @@ fn suite11_worker_epoch_discards_stale_proxy_and_pubsub_arrivals() {
         .recv_timeout(Duration::from_secs(3))
         .expect("ws connected");
 
-    let (gen, stale_proxy_epoch, stale_pubsub_epoch, remote_tx) = match &rig.owner.resources {
+    let (gen, stale_proxy_epoch, stale_pubsub_epoch, proxy_tx, pubsub_tx) = match &rig.owner.resources {
         super::Resources::Live(live) => (
             live.generation,
             live.proxy_epoch,
             live.pubsub_epoch,
-            live.remote_tx.clone(),
+            live.proxy_tx.clone(),
+            live.pubsub_tx.clone(),
         ),
         super::Resources::Disabled => panic!("expected live resources"),
     };
 
     // Rotate proxy target (sid_a -> sid_b) and PubSub URL BEFORE pumping, and inject
-    // stale-epoch arrivals into remote_rx so sync_remote_workers() must run before
-    // remote_rx draining on the same pump.
+    // stale-epoch arrivals into proxy_rx / pubsub_rx so sync_remote_workers() must run
+    // before draining on the same pump.
     plx_plex::plex::set_current(sid_b);
     if let super::Resources::Live(live) = &mut rig.owner.resources {
         live.cfg.pubsub_override_url = None;
     }
 
     // Queue stale-epoch proxy + pubsub envelopes BEFORE the rotation pump.
-    remote_tx
+    proxy_tx
         .try_send(super::Arrival {
             generation: gen,
             kind: super::ArrivalKind::ProxyEnvelope {
@@ -2217,7 +2218,7 @@ fn suite11_worker_epoch_discards_stale_proxy_and_pubsub_arrivals() {
             },
         })
         .expect("enqueue stale proxy");
-    remote_tx
+    pubsub_tx
         .try_send(super::Arrival {
             generation: gen,
             kind: super::ArrivalKind::PubsubEnvelope {
@@ -2247,7 +2248,7 @@ fn suite11_worker_epoch_discards_stale_proxy_and_pubsub_arrivals() {
         super::Resources::Disabled => panic!("expected live resources"),
     };
 
-    remote_tx
+    proxy_tx
         .try_send(super::Arrival {
             generation: gen,
             kind: super::ArrivalKind::ProxyEnvelope {
@@ -2443,13 +2444,13 @@ fn suite13_proxy_reply_queue_retains_disconnect_when_inflight_saturated() {
     let (mut rig, _) = LoopbackRig::start_with_remote("tv-q-13", "Queue TV", None);
     let _ = owned_srv.recv_poll();
 
-    let (origin_epoch, remote_tx, gen) = match &rig.owner.resources {
-        super::Resources::Live(live) => (live.proxy_epoch, live.remote_tx.clone(), live.generation),
+    let (origin_epoch, proxy_tx, gen) = match &rig.owner.resources {
+        super::Resources::Live(live) => (live.proxy_epoch, live.proxy_tx.clone(), live.generation),
         super::Resources::Disabled => panic!("expected live resources"),
     };
 
     // Park 1 wait=1 proxy waiter (commandID="999") that will emit is_disconnect=true on teardown.
-    remote_tx
+    proxy_tx
         .try_send(super::Arrival {
             generation: gen,
             kind: super::ArrivalKind::ProxyEnvelope {
@@ -2759,13 +2760,35 @@ fn suite17_remote_backpressure_reserves_batch_capacity_without_dropping_envelope
     let (mut rig, _) = LoopbackRig::start_with_remote("tv-bp-17", "Backpressure TV", None);
     let _ = owned_srv.recv_poll();
 
-    let (origin_epoch, remote_tx, gen) = match &rig.owner.resources {
-        super::Resources::Live(live) => (live.proxy_epoch, live.remote_tx.clone(), live.generation),
+    let (origin_epoch, pubsub_epoch, proxy_tx, pubsub_tx, gen) = match &rig.owner.resources {
+        super::Resources::Live(live) => (
+            live.proxy_epoch,
+            live.pubsub_epoch,
+            live.proxy_tx.clone(),
+            live.pubsub_tx.clone(),
+            live.generation,
+        ),
         super::Resources::Disabled => panic!("expected live resources"),
     };
 
-    // Saturate proxy_reply_inflight and queue 49 pending replies so
-    // 49 + MAX_PROXY_COMMANDS (16) = 65 > MAX_PENDING_PROXY_REPLIES (64).
+    // Park 16 LAN HTTP wait=1 long-poll waiters (proxy_waiter_count == 0, active_waiter_count == 16)
+    // to prove LAN waiters do NOT shrink PMS proxy or PubSub admission headroom.
+    let lan_waiters: Vec<_> = (0..16)
+        .map(|i| {
+            let mut s = connect_http(rig.http_port());
+            let req = format!(
+                "GET /player/timeline/poll?wait=1&commandID=1 HTTP/1.1\r\n\
+                 X-Plex-Client-Identifier: lan-bp-{i}\r\n\r\n"
+            );
+            s.write_all(req.as_bytes()).expect("write lan waiter");
+            s
+        })
+        .collect();
+    rig.pump_until(16, 200, |o| o.active_waiter_count() == 16);
+    assert_eq!(rig.owner.machine.proxy_waiter_count(), 0);
+
+    // Saturate proxy_reply_inflight and queue exactly 48 pending replies so
+    // 48 + MAX_PROXY_COMMANDS (16) + proxy_waiter_count (0) == MAX_PENDING_PROXY_REPLIES (64).
     let inflight_guards: Vec<_> = (0..super::MAX_PROXY_REPLY_INFLIGHT)
         .map(|_| {
             super::InflightGuard::try_acquire(
@@ -2775,8 +2798,8 @@ fn suite17_remote_backpressure_reserves_batch_capacity_without_dropping_envelope
             .expect("acquire inflight slot")
         })
         .collect();
-    let over_threshold = super::MAX_PENDING_PROXY_REPLIES - super::MAX_PROXY_COMMANDS + 1;
-    let mut fill_fx: Vec<CompanionEffect> = (0..over_threshold)
+    let tight_threshold = super::MAX_PENDING_PROXY_REPLIES - super::MAX_PROXY_COMMANDS;
+    let mut fill_fx: Vec<CompanionEffect> = (0..tight_threshold)
         .map(|i| CompanionEffect::ProxyReply {
             origin_sid: owned_sid,
             origin_epoch,
@@ -2795,31 +2818,78 @@ fn suite17_remote_backpressure_reserves_batch_capacity_without_dropping_envelope
         })
         .collect();
     let _ = rig.owner.execute_io_effects(&mut fill_fx);
-    assert_eq!(rig.owner.pending_proxy_replies.len(), over_threshold);
+    assert_eq!(rig.owner.pending_proxy_replies.len(), tight_threshold);
 
-    remote_tx
+    // Queue a full 16-command proxy batch followed by a second reply-producing proxy envelope.
+    let mut batch_xml = String::from("<MediaContainer>");
+    for i in 0..super::MAX_PROXY_COMMANDS {
+        batch_xml.push_str(&format!(
+            r#"<Command commandID="{}" path="/player/timeline/poll" query="wait=0&amp;commandID=1" clientIdentifier="ctrl-17"/>"#,
+            1700 + i
+        ));
+    }
+    batch_xml.push_str("</MediaContainer>");
+    proxy_tx
         .try_send(super::Arrival {
             generation: gen,
             kind: super::ArrivalKind::ProxyEnvelope {
                 source_sid: owned_sid,
                 worker_epoch: origin_epoch,
-                xml_bytes: br#"<MediaContainer><Command commandID="171" path="/player/playback/play" query="commandID=1" clientIdentifier="ctrl-17"/></MediaContainer>"#.to_vec(),
+                xml_bytes: batch_xml.into_bytes(),
             },
         })
-        .expect("enqueue backpressured envelope");
+        .expect("enqueue 16-command proxy batch");
+    proxy_tx
+        .try_send(super::Arrival {
+            generation: gen,
+            kind: super::ArrivalKind::ProxyEnvelope {
+                source_sid: owned_sid,
+                worker_epoch: origin_epoch,
+                xml_bytes: br#"<MediaContainer><Command commandID="1799" path="/player/playback/play" query="commandID=2" clientIdentifier="ctrl-17"/></MediaContainer>"#.to_vec(),
+            },
+        })
+        .expect("enqueue second backpressured proxy envelope");
 
-    // Pump leaves the envelope queued in remote_rx while headroom is below MAX_PROXY_COMMANDS.
+    // Pump ONCE: first 16-command batch is admitted and fills pending_proxy_replies to 64;
+    // second proxy envelope stays queued in proxy_rx (no Play effect, no reply yet).
     let paused = rig.pump(16, true, true, true, None);
+    assert_eq!(
+        rig.owner.pending_proxy_replies.len(),
+        super::MAX_PENDING_PROXY_REPLIES
+    );
     assert!(
         !paused
             .effects
             .iter()
             .any(|e| matches!(e, CompanionEffect::Playback(PlaybackCommand::Play))),
-        "backpressured pump must not drain remote_rx: {:?}",
+        "second backpressured proxy envelope must stay queued in proxy_rx: {:?}",
         paused.effects
     );
+    owned_srv.assert_no_response(Duration::from_millis(40));
 
-    // Clear queued replies & guards -> next pump admits and dispatches commandID=171 without loss.
+    // PubSub arrives via independent pubsub_rx and is NOT blocked by full PMS reply queue
+    // or parked LAN HTTP waiters (proxy_waiter_count == 0).
+    pubsub_tx
+        .try_send(super::Arrival {
+            generation: gen,
+            kind: super::ArrivalKind::PubsubEnvelope {
+                worker_epoch: pubsub_epoch,
+                xml_bytes: br#"<MediaContainer><Command commandID="1800" path="/player/playback/pause" query="commandID=3" clientIdentifier="ctrl-ws-17"/></MediaContainer>"#.to_vec(),
+            },
+        })
+        .expect("enqueue pubsub envelope under pms backpressure");
+    let pubsub_out = rig.pump(16, true, true, true, None);
+    assert!(
+        pubsub_out
+            .effects
+            .iter()
+            .any(|e| matches!(e, CompanionEffect::Playback(PlaybackCommand::Pause))),
+        "expected PubSub command to admit without waiting for PMS reply headroom: {:?}",
+        pubsub_out.effects
+    );
+    owned_srv.assert_no_response(Duration::from_millis(40));
+
+    // Clear queued replies & guards -> next pump admits commandID=1799 and its reply reaches PMS.
     rig.owner.pending_proxy_replies.clear();
     drop(inflight_guards);
     let resumed = rig.pump(16, true, true, true, None);
@@ -2828,12 +2898,13 @@ fn suite17_remote_backpressure_reserves_batch_capacity_without_dropping_envelope
             .effects
             .iter()
             .any(|e| matches!(e, CompanionEffect::Playback(PlaybackCommand::Play))),
-        "expected queued remote envelope to drain once capacity returned: {:?}",
+        "expected queued proxy envelope to drain once capacity returned: {:?}",
         resumed.effects
     );
-    let r171 = owned_srv.recv_response();
-    assert!(r171.path.contains("commandID=171"), "{}", r171.path);
+    let r1799 = owned_srv.recv_response();
+    assert!(r1799.path.contains("commandID=1799"), "{}", r1799.path);
 
+    drop(lan_waiters);
     let off_out = rig.pump(16, false, true, true, None);
     assert!(!off_out.active);
     let _ = hold_poll.send(());

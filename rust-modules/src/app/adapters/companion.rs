@@ -329,19 +329,39 @@ impl CompanionOwner {
 
         let mut remote_drained = 0usize;
         while remote_drained < MAX_COMPANION_REMOTE_DRAIN_PER_PUMP {
+            let pubsub_headroom = self
+                .pending_proxy_replies
+                .len()
+                .saturating_add(self.machine.proxy_waiter_count());
+            if pubsub_headroom > MAX_PENDING_PROXY_REPLIES {
+                break;
+            }
+            let next_pubsub = match &mut self.resources {
+                Resources::Disabled => None,
+                Resources::Live(live) => live.try_recv_pubsub(),
+            };
+            let Some(kind) = next_pubsub else {
+                break;
+            };
+            remote_drained += 1;
+            self.handle_arrival(now_ms, kind, &mut fx);
+            app_effects.extend(self.execute_io_effects(&mut fx));
+        }
+
+        while remote_drained < MAX_COMPANION_REMOTE_DRAIN_PER_PUMP {
             let reserved = self
                 .pending_proxy_replies
                 .len()
                 .saturating_add(MAX_PROXY_COMMANDS)
-                .saturating_add(self.machine.active_waiter_count());
+                .saturating_add(self.machine.proxy_waiter_count());
             if reserved > MAX_PENDING_PROXY_REPLIES {
                 break;
             }
-            let next_remote = match &mut self.resources {
+            let next_proxy = match &mut self.resources {
                 Resources::Disabled => None,
-                Resources::Live(live) => live.try_recv_remote(),
+                Resources::Live(live) => live.try_recv_proxy(),
             };
-            let Some(kind) = next_remote else {
+            let Some(kind) = next_proxy else {
                 break;
             };
             remote_drained += 1;
@@ -1093,8 +1113,10 @@ struct LiveNet {
     arrival_rx: Receiver<Arrival>,
     gdm_tx: SyncSender<Arrival>,
     gdm_rx: Receiver<Arrival>,
-    remote_tx: SyncSender<Arrival>,
-    remote_rx: Receiver<Arrival>,
+    proxy_tx: SyncSender<Arrival>,
+    proxy_rx: Receiver<Arrival>,
+    pubsub_tx: SyncSender<Arrival>,
+    pubsub_rx: Receiver<Arrival>,
     sub_cancel: Arc<AtomicBool>,
     proxy_reply_cancel: Arc<AtomicBool>,
     disconnect_reply_cancel: Arc<AtomicBool>,
@@ -1118,7 +1140,8 @@ impl LiveNet {
     fn new(cfg: CompanionNetConfig) -> Self {
         let (arrival_tx, arrival_rx) = mpsc::channel();
         let (gdm_tx, gdm_rx) = mpsc::sync_channel(MAX_GDM_ARRIVALS);
-        let (remote_tx, remote_rx) = mpsc::sync_channel(MAX_COMPANION_REMOTE_ARRIVALS);
+        let (proxy_tx, proxy_rx) = mpsc::sync_channel(MAX_COMPANION_REMOTE_ARRIVALS);
+        let (pubsub_tx, pubsub_rx) = mpsc::sync_channel(MAX_COMPANION_REMOTE_ARRIVALS);
         Self {
             cfg,
             generation: 0,
@@ -1127,8 +1150,10 @@ impl LiveNet {
             arrival_rx,
             gdm_tx,
             gdm_rx,
-            remote_tx,
-            remote_rx,
+            proxy_tx,
+            proxy_rx,
+            pubsub_tx,
+            pubsub_rx,
             sub_cancel: Arc::new(AtomicBool::new(false)),
             proxy_reply_cancel: Arc::new(AtomicBool::new(false)),
             disconnect_reply_cancel: Arc::new(AtomicBool::new(false)),
@@ -1207,7 +1232,8 @@ impl LiveNet {
         }
         while self.arrival_rx.try_recv().is_ok() {}
         while self.gdm_rx.try_recv().is_ok() {}
-        while self.remote_rx.try_recv().is_ok() {}
+        while self.proxy_rx.try_recv().is_ok() {}
+        while self.pubsub_rx.try_recv().is_ok() {}
         self.generation = self.generation.wrapping_add(1);
         self.bound_http_port = 0;
     }
@@ -1315,7 +1341,7 @@ impl LiveNet {
         let exited_flag_w = Arc::clone(&exited_flag);
         #[cfg(test)]
         let exited_w = Arc::clone(&exited);
-        let remote_tx = self.remote_tx.clone();
+        let proxy_tx = self.proxy_tx.clone();
         let generation = self.generation;
         let worker_epoch = self.proxy_epoch;
 
@@ -1325,7 +1351,7 @@ impl LiveNet {
                 #[cfg(test)]
                 cond: exited_w,
             };
-            run_proxy_worker(generation, worker_epoch, sid, cancel_w, wake_w, remote_tx);
+            run_proxy_worker(generation, worker_epoch, sid, cancel_w, wake_w, proxy_tx);
         });
         if spawned {
             self.active_proxy_sid = Some(sid);
@@ -1373,7 +1399,7 @@ impl LiveNet {
         let exited_flag_w = Arc::clone(&exited_flag);
         #[cfg(test)]
         let exited_w = Arc::clone(&exited);
-        let remote_tx = self.remote_tx.clone();
+        let pubsub_tx = self.pubsub_tx.clone();
         let generation = self.generation;
         let worker_epoch = self.pubsub_epoch;
         let url_for_store = url.clone();
@@ -1392,7 +1418,7 @@ impl LiveNet {
                 cancel_w,
                 wake_w,
                 outbox_w,
-                remote_tx,
+                pubsub_tx,
             );
         });
         if spawned {
@@ -1470,9 +1496,31 @@ impl LiveNet {
         out
     }
 
-    fn try_recv_remote(&mut self) -> Option<ArrivalKind> {
+    fn try_recv_pubsub(&mut self) -> Option<ArrivalKind> {
         loop {
-            match self.remote_rx.try_recv() {
+            match self.pubsub_rx.try_recv() {
+                Ok(arrival) => {
+                    if arrival.generation != self.generation {
+                        continue;
+                    }
+                    let epoch_ok = match &arrival.kind {
+                        ArrivalKind::PubsubEnvelope { worker_epoch, .. } => {
+                            *worker_epoch == self.pubsub_epoch
+                        }
+                        _ => false,
+                    };
+                    if epoch_ok {
+                        return Some(arrival.kind);
+                    }
+                }
+                Err(TryRecvError::Empty | TryRecvError::Disconnected) => return None,
+            }
+        }
+    }
+
+    fn try_recv_proxy(&mut self) -> Option<ArrivalKind> {
+        loop {
+            match self.proxy_rx.try_recv() {
                 Ok(arrival) => {
                     if arrival.generation != self.generation {
                         continue;
@@ -1481,10 +1529,7 @@ impl LiveNet {
                         ArrivalKind::ProxyEnvelope { worker_epoch, .. } => {
                             *worker_epoch == self.proxy_epoch
                         }
-                        ArrivalKind::PubsubEnvelope { worker_epoch, .. } => {
-                            *worker_epoch == self.pubsub_epoch
-                        }
-                        _ => true,
+                        _ => false,
                     };
                     if epoch_ok {
                         return Some(arrival.kind);
@@ -2823,7 +2868,7 @@ fn run_proxy_worker(
     sid: plx_plex::plex::ServerId,
     cancel: Arc<AtomicBool>,
     wake_gate: Arc<(Mutex<bool>, Condvar)>,
-    remote_tx: SyncSender<Arrival>,
+    proxy_tx: SyncSender<Arrival>,
 ) {
     plx_base::eventlog::log("companion: proxy poll start");
     let mut poll_cmd_id: u64 = 0;
@@ -2833,7 +2878,7 @@ fn run_proxy_worker(
 
     while !cancel.load(Ordering::Acquire) {
         if let Some(xml_bytes) = pending_envelope.take() {
-            match remote_tx.try_send(Arrival {
+            match proxy_tx.try_send(Arrival {
                 generation,
                 kind: ArrivalKind::ProxyEnvelope {
                     source_sid: sid,
@@ -2853,7 +2898,7 @@ fn run_proxy_worker(
                     if !overflow_logged {
                         overflow_logged = true;
                         plx_base::eventlog::log(
-                            "companion: remote arrival queue full; retaining proxy envelope",
+                            "companion: proxy arrival queue full; retaining proxy envelope",
                         );
                     }
                     wait_cancellable_duration(&cancel, &wake_gate, Duration::from_millis(50));
@@ -2871,7 +2916,7 @@ fn run_proxy_worker(
                 backoff_ms = PROXY_BACKOFF_BASE_MS;
                 poll_cmd_id = poll_cmd_id.saturating_add(1);
                 if !xml_bytes.is_empty() {
-                    match remote_tx.try_send(Arrival {
+                    match proxy_tx.try_send(Arrival {
                         generation,
                         kind: ArrivalKind::ProxyEnvelope {
                             source_sid: sid,
@@ -2891,7 +2936,7 @@ fn run_proxy_worker(
                             if !overflow_logged {
                                 overflow_logged = true;
                                 plx_base::eventlog::log(
-                                    "companion: remote arrival queue full; retaining proxy envelope",
+                                    "companion: proxy arrival queue full; retaining proxy envelope",
                                 );
                             }
                             wait_cancellable_duration(
@@ -2993,7 +3038,7 @@ fn run_pubsub_worker(
     cancel: Arc<AtomicBool>,
     wake_gate: Arc<(Mutex<bool>, Condvar)>,
     outbox_slot: Arc<Mutex<Option<plx_net::ws::Outbox>>>,
-    remote_tx: SyncSender<Arrival>,
+    pubsub_tx: SyncSender<Arrival>,
 ) {
     let mut backoff_ms: u64 = PUBSUB_BACKOFF_BASE_MS;
     let mut overflow_logged = false;
@@ -3046,7 +3091,7 @@ fn run_pubsub_worker(
                 }
                 plx_net::ws::Event::Text(text) => {
                     if let Some(xml_bytes) = extract_pubsub_envelope(&text) {
-                        match remote_tx.try_send(Arrival {
+                        match pubsub_tx.try_send(Arrival {
                             generation,
                             kind: ArrivalKind::PubsubEnvelope {
                                 worker_epoch,
@@ -3061,7 +3106,7 @@ fn run_pubsub_worker(
                                 if !overflow_logged {
                                     overflow_logged = true;
                                     plx_base::eventlog::log(
-                                        "companion: remote arrival queue full; dropping pubsub envelope",
+                                        "companion: pubsub arrival queue full; dropping pubsub envelope",
                                     );
                                 }
                             }

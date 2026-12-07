@@ -77,3 +77,43 @@ fn the_state_follows_only_a_pass_that_said_something() {
     let said = lines(&[(9, Outcome::Done)], &[], state);
     assert_eq!(said.last().map(String::as_str), Some("watchparty: connected host=false control=true"));
 }
+
+#[test]
+fn each_relay_code_has_its_refusal_and_any_other_is_other() {
+    use plx_appkit::watch_party::Refusal;
+    let cases = [
+        ("room_not_found", Refusal::NotFound),
+        ("room_full", Refusal::Full),
+        ("room_locked", Refusal::Locked),
+        ("invalid_code", Refusal::InvalidCode),
+        ("relay_full", Refusal::RelayFull),
+        ("unreachable", Refusal::Unreachable),
+        ("already_in_room", Refusal::Busy),
+        ("forbidden", Refusal::NotAllowed),
+        ("no_relay", Refusal::Other),
+        ("", Refusal::Other),
+    ];
+    for (code, refusal) in cases {
+        assert_eq!(refusal_of(code), refusal, "{code}");
+    }
+}
+
+#[test]
+fn only_an_asked_call_that_failed_is_a_failure_and_a_new_ask_clears_it() {
+    use plx_appkit::watch_party::{Asked, Failure, Refusal};
+    use plx_owp::party::PartyError;
+    let mut feed = PartyFeed::default();
+    feed.ask(3, Asked::Join);
+    let failed = Outcome::Failed(PartyError::new("room_full", "full"));
+    feed.absorb(&[(2, failed.clone()), (3, Outcome::Done)]);
+    assert_eq!(feed.failure(), None, "call 2 was never asked and call 3 succeeded");
+    feed.ask(4, Asked::Create);
+    feed.absorb(&[(4, failed.clone())]);
+    assert_eq!(feed.failure(), Some(Failure { asked: Asked::Create, refusal: Refusal::Full }));
+    feed.absorb(&[(4, Outcome::Done)]);
+    assert_eq!(feed.failure(), Some(Failure { asked: Asked::Create, refusal: Refusal::Full }), "an answered call is forgotten");
+    feed.ask(5, Asked::Leave);
+    assert_eq!(feed.failure(), None);
+    feed.refuse(Asked::Lock, "forbidden");
+    assert_eq!(feed.failure(), Some(Failure { asked: Asked::Lock, refusal: Refusal::NotAllowed }));
+}

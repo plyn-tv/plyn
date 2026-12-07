@@ -1,6 +1,53 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 
+use plx_appkit::watch_party::{Asked, Failure, Refusal};
 use plx_owp::party::{Outcome, PartyEvent, PartyState};
+use std::collections::BTreeMap;
+
+pub(crate) fn refusal_of(code: &str) -> Refusal {
+    match code {
+        "room_not_found" => Refusal::NotFound,
+        "room_full" => Refusal::Full,
+        "room_locked" => Refusal::Locked,
+        "invalid_code" => Refusal::InvalidCode,
+        "relay_full" => Refusal::RelayFull,
+        "unreachable" => Refusal::Unreachable,
+        "already_in_room" => Refusal::Busy,
+        "forbidden" => Refusal::NotAllowed,
+        _ => Refusal::Other,
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct PartyFeed {
+    asked: BTreeMap<u64, Asked>,
+    failure: Option<Failure>,
+}
+
+impl PartyFeed {
+    pub(crate) fn ask(&mut self, call: u64, asked: Asked) {
+        self.failure = None;
+        self.asked.insert(call, asked);
+    }
+
+    pub(crate) fn refuse(&mut self, asked: Asked, code: &str) {
+        self.failure = Some(Failure { asked, refusal: refusal_of(code) });
+    }
+
+    pub(crate) fn absorb(&mut self, outcomes: &[(u64, Outcome)]) {
+        for (call, outcome) in outcomes {
+            let Some(asked) = self.asked.remove(call) else { continue };
+            match outcome {
+                Outcome::Failed(error) => self.refuse(asked, &error.code),
+                Outcome::Done | Outcome::Code(_) | Outcome::Answer(_) => {}
+            }
+        }
+    }
+
+    pub(crate) fn failure(&self) -> Option<Failure> {
+        self.failure
+    }
+}
 
 pub(crate) fn outcome_line(call: u64, outcome: &Outcome) -> String {
     let said = match outcome {

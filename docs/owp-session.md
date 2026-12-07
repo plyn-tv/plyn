@@ -251,6 +251,14 @@ is stored with the tick it was read at, and a later reading on the same course (
 `CLOCK_SLACK_MS`) keeps the stored one, so a playing room does not republish every frame. An ended room keeps
 the code it had, for the message that names it.
 
+A screen asks with `AppFx::WatchParty(WatchPartyReq)`, an external effect the bridge runs at its FIFO head
+(`app/watch_party_ui.rs`). Create and Join start a party first, with the seated profile's name folded and cut to
+32 characters, on the relay `relay_for` picks: the `owprelay` trigger's base when it is set, else the public
+relays only in a build without `devtriggers` and once the privacy notice is accepted, else none. The other
+requests go to the party there is. Each call is remembered by what it asked (`Asked`), and the next failure of
+one, or a refusal before the call (no name, no relay, no party, a party still closing), is the view's
+`failure`, with the relay's code read into a `Refusal`, until the next request.
+
 ## What the log says
 
 The resolver's, the probe's and the descriptor's `watchparty:` lines carry the request ID, counts, the route

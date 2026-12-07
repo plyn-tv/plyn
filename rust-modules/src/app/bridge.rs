@@ -3542,6 +3542,10 @@ impl Bridge<'_> {
                         if self.controlled_failure().is_some() { AppCommandOutcome::Refused }
                         else { AppCommandOutcome::Completed }
                     }
+                    Ok(ExternalAppFx::WatchParty(request)) => {
+                        self.watch_party_request(request, now);
+                        AppCommandOutcome::Completed
+                    }
                     Ok(ExternalAppFx::Catalog(request)) => {
                         self.catalog_effect(request);
                         if self.controlled_failure().is_some() { AppCommandOutcome::Refused }
@@ -3891,6 +3895,10 @@ impl Bridge<'_> {
 
     pub(crate) fn watch_party_seat(&self) -> super::watch_party::Seat {
         self.watch_party.seat()
+    }
+
+    pub(crate) fn seated_profile_title(&self) -> Option<&str> {
+        self.retained.screen_inputs.profile.user.as_ref().map(|user| user.title.as_str())
     }
 
     pub(crate) fn watch_party_takes_presses(&self) -> bool {

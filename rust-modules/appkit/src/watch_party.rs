@@ -64,6 +64,70 @@ pub enum Here {
     NoCopy,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Asked {
+    Create,
+    Join,
+    Leave,
+    End,
+    Control,
+    Lock,
+    MakeHost,
+    Accept,
+    Decline,
+    SearchAgain,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    NotFound,
+    Full,
+    Locked,
+    InvalidCode,
+    RelayFull,
+    Unreachable,
+    Busy,
+    NotAllowed,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Failure {
+    pub asked: Asked,
+    pub refusal: Refusal,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WatchPartyReq {
+    Create,
+    Join { code: String },
+    Leave,
+    End,
+    EveryoneControls(bool),
+    Lock(bool),
+    MakeHost { peer: String },
+    AcceptMismatch,
+    DeclineMismatch,
+    SearchAgain,
+}
+
+impl WatchPartyReq {
+    pub fn asked(&self) -> Asked {
+        match self {
+            WatchPartyReq::Create => Asked::Create,
+            WatchPartyReq::Join { .. } => Asked::Join,
+            WatchPartyReq::Leave => Asked::Leave,
+            WatchPartyReq::End => Asked::End,
+            WatchPartyReq::EveryoneControls(_) => Asked::Control,
+            WatchPartyReq::Lock(_) => Asked::Lock,
+            WatchPartyReq::MakeHost { .. } => Asked::MakeHost,
+            WatchPartyReq::AcceptMismatch => Asked::Accept,
+            WatchPartyReq::DeclineMismatch => Asked::Decline,
+            WatchPartyReq::SearchAgain => Asked::SearchAgain,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RoomClock {
     pub position_ms: i64,
@@ -99,6 +163,7 @@ pub struct PartyView {
     pub here: Here,
     pub clock: Option<RoomClock>,
     pub waiting_on: Vec<String>,
+    pub failure: Option<Failure>,
 }
 
 impl PartyView {

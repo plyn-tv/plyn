@@ -2,11 +2,10 @@ use super::adapters::watch_party::{Arrival, WatchPartyAdapter};
 use super::watch_party_media as copies;
 use super::watch_party_player::{NoPlayer, PlayerPort, PlayingFile};
 use super::watch_party_tracker::{CommandTracker, TrackerEffect, TrackerEvent, COMMAND_LIMIT_MS};
-#[cfg(any(test, feature = "devtriggers"))]
-use plx_owp::party::PartyError;
+use plx_appkit::watch_party::Asked;
 use plx_owp::party::{
-    HostError, Moment, Outcome, Party, PartyEffect, PartyEvent, PartyInput, PartyState, PlayerAction, Reads, Relays,
-    RelaysEffect, RelaysInput, Request,
+    HostError, Moment, Outcome, Party, PartyEffect, PartyError, PartyEvent, PartyInput, PartyState, PlayerAction, Reads,
+    Relays, RelaysEffect, RelaysInput, Request,
 };
 use plx_owp::reconcile::{END_MARGIN_MS, SEEK_LEAD_MS};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -38,7 +37,6 @@ impl Monotonic {
     }
 }
 
-#[cfg(any(test, feature = "devtriggers"))]
 pub(crate) fn client() -> String {
     format!("{}/{}", plx_plex::plex::identity::PRODUCT, plx_plex::plex::identity::version())
 }
@@ -118,6 +116,7 @@ pub(crate) struct WatchParty {
     rate_landing_ms: Option<i64>,
     rate_reload_started: Option<i64>,
     pressed: VecDeque<i64>,
+    feed: super::watch_party_feed::PartyFeed,
     #[cfg(any(test, feature = "devtriggers"))]
     watch_wanted: bool,
 }
@@ -157,6 +156,7 @@ impl WatchParty {
             rate_landing_ms: None,
             rate_reload_started: None,
             pressed: VecDeque::new(),
+            feed: super::watch_party_feed::PartyFeed::default(),
             #[cfg(any(test, feature = "devtriggers"))]
             watch_wanted: false,
         }
@@ -170,7 +170,6 @@ impl WatchParty {
         self.party.is_some()
     }
 
-    #[cfg(any(test, feature = "devtriggers"))]
     pub(crate) fn start(&mut self, name: &str, base: Option<&str>) -> Result<(), PartyError> {
         if !self.settled() {
             return Err(PartyError::new("already_in_room", "the current party has not closed every connection and deadline"));
@@ -227,14 +226,37 @@ impl WatchParty {
     pub(crate) fn view(&mut self, tick: u32) -> plx_appkit::watch_party::PartyView {
         let now_ms = self.clock.at(tick);
         let attached = self.attached.is_some();
-        self.state()
+        let mut view = self
+            .state()
             .map(|state| super::watch_party_view::view_of(state, now_ms, tick, attached))
-            .unwrap_or_default()
+            .unwrap_or_default();
+        view.failure = self.feed.failure();
+        view
+    }
+
+    pub(crate) fn open(&mut self, tick: u32, name: &str, base: Option<&str>, asked: Asked, request: Request) {
+        if let Err(error) = self.start(name, base) {
+            self.feed.refuse(asked, &error.code);
+            return;
+        }
+        self.ask(tick, asked, request);
+    }
+
+    pub(crate) fn ask(&mut self, tick: u32, asked: Asked, request: Request) {
+        match self.call(tick, request) {
+            Some(call) => self.feed.ask(call, asked),
+            None => self.feed.refuse(asked, "no_room"),
+        }
+    }
+
+    pub(crate) fn refuse(&mut self, asked: Asked, code: &str) {
+        self.feed.refuse(asked, code);
     }
 
     pub(crate) fn drain_feed(&mut self) {
         let outcomes = self.take_outcomes();
         let events = self.take_events();
+        self.feed.absorb(&outcomes);
         for line in super::watch_party_feed::lines(&outcomes, &events, self.state()) {
             plx_base::eventlog::log(&line);
         }
@@ -261,7 +283,6 @@ impl WatchParty {
         self.adapter.idle()
     }
 
-    #[cfg(any(test, feature = "devtriggers"))]
     fn settled(&self) -> bool {
         self.adapter.idle() && self.party.as_ref().is_none_or(|party| party.next_wake_ms().is_none())
     }

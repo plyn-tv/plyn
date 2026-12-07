@@ -126,6 +126,7 @@ pub(crate) fn view_of(state: &PartyState, now_ms: i64, tick: u32, attached: bool
         media: state.media.as_ref().map(media_of),
         here: here_of(state, attached),
         clock: clock_of(state, now_ms, tick),
+        failure: None,
     }
 }
 

@@ -76,6 +76,7 @@ pub enum AppFx {
     /// The Watchlist page's and its Sort & Filter menu's requests (plan §2.4 W45): everything the
     /// page asks of the app that has no existing effect spelling.
     Watchlist(crate::watchlist::page::WatchlistOut),
+    WatchParty(plx_appkit::watch_party::WatchPartyReq),
     Catalog(crate::catalog::CatalogOut),
     /// Player-route commands requiring the MainThread capability, route or navigation stack.
     /// The app runner executes each at its FIFO head, outside the screen's machine step.
@@ -129,6 +130,7 @@ pub enum ExternalAppFx {
     Library(LibraryReq),
     Search(SearchReq),
     Watchlist(crate::watchlist::page::WatchlistOut),
+    WatchParty(plx_appkit::watch_party::WatchPartyReq),
     Catalog(crate::catalog::CatalogOut),
     Player(PlayerReq),
     ItemMenu(ItemMenuReq),
@@ -156,6 +158,7 @@ impl plx_machine::machine::AppEffect for AppFx {
             Self::Library(v) => External(ExternalAppFx::Library(v)),
             Self::Search(v) => External(ExternalAppFx::Search(v)),
             Self::Watchlist(v) => External(ExternalAppFx::Watchlist(v)),
+            Self::WatchParty(v) => External(ExternalAppFx::WatchParty(v)),
             Self::Catalog(v) => External(ExternalAppFx::Catalog(v)),
             Self::Player(v) => External(ExternalAppFx::Player(v)),
             Self::ItemMenu(v) => External(ExternalAppFx::ItemMenu(v)),

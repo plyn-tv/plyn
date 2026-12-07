@@ -55,3 +55,22 @@ fn the_host_is_named_and_a_room_includes_a_reconnecting_one() {
     assert!(!PartyView::default().in_room());
     assert!(!PartyView { phase: Phase::Connecting, ..PartyView::default() }.in_room());
 }
+
+#[test]
+fn each_request_names_what_it_asked() {
+    let cases = [
+        (WatchPartyReq::Create, Asked::Create),
+        (WatchPartyReq::Join { code: "K7MQ2X".to_owned() }, Asked::Join),
+        (WatchPartyReq::Leave, Asked::Leave),
+        (WatchPartyReq::End, Asked::End),
+        (WatchPartyReq::EveryoneControls(true), Asked::Control),
+        (WatchPartyReq::Lock(false), Asked::Lock),
+        (WatchPartyReq::MakeHost { peer: "ben".to_owned() }, Asked::MakeHost),
+        (WatchPartyReq::AcceptMismatch, Asked::Accept),
+        (WatchPartyReq::DeclineMismatch, Asked::Decline),
+        (WatchPartyReq::SearchAgain, Asked::SearchAgain),
+    ];
+    for (request, asked) in cases {
+        assert_eq!(request.asked(), asked, "{request:?}");
+    }
+}

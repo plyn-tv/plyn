@@ -244,6 +244,12 @@ The resolver's, the probe's and the descriptor's `watchparty:` lines carry the r
 (`via app.plezy`, `via guid`, `via title`) and how many servers did not answer, never a title, an ID, a file
 name or a reference. A test checks it.
 
+Each pump, `WatchParty::drain_feed` writes one line per outcome and event, then the connection state, in every
+build (`app/watch_party_feed.rs`). They never carry the room code, a name, a peer ID or a relay's message: a
+created or joined room is `room ok`, a failure its code alone. The event log can travel with an opted-in crash
+report (PRIVACY.md), and the code is what lets anyone into the room. A test checks it. The `owp` trigger's own
+lines name only the command's verb.
+
 ## Registration
 
 `Party` is registered in `ci/machines.ini`, with three child machines: `Link` (one connection), `Lane` (one

@@ -509,19 +509,20 @@ pub(crate) fn watch_party_trigger(party: &mut crate::app::watch_party::WatchPart
     }
     LOOKED.store(now, Ordering::Relaxed);
     let Some(command) = plx_base::devtrig::read("owp") else { return };
+    let verb = command.split_whitespace().next().unwrap_or_default().to_owned();
     let relay = plx_base::devtrig::read("owprelay");
     let name = plx_plex::plex::session::peek_settled().map(|session| session.user.title.clone());
     match watch_party_step(&command, relay.as_deref(), name.as_deref()) {
         WatchPartyStep::Wait => {}
         WatchPartyStep::Refuse(why) => {
             let _ = std::fs::remove_file(plx_base::devtrig::path("owp"));
-            plx_base::eventlog::log(&format!("watchparty: {command:?} refused: {why}"));
+            plx_base::eventlog::log(&format!("watchparty: {verb:?} refused: {why}"));
         }
         WatchPartyStep::InRoom(request) => {
             let _ = std::fs::remove_file(plx_base::devtrig::path("owp"));
             match party.call(now, request) {
-                Some(call) => plx_base::eventlog::log(&format!("watchparty: call {call}: {command}")),
-                None => plx_base::eventlog::log(&format!("watchparty: {command:?} refused: no room was started")),
+                Some(call) => plx_base::eventlog::log(&format!("watchparty: call {call}: {verb}")),
+                None => plx_base::eventlog::log(&format!("watchparty: {verb:?} refused: no room was started")),
             }
         }
         WatchPartyStep::Watch => {
@@ -532,54 +533,13 @@ pub(crate) fn watch_party_trigger(party: &mut crate::app::watch_party::WatchPart
         WatchPartyStep::Call { name, base, request } => {
             let _ = std::fs::remove_file(plx_base::devtrig::path("owp"));
             match party.from_trigger(now, &name, &base, request) {
-                Ok(Some(call)) => plx_base::eventlog::log(&format!("watchparty: call {call}: {command}")),
-                Ok(None) => plx_base::eventlog::log(&format!("watchparty: {command:?} refused: no room was started")),
+                Ok(Some(call)) => plx_base::eventlog::log(&format!("watchparty: call {call}: {verb}")),
+                Ok(None) => plx_base::eventlog::log(&format!("watchparty: {verb:?} refused: no room was started")),
                 Err(error) => {
                     plx_base::eventlog::log(&format!("watchparty: cannot start: {} ({})", error.code, error.message));
                 }
             }
         }
-    }
-}
-
-#[cfg(feature = "devtriggers")]
-pub(crate) fn watch_party_log(party: &mut crate::app::watch_party::WatchParty) {
-    use plx_owp::party::{Outcome, PartyEvent};
-    let outcomes = party.take_outcomes();
-    let events = party.take_events();
-    for (call, outcome) in &outcomes {
-        let said = match outcome {
-            Outcome::Done => "done".to_owned(),
-            Outcome::Code(code) => format!("room {code}"),
-            Outcome::Answer(answer) => format!("answer {answer}"),
-            Outcome::Failed(error) => format!("failed: {} ({})", error.code, error.message),
-        };
-        plx_base::eventlog::log(&format!("watchparty: call {call} {said}"));
-    }
-    for event in &events {
-        let said = match event {
-            PartyEvent::Action { kind, by_me, .. } => format!("action {kind}{}", if *by_me { " (mine)" } else { "" }),
-            PartyEvent::ParticipantJoined { .. } => "a participant joined".to_owned(),
-            PartyEvent::ParticipantLeft { .. } => "a participant left".to_owned(),
-            PartyEvent::Error { error } => format!("error {}", error.code),
-            PartyEvent::ResolveFailed { .. } => "resolve failed".to_owned(),
-            PartyEvent::PlayBlocked { .. } => "play blocked".to_owned(),
-            PartyEvent::Ended { reason, error } => {
-                format!("ended: {}{}", reason.name(), error.as_ref().map(|error| format!(" ({})", error.code)).unwrap_or_default())
-            }
-        };
-        plx_base::eventlog::log(&format!("watchparty: {said}"));
-    }
-    if outcomes.is_empty() && events.is_empty() {
-        return;
-    }
-    if let Some(state) = party.state() {
-        plx_base::eventlog::log(&format!(
-            "watchparty: {} host={} control={}",
-            state.connection.name(),
-            state.is_host,
-            state.can_control
-        ));
     }
 }
 

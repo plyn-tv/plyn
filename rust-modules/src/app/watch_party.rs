@@ -3,10 +3,10 @@ use super::watch_party_media as copies;
 use super::watch_party_player::{NoPlayer, PlayerPort, PlayingFile};
 use super::watch_party_tracker::{CommandTracker, TrackerEffect, TrackerEvent, COMMAND_LIMIT_MS};
 #[cfg(any(test, feature = "devtriggers"))]
-use plx_owp::party::{PartyError, PartyState};
+use plx_owp::party::PartyError;
 use plx_owp::party::{
-    HostError, Moment, Outcome, Party, PartyEffect, PartyEvent, PartyInput, PlayerAction, Reads, Relays, RelaysEffect,
-    RelaysInput, Request,
+    HostError, Moment, Outcome, Party, PartyEffect, PartyEvent, PartyInput, PartyState, PlayerAction, Reads, Relays,
+    RelaysEffect, RelaysInput, Request,
 };
 use plx_owp::reconcile::{END_MARGIN_MS, SEEK_LEAD_MS};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -212,19 +212,24 @@ impl WatchParty {
         Ok(self.call(tick, request))
     }
 
-    #[cfg(any(test, feature = "devtriggers"))]
     pub(crate) fn state(&self) -> Option<&PartyState> {
         self.party.as_ref().map(Party::state)
     }
 
-    #[cfg(any(test, feature = "devtriggers"))]
     pub(crate) fn take_outcomes(&mut self) -> Vec<(u64, Outcome)> {
         std::mem::take(&mut self.outcomes)
     }
 
-    #[cfg(any(test, feature = "devtriggers"))]
     pub(crate) fn take_events(&mut self) -> Vec<PartyEvent> {
         std::mem::take(&mut self.events)
+    }
+
+    pub(crate) fn drain_feed(&mut self) {
+        let outcomes = self.take_outcomes();
+        let events = self.take_events();
+        for line in super::watch_party_feed::lines(&outcomes, &events, self.state()) {
+            plx_base::eventlog::log(&line);
+        }
     }
 
     #[cfg(test)]

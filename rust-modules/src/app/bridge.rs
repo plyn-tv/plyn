@@ -3858,8 +3858,7 @@ impl Bridge<'_> {
         #[cfg(feature = "devtriggers")]
         crate::dev::watch_party_trigger(self.watch_party, now);
         self.watch_party.pump_with(now, &mut super::watch_party_player::LivePlayer { session, adapter, in_player });
-        #[cfg(feature = "devtriggers")]
-        crate::dev::watch_party_log(self.watch_party);
+        self.watch_party.drain_feed();
     }
 
     pub(crate) fn watch_party_background(&mut self, now: u32) {

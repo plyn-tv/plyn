@@ -979,6 +979,31 @@ pub fn request_result(
         .map_err(|failure| failure.cause)
 }
 
+/// Outcome of [`request_cancellable_guarded`], preserving the distinction between a
+/// pre-send refusal (guaranteed zero wire requests), explicit cancellation, an ambiguous
+/// mid-transfer failure, and a completed HTTP response.
+pub enum GuardedRequestOutcome {
+    Response(Resp),
+    PreSendRefused,
+    Cancelled,
+    Failed,
+}
+
+impl std::fmt::Debug for GuardedRequestOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Response(resp) => f
+                .debug_struct("Response")
+                .field("status", &resp.status)
+                .field("body_len", &resp.body.len())
+                .finish(),
+            Self::PreSendRefused => f.write_str("PreSendRefused"),
+            Self::Cancelled => f.write_str("Cancelled"),
+            Self::Failed => f.write_str("Failed"),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[track_caller]
 pub fn request_cancellable(
@@ -992,7 +1017,7 @@ pub fn request_cancellable(
     resolve: Option<&str>,
     cancel: &AtomicBool,
 ) -> Option<Resp> {
-    request_cancellable_impl(
+    request_result_evidence_guarded(
         url,
         headers,
         verb,
@@ -1001,14 +1026,19 @@ pub fn request_cancellable(
         follow_redirects,
         max_body,
         resolve,
-        cancel,
+        false,
+        Some(cancel),
         None,
     )
+    .ok()
 }
 
-/// [`request_cancellable`] that also aborts whenever `still_valid()` returns `false`
-/// (before acquiring the fallback lock, while waiting on it, right before `curl_easy_perform`,
-/// and during libcurl's progress polling).
+/// [`request_cancellable`] that also checks `still_valid()` before dialling and while waiting on
+/// the fallback lock or progress callbacks.
+///
+/// Only a failure proved to happen before `curl_easy_perform` returns [`GuardedRequestOutcome::PreSendRefused`].
+/// A completed `rc == 0` response is never discarded when `still_valid()` becomes `false`, and a
+/// mid-transfer abort caused by `still_valid()` returns [`GuardedRequestOutcome::Failed`].
 #[allow(clippy::too_many_arguments)]
 #[track_caller]
 pub fn request_cancellable_guarded(
@@ -1022,36 +1052,8 @@ pub fn request_cancellable_guarded(
     resolve: Option<&str>,
     cancel: &AtomicBool,
     still_valid: &(dyn Fn() -> bool + Sync),
-) -> Option<Resp> {
-    request_cancellable_impl(
-        url,
-        headers,
-        verb,
-        body,
-        t,
-        follow_redirects,
-        max_body,
-        resolve,
-        cancel,
-        Some(still_valid),
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-#[track_caller]
-fn request_cancellable_impl(
-    url: &str,
-    headers: &[String],
-    verb: &str,
-    body: Option<&[u8]>,
-    t: Timeouts,
-    follow_redirects: bool,
-    max_body: Option<usize>,
-    resolve: Option<&str>,
-    cancel: &AtomicBool,
-    still_valid: Option<&(dyn Fn() -> bool + Sync)>,
-) -> Option<Resp> {
-    request_result_evidence_with_cancel(
+) -> GuardedRequestOutcome {
+    match request_result_evidence_guarded(
         url,
         headers,
         verb,
@@ -1062,9 +1064,13 @@ fn request_cancellable_impl(
         resolve,
         false,
         Some(cancel),
-        still_valid,
-    )
-    .ok()
+        Some(still_valid),
+    ) {
+        Ok(resp) => GuardedRequestOutcome::Response(resp),
+        Err(GuardedSinkError::PreSendRefused) => GuardedRequestOutcome::PreSendRefused,
+        Err(GuardedSinkError::Cancelled) => GuardedRequestOutcome::Cancelled,
+        Err(GuardedSinkError::Failure(_)) => GuardedRequestOutcome::Failed,
+    }
 }
 
 /// [`request_result`] keeping the whole [`RequestFailure`] — the `CURLcode` a discovery probe's
@@ -1086,7 +1092,7 @@ pub fn request_result_evidence(
     resolve: Option<&str>,
     learn_pin: bool,
 ) -> Result<Resp, RequestFailure> {
-    request_result_evidence_with_cancel(
+    request_result_evidence_guarded(
         url,
         headers,
         verb,
@@ -1099,11 +1105,12 @@ pub fn request_result_evidence(
         None,
         None,
     )
+    .map_err(GuardedSinkError::into_failure)
 }
 
 #[allow(clippy::too_many_arguments)]
 #[track_caller]
-fn request_result_evidence_with_cancel(
+fn request_result_evidence_guarded(
     url: &str,
     headers: &[String],
     verb: &str,
@@ -1115,7 +1122,7 @@ fn request_result_evidence_with_cancel(
     learn_pin: bool,
     cancel: Option<&AtomicBool>,
     still_valid: Option<&(dyn Fn() -> bool + Sync)>,
-) -> Result<Resp, RequestFailure> {
+) -> Result<Resp, GuardedSinkError> {
     // A host test that needs to drive the REAL discovery-probe path (`auth::get_identity`, and
     // through it `http::request_probe` or `http::request_probe_learning_key`) against a loopback
     // HTTPS server cannot make libcurl trust
@@ -1127,7 +1134,7 @@ fn request_result_evidence_with_cancel(
     // exists for the lab receiver.
     #[cfg(any(test, feature = "test-support"))]
     if let Some(bundle) = test_ca_bundle::get() {
-        return request_tls_evidence_with_cancel(
+        return request_tls_sink_guarded(
             url,
             headers,
             verb,
@@ -1140,9 +1147,10 @@ fn request_result_evidence_with_cancel(
             learn_pin,
             cancel,
             still_valid,
+            &SinkMode::Buffer,
         );
     }
-    request_tls_evidence_with_cancel(
+    request_tls_sink_guarded(
         url,
         headers,
         verb,
@@ -1155,6 +1163,7 @@ fn request_result_evidence_with_cancel(
         learn_pin,
         cancel,
         still_valid,
+        &SinkMode::Buffer,
     )
 }
 
@@ -1957,6 +1966,7 @@ const CURL_XFERINFO_MIN_VERSION: u32 = 0x07_20_00;
 struct StreamSink<'a> {
     on_bytes: std::cell::RefCell<&'a mut dyn FnMut(&[u8]) -> bool>,
     cancel: &'a AtomicBool,
+    still_valid: Option<&'a (dyn Fn() -> bool + Sync)>,
     idle: std::time::Duration,
     /// When a body byte last arrived, or when the current attempt began.
     last_byte: std::cell::Cell<std::time::Instant>,
@@ -1978,10 +1988,15 @@ struct StreamSink<'a> {
 }
 
 impl<'a> StreamSink<'a> {
-    fn new(on_bytes: &'a mut dyn FnMut(&[u8]) -> bool, cancel: &'a AtomicBool, idle: std::time::Duration) -> Self {
+    fn new(
+        on_bytes: &'a mut dyn FnMut(&[u8]) -> bool,
+        cancel: &'a AtomicBool,
+        idle: std::time::Duration,
+    ) -> Self {
         StreamSink {
             on_bytes: std::cell::RefCell::new(on_bytes),
             cancel,
+            still_valid: None,
             idle,
             last_byte: std::cell::Cell::new(std::time::Instant::now()),
             got_body: std::cell::Cell::new(false),
@@ -1991,6 +2006,11 @@ impl<'a> StreamSink<'a> {
             ended: std::cell::Cell::new(None),
             easy: std::cell::Cell::new(ptr::null_mut()),
         }
+    }
+
+    fn with_still_valid(mut self, still_valid: Option<&'a (dyn Fn() -> bool + Sync)>) -> Self {
+        self.still_valid = still_valid;
+        self
     }
 
     fn ended(&self) -> Option<StreamEnd> {
@@ -2090,6 +2110,10 @@ impl<'a> StreamSink<'a> {
             self.end(StreamEnd::Cancelled);
             return true;
         }
+        if self.still_valid.is_some_and(|f| !f()) {
+            self.end(StreamEnd::Refused);
+            return true;
+        }
         if self.last_byte.get().elapsed() > self.idle {
             self.end(StreamEnd::Idle);
             return true;
@@ -2187,15 +2211,59 @@ extern "C" fn cancel_progress_cb(
     cancel_poll(clientp)
 }
 
+enum GuardedSinkError {
+    Failure(RequestFailure),
+    PreSendRefused,
+    Cancelled,
+}
+
+impl GuardedSinkError {
+    fn into_failure(self) -> RequestFailure {
+        match self {
+            Self::Failure(failure) => failure,
+            Self::PreSendRefused | Self::Cancelled => RequestError::Transport.into(),
+        }
+    }
+}
+
+impl From<RequestError> for GuardedSinkError {
+    fn from(error: RequestError) -> Self {
+        Self::Failure(error.into())
+    }
+}
+
+impl From<RequestFailure> for GuardedSinkError {
+    fn from(failure: RequestFailure) -> Self {
+        Self::Failure(failure)
+    }
+}
+
 struct CancelGuard<'a> {
     cancel: Option<&'a AtomicBool>,
     still_valid: Option<&'a (dyn Fn() -> bool + Sync)>,
 }
 
 impl CancelGuard<'_> {
-    fn aborted(&self) -> bool {
+    fn is_cancelled(&self) -> bool {
         self.cancel.is_some_and(|c| c.load(Ordering::Acquire))
-            || self.still_valid.is_some_and(|f| !f())
+    }
+
+    fn is_invalidated(&self) -> bool {
+        self.still_valid.is_some_and(|f| !f())
+    }
+
+    fn aborted(&self) -> bool {
+        self.is_cancelled() || self.is_invalidated()
+    }
+
+    fn pre_send_err(&self) -> Option<GuardedSinkError> {
+        if self.is_cancelled() {
+            Some(GuardedSinkError::Cancelled)
+        } else if self.is_invalidated() {
+            Some(GuardedSinkError::PreSendRefused)
+        } else {
+            None
+        }
     }
 }
 
@@ -2261,21 +2329,72 @@ pub fn stream_tls(
     cancel: &AtomicBool,
     on_bytes: &mut dyn FnMut(&[u8]) -> bool,
 ) -> StreamEnd {
+    stream_tls_impl(url, headers, tls, resolve, idle, cancel, None, on_bytes)
+}
+
+/// [`stream_tls`] that also polls `still_valid()` before dialling and during progress callbacks,
+/// returning [`StreamEnd::Refused`] when it flips `false`.
+#[allow(clippy::too_many_arguments)]
+#[track_caller]
+pub fn stream_tls_guarded(
+    url: &str,
+    headers: &[String],
+    tls: Tls<'_>,
+    resolve: Option<&str>,
+    idle: std::time::Duration,
+    cancel: &AtomicBool,
+    still_valid: &(dyn Fn() -> bool + Sync),
+    on_bytes: &mut dyn FnMut(&[u8]) -> bool,
+) -> StreamEnd {
+    stream_tls_impl(url, headers, tls, resolve, idle, cancel, Some(still_valid), on_bytes)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[track_caller]
+fn stream_tls_impl(
+    url: &str,
+    headers: &[String],
+    tls: Tls<'_>,
+    resolve: Option<&str>,
+    idle: std::time::Duration,
+    cancel: &AtomicBool,
+    still_valid: Option<&(dyn Fn() -> bool + Sync)>,
+    on_bytes: &mut dyn FnMut(&[u8]) -> bool,
+) -> StreamEnd {
     if !available() || !threaded_tls_ready() {
         return StreamEnd::Unsupported;
     }
     if cancel.load(Ordering::Acquire) {
         return StreamEnd::Cancelled;
     }
-    let sink = StreamSink::new(on_bytes, cancel, idle);
-    let result = request_tls_sink(url, headers, "GET", None, STREAM, false, None, tls, resolve, false, None, None, &SinkMode::Stream(&sink));
+    if still_valid.is_some_and(|f| !f()) {
+        return StreamEnd::Refused;
+    }
+    let sink = StreamSink::new(on_bytes, cancel, idle).with_still_valid(still_valid);
+    let result = request_tls_sink_guarded(
+        url,
+        headers,
+        "GET",
+        None,
+        STREAM,
+        false,
+        None,
+        tls,
+        resolve,
+        false,
+        Some(cancel),
+        still_valid,
+        &SinkMode::Stream(&sink),
+    );
     if let Some(end) = sink.ended() {
         return end;
     }
     match result {
         Ok(resp) if resp.ok() => StreamEnd::Closed,
         Ok(resp) => StreamEnd::Status(resp.status),
-        Err(failure) => StreamEnd::Transport(failure),
+        Err(GuardedSinkError::Cancelled) => StreamEnd::Cancelled,
+        Err(GuardedSinkError::PreSendRefused) => StreamEnd::Refused,
+        Err(GuardedSinkError::Failure(failure)) => StreamEnd::Transport(failure),
     }
 }
 
@@ -2322,12 +2441,28 @@ fn request_tls_evidence(
 
 #[allow(clippy::too_many_arguments)]
 #[track_caller]
-fn request_tls_evidence_with_cancel(
+fn request_tls_sink(
     url: &str, headers: &[String], verb: &str, body: Option<&[u8]>, t: Timeouts,
     follow_redirects: bool, max_body: Option<usize>, tls: Tls<'_>, resolve: Option<&str>,
     learn_pin: bool, cancel: Option<&AtomicBool>, still_valid: Option<&(dyn Fn() -> bool + Sync)>,
+    sink_mode: &SinkMode<'_, '_>,
 ) -> Result<Resp, RequestFailure> {
-    request_tls_sink(url, headers, verb, body, t, follow_redirects, max_body, tls, resolve, learn_pin, cancel, still_valid, &SinkMode::Buffer)
+    request_tls_sink_guarded(
+        url,
+        headers,
+        verb,
+        body,
+        t,
+        follow_redirects,
+        max_body,
+        tls,
+        resolve,
+        learn_pin,
+        cancel,
+        still_valid,
+        sink_mode,
+    )
+    .map_err(GuardedSinkError::into_failure)
 }
 
 /// Where a request's body goes: into the bounded in-memory [`BodySink`] a caller gets back as
@@ -2366,17 +2501,43 @@ impl Drop for FallbackWaitHookGuard {
     }
 }
 
+#[cfg(test)]
+static POST_PERFORM_HOOK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+struct PostPerformHookGuard;
+
+#[cfg(test)]
+impl PostPerformHookGuard {
+    fn install(hook: impl FnOnce() + Send + 'static) -> Self {
+        *POST_PERFORM_HOOK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(hook));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for PostPerformHookGuard {
+    fn drop(&mut self) {
+        *POST_PERFORM_HOOK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
 fn acquire_fallback_serial(
     guard: Option<&CancelGuard<'_>>,
-) -> Result<std::sync::MutexGuard<'static, ()>, RequestFailure> {
+) -> Result<std::sync::MutexGuard<'static, ()>, GuardedSinkError> {
     let Some(guard) = guard else {
         return Ok(CURL_FALLBACK_SERIAL
             .lock()
             .unwrap_or_else(|e| e.into_inner()));
     };
     loop {
-        if guard.aborted() {
-            return Err(RequestError::Transport.into());
+        if let Some(err) = guard.pre_send_err() {
+            return Err(err);
         }
         match CURL_FALLBACK_SERIAL.try_lock() {
             Ok(lock_guard) => return Ok(lock_guard),
@@ -2398,16 +2559,16 @@ fn acquire_fallback_serial(
 
 #[allow(clippy::too_many_arguments)]
 #[track_caller]
-fn request_tls_sink(
+fn request_tls_sink_guarded(
     url: &str, headers: &[String], verb: &str, body: Option<&[u8]>, t: Timeouts,
     follow_redirects: bool, max_body: Option<usize>, tls: Tls<'_>, resolve: Option<&str>,
     learn_pin: bool, cancel: Option<&AtomicBool>, still_valid: Option<&(dyn Fn() -> bool + Sync)>,
     sink_mode: &SinkMode<'_, '_>,
-) -> Result<Resp, RequestFailure> {
+) -> Result<Resp, GuardedSinkError> {
     let cancel_guard = (cancel.is_some() || still_valid.is_some())
         .then_some(CancelGuard { cancel, still_valid });
-    if cancel_guard.as_ref().is_some_and(CancelGuard::aborted) {
-        return Err(RequestError::Transport.into());
+    if let Some(err) = cancel_guard.as_ref().and_then(CancelGuard::pre_send_err) {
+        return Err(err);
     }
     let stream = match sink_mode {
         SinkMode::Buffer => None,
@@ -2494,7 +2655,7 @@ fn request_tls_sink(
     // header list the first handle owned): a failed TLS handshake sent nothing, and the second
     // attempt starts from nothing too. `body` is referenced, never consumed.
     // `Ok(None)` is a libcurl that would not be put in key or roots mode: nothing was sent.
-    let attempt = |mode: &keypin::Mode, t: Timeouts| -> Result<Option<Attempt>, RequestFailure> {
+    let attempt = |mode: &keypin::Mode, t: Timeouts, perform_entered: &mut bool| -> Result<Option<Attempt>, GuardedSinkError> {
         // A key-mode handshake was not strictly verified, so it never teaches a key. A roots-mode
         // one WAS (chain, dates and name, against public roots), so it may: the identity probe is
         // the call that learns, and on a firmware that needs the roots it would otherwise never
@@ -2749,10 +2910,24 @@ fn request_tls_sink(
                 );
             }
 
-            if cancel_guard.as_ref().is_some_and(CancelGuard::aborted) {
-                return Err(RequestError::Transport.into());
+            if let Some(err) = cancel_guard.as_ref().and_then(CancelGuard::pre_send_err) {
+                return Err(match err {
+                    GuardedSinkError::PreSendRefused if *perform_entered => {
+                        GuardedSinkError::Failure(RequestError::Transport.into())
+                    }
+                    other => other,
+                });
             }
+            *perform_entered = true;
             let mut rc = curl_easy_perform(easy.0);
+            #[cfg(test)]
+            if let Some(hook) = POST_PERFORM_HOOK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                hook();
+            }
             let mut code: c_long = 0;
             let info_rc = curl_easy_getinfo_long(easy.0, CURLINFO_RESPONSE_CODE, &mut code as *mut c_long);
             // Key mode asked libcurl to enforce the pin; a second, independent look at the key the
@@ -2809,14 +2984,22 @@ fn request_tls_sink(
     // what the failed strict handshake left, never a fresh full budget ([`remaining_budget`]).
     let started = std::time::Instant::now();
     let mut budget = t;
+    let mut perform_entered = false;
     let (done, final_mode) = loop {
         roots_tried |= matches!(mode, keypin::Mode::Roots { .. });
-        let Some(done) = attempt(&mode, budget)? else {
+        let Some(done) = attempt(&mode, budget, &mut perform_entered)? else {
             // libcurl would not be put in key or roots mode. Never relax anything: the request
             // fails as it would have (the failure that led here held), or, when the mode was the
             // latched START, goes strict after all.
-            if cancel_guard.as_ref().is_some_and(CancelGuard::aborted) {
-                return Err(RequestError::Transport.into());
+            if cancel_guard.as_ref().is_some_and(CancelGuard::is_cancelled) {
+                return Err(GuardedSinkError::Cancelled);
+            }
+            if cancel_guard.as_ref().is_some_and(CancelGuard::is_invalidated) {
+                return Err(if !perform_entered {
+                    GuardedSinkError::PreSendRefused
+                } else {
+                    GuardedSinkError::Failure(RequestError::Transport.into())
+                });
             }
             if let Some(key) = &key {
                 keypin::unlatch(key);
@@ -2829,8 +3012,13 @@ fn request_tls_sink(
                 }
             }
         };
-        if cancel_guard.as_ref().is_some_and(CancelGuard::aborted) {
-            return Err(RequestError::Transport.into());
+        if cancel_guard.as_ref().is_some_and(CancelGuard::is_cancelled) {
+            return Err(GuardedSinkError::Cancelled);
+        }
+        // Only abort for `!still_valid()` when the attempt did NOT complete cleanly (`done.rc != 0`);
+        // a completed `rc == 0` HTTP response must never be discarded or retried as pre-send.
+        if done.rc != 0 && cancel_guard.as_ref().is_some_and(CancelGuard::is_invalidated) {
+            return Err(GuardedSinkError::Failure(RequestError::Transport.into()));
         }
         if let Some(key) = &key {
             // The bundle did not answer for this host: end its latch, whatever follows.
@@ -2894,6 +3082,7 @@ fn request_tls_sink(
     // answered reports the strict one.
     finish_response(rc, info_rc, code, follow_redirects, max_body, sink, done_verify)
         .map(|resp| Resp { peer_pin, ..resp })
+        .map_err(GuardedSinkError::Failure)
 }
 
 /// What is left of `t`'s whole-request deadline after `elapsed`, as a millisecond deadline, for a
@@ -5028,7 +5217,7 @@ mod request_tests {
         let cancel_req = Arc::clone(&cancel);
         let valid_req = Arc::clone(&valid);
         let worker = std::thread::spawn(move || {
-            let resp = request_cancellable_guarded(
+            let outcome = request_cancellable_guarded(
                 &format!("https://127.0.0.1:{port}/player/proxy/response"),
                 &[],
                 "POST",
@@ -5040,7 +5229,7 @@ mod request_tests {
                 &cancel_req,
                 &|| valid_req.load(Ordering::Acquire),
             );
-            let _ = done_tx.send(resp.is_none());
+            let _ = done_tx.send(matches!(outcome, GuardedRequestOutcome::PreSendRefused));
         });
 
         if wait_rx
@@ -5056,8 +5245,11 @@ mod request_tests {
         // and cancel remains false.
         valid.store(false, Ordering::Release);
         match done_rx.recv_timeout(std::time::Duration::from_secs(1)) {
-            Ok(is_none) => {
-                assert!(is_none, "invalidated wait on fallback lock must return None");
+            Ok(is_pre_send_refused) => {
+                assert!(
+                    is_pre_send_refused,
+                    "invalidated wait on fallback lock must return PreSendRefused"
+                );
                 drop(held.take());
                 worker.join().unwrap();
             }
@@ -5071,6 +5263,204 @@ mod request_tests {
             matches!(srv.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
             "must never dial after still_valid becomes false during fallback lock wait"
         );
+    }
+
+    #[test]
+    fn request_cancellable_guarded_keeps_completed_response_when_still_valid_flips_false_after_send() {
+        use std::io::{Read, Write};
+        use std::sync::Arc;
+        let _serial = plx_base::testlock::serial();
+        if !global_init() {
+            return;
+        }
+        let srv = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = srv.local_addr().unwrap().port();
+        let cert = Arc::new(mint_cert(&["127.0.0.1"]));
+        let _ca = TestCaGuard::install(&cert.pem, "net-req-guarded-post-send");
+        let tls_cfg = cert.server_config();
+
+        let valid = Arc::new(AtomicBool::new(true));
+        let valid_hook = Arc::clone(&valid);
+        let _post_perform = PostPerformHookGuard::install(move || {
+            // Flip `still_valid()` to false immediately after `curl_easy_perform` finishes with
+            // the 200 response so any post-perform guard check sees `still_valid() == false`.
+            valid_hook.store(false, Ordering::Release);
+        });
+        let server = std::thread::spawn(move || {
+            let (sock, _) = plx_base::testnet::accept_client(&srv, plx_base::testnet::CLIENT_WAIT);
+            let mut tls = rustls::StreamOwned::new(
+                rustls::ServerConnection::new(tls_cfg).unwrap(),
+                sock,
+            );
+            let mut req = [0u8; 1024];
+            let n = tls.read(&mut req).unwrap();
+            assert!(n > 0);
+            tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .unwrap();
+            let _ = tls.flush();
+        });
+
+        let cancel = AtomicBool::new(false);
+        let outcome = request_cancellable_guarded(
+            &format!("https://127.0.0.1:{port}/player/proxy/response"),
+            &[],
+            "POST",
+            Some(b"<Response/>"),
+            API,
+            false,
+            None,
+            None,
+            &cancel,
+            &|| valid.load(Ordering::Acquire),
+        );
+        server.join().unwrap();
+        match outcome {
+            GuardedRequestOutcome::Response(resp) => {
+                assert_eq!(resp.status, 200);
+                assert_eq!(resp.body, b"ok");
+            }
+            other => panic!("completed 200 response must not be discarded when still_valid flips false: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn request_cancellable_guarded_returns_failed_not_pre_send_refused_when_invalidated_mid_transfer() {
+        use std::io::Read;
+        use std::sync::Arc;
+        let _serial = plx_base::testlock::serial();
+        if !global_init() {
+            return;
+        }
+        let srv = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = srv.local_addr().unwrap().port();
+        let cert = Arc::new(mint_cert(&["127.0.0.1"]));
+        let _ca = TestCaGuard::install(&cert.pem, "net-req-guarded-mid-transfer");
+        let tls_cfg = cert.server_config();
+
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (sock, _) = plx_base::testnet::accept_client(&srv, plx_base::testnet::CLIENT_WAIT);
+            let mut tls = rustls::StreamOwned::new(
+                rustls::ServerConnection::new(tls_cfg).unwrap(),
+                sock,
+            );
+            let mut req = [0u8; 1024];
+            let n = tls.read(&mut req).unwrap();
+            assert!(n > 0);
+            let _ = seen_tx.send(());
+            let _ = done_rx.recv_timeout(std::time::Duration::from_secs(10));
+        });
+
+        let cancel = AtomicBool::new(false);
+        let valid = Arc::new(AtomicBool::new(true));
+        let valid_w = Arc::clone(&valid);
+        let killer = std::thread::spawn(move || {
+            seen_rx
+                .recv_timeout(plx_base::testnet::CLIENT_WAIT)
+                .expect("server must read POST before revoking grant");
+            valid_w.store(false, Ordering::Release);
+        });
+        let outcome = request_cancellable_guarded(
+            &format!("https://127.0.0.1:{port}/player/proxy/response"),
+            &[],
+            "POST",
+            Some(b"<Response/>"),
+            Timeouts {
+                connect_s: 5,
+                total_s: 15,
+                ..API
+            },
+            false,
+            None,
+            None,
+            &cancel,
+            &|| valid.load(Ordering::Acquire),
+        );
+        killer.join().unwrap();
+        let _ = done_tx.send(());
+        server.join().unwrap();
+        assert!(
+            matches!(outcome, GuardedRequestOutcome::Failed),
+            "mid-transfer invalidation must return Failed (ambiguous), never PreSendRefused: {outcome:?}"
+        );
+    }
+
+    #[test]
+    fn stream_tls_guarded_returns_refused_before_dial_and_on_mid_stream_invalidation() {
+        use std::io::Read;
+        use std::sync::Arc;
+        let _serial = plx_base::testlock::serial();
+        if !global_init() {
+            return;
+        }
+        let srv = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = srv.local_addr().unwrap().port();
+        srv.set_nonblocking(true).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let pre_invalid = AtomicBool::new(false);
+        let end_pre = stream_tls_guarded(
+            &format!("https://127.0.0.1:{port}/player/proxy/poll"),
+            &[],
+            Tls::Ca,
+            None,
+            std::time::Duration::from_secs(10),
+            &cancel,
+            &|| pre_invalid.load(Ordering::Acquire),
+            &mut |_| true,
+        );
+        assert_eq!(end_pre, StreamEnd::Refused);
+        assert!(
+            matches!(srv.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "pre-invalidated stream_tls_guarded must not dial"
+        );
+
+        let cert = Arc::new(mint_cert(&["127.0.0.1"]));
+        let _ca = TestCaGuard::install(&cert.pem, "net-stream-guarded-mid");
+        let ca_path = test_ca_bundle::get().unwrap();
+        let tls_cfg = cert.server_config();
+        srv.set_nonblocking(false).unwrap();
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (sock, _) = plx_base::testnet::accept_client(&srv, plx_base::testnet::CLIENT_WAIT);
+            let mut tls = rustls::StreamOwned::new(
+                rustls::ServerConnection::new(tls_cfg).unwrap(),
+                sock,
+            );
+            let mut req = [0u8; 1024];
+            let n = tls.read(&mut req).unwrap();
+            assert!(n > 0);
+            let _ = seen_tx.send(());
+            let _ = done_rx.recv_timeout(std::time::Duration::from_secs(10));
+        });
+
+        let valid = Arc::new(AtomicBool::new(true));
+        let valid_w = Arc::clone(&valid);
+        let killer = std::thread::spawn(move || {
+            seen_rx
+                .recv_timeout(plx_base::testnet::CLIENT_WAIT)
+                .expect("server must receive poll before revoking grant");
+            valid_w.store(false, Ordering::Release);
+        });
+        let started = std::time::Instant::now();
+        let end_mid = stream_tls_guarded(
+            &format!("https://127.0.0.1:{port}/player/proxy/poll"),
+            &[],
+            Tls::CaBundle(&ca_path),
+            None,
+            std::time::Duration::from_secs(15),
+            &cancel,
+            &|| valid.load(Ordering::Acquire),
+            &mut |_| true,
+        );
+        let elapsed = started.elapsed();
+        killer.join().unwrap();
+        let _ = done_tx.send(());
+        server.join().unwrap();
+        assert_eq!(end_mid, StreamEnd::Refused);
+        assert!(elapsed < std::time::Duration::from_secs(4), "stream_tls_guarded took {elapsed:?}");
     }
 }
 

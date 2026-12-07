@@ -85,13 +85,21 @@ pub fn poll_once(
     let hdr_refs: Vec<&str> = hdrs.iter().map(String::as_str).collect();
     let mut buf = Vec::new();
     let mut overflowed = false;
-    let end = crate::http::stream(
+    let still_valid = || {
+        !client.data_io_disabled()
+            && expected_grant.map_or_else(
+                || client.has_token(),
+                |grant| client.has_token() && client.grant_epoch() == grant,
+            )
+    };
+    let end = crate::http::stream_if(
         client.origin(),
         &path,
         &hdr_refs,
         client.resolve_pin(),
         PROXY_POLL_IDLE,
         cancel,
+        &still_valid,
         &mut |chunk| {
             if buf.len().saturating_add(chunk.len()) > MAX_PROXY_POLL_BYTES {
                 overflowed = true;
@@ -111,6 +119,9 @@ pub fn poll_once(
         },
         crate::http::StreamEnd::Status(s) => ProxyPollOutcome::Status(s),
         crate::http::StreamEnd::Cancelled => ProxyPollOutcome::Cancelled,
+        crate::http::StreamEnd::Refused if expected_grant.is_some() && !still_valid() => {
+            ProxyPollOutcome::StaleGrant
+        }
         crate::http::StreamEnd::Consumer
         | crate::http::StreamEnd::Idle
         | crate::http::StreamEnd::Refused

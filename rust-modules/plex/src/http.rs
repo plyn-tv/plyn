@@ -134,6 +134,35 @@ impl RequestOutcome {
     }
 }
 
+/// Outcome of [`post_body_cancellable_if`], preserving pre-send refusal vs explicit cancellation
+/// vs an ambiguous mid-transfer failure vs a completed HTTP reply.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PostIfOutcome {
+    Response(Reply),
+    PreSendRefused,
+    Cancelled,
+    Transport,
+}
+
+enum InnerOutcome {
+    Response(Reply),
+    Deadline,
+    PreSendRefused,
+    Cancelled,
+    Transport(Option<plx_net::net::RequestFailure>),
+}
+
+impl InnerOutcome {
+    fn into_request_outcome(self) -> RequestOutcome {
+        match self {
+            Self::Response(reply) => RequestOutcome::Response(reply),
+            Self::Deadline => RequestOutcome::Deadline,
+            Self::PreSendRefused | Self::Cancelled => RequestOutcome::Transport(None),
+            Self::Transport(failure) => RequestOutcome::Transport(failure),
+        }
+    }
+}
+
 impl Reply {
     /// 2xx. The fold `stream.rs`'s one-shot wrappers used to apply for every caller, now written
     /// where it is actually wanted.
@@ -243,7 +272,9 @@ pub fn post_body_cancellable(
 }
 
 /// [`post_body_cancellable`] that also aborts whenever `still_valid()` returns `false`
-/// (before opening and during stalled transfers over both plaintext and TLS).
+/// (before opening and during stalled transfers over both plaintext and TLS), distinguishing a
+/// guaranteed pre-send refusal from an ambiguous mid-transfer failure and never discarding a
+/// completed HTTP reply.
 #[track_caller]
 pub(crate) fn post_body_cancellable_if(
     origin: &Origin,
@@ -253,8 +284,8 @@ pub(crate) fn post_body_cancellable_if(
     pin: Option<&ResolvePin>,
     cancel: &std::sync::atomic::AtomicBool,
     still_valid: &(dyn Fn() -> bool + Sync),
-) -> Option<Reply> {
-    request_with(
+) -> PostIfOutcome {
+    match request_with_inner(
         origin,
         path,
         Method::Post,
@@ -264,8 +295,12 @@ pub(crate) fn post_body_cancellable_if(
         Some(cancel),
         Some(still_valid),
         pin,
-    )
-    .response()
+    ) {
+        InnerOutcome::Response(reply) => PostIfOutcome::Response(reply),
+        InnerOutcome::PreSendRefused => PostIfOutcome::PreSendRefused,
+        InnerOutcome::Cancelled => PostIfOutcome::Cancelled,
+        InnerOutcome::Deadline | InnerOutcome::Transport(_) => PostIfOutcome::Transport,
+    }
 }
 
 /// A PMS request whose response size is content-dependent. Only the TLS arm differs from
@@ -404,6 +439,33 @@ fn request_with(
     still_valid: Option<&(dyn Fn() -> bool + Sync)>,
     pin: Option<&ResolvePin>,
 ) -> RequestOutcome {
+    request_with_inner(
+        origin,
+        path,
+        method,
+        headers,
+        body_policy,
+        req_body,
+        cancel,
+        still_valid,
+        pin,
+    )
+    .into_request_outcome()
+}
+
+#[allow(clippy::too_many_arguments)]
+#[track_caller]
+fn request_with_inner(
+    origin: &Origin,
+    path: &str,
+    method: Method,
+    headers: &[&str],
+    body_policy: BodyPolicy,
+    req_body: Option<&[u8]>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    still_valid: Option<&(dyn Fn() -> bool + Sync)>,
+    pin: Option<&ResolvePin>,
+) -> InnerOutcome {
     // This is the single dispatch chokepoint for every PMS/plex.tv REST call, plaintext or TLS
     // (`stream_under` is its streaming twin, with the same guard and credential gate).
     // A frame-thread caller landing here blocks on SO_RCVTIMEO (up to 15s) with the HUD frozen; the
@@ -420,13 +482,14 @@ fn request_with(
     // line, and the per-(label, site) dedupe keeps one report per caller.
     let _guard =
         plx_base::task::assert_may_block(const { &plx_base::task::BlockingLabel::new("PMS HTTP") });
-    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
-        || still_valid.is_some_and(|f| !f())
-    {
-        return RequestOutcome::Transport(None);
+    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+        return InnerOutcome::Cancelled;
+    }
+    if still_valid.is_some_and(|f| !f()) {
+        return InnerOutcome::PreSendRefused;
     }
     if !credential_transport_allowed(origin, path, headers) {
-        return RequestOutcome::Transport(None);
+        return InnerOutcome::PreSendRefused;
     }
     match origin.scheme() {
         // The plaintext arm dials the literal it is given; a pin belongs to a TLS NAME only.
@@ -516,9 +579,46 @@ pub fn stream(
     cancel: &std::sync::atomic::AtomicBool,
     on_bytes: &mut dyn FnMut(&[u8]) -> bool,
 ) -> StreamEnd {
-    stream_under(CredentialPolicy::build(), origin, path, headers, pin, idle, cancel, on_bytes)
+    stream_under(
+        CredentialPolicy::build(),
+        origin,
+        path,
+        headers,
+        pin,
+        idle,
+        cancel,
+        on_bytes,
+    )
 }
 
+/// [`stream`] that also polls `still_valid()` before dialling and during progress/checkpoints,
+/// returning [`StreamEnd::Refused`] when it flips `false`.
+#[allow(clippy::too_many_arguments)]
+#[track_caller]
+pub(crate) fn stream_if(
+    origin: &Origin,
+    path: &str,
+    headers: &[&str],
+    pin: Option<&ResolvePin>,
+    idle: std::time::Duration,
+    cancel: &std::sync::atomic::AtomicBool,
+    still_valid: &(dyn Fn() -> bool + Sync),
+    on_bytes: &mut dyn FnMut(&[u8]) -> bool,
+) -> StreamEnd {
+    stream_under_guarded(
+        CredentialPolicy::build(),
+        origin,
+        path,
+        headers,
+        pin,
+        idle,
+        cancel,
+        Some(still_valid),
+        on_bytes,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 #[track_caller]
 fn stream_under(
     policy: CredentialPolicy,
@@ -530,33 +630,79 @@ fn stream_under(
     cancel: &std::sync::atomic::AtomicBool,
     on_bytes: &mut dyn FnMut(&[u8]) -> bool,
 ) -> StreamEnd {
+    stream_under_guarded(policy, origin, path, headers, pin, idle, cancel, None, on_bytes)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[track_caller]
+fn stream_under_guarded(
+    policy: CredentialPolicy,
+    origin: &Origin,
+    path: &str,
+    headers: &[&str],
+    pin: Option<&ResolvePin>,
+    idle: std::time::Duration,
+    cancel: &std::sync::atomic::AtomicBool,
+    still_valid: Option<&(dyn Fn() -> bool + Sync)>,
+    on_bytes: &mut dyn FnMut(&[u8]) -> bool,
+) -> StreamEnd {
     let _guard =
         plx_base::task::assert_may_block(const { &plx_base::task::BlockingLabel::new("PMS HTTP") });
+    if cancel.load(std::sync::atomic::Ordering::Acquire) {
+        return StreamEnd::Cancelled;
+    }
+    if still_valid.is_some_and(|f| !f()) {
+        return StreamEnd::Refused;
+    }
     if !credential_transport_allowed_under(policy, origin, path, headers) {
         return StreamEnd::Refused;
     }
     let owned: Vec<String> = headers.iter().map(|h| (*h).to_string()).collect();
     match origin.scheme() {
-        Scheme::Http => plx_net::stream::http_stream_plain(
-            origin.host(),
-            origin.port(),
-            path,
-            &owned,
-            idle,
-            cancel,
-            on_bytes,
-        ),
-        Scheme::Https => {
-            let (url, resolve) = url_and_resolve(origin, path, pin);
-            plx_net::net::stream_tls(
-                &url,
+        Scheme::Http => match still_valid {
+            Some(valid) => plx_net::stream::http_stream_plain_guarded(
+                origin.host(),
+                origin.port(),
+                path,
                 &owned,
-                plx_net::net::Tls::Ca,
-                resolve.as_deref(),
+                idle,
+                cancel,
+                valid,
+                on_bytes,
+            ),
+            None => plx_net::stream::http_stream_plain(
+                origin.host(),
+                origin.port(),
+                path,
+                &owned,
                 idle,
                 cancel,
                 on_bytes,
-            )
+            ),
+        },
+        Scheme::Https => {
+            let (url, resolve) = url_and_resolve(origin, path, pin);
+            match still_valid {
+                Some(valid) => plx_net::net::stream_tls_guarded(
+                    &url,
+                    &owned,
+                    plx_net::net::Tls::Ca,
+                    resolve.as_deref(),
+                    idle,
+                    cancel,
+                    valid,
+                    on_bytes,
+                ),
+                None => plx_net::net::stream_tls(
+                    &url,
+                    &owned,
+                    plx_net::net::Tls::Ca,
+                    resolve.as_deref(),
+                    idle,
+                    cancel,
+                    on_bytes,
+                ),
+            }
         }
     }
 }
@@ -631,7 +777,7 @@ fn plaintext(
     req_body: Option<&[u8]>,
     cancel: Option<&std::sync::atomic::AtomicBool>,
     still_valid: Option<&(dyn Fn() -> bool + Sync)>,
-) -> RequestOutcome {
+) -> InnerOutcome {
     // The raw socket takes ONE `extra` blob, CRLF-terminated per line and CRLF-terminated at the
     // end — it is spliced straight into the request head, after `net::headers` has checked it. Control-plane is one-shot: send
     // `Connection: close` so PMS does not wait for a second request on an fd we are about to
@@ -653,10 +799,10 @@ fn plaintext(
         s
     };
     let Ok(host_c) = std::ffi::CString::new(origin.host()) else {
-        return RequestOutcome::Transport(None);
+        return InnerOutcome::Transport(None);
     };
     let Ok(path_c) = std::ffi::CString::new(path) else {
-        return RequestOutcome::Transport(None);
+        return InnerOutcome::Transport(None);
     };
     let extra_c = std::ffi::CString::new(extra).ok();
     let extra_ptr = extra_c.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
@@ -680,7 +826,7 @@ fn plaintext(
         ),
         BodyPolicy::Deadline { at } => {
             if std::time::Instant::now() >= at {
-                return RequestOutcome::Deadline;
+                return InnerOutcome::Deadline;
             }
             let (effective, owner) = deadline_liveness
                 .map_or((at, DeadlineOwner::Caller), |liveness| {
@@ -703,8 +849,8 @@ fn plaintext(
                 }
                 Err(plx_net::stream::HttpOpenError::Deadline) => {
                     return match owner {
-                        DeadlineOwner::Caller => RequestOutcome::Deadline,
-                        DeadlineOwner::Liveness => RequestOutcome::Transport(None),
+                        DeadlineOwner::Caller => InnerOutcome::Deadline,
+                        DeadlineOwner::Liveness => InnerOutcome::Transport(None),
                     };
                 }
                 // `Stopped` cannot occur: this request has no checkpoint.
@@ -713,13 +859,16 @@ fn plaintext(
                     | plx_net::stream::HttpOpenError::Stopped
                     | plx_net::stream::HttpOpenError::Transport,
                 ) => {
-                    return RequestOutcome::Transport(None);
+                    return InnerOutcome::Transport(None);
                 }
             }
         }
         _ => {
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+                return InnerOutcome::Cancelled;
+            }
             if still_valid.is_some_and(|f| !f()) {
-                return RequestOutcome::Transport(None);
+                return InnerOutcome::PreSendRefused;
             }
             match (req_body, cancel.is_some() || still_valid.is_some()) {
                 (Some(payload), true) => {
@@ -837,19 +986,20 @@ fn plaintext(
             };
             if n < 0 {
                 recv_err = true;
-                if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
-                    || still_valid.is_some_and(|f| !f())
+                if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+                    deadline_failure = Some(InnerOutcome::Cancelled);
+                } else if still_valid.is_some_and(|f| !f())
                     || n == plx_net::stream::HTTP_READ_STOPPED
                 {
-                    deadline_failure = Some(RequestOutcome::Transport(None));
+                    deadline_failure = Some(InnerOutcome::Transport(None));
                 } else if matches!(body_policy, BodyPolicy::Deadline { .. }) {
                     deadline_failure = Some(if n == plx_net::stream::HTTP_READ_DEADLINE {
                         match read_deadline_owner.unwrap_or(DeadlineOwner::Caller) {
-                            DeadlineOwner::Caller => RequestOutcome::Deadline,
-                            DeadlineOwner::Liveness => RequestOutcome::Transport(None),
+                            DeadlineOwner::Caller => InnerOutcome::Deadline,
+                            DeadlineOwner::Liveness => InnerOutcome::Transport(None),
                         }
                     } else {
-                        RequestOutcome::Transport(None)
+                        InnerOutcome::Transport(None)
                     });
                 }
                 break;
@@ -881,23 +1031,25 @@ fn plaintext(
     }
     if overflowed {
         plx_base::eventlog::log("http: response exceeded body limit");
-        return RequestOutcome::Transport(None);
+        return InnerOutcome::Transport(None);
     }
     if matches!(body_policy, BodyPolicy::Deadline { .. })
         && opened == 0
         && content_length >= 0
         && (body.len() as i64) < content_length
     {
-        return RequestOutcome::Transport(None);
+        return InnerOutcome::Transport(None);
     }
     // A status of 0 is not something a server sent — it is what `http_open`'s parser leaves when
     // the connection never produced an `HTTP/1.x NNN` line at all, i.e. a transport failure. It
     // must not reach a caller as a "response", because `classify` would read it as `Unreachable`
     // by luck rather than by decision, and `Reply::ok` would read it as a refusal.
-    if status == 0 {
-        RequestOutcome::Transport(None)
+    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+        InnerOutcome::Cancelled
+    } else if status == 0 {
+        InnerOutcome::Transport(None)
     } else {
-        RequestOutcome::Response(Reply { status, body, peer_pin: None })
+        InnerOutcome::Response(Reply { status, body, peer_pin: None })
     }
 }
 
@@ -929,7 +1081,7 @@ fn tls(
     cancel: Option<&std::sync::atomic::AtomicBool>,
     still_valid: Option<&(dyn Fn() -> bool + Sync)>,
     pin: Option<&ResolvePin>,
-) -> RequestOutcome {
+) -> InnerOutcome {
     let (url, resolve) = url_and_resolve(origin, path, pin);
     let owned: Vec<String> = headers.iter().map(|h| (*h).to_string()).collect();
     // A POST carries a body even when that body is empty — the Plex control plane's POSTs put
@@ -942,7 +1094,7 @@ fn tls(
         BodyPolicy::Deadline { at } => {
             let now = std::time::Instant::now();
             if now >= at {
-                return RequestOutcome::Deadline;
+                return InnerOutcome::Deadline;
             }
             let remaining = at.saturating_duration_since(now);
             let reserve_us = remaining.as_micros();
@@ -991,8 +1143,8 @@ fn tls(
     // `FOLLOWLOCATION` off also makes the TLS arm's 3xx semantics match the plaintext arm.
     let learn_pin = matches!(body_policy, BodyPolicy::Probe { learn_pin: true, .. });
     if let Some(cancel_flag) = cancel {
-        let resp = match still_valid {
-            Some(valid) => plx_net::net::request_cancellable_guarded(
+        return match still_valid {
+            Some(valid) => match plx_net::net::request_cancellable_guarded(
                 &url,
                 &owned,
                 method.as_str(),
@@ -1003,8 +1155,17 @@ fn tls(
                 resolve.as_deref(),
                 cancel_flag,
                 valid,
-            ),
-            None => plx_net::net::request_cancellable(
+            ) {
+                plx_net::net::GuardedRequestOutcome::Response(r) => InnerOutcome::Response(Reply {
+                    status: r.status as i32,
+                    body: r.body,
+                    peer_pin: r.peer_pin,
+                }),
+                plx_net::net::GuardedRequestOutcome::PreSendRefused => InnerOutcome::PreSendRefused,
+                plx_net::net::GuardedRequestOutcome::Cancelled => InnerOutcome::Cancelled,
+                plx_net::net::GuardedRequestOutcome::Failed => InnerOutcome::Transport(None),
+            },
+            None => match plx_net::net::request_cancellable(
                 &url,
                 &owned,
                 method.as_str(),
@@ -1014,15 +1175,17 @@ fn tls(
                 max_body,
                 resolve.as_deref(),
                 cancel_flag,
-            ),
-        };
-        return match resp {
-            Some(r) => RequestOutcome::Response(Reply {
-                status: r.status as i32,
-                body: r.body,
-                peer_pin: r.peer_pin,
-            }),
-            None => RequestOutcome::Transport(None),
+            ) {
+                Some(r) => InnerOutcome::Response(Reply {
+                    status: r.status as i32,
+                    body: r.body,
+                    peer_pin: r.peer_pin,
+                }),
+                None if cancel_flag.load(std::sync::atomic::Ordering::Acquire) => {
+                    InnerOutcome::Cancelled
+                }
+                None => InnerOutcome::Transport(None),
+            },
         };
     }
     match plx_net::net::request_result_evidence(
@@ -1036,15 +1199,15 @@ fn tls(
         resolve.as_deref(),
         learn_pin,
     ) {
-        Ok(r) => RequestOutcome::Response(Reply {
+        Ok(r) => InnerOutcome::Response(Reply {
             status: r.status as i32,
             body: r.body,
             peer_pin: r.peer_pin,
         }),
         Err(failure) if failure.cause == plx_net::net::RequestError::TimedOut && caller_owns_timeout => {
-            RequestOutcome::Deadline
+            InnerOutcome::Deadline
         }
-        Err(failure) => RequestOutcome::Transport(Some(failure)),
+        Err(failure) => InnerOutcome::Transport(Some(failure)),
     }
 }
 

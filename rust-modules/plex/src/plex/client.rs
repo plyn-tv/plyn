@@ -991,7 +991,7 @@ impl Client {
         let owned = self.pms_headers(headers);
         let headers: Vec<&str> = owned.iter().map(String::as_str).collect();
         let still_valid = || {
-            self.may_send()
+            !self.data_io_disabled.load(Relaxed)
                 && expected_grant.map_or_else(
                     || self.has_token(),
                     |expected| self.has_token() && self.grant_epoch() == expected,
@@ -1006,12 +1006,10 @@ impl Client {
             cancel,
             &still_valid,
         ) {
-            Some(reply) => PostGrantOutcome::Status(reply.status),
-            None if cancel.load(std::sync::atomic::Ordering::Acquire) => {
-                PostGrantOutcome::Cancelled
-            }
-            None if !still_valid() => PostGrantOutcome::PreSendRefused,
-            None => PostGrantOutcome::Transport,
+            http::PostIfOutcome::Response(reply) => PostGrantOutcome::Status(reply.status),
+            http::PostIfOutcome::PreSendRefused => PostGrantOutcome::PreSendRefused,
+            http::PostIfOutcome::Cancelled => PostGrantOutcome::Cancelled,
+            http::PostIfOutcome::Transport => PostGrantOutcome::Transport,
         }
     }
 

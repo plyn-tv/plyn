@@ -1370,6 +1370,44 @@ pub fn http_stream_plain(
     cancel: &std::sync::atomic::AtomicBool,
     on_bytes: &mut dyn FnMut(&[u8]) -> bool,
 ) -> crate::net::StreamEnd {
+    http_stream_plain_impl(host, port, path, headers, idle, cancel, None, on_bytes)
+}
+
+/// [`http_stream_plain`] that also checks `still_valid()` before dialling and at checkpoints,
+/// returning [`crate::net::StreamEnd::Refused`] when it flips `false`.
+pub fn http_stream_plain_guarded(
+    host: &str,
+    port: c_int,
+    path: &str,
+    headers: &[String],
+    idle: std::time::Duration,
+    cancel: &std::sync::atomic::AtomicBool,
+    still_valid: &(dyn Fn() -> bool + Sync),
+    on_bytes: &mut dyn FnMut(&[u8]) -> bool,
+) -> crate::net::StreamEnd {
+    http_stream_plain_impl(
+        host,
+        port,
+        path,
+        headers,
+        idle,
+        cancel,
+        Some(still_valid),
+        on_bytes,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn http_stream_plain_impl(
+    host: &str,
+    port: c_int,
+    path: &str,
+    headers: &[String],
+    idle: std::time::Duration,
+    cancel: &std::sync::atomic::AtomicBool,
+    still_valid: Option<&(dyn Fn() -> bool + Sync)>,
+    on_bytes: &mut dyn FnMut(&[u8]) -> bool,
+) -> crate::net::StreamEnd {
     use crate::net::{RequestError, StreamEnd};
     let transport = || StreamEnd::Transport(RequestError::Transport.into());
     let mut extra = String::new();
@@ -1382,16 +1420,48 @@ pub fn http_stream_plain(
     else {
         return transport();
     };
-    let mut gate = CancelIdle { cancel, idle, last: Instant::now(), why: None };
+    if cancel.load(Ordering::Acquire) {
+        return StreamEnd::Cancelled;
+    }
+    if still_valid.is_some_and(|f| !f()) {
+        return StreamEnd::Refused;
+    }
+    let mut gate = CancelIdle {
+        cancel,
+        idle,
+        last: Instant::now(),
+        why: None,
+    };
     if gate.check() == Flow::Stop {
         return gate.why.unwrap_or(StreamEnd::Cancelled);
     }
     let recv_ms = c_int::try_from(idle.as_millis().saturating_add(5_000)).unwrap_or(c_int::MAX);
     let mut hs = http_stream_boxed();
-    let opened = http_open_stream_result(&mut *hs, host_c.as_ptr(), port, path_c.as_ptr(), extra_c.as_ptr(), recv_ms, &mut gate);
+    let opened = http_open_with_timeouts_and_body_guarded(
+        &mut *hs,
+        host_c.as_ptr(),
+        port,
+        path_c.as_ptr(),
+        extra_c.as_ptr(),
+        "GET",
+        CONNECT_TIMEOUT_MS,
+        recv_ms,
+        MEDIA_SEND_TIMEOUT_MS,
+        None,
+        false,
+        &mut gate,
+        None,
+        still_valid,
+    );
     let end = match opened {
         Err(HttpOpenError::Status(status)) => StreamEnd::Status(u16::try_from(status).unwrap_or(0)),
-        Err(HttpOpenError::Stopped) => gate.why.unwrap_or(StreamEnd::Cancelled),
+        Err(HttpOpenError::Stopped) => gate.why.unwrap_or_else(|| {
+            if still_valid.is_some_and(|f| !f()) {
+                StreamEnd::Refused
+            } else {
+                StreamEnd::Cancelled
+            }
+        }),
         Err(_) => transport(),
         Ok(()) => {
             let mut buf = vec![0u8; 8192];
@@ -1457,6 +1527,7 @@ fn http_open_with_timeouts(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn http_open_with_timeouts_and_body(
     hs: *mut HttpStream,
     host: *const c_char,
@@ -1472,6 +1543,47 @@ fn http_open_with_timeouts_and_body(
     checkpoint: &mut dyn Checkpoint,
     body: Option<&[u8]>,
 ) -> Result<(), HttpOpenError> {
+    http_open_with_timeouts_and_body_guarded(
+        hs,
+        host,
+        port,
+        path,
+        extra,
+        method,
+        connect_timeout_ms,
+        recv_timeout_ms,
+        send_timeout_ms,
+        open_deadline,
+        restore_media_timeouts,
+        checkpoint,
+        body,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn http_open_with_timeouts_and_body_guarded(
+    hs: *mut HttpStream,
+    host: *const c_char,
+    port: c_int,
+    path: *const c_char,
+    extra: *const c_char,
+    method: &str,
+    connect_timeout_ms: c_int,
+    recv_timeout_ms: c_int,
+    send_timeout_ms: c_int,
+    open_deadline: Option<Instant>,
+    restore_media_timeouts: bool,
+    checkpoint: &mut dyn Checkpoint,
+    body: Option<&[u8]>,
+    pre_send_valid: Option<&(dyn Fn() -> bool + Sync)>,
+) -> Result<(), HttpOpenError> {
+    if pre_send_valid.is_some_and(|f| !f()) {
+        if !hs.is_null() {
+            unsafe { close_owned(&*hs) };
+        }
+        return Err(HttpOpenError::Stopped);
+    }
     if hs.is_null() || host.is_null() || path.is_null() {
         return Err(HttpOpenError::Transport);
     }
@@ -1612,6 +1724,9 @@ fn http_open_with_timeouts_and_body(
         if hs.interrupted() {
             return Err(HttpOpenError::Aborted); // torn down while resolving; no descriptor existed
         }
+        if pre_send_valid.is_some_and(|f| !f()) {
+            return Err(HttpOpenError::Stopped);
+        }
         let base_connect_ms = connect_timeout_ms.max(1);
         let (connect_budget_ms, caller_deadline_is_connect_ceiling) = match open_deadline {
             Some(at) => {
@@ -1645,6 +1760,10 @@ fn http_open_with_timeouts_and_body(
         if hs.interrupted() {
             close_owned(hs); // connected through a teardown: retire it rather than send on it
             return Err(HttpOpenError::Aborted);
+        }
+        if pre_send_valid.is_some_and(|f| !f()) {
+            close_owned(hs);
+            return Err(HttpOpenError::Stopped);
         }
         let one: c_int = 1;
         libc::setsockopt(

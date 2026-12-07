@@ -2952,7 +2952,8 @@ unsafe fn execute_companion_effects(
             | CompanionEffect::SendGdmMulticast { .. }
             | CompanionEffect::SendGdmUnicast { .. }
             | CompanionEffect::PostSubscriberTimeline { .. }
-            | CompanionEffect::ProxyReply { .. } => {}
+            | CompanionEffect::ProxyReply { .. }
+            | CompanionEffect::PostProxyTimeline { .. } => {}
             CompanionEffect::PlayMedia(PlayMediaCommand {
                 machine_id,
                 rk,

@@ -1,5 +1,6 @@
-//! Outbound Plex Media Server Companion long-poll (`/player/proxy/poll`) and reply
-//! (`/player/proxy/response`) client for owned, non-ephemeral servers.
+//! Outbound Plex Media Server Companion long-poll (`/player/proxy/poll`), reply
+//! (`/player/proxy/response`), and timeline push (`/player/proxy/timeline`) client for owned,
+//! non-ephemeral servers.
 //!
 //! Against Plex Media Server `1.43.5`:
 //! * `GET /player/proxy/poll` sends `client.pms_headers` (the seven `identity_fields` plus
@@ -7,7 +8,10 @@
 //!   plus `wait=1`, `commandID`, `deviceClass=tv`, `protocolVersion=3`, and
 //!   `protocolCapabilities=timeline,playback,navigation,mirror,playqueues`.
 //! * `POST /player/proxy/response` correlates by `?commandID=<id>` (and optional
-//!   `X-Plex-Target-Client-Identifier`) and carries the raw XML response body (`&[]` on `204`).
+//!   `X-Plex-Target-Client-Identifier`) and carries `application/x-www-form-urlencoded`
+//!   `response=<url-encoded XML>` (or empty body on `204`).
+//! * `POST /player/proxy/timeline` correlates by `?commandID=<id>` and carries
+//!   `application/x-www-form-urlencoded` `timeline=<url-encoded XML>`.
 
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
@@ -138,13 +142,26 @@ pub enum ProxySendOutcome {
     Failed,
 }
 
+fn map_post_grant_outcome(outcome: super::client::PostGrantOutcome) -> ProxySendOutcome {
+    match outcome {
+        super::client::PostGrantOutcome::Status(status) if (200..300).contains(&status) => {
+            ProxySendOutcome::Sent
+        }
+        super::client::PostGrantOutcome::Status(_) | super::client::PostGrantOutcome::Transport => {
+            ProxySendOutcome::Failed
+        }
+        super::client::PostGrantOutcome::PreSendRefused => ProxySendOutcome::StaleGrant,
+        super::client::PostGrantOutcome::Cancelled => ProxySendOutcome::Cancelled,
+    }
+}
+
 /// Post a Companion command reply back to PMS via `POST /player/proxy/response?commandID=<id>`.
 pub fn send_proxy_response(
     client: &super::Client,
     proxy_cmd_id: &str,
     target_client_id: Option<&str>,
     reply_status: u16,
-    content_type: &str,
+    _content_type: &str,
     body: &[u8],
     expected_grant: Option<u32>,
     cancel: &AtomicBool,
@@ -162,28 +179,50 @@ pub fn send_proxy_response(
             target_client_id.unwrap_or(""),
         )
         .build();
-    let ct = content_type.trim();
-    let is_xml = reply_status != 204
-        && (ct.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("text/xml"))
-            || ct
-                .get(..15)
-                .is_some_and(|p| p.eq_ignore_ascii_case("application/xml")));
-    let hdrs: &[&str] = if is_xml {
-        &["Content-Type: text/xml; charset=utf-8"]
+    let form_body = if reply_status == 204 || body.is_empty() {
+        None
     } else {
-        &[]
+        Some(format!("response={}", super::urlenc_str(&String::from_utf8_lossy(body))))
     };
-    let payload = if reply_status == 204 { &[][..] } else { body };
-    match client.post_body_cancellable_for_grant(&path, hdrs, payload, expected_grant, cancel) {
-        super::client::PostGrantOutcome::Status(status) if (200..300).contains(&status) => {
-            ProxySendOutcome::Sent
-        }
-        super::client::PostGrantOutcome::Status(_) | super::client::PostGrantOutcome::Transport => {
-            ProxySendOutcome::Failed
-        }
-        super::client::PostGrantOutcome::PreSendRefused => ProxySendOutcome::StaleGrant,
-        super::client::PostGrantOutcome::Cancelled => ProxySendOutcome::Cancelled,
+    let (hdrs, payload): (&[&str], &[u8]) = match form_body.as_ref() {
+        Some(form) => (
+            &["Content-Type: application/x-www-form-urlencoded"],
+            form.as_bytes(),
+        ),
+        None => (&[], &[]),
+    };
+    map_post_grant_outcome(client.post_body_cancellable_for_grant(
+        &path,
+        hdrs,
+        payload,
+        expected_grant,
+        cancel,
+    ))
+}
+
+/// Publish a Companion timeline XML update to PMS via `POST /player/proxy/timeline?commandID=<id>`.
+pub fn send_proxy_timeline(
+    client: &super::Client,
+    command_id: i64,
+    timeline_xml: &str,
+    expected_grant: Option<u32>,
+    cancel: &AtomicBool,
+) -> ProxySendOutcome {
+    if cancel.load(std::sync::atomic::Ordering::Acquire) {
+        return ProxySendOutcome::Cancelled;
     }
+    let path = super::client::QueryBuilder::new("/player/proxy/timeline")
+        .int("commandID", command_id.max(0))
+        .build();
+    let form = format!("timeline={}", super::urlenc_str(timeline_xml));
+    let hdrs: &[&str] = &["Content-Type: application/x-www-form-urlencoded"];
+    map_post_grant_outcome(client.post_body_cancellable_for_grant(
+        &path,
+        hdrs,
+        form.as_bytes(),
+        expected_grant,
+        cancel,
+    ))
 }
 
 #[cfg(test)]
@@ -513,8 +552,18 @@ mod tests {
             "{resp_xml_req}"
         );
         assert!(
-            resp_xml_req.ends_with(std::str::from_utf8(reply_xml).unwrap()),
-            "must send raw XML body without HTTP status/header lines: {resp_xml_req}"
+            resp_xml_req
+                .to_ascii_lowercase()
+                .contains("content-type: application/x-www-form-urlencoded"),
+            "must send form-urlencoded content type: {resp_xml_req}"
+        );
+        let expected_form = format!(
+            "response={}",
+            crate::plex::urlenc_str(std::str::from_utf8(reply_xml).unwrap())
+        );
+        assert!(
+            resp_xml_req.ends_with(&expected_form),
+            "must send form-encoded response=<url-encoded XML>: {resp_xml_req}"
         );
         let resp_204_req = String::from_utf8_lossy(&reqs[2]);
         assert!(
@@ -669,5 +718,77 @@ mod tests {
             ProxySendOutcome::Sent
         );
         assert_eq!(obs.accepted(), 2);
+    }
+
+    #[test]
+    fn send_proxy_timeline_posts_form_encoded_xml_and_enforces_grant_and_cancel() {
+        let _serial = plx_base::testlock::serial();
+        if !plx_net::net::global_init() {
+            return;
+        }
+        let cert = std::sync::Arc::new(plx_net::net::mint_ca_issued_cert(
+            &["127-0-0-1.test.plex.direct"],
+            plx_net::net::ymd_from_now(-1),
+            plx_net::net::ymd_from_now(30),
+        ));
+        let _roots =
+            plx_net::net::keypin::test_roots::Guard::install(&cert.pem, "companion-proxy-tl");
+        let _ca = plx_net::net::TestCaGuard::install(&cert.pem, "companion-proxy-tl-ca");
+        let obs = plx_net::net::spawn_scripted(
+            cert,
+            [("/player/proxy/timeline", plx_net::net::Reply::status(200))],
+        );
+        let key = format!("127-0-0-1.test.plex.direct:{}", obs.port);
+        let _scoped = plx_net::net::keypin::Scoped::watch(&key);
+        let pin = super::super::origin::ResolvePin::for_test(
+            "127-0-0-1.test.plex.direct",
+            obs.port as i32,
+            "127.0.0.1".parse().unwrap(),
+        );
+        let client = Client::new(
+            ServerId::from_raw(4),
+            "m-tl",
+            Origin::parse(&format!("https://127-0-0-1.test.plex.direct:{}", obs.port)).unwrap(),
+            "tok-tl",
+            "cid-tl",
+        )
+        .with_resolve_pin(Some(pin));
+        let cancel = AtomicBool::new(false);
+        let grant = client.grant_epoch();
+        let tl_xml = r#"<MediaContainer commandID="17" location="fullScreenVideo"><Timeline type="video" state="playing" time="5000"/></MediaContainer>"#;
+        assert_eq!(
+            send_proxy_timeline(&client, 17, tl_xml, Some(grant), &cancel),
+            ProxySendOutcome::Sent
+        );
+        let reqs = obs.requests.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        let req = String::from_utf8_lossy(&reqs[0]);
+        assert!(
+            req.starts_with(
+                "POST /player/proxy/timeline?commandID=17&X-Plex-Token=tok-tl HTTP/1.1\r\n"
+            ),
+            "{req}"
+        );
+        assert!(
+            req.to_ascii_lowercase()
+                .contains("content-type: application/x-www-form-urlencoded"),
+            "{req}"
+        );
+        let expected = format!("timeline={}", crate::plex::urlenc_str(tl_xml));
+        assert!(req.ends_with(&expected), "{req}");
+        drop(reqs);
+
+        cancel.store(true, std::sync::atomic::Ordering::Release);
+        assert_eq!(
+            send_proxy_timeline(&client, 18, tl_xml, Some(grant), &cancel),
+            ProxySendOutcome::Cancelled
+        );
+        cancel.store(false, std::sync::atomic::Ordering::Release);
+        client.set_token("");
+        assert_eq!(
+            send_proxy_timeline(&client, 19, tl_xml, Some(grant), &cancel),
+            ProxySendOutcome::StaleGrant
+        );
+        assert_eq!(obs.accepted(), 1);
     }
 }

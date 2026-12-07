@@ -3216,8 +3216,9 @@ impl DetailScreen {
             uv: plx_gfx::gfx::UV_FULL,
             tint: theme::with_a(theme::dim(theme::TINT_WHITE, 1.0 - sf * 0.55), art_alpha),
         };
-        let visible = hero_alpha(self.scroll.pos, HERO_FADE);
-        let shade = (visible > 0.01).then(|| self.hero_shade(visible));
+	let ground_vis = if preview.picture { 1.0 } else { art_alpha };
+	let visible = hero_alpha(self.scroll.pos, HERO_FADE) * ground_vis;
+	let shade = ((preview.picture || texture != 0) && visible > 0.01).then(|| self.hero_shade(visible));
         let shade_in_ground = if keyed_ground_over_plane(preview.picture, texture, art_alpha, ground_flat) {
             self.ground.draw_ground(p, Rect::FULL, Some(art), None, shade)
         } else {
@@ -4394,7 +4395,7 @@ impl DetailScreen {
                 plx_media::route::is_preview(H::session(cx)) && H::transport_paused(cx), fx, meta);
         }
         let hint = self.hint_input(cx, focused);
-        if let Some(event) = self.hold_hint.step(hint, t.ms, dt, &mut |ev| fx.note(ev), cx.hold_hint) {
+        if let Some(event) = self.hold_hint.step(hint, t.ms, dt, &mut |ev| fx.note(ev), cx.hold_hint, cx.modal) {
             fx.push(Fx::HoldHint(event));
         }
     }

@@ -1392,10 +1392,6 @@ fn register_lazy(
                 && c.has_token()
                 && !admitted_token.is_empty();
             let prior_grant = c.grant_epoch();
-            // The pointer is leaked, so a worker may retain it forever. Defang that old reference
-            // before publishing the replacement; later sign-out/profile revocation can only walk
-            // the current pointer stored in this slot and cannot discover superseded clients.
-            c.set_token("");
             // The old origin's answer says nothing about the replacement. The activation that
             // proved this address writes its result after `register_origin` returns.
             s.probe.store(PROBE_UNKNOWN, Ordering::Release);
@@ -1404,7 +1400,14 @@ fn register_lazy(
             if preserve_grant {
                 replacement = replacement.with_grant_epoch(prior_grant);
             }
+            // Publish the replacement BEFORE defanging `c`: `WRITE` serializes all writers
+            // (including sign-out and profile switches), so no revocation can race in between, and
+            // lock-free `client_for(id)` readers never observe a transient blank token / bumped
+            // `grant_epoch` window on the superseded pointer before `replacement` is visible.
             publish(id, replacement);
+            // The pointer is leaked, so a worker may retain `c` forever; later sign-out/profile
+            // revocation only walks the current slot pointer, so defang `c` before releasing WRITE.
+            c.set_token("");
             ROSTER_GEN.fetch_add(1, Ordering::AcqRel);
         } else {
             c.set_token(admitted_token); // every reference already handed out follows along
@@ -2901,6 +2904,38 @@ mod tests {
         assert_ne!(c1.instance_gen(), i0);
         assert_ne!(c1.token_gen(), t0);
         assert_eq!(c1.grant_epoch(), g0);
+
+        // Concurrent lock-free readers across live-to-live re-points must never observe a
+        // transient blank token or bumped grant_epoch between defanging and publish.
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let stop_ref = &stop;
+            let reader = s.spawn(move || {
+                while !stop_ref.load(Ordering::Acquire) {
+                    let cur = client_for(id).expect("slot remains populated");
+                    assert!(cur.has_token(), "re-point must not expose a blank token window");
+                    assert_eq!(cur.grant_epoch(), g0, "re-point must preserve grant_epoch atomically");
+                }
+            });
+            for idx in 0..32u16 {
+                let next_origin = Origin::parse(&format!(
+                    "https://127-0-0-1.h4sh.plex.direct:{}",
+                    32410 + idx
+                ))
+                .unwrap();
+                let _ = register_pinned_with_client_id_and_policy(
+                    "m-repoint",
+                    &next_origin,
+                    "tok-2",
+                    None,
+                    "cid",
+                    ConnectionFacts::default(),
+                    CredentialPolicy::HttpsOnly,
+                );
+            }
+            stop.store(true, Ordering::Release);
+            reader.join().unwrap();
+        });
 
         revoke_before_foreign_retoken("m-repoint", "tok-foreign");
         let o2 = Origin::parse("https://127-0-0-1.h4sh.plex.direct:32402").unwrap();

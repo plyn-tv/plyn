@@ -3994,7 +3994,9 @@ fn suite25_same_grant_server_repoint_preserves_proxy_worker_and_queued_envelopes
         .recv_timeout(Duration::from_secs(2))
         .expect("proxy worker paused before poll 1");
 
-    // Same-grant re-point: blanks client_old and publishes client_new for srv_new with grant == g0.
+    // Same-grant re-point: blanks client_old (bumping only old_client's grant_epoch) and
+    // publishes client_new for srv_new with grant == g0.
+    let old_client = plx_plex::plex::client_for(sid).unwrap();
     let sid2 = plx_plex::plex::register_for_test(
         "m-repoint-25",
         "127.0.0.1",
@@ -4003,6 +4005,7 @@ fn suite25_same_grant_server_repoint_preserves_proxy_worker_and_queued_envelopes
         "cid-25",
     );
     assert_eq!(sid2, sid);
+    assert_ne!(old_client.grant_epoch(), g0);
     assert_eq!(plx_plex::plex::client_for(sid).unwrap().grant_epoch(), g0);
 
     // Queue an envelope at initial_epoch while paused across the re-point, plus a new command on srv_new.
@@ -4076,17 +4079,19 @@ fn suite25_same_grant_server_repoint_preserves_proxy_worker_and_queued_envelopes
         .expect("proxy worker paused before poll 3");
     plx_plex::plex::revoke_for_profile_switch();
     let _ = rev_release_tx.send(());
+    // Prove the proxy worker exited on its own via StaleGrant BEFORE rig.pump() cancels it.
+    assert!(
+        rig.owner.join_proxy_for_test(Duration::from_secs(2)),
+        "revoked proxy worker did not exit on its own via StaleGrant"
+    );
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    loop {
-        let _ = rig.pump(16, true, true, true, None);
-        if let super::Resources::Live(live) = &rig.owner.resources {
-            if live.proxy.is_none() && live.proxy_epoch > initial_epoch {
-                break;
-            }
+    let _ = rig.pump(16, true, true, true, None);
+    match &rig.owner.resources {
+        super::Resources::Live(live) => {
+            assert!(live.proxy.is_none());
+            assert!(live.proxy_epoch > initial_epoch);
         }
-        assert!(std::time::Instant::now() < deadline, "revoked proxy worker did not exit");
-        std::thread::sleep(Duration::from_millis(10));
+        super::Resources::Disabled => panic!("expected live resources"),
     }
 
     rig.owner.set_proxy_poll_pre_hook_for_test(None);

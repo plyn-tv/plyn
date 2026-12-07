@@ -656,6 +656,14 @@ impl CompanionOwner {
     }
 
     #[cfg(test)]
+    pub(crate) fn join_proxy_for_test(&self, timeout: Duration) -> bool {
+        let Resources::Live(live) = &self.resources else {
+            return true;
+        };
+        live.join_proxy_for_test(timeout)
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_fail_remote_spawns_for_test(&mut self, fail: bool) {
         if let Resources::Live(live) = &mut self.resources {
             live.fail_remote_spawns = fail;
@@ -1492,6 +1500,24 @@ impl LiveNet {
         true
     }
 
+    #[cfg(test)]
+    fn join_proxy_for_test(&self, timeout: Duration) -> bool {
+        let Some(ref w) = self.proxy else {
+            return true;
+        };
+        let (lock, cvar) = &*w.exited;
+        let Ok(guard) = lock.lock() else {
+            return false;
+        };
+        if *guard {
+            return true;
+        }
+        let (guard, _) = cvar
+            .wait_timeout_while(guard, timeout, |done| !*done)
+            .unwrap_or_else(|e| e.into_inner());
+        *guard
+    }
+
     fn sync_proxy_worker(&mut self, target_sid: Option<plx_plex::plex::ServerId>) {
         if target_sid == self.active_proxy_sid
             && self
@@ -1505,9 +1531,12 @@ impl LiveNet {
         let Some(sid) = target_sid else {
             return;
         };
-        if plx_plex::plex::client_for(sid).is_none() {
+        let Some(worker_grant_epoch) = plx_plex::plex::client_for(sid)
+            .filter(|c| c.has_token())
+            .map(|c| c.grant_epoch())
+        else {
             return;
-        }
+        };
         #[cfg(test)]
         {
             self.remote_spawn_attempts += 1;
@@ -1542,6 +1571,7 @@ impl LiveNet {
             run_proxy_worker(
                 generation,
                 worker_epoch,
+                worker_grant_epoch,
                 sid,
                 cancel_w,
                 wake_w,
@@ -3270,6 +3300,7 @@ fn try_send_with_reserved_seq(
 fn run_proxy_worker(
     generation: u64,
     worker_epoch: u64,
+    worker_grant_epoch: u32,
     sid: plx_plex::plex::ServerId,
     cancel: Arc<AtomicBool>,
     wake_gate: Arc<(Mutex<bool>, Condvar)>,
@@ -3285,10 +3316,10 @@ fn run_proxy_worker(
     let mut poll_cmd_id: u64 = 0;
     let mut backoff_ms: u64 = PROXY_BACKOFF_BASE_MS;
     let mut overflow_logged = false;
-    let mut pending_envelope: Option<(u64, u32, Vec<u8>)> = None;
+    let mut pending_envelope: Option<(u64, Vec<u8>)> = None;
 
     while !cancel.load(Ordering::Acquire) {
-        if let Some((seq, poll_grant_epoch, xml_bytes)) = pending_envelope.take() {
+        if let Some((seq, xml_bytes)) = pending_envelope.take() {
             match try_send_with_reserved_seq(
                 &arrival_order,
                 &proxy_tx,
@@ -3298,7 +3329,7 @@ fn run_proxy_worker(
                 ArrivalKind::ProxyEnvelope {
                     source_sid: sid,
                     worker_epoch,
-                    poll_grant_epoch,
+                    poll_grant_epoch: worker_grant_epoch,
                     xml_bytes,
                 },
             ) {
@@ -3309,16 +3340,11 @@ fn run_proxy_worker(
                 Err(mpsc::TrySendError::Full((
                     seq,
                     Arrival {
-                        kind:
-                            ArrivalKind::ProxyEnvelope {
-                                poll_grant_epoch,
-                                xml_bytes,
-                                ..
-                            },
+                        kind: ArrivalKind::ProxyEnvelope { xml_bytes, .. },
                         ..
                     },
                 ))) => {
-                    pending_envelope = Some((seq, poll_grant_epoch, xml_bytes));
+                    pending_envelope = Some((seq, xml_bytes));
                     if !overflow_logged {
                         overflow_logged = true;
                         plx_base::eventlog::log(
@@ -3335,7 +3361,6 @@ fn run_proxy_worker(
         let Some(client) = plx_plex::plex::client_for(sid) else {
             break;
         };
-        let poll_grant_epoch = client.grant_epoch();
         #[cfg(test)]
         {
             let hook = proxy_poll_pre_hook
@@ -3349,7 +3374,7 @@ fn run_proxy_worker(
         match plx_plex::plex::companion_proxy::poll_once(
             &client,
             poll_cmd_id,
-            Some(poll_grant_epoch),
+            Some(worker_grant_epoch),
             &cancel,
         ) {
             plx_plex::plex::companion_proxy::ProxyPollOutcome::Ok { xml_bytes } => {
@@ -3364,7 +3389,7 @@ fn run_proxy_worker(
                         ArrivalKind::ProxyEnvelope {
                             source_sid: sid,
                             worker_epoch,
-                            poll_grant_epoch,
+                            poll_grant_epoch: worker_grant_epoch,
                             xml_bytes,
                         },
                     ) {
@@ -3375,16 +3400,11 @@ fn run_proxy_worker(
                         Err(mpsc::TrySendError::Full((
                             seq,
                             Arrival {
-                                kind:
-                                    ArrivalKind::ProxyEnvelope {
-                                        poll_grant_epoch,
-                                        xml_bytes,
-                                        ..
-                                    },
+                                kind: ArrivalKind::ProxyEnvelope { xml_bytes, .. },
                                 ..
                             },
                         ))) => {
-                            pending_envelope = Some((seq, poll_grant_epoch, xml_bytes));
+                            pending_envelope = Some((seq, xml_bytes));
                             if !overflow_logged {
                                 overflow_logged = true;
                                 plx_base::eventlog::log(
@@ -3405,13 +3425,15 @@ fn run_proxy_worker(
             plx_plex::plex::companion_proxy::ProxyPollOutcome::Cancelled => break,
             plx_plex::plex::companion_proxy::ProxyPollOutcome::StaleGrant => {
                 // Re-pointing an owned server publishes a new `Client` with the
-                // same `grant_epoch` and blanks the previous `Client` snapshot.
-                // Retry immediately with the refreshed client instead of exiting
-                // and bumping `proxy_epoch` (which would drop queued envelopes).
+                // same `grant_epoch` and defangs/blanks the previous `Client` snapshot
+                // (bumping only that old snapshot's `grant_epoch`). Compare against
+                // this worker's recorded `worker_grant_epoch` and retry immediately
+                // with the refreshed client instead of exiting and bumping `proxy_epoch`
+                // (which would drop queued envelopes).
                 if !cancel.load(Ordering::Acquire)
                     && is_owned_proxy_origin(sid)
                     && plx_plex::plex::client_for(sid)
-                        .is_some_and(|c| c.has_token() && c.grant_epoch() == poll_grant_epoch)
+                        .is_some_and(|c| c.has_token() && c.grant_epoch() == worker_grant_epoch)
                 {
                     plx_base::eventlog::log(
                         "companion: proxy poll server re-pointed; retrying with refreshed client",

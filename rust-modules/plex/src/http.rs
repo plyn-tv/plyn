@@ -242,7 +242,8 @@ pub fn post_body_cancellable(
     .response()
 }
 
-/// [`post_body_cancellable`] that also aborts whenever `still_valid()` returns `false`.
+/// [`post_body_cancellable`] that also aborts whenever `still_valid()` returns `false`
+/// (before opening and during stalled transfers over both plaintext and TLS).
 #[track_caller]
 pub(crate) fn post_body_cancellable_if(
     origin: &Origin,
@@ -720,18 +721,24 @@ fn plaintext(
             if still_valid.is_some_and(|f| !f()) {
                 return RequestOutcome::Transport(None);
             }
-            match (req_body, cancel) {
-                (Some(payload), Some(cancel_flag)) => plx_net::stream::http_open_with_body_cancellable(
-                    &mut *hs,
-                    host_c.as_ptr(),
-                    origin.port(),
-                    path_c.as_ptr(),
-                    extra_ptr,
-                    method.as_str(),
-                    cancel_flag,
-                    payload,
-                ),
-                (Some(payload), None) => plx_net::stream::http_open_with_body(
+            match (req_body, cancel.is_some() || still_valid.is_some()) {
+                (Some(payload), true) => {
+                    let mut gate = CancelGate {
+                        cancel,
+                        still_valid,
+                    };
+                    plx_net::stream::http_open_with_body_checkpoint(
+                        &mut *hs,
+                        host_c.as_ptr(),
+                        origin.port(),
+                        path_c.as_ptr(),
+                        extra_ptr,
+                        method.as_str(),
+                        &mut gate,
+                        payload,
+                    )
+                }
+                (Some(payload), false) => plx_net::stream::http_open_with_body(
                     &mut *hs,
                     host_c.as_ptr(),
                     origin.port(),

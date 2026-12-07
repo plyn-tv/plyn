@@ -1179,24 +1179,25 @@ impl Checkpoint for CancelCheckpoint<'_> {
     }
 }
 
-/// [`http_open_with_body`] that aborts promptly when `cancel` becomes true.
-pub fn http_open_with_body_cancellable(
+/// [`http_open_with_body`] that polls `checkpoint` before dialling and during the request/header
+/// transfer, aborting promptly when it returns `Flow::Stop`.
+#[allow(clippy::too_many_arguments)]
+pub fn http_open_with_body_checkpoint(
     hs: *mut HttpStream,
     host: *const c_char,
     port: c_int,
     path: *const c_char,
     extra: *const c_char,
     method: &str,
-    cancel: &std::sync::atomic::AtomicBool,
+    checkpoint: &mut dyn Checkpoint,
     body: &[u8],
 ) -> c_int {
-    if cancel.load(Ordering::Acquire) {
+    if matches!(checkpoint.check(), Flow::Stop) {
         if !hs.is_null() {
             unsafe { close_owned(&*hs) };
         }
         return -1;
     }
-    let mut gate = CancelCheckpoint(cancel);
     legacy_open_result(http_open_with_timeouts_and_body(
         hs,
         host,
@@ -1209,9 +1210,25 @@ pub fn http_open_with_body_cancellable(
         MEDIA_SEND_TIMEOUT_MS,
         None,
         false,
-        &mut gate,
+        checkpoint,
         Some(body),
     ))
+}
+
+/// [`http_open_with_body`] that aborts promptly when `cancel` becomes true.
+#[allow(clippy::too_many_arguments)]
+pub fn http_open_with_body_cancellable(
+    hs: *mut HttpStream,
+    host: *const c_char,
+    port: c_int,
+    path: *const c_char,
+    extra: *const c_char,
+    method: &str,
+    cancel: &std::sync::atomic::AtomicBool,
+    body: &[u8],
+) -> c_int {
+    let mut gate = CancelCheckpoint(cancel);
+    http_open_with_body_checkpoint(hs, host, port, path, extra, method, &mut gate, body)
 }
 
 /// [`http_open`] with the whole-chain connect and stalled-I/O ceiling selected by the caller.

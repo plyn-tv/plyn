@@ -375,3 +375,80 @@ fn http_open_with_body_cancellable_aborts_before_dial_and_during_stalled_headers
     assert_eq!(rv2, -1);
     assert!(elapsed < std::time::Duration::from_secs(2), "cancel took {elapsed:?}");
 }
+
+#[test]
+fn http_open_with_body_checkpoint_aborts_stalled_headers_when_checkpoint_stops_without_cancel() {
+    use plx_base::checkpoint::{Checkpoint, Flow};
+    use std::io::Read;
+
+    struct ValidCheckpoint {
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        valid: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Checkpoint for ValidCheckpoint {
+        fn check(&mut self) -> Flow {
+            if self.cancel.load(Ordering::Acquire) || !self.valid.load(Ordering::Acquire) {
+                Flow::Stop
+            } else {
+                Flow::Continue {
+                    next_check: Some(
+                        std::time::Instant::now() + std::time::Duration::from_millis(50),
+                    ),
+                }
+            }
+        }
+    }
+
+    let srv = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = srv.local_addr().unwrap().port();
+    let host = std::ffi::CString::new("127.0.0.1").unwrap();
+    let path = std::ffi::CString::new("/player/proxy/response?commandID=56").unwrap();
+    let extra = std::ffi::CString::new("Connection: close\r\n").unwrap();
+
+    let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let (mut sock, _) = plx_base::testnet::accept_client(&srv, plx_base::testnet::CLIENT_WAIT);
+        let mut req = [0u8; 1024];
+        let n = sock.read(&mut req).unwrap_or(0);
+        assert!(n > 0, "server must observe request before stalling");
+        let _ = seen_tx.send(());
+        let _ = done_rx.recv_timeout(plx_base::testnet::CLIENT_WAIT);
+    });
+
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let valid = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let valid_w = std::sync::Arc::clone(&valid);
+    let killer = std::thread::spawn(move || {
+        seen_rx
+            .recv_timeout(plx_base::testnet::CLIENT_WAIT)
+            .expect("server did not observe client request in time");
+        valid_w.store(false, Ordering::Release);
+    });
+
+    let mut gate = ValidCheckpoint {
+        cancel: std::sync::Arc::clone(&cancel),
+        valid,
+    };
+    let mut hs = http_stream_boxed();
+    let started = std::time::Instant::now();
+    let rv = http_open_with_body_checkpoint(
+        &mut *hs,
+        host.as_ptr(),
+        port as c_int,
+        path.as_ptr(),
+        extra.as_ptr(),
+        "POST",
+        &mut gate,
+        b"<Response/>",
+    );
+    let elapsed = started.elapsed();
+    http_close(&mut *hs);
+    killer.join().unwrap();
+    let _ = done_tx.send(());
+    server.join().unwrap();
+    assert!(!cancel.load(Ordering::Acquire));
+    assert_eq!(rv, -1);
+    assert!(elapsed < std::time::Duration::from_secs(2), "checkpoint abort took {elapsed:?}");
+}

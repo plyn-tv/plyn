@@ -97,5 +97,15 @@
   "watch_party.refused_join": {
     "value": "The room couldn't be joined. Try again.",
     "description": "Under the code boxes when joining failed for another reason."
+  },
+  "watch_party.people": {
+    "value": {
+      "one": "{count} in room",
+      "other": "{count} in room"
+    },
+    "args": {
+      "count": "i64"
+    },
+    "description": "The value of the Watch Party row in the account menu and the player's … menu while in a room: how many people are in it, the viewer included."
   }
 }

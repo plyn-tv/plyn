@@ -180,11 +180,16 @@ pub struct PartyView {
     pub failure: Option<Failure>,
     pub name: String,
     pub notice_due: bool,
+    pub offered: bool,
 }
 
 impl PartyView {
     pub fn in_room(&self) -> bool {
         matches!(self.phase, Phase::Room | Phase::Reconnecting)
+    }
+
+    pub fn people_in_room(&self) -> Option<usize> {
+        self.in_room().then_some(self.people.len())
     }
 
     pub fn host_name(&self) -> Option<&str> {

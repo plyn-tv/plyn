@@ -22,5 +22,10 @@
   "watch_party.refused_full": "La stanza è piena.",
   "watch_party.refused_locked": "L'host ha bloccato la stanza.",
   "watch_party.refused_invalid": "Questo non è un codice stanza. Controllalo e digitalo di nuovo.",
-  "watch_party.refused_join": "Impossibile entrare nella stanza. Riprova."
+  "watch_party.refused_join": "Impossibile entrare nella stanza. Riprova.",
+  "watch_party.people": {
+    "one": "{count} nella stanza",
+    "many": "{count} nella stanza",
+    "other": "{count} nella stanza"
+  }
 }

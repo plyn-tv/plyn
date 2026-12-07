@@ -1827,6 +1827,7 @@ impl Bridge<'_> {
         next.carry_from(&self.retained.screen_inputs.watch_party);
         next.name = self.seated_profile_title().and_then(super::watch_party_ui::party_name).unwrap_or_default();
         next.notice_due = !self.watch_party_notice_accepted();
+        next.offered = self.retained.screen_inputs.settled && plx_net::net::threaded_tls_ready();
         if *self.retained.screen_inputs.watch_party == next { return false; }
         self.retained.screen_inputs.watch_party = std::sync::Arc::new(next);
         self.retained.screen_inputs.revision = self.retained.screen_inputs.revision.wrapping_add(1);

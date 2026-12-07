@@ -22,5 +22,11 @@
   "watch_party.refused_full": "Ten pokój jest pełny.",
   "watch_party.refused_locked": "Gospodarz zablokował ten pokój.",
   "watch_party.refused_invalid": "To nie jest kod pokoju. Sprawdź go i wpisz ponownie.",
-  "watch_party.refused_join": "Nie udało się dołączyć do pokoju. Spróbuj ponownie."
+  "watch_party.refused_join": "Nie udało się dołączyć do pokoju. Spróbuj ponownie.",
+  "watch_party.people": {
+    "one": "{count} w pokoju",
+    "few": "{count} w pokoju",
+    "many": "{count} w pokoju",
+    "other": "{count} w pokoju"
+  }
 }

@@ -22,5 +22,10 @@
   "watch_party.refused_full": "Ta je soba puna.",
   "watch_party.refused_locked": "Domaćin je zaključao tu sobu.",
   "watch_party.refused_invalid": "To nije kod sobe. Provjerite ga i upišite ponovno.",
-  "watch_party.refused_join": "Pridruživanje sobi nije uspjelo. Pokušajte ponovno."
+  "watch_party.refused_join": "Pridruživanje sobi nije uspjelo. Pokušajte ponovno.",
+  "watch_party.people": {
+    "one": "{count} u sobi",
+    "few": "{count} u sobi",
+    "other": "{count} u sobi"
+  }
 }

@@ -22,5 +22,9 @@
   "watch_party.refused_full": "Ez a szoba megtelt.",
   "watch_party.refused_locked": "A házigazda lezárta ezt a szobát.",
   "watch_party.refused_invalid": "Ez nem szobakód. Ellenőrizze, és írja be újra.",
-  "watch_party.refused_join": "Nem sikerült csatlakozni a szobához. Próbálja újra."
+  "watch_party.refused_join": "Nem sikerült csatlakozni a szobához. Próbálja újra.",
+  "watch_party.people": {
+    "one": "{count} a szobában",
+    "other": "{count} a szobában"
+  }
 }

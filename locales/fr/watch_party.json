@@ -22,5 +22,10 @@
   "watch_party.refused_full": "Ce salon est complet.",
   "watch_party.refused_locked": "L’hôte a verrouillé ce salon.",
   "watch_party.refused_invalid": "Ce n’est pas un code de salon. Vérifiez-le et saisissez-le à nouveau.",
-  "watch_party.refused_join": "Impossible de rejoindre le salon. Réessayez."
+  "watch_party.refused_join": "Impossible de rejoindre le salon. Réessayez.",
+  "watch_party.people": {
+    "one": "{count} dans le salon",
+    "many": "{count} dans le salon",
+    "other": "{count} dans le salon"
+  }
 }

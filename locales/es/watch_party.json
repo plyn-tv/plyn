@@ -22,5 +22,10 @@
   "watch_party.refused_full": "Esa sala está llena.",
   "watch_party.refused_locked": "El anfitrión ha bloqueado esa sala.",
   "watch_party.refused_invalid": "Eso no es un código de sala. Revísalo y vuelve a escribirlo.",
-  "watch_party.refused_join": "No se pudo entrar en la sala. Inténtalo de nuevo."
+  "watch_party.refused_join": "No se pudo entrar en la sala. Inténtalo de nuevo.",
+  "watch_party.people": {
+    "one": "{count} en la sala",
+    "many": "{count} en la sala",
+    "other": "{count} en la sala"
+  }
 }

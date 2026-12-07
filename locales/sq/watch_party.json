@@ -22,5 +22,9 @@
   "watch_party.refused_full": "Kjo dhomë është plot.",
   "watch_party.refused_locked": "Organizatori e ka kyçur këtë dhomë.",
   "watch_party.refused_invalid": "Ky nuk është kod dhome. Kontrolloje dhe shkruaje përsëri.",
-  "watch_party.refused_join": "Hyrja në dhomë nuk u arrit. Provo përsëri."
+  "watch_party.refused_join": "Hyrja në dhomë nuk u arrit. Provo përsëri.",
+  "watch_party.people": {
+    "one": "{count} në dhomë",
+    "other": "{count} në dhomë"
+  }
 }

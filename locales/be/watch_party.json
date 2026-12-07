@@ -22,5 +22,11 @@
   "watch_party.refused_full": "Гэты пакой запоўнены.",
   "watch_party.refused_locked": "Арганізатар заблакаваў гэты пакой.",
   "watch_party.refused_invalid": "Гэта не код пакоя. Праверце яго і ўвядзіце зноў.",
-  "watch_party.refused_join": "Не ўдалося ўвайсці ў пакой. Паўтарыце спробу."
+  "watch_party.refused_join": "Не ўдалося ўвайсці ў пакой. Паўтарыце спробу.",
+  "watch_party.people": {
+    "one": "{count} у пакоі",
+    "few": "{count} у пакоі",
+    "many": "{count} у пакоі",
+    "other": "{count} у пакоі"
+  }
 }

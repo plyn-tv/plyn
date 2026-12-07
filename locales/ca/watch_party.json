@@ -22,5 +22,10 @@
   "watch_party.refused_full": "Aquesta sala és plena.",
   "watch_party.refused_locked": "L'amfitrió ha bloquejat aquesta sala.",
   "watch_party.refused_invalid": "Això no és un codi de sala. Comprova'l i torna'l a escriure.",
-  "watch_party.refused_join": "No t'has pogut unir a la sala. Torna-ho a provar."
+  "watch_party.refused_join": "No t'has pogut unir a la sala. Torna-ho a provar.",
+  "watch_party.people": {
+    "one": "{count} a la sala",
+    "many": "{count} a la sala",
+    "other": "{count} a la sala"
+  }
 }

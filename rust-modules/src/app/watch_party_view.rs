@@ -129,6 +129,7 @@ pub(crate) fn view_of(state: &PartyState, now_ms: i64, tick: u32, attached: bool
         failure: None,
         name: String::new(),
         notice_due: false,
+        offered: false,
     }
 }
 

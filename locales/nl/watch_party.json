@@ -22,5 +22,9 @@
   "watch_party.refused_full": "Die kamer is vol.",
   "watch_party.refused_locked": "De host heeft die kamer vergrendeld.",
   "watch_party.refused_invalid": "Dat is geen kamercode. Controleer de code en typ hem opnieuw.",
-  "watch_party.refused_join": "Deelnemen aan de kamer is mislukt. Probeer het opnieuw."
+  "watch_party.refused_join": "Deelnemen aan de kamer is mislukt. Probeer het opnieuw.",
+  "watch_party.people": {
+    "one": "{count} in de kamer",
+    "other": "{count} in de kamer"
+  }
 }

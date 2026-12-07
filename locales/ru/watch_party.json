@@ -22,5 +22,11 @@
   "watch_party.refused_full": "Эта комната заполнена.",
   "watch_party.refused_locked": "Организатор заблокировал эту комнату.",
   "watch_party.refused_invalid": "Это не код комнаты. Проверьте его и введите снова.",
-  "watch_party.refused_join": "Не удалось войти в комнату. Повторите попытку."
+  "watch_party.refused_join": "Не удалось войти в комнату. Повторите попытку.",
+  "watch_party.people": {
+    "one": "{count} в комнате",
+    "few": "{count} в комнате",
+    "many": "{count} в комнате",
+    "other": "{count} в комнате"
+  }
 }

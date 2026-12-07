@@ -22,5 +22,9 @@
   "watch_party.refused_full": "Dieser Raum ist voll.",
   "watch_party.refused_locked": "Der Host hat diesen Raum gesperrt.",
   "watch_party.refused_invalid": "Das ist kein Raumcode. Prüfe ihn und gib ihn erneut ein.",
-  "watch_party.refused_join": "Dem Raum konnte nicht beigetreten werden. Versuche es erneut."
+  "watch_party.refused_join": "Dem Raum konnte nicht beigetreten werden. Versuche es erneut.",
+  "watch_party.people": {
+    "one": "{count} im Raum",
+    "other": "{count} im Raum"
+  }
 }

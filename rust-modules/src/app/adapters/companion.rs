@@ -213,7 +213,6 @@ struct PendingProxyReply {
     origin_sid: plx_plex::plex::ServerId,
     origin_grant_epoch: u32,
     proxy_cmd_id: String,
-    target_client_id: Option<String>,
     reply: HttpResponse,
     cancel: Arc<AtomicBool>,
 }
@@ -1431,7 +1430,7 @@ impl CompanionOwner {
                     origin_grant,
                     is_disconnect,
                     proxy_cmd_id,
-                    client_id,
+                    client_id: _,
                     reply,
                 } => {
                     if let Some(cmd_id) = proxy_cmd_id {
@@ -1456,7 +1455,6 @@ impl CompanionOwner {
                                             origin_sid,
                                             origin_grant_epoch: origin_grant,
                                             proxy_cmd_id: cmd_id,
-                                            target_client_id: client_id,
                                             reply,
                                             cancel,
                                         }
@@ -4232,7 +4230,6 @@ fn try_spawn_proxy_reply_with(
                     plx_plex::plex::companion_proxy::send_proxy_response(
                         client,
                         &pending.proxy_cmd_id,
-                        pending.target_client_id.as_deref(),
                         pending.reply.status,
                         pending.reply.content_type,
                         &pending.reply.body,

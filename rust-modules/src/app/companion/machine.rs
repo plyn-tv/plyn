@@ -616,15 +616,15 @@ fn defer_proxy_timeline_for_readout(
             PlaybackWireCmd::PlayMedia(_) => true,
             PlaybackWireCmd::Pause => state == TimelinePlaybackState::Playing,
             PlaybackWireCmd::Play => state == TimelinePlaybackState::Paused,
-            PlaybackWireCmd::Stop => state != TimelinePlaybackState::Stopped,
-            PlaybackWireCmd::SeekTo { .. }
+            PlaybackWireCmd::Stop
+            | PlaybackWireCmd::SeekTo { .. }
             | PlaybackWireCmd::SkipNext
             | PlaybackWireCmd::SkipPrevious
             | PlaybackWireCmd::StepForward
             | PlaybackWireCmd::StepBack
             | PlaybackWireCmd::SkipTo { .. }
-            | PlaybackWireCmd::SetParametersIgnored
-            | PlaybackWireCmd::SetStreams { .. }
+            | PlaybackWireCmd::SetStreams { .. } => state != TimelinePlaybackState::Stopped,
+            PlaybackWireCmd::SetParametersIgnored
             | PlaybackWireCmd::RefreshPlayQueue { .. } => false,
         },
         CompanionEndpoint::Resources
@@ -4224,6 +4224,134 @@ mod tests {
                 xml,
                 ..
             } if xml.contains("commandID=\"1\"")
+        )));
+    }
+
+    #[test]
+    fn proxy_subscription_defers_skip_to_and_seek_to_only_while_active() {
+        let mut m = boot_active_machine();
+        let sid = ServerId::from_raw(3);
+
+        let sub = br#"<MediaContainer><Command path="/player/timeline/subscribe" commandID="1" clientIdentifier="ServerProxy" queryProtocol="ServerProxy"/></MediaContainer>"#;
+        let _ = m.step(CompanionEvent::ProxyEnvelope {
+            now_ms: 100,
+            origin_sid: sid,
+            origin_epoch: 1,
+            origin_grant: 1,
+            xml_bytes: sub.to_vec(),
+        });
+
+        // While Stopped, SkipTo/SeekTo must NOT defer (not actively playing anything).
+        let skip_stopped = br#"<MediaContainer><Command commandID="2" path="/player/playback/skipTo" clientIdentifier="ctrl-a" queryCommandID="1" queryPlayQueueItemID="28841" queryKey="/library/metadata/2117"/></MediaContainer>"#;
+        let fx_skip_stopped = m.step(CompanionEvent::ProxyEnvelope {
+            now_ms: 120,
+            origin_sid: sid,
+            origin_epoch: 1,
+            origin_grant: 1,
+            xml_bytes: skip_stopped.to_vec(),
+        });
+        assert!(fx_skip_stopped.iter().any(|e| matches!(
+            e,
+            CompanionEffect::PostProxyTimeline {
+                command_id: 2,
+                xml,
+                ..
+            } if xml.contains("state=\"stopped\"") && xml.contains("commandID=\"2\"")
+        )));
+
+        // Transition into active playback on episode rk=2116 / item=28840.
+        let mut tl = TimelineState::stopped();
+        tl.state = TimelinePlaybackState::Playing;
+        tl.rk = "2116".to_owned();
+        tl.key = "/library/metadata/2116".to_owned();
+        tl.pq_id = "4283".to_owned();
+        tl.pq_item_id = "28840".to_owned();
+        tl.pq_version = 1;
+        tl.time_ms = 12_000;
+        let _ = m.step(CompanionEvent::PlayerReadout {
+            now_ms: 150,
+            timeline: tl.clone(),
+        });
+
+        // SeekTo while Playing advances command_id=3 and defers stale pre-seek time=12000 push.
+        let seek_xml = br#"<MediaContainer><Command commandID="3" path="/player/playback/seekTo" clientIdentifier="ctrl-a" queryCommandID="2" queryOffset="135000"/></MediaContainer>"#;
+        let fx_seek = m.step(CompanionEvent::ProxyEnvelope {
+            now_ms: 200,
+            origin_sid: sid,
+            origin_epoch: 1,
+            origin_grant: 1,
+            xml_bytes: seek_xml.to_vec(),
+        });
+        assert!(fx_seek.iter().any(|e| matches!(
+            e,
+            CompanionEffect::Playback(PlaybackCommand::SeekTo { offset_ms: 135_000 })
+        )));
+        assert!(
+            !fx_seek
+                .iter()
+                .any(|e| matches!(e, CompanionEffect::PostProxyTimeline { .. })),
+            "SeekTo while Playing must defer stale pre-seek push: {fx_seek:?}"
+        );
+        tl.time_ms = 135_000;
+        let fx_seeked = m.step(CompanionEvent::PlayerReadout {
+            now_ms: 205,
+            timeline: tl.clone(),
+        });
+        assert!(fx_seeked.iter().any(|e| matches!(
+            e,
+            CompanionEffect::PostProxyTimeline {
+                command_id: 3,
+                xml,
+                ..
+            } if xml.contains("commandID=\"3\"") && xml.contains("time=\"135000\"")
+        )));
+
+        // SkipTo while Playing advances command_id=4 and defers stale old-episode rk=2116 push.
+        let skip_playing = br#"<MediaContainer><Command commandID="4" path="/player/playback/skipTo" clientIdentifier="ctrl-a" queryCommandID="3" queryPlayQueueItemID="28841" queryKey="/library/metadata/2117"/></MediaContainer>"#;
+        let fx_skip = m.step(CompanionEvent::ProxyEnvelope {
+            now_ms: 300,
+            origin_sid: sid,
+            origin_epoch: 1,
+            origin_grant: 1,
+            xml_bytes: skip_playing.to_vec(),
+        });
+        assert!(fx_skip.iter().any(|e| matches!(
+            e,
+            CompanionEffect::Playback(PlaybackCommand::SkipTo {
+                play_queue_item_id: Some(28841),
+                ..
+            })
+        )));
+        assert!(
+            !fx_skip
+                .iter()
+                .any(|e| matches!(e, CompanionEffect::PostProxyTimeline { .. })),
+            "SkipTo while Playing must defer stale old-episode push: {fx_skip:?}"
+        );
+
+        let mut next_tl = TimelineState::stopped();
+        next_tl.state = TimelinePlaybackState::Buffering;
+        next_tl.continuing = true;
+        next_tl.rk = "2117".to_owned();
+        next_tl.key = "/library/metadata/2117".to_owned();
+        next_tl.pq_id = "4283".to_owned();
+        next_tl.pq_item_id = "28841".to_owned();
+        next_tl.pq_version = 1;
+        let fx_switched = m.step(CompanionEvent::PlayerReadout {
+            now_ms: 310,
+            timeline: next_tl,
+        });
+        assert!(fx_switched.iter().any(|e| matches!(
+            e,
+            CompanionEffect::PostProxyTimeline {
+                command_id: 4,
+                xml,
+                ..
+            } if xml.contains("commandID=\"4\"")
+                && xml.contains("ratingKey=\"2117\"")
+                && xml.contains("playQueueID=\"4283\"")
+                && xml.contains("playQueueItemID=\"28841\"")
+                && xml.contains("continuing=\"1\"")
         )));
     }
 

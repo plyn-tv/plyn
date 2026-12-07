@@ -1852,7 +1852,7 @@ fn suite7_pms_proxy_poll_response_and_shared_ephemeral_skip() {
     assert!(r42.path.starts_with("/player/proxy/response?"), "{}", r42.path);
     assert!(r42.path.contains("commandID=42"), "{}", r42.path);
     assert!(
-        r42.path.contains("X-Plex-Target-Client-Identifier=ctrl-proxy"),
+        !r42.path.contains("X-Plex-Target-Client-Identifier"),
         "{}",
         r42.path
     );
@@ -2736,7 +2736,6 @@ fn suite16_try_spawn_proxy_reply_refusal_preserves_pending_and_releases_slot() {
         origin_sid: sid,
         origin_grant_epoch: client.grant_epoch(),
         proxy_cmd_id: "cmd-refuse-16".to_owned(),
-        target_client_id: Some("ctrl-16".to_owned()),
         reply: super::HttpResponse {
             status: 200,
             reason: "OK",
@@ -4418,7 +4417,6 @@ fn suite27_pms_query_attrs_and_proxy_timeline_push() {
         r#"<MediaContainer><Command commandID="52" path="/player/playback/pause" clientIdentifier="ctrl-web" queryCommandID="81"/></MediaContainer>"#,
     );
     let _ = owned_srv.recv_poll();
-    let hold = owned_srv.queue_poll_hold();
 
     let mut saw_pause = false;
     for _ in 0..200 {
@@ -4466,12 +4464,96 @@ fn suite27_pms_query_attrs_and_proxy_timeline_push() {
     assert!(tl_paused_xml.contains("commandID=\"52\""), "{tl_paused_xml}");
     assert!(tl_paused_xml.contains("state=\"paused\""), "{tl_paused_xml}");
 
-    // 5. Shutdown pushes disconnected="1" on /player/proxy/timeline?commandID=52 and waits for it cleanly.
+    // 5. SkipTo while Paused advances commandID=53 without emitting a stale rk=99 push,
+    //    reply omits X-Plex-Target-Client-Identifier, and PlayerReadout pushes rk=100 with PlayQueue attrs.
+    owned_srv.queue_poll_xml(
+        r#"<MediaContainer><Command commandID="53" path="/player/playback/skipTo" clientIdentifier="ctrl-web" queryCommandID="82" queryPlayQueueItemID="28841" queryKey="/library/metadata/100"/></MediaContainer>"#,
+    );
+    let _ = owned_srv.recv_poll();
+    let hold = owned_srv.queue_poll_hold();
+
+    let mut saw_skip_to = false;
+    for _ in 0..200 {
+        let out = rig.pump(16, true, true, true, None);
+        if out.effects.iter().any(|fx| {
+            matches!(
+                fx,
+                CompanionEffect::Playback(PlaybackCommand::SkipTo {
+                    play_queue_item_id: Some(28841),
+                    ..
+                })
+            )
+        }) {
+            saw_skip_to = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(saw_skip_to, "expected PlaybackCommand::SkipTo from proxy");
+    let r53 = owned_srv.recv_response();
+    assert!(r53.path.contains("commandID=53"), "{}", r53.path);
+    assert!(
+        !r53.path.contains("X-Plex-Target-Client-Identifier"),
+        "{}",
+        r53.path
+    );
+    assert!(decode_proxy_form_field(&r53, "response").contains("commandID=\"82\""));
+
+    std::thread::sleep(Duration::from_millis(30));
+    let _ = rig.pump(16, true, true, true, None);
+    assert!(
+        owned_srv.timelines.try_recv().is_err(),
+        "SkipTo while active must not emit premature rk=99 /player/proxy/timeline"
+    );
+
+    let mut next_tl = TimelineState::stopped();
+    next_tl.state = TimelinePlaybackState::Buffering;
+    next_tl.continuing = true;
+    next_tl.rk = "100".to_owned();
+    next_tl.key = "/library/metadata/100".to_owned();
+    next_tl.pq_id = "7".to_owned();
+    next_tl.pq_item_id = "28841".to_owned();
+    next_tl.pq_version = 1;
+    let _ = rig.pump(16, true, true, true, Some(next_tl));
+    let mut tl_skip = None;
+    for _ in 0..200 {
+        if let Ok(req) = owned_srv.timelines.try_recv() {
+            tl_skip = Some(req);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+        let _ = rig.pump(16, true, true, true, None);
+    }
+    let tl_skip = tl_skip.expect("expected buffering /player/proxy/timeline after SkipTo");
+    assert!(
+        tl_skip.path.starts_with("/player/proxy/timeline?commandID=53"),
+        "{}",
+        tl_skip.path
+    );
+    let tl_skip_xml = decode_proxy_form_field(&tl_skip, "timeline");
+    assert!(tl_skip_xml.contains("commandID=\"53\""), "{tl_skip_xml}");
+    assert!(tl_skip_xml.contains("ratingKey=\"100\""), "{tl_skip_xml}");
+    assert!(
+        tl_skip_xml.contains("containerKey=\"/playQueues/7\""),
+        "{tl_skip_xml}"
+    );
+    assert!(tl_skip_xml.contains("playQueueID=\"7\""), "{tl_skip_xml}");
+    assert!(
+        tl_skip_xml.contains("playQueueItemID=\"28841\""),
+        "{tl_skip_xml}"
+    );
+    assert!(
+        tl_skip_xml.contains("playQueueVersion=\"1\""),
+        "{tl_skip_xml}"
+    );
+    assert!(tl_skip_xml.contains("continuing=\"1\""), "{tl_skip_xml}");
+
+    // 6. Shutdown pushes disconnected="1" on /player/proxy/timeline?commandID=53 and waits for it cleanly.
     let _ = hold.send(());
     rig.tick = rig.tick.wrapping_add(16);
     rig.owner.shutdown(rig.tick);
     let tl_disc = owned_srv.recv_timeline();
-    assert!(tl_disc.path.starts_with("/player/proxy/timeline?commandID=52"), "{}", tl_disc.path);
+    assert!(tl_disc.path.starts_with("/player/proxy/timeline?commandID=53"), "{}", tl_disc.path);
     let tl_disc_xml = decode_proxy_form_field(&tl_disc, "timeline");
     assert!(tl_disc_xml.contains("disconnected=\"1\""), "{tl_disc_xml}");
 

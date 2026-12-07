@@ -7,9 +7,8 @@
 //!   `X-Plex-Language`, omitting `X-Plex-Provides`)
 //!   plus `wait=1`, `commandID`, `deviceClass=tv`, `protocolVersion=3`, and
 //!   `protocolCapabilities=timeline,playback,navigation,mirror,playqueues`.
-//! * `POST /player/proxy/response` correlates by `?commandID=<id>` (and optional
-//!   `X-Plex-Target-Client-Identifier`) and carries `application/x-www-form-urlencoded`
-//!   `response=<url-encoded XML>` (or empty body on `204`).
+//! * `POST /player/proxy/response` correlates by `?commandID=<id>` and carries
+//!   `application/x-www-form-urlencoded` `response=<url-encoded XML>` (or empty body on `204`).
 //! * `POST /player/proxy/timeline` correlates by `?commandID=<id>` and carries
 //!   `application/x-www-form-urlencoded` `timeline=<url-encoded XML>`.
 
@@ -162,7 +161,6 @@ fn map_post_grant_outcome(outcome: super::client::PostGrantOutcome) -> ProxySend
 pub fn send_proxy_response(
     client: &super::Client,
     proxy_cmd_id: &str,
-    target_client_id: Option<&str>,
     reply_status: u16,
     _content_type: &str,
     body: &[u8],
@@ -177,10 +175,6 @@ pub fn send_proxy_response(
     }
     let path = super::client::QueryBuilder::new("/player/proxy/response")
         .str("commandID", proxy_cmd_id)
-        .opt_str(
-            "X-Plex-Target-Client-Identifier",
-            target_client_id.unwrap_or(""),
-        )
         .build();
     let form_body = if reply_status == 204 || body.is_empty() {
         None
@@ -523,7 +517,6 @@ mod tests {
             send_proxy_response(
                 &client,
                 "42",
-                Some("ctrl-9"),
                 200,
                 "text/xml; charset=utf-8",
                 reply_xml,
@@ -536,7 +529,6 @@ mod tests {
             send_proxy_response(
                 &client,
                 "43",
-                None,
                 204,
                 "text/xml; charset=utf-8",
                 b"ignored",
@@ -550,9 +542,13 @@ mod tests {
         let resp_xml_req = String::from_utf8_lossy(&reqs[1]);
         assert!(
             resp_xml_req.starts_with(
-                "POST /player/proxy/response?commandID=42&X-Plex-Target-Client-Identifier=ctrl-9&X-Plex-Token=tok-tls HTTP/1.1\r\n"
+                "POST /player/proxy/response?commandID=42&X-Plex-Token=tok-tls HTTP/1.1\r\n"
             ),
             "{resp_xml_req}"
+        );
+        assert!(
+            !resp_xml_req.contains("X-Plex-Target-Client-Identifier"),
+            "proxy response must not forward X-Plex-Target-Client-Identifier: {resp_xml_req}"
         );
         assert!(
             resp_xml_req
@@ -616,7 +612,6 @@ mod tests {
             send_proxy_response(
                 &client,
                 "44",
-                None,
                 200,
                 "text/xml; charset=utf-8",
                 b"<Response code=\"200\"/>",
@@ -637,7 +632,6 @@ mod tests {
             send_proxy_response(
                 &client,
                 "45",
-                None,
                 200,
                 "text/xml; charset=utf-8",
                 b"<Response code=\"200\"/>",
@@ -678,7 +672,6 @@ mod tests {
             send_proxy_response(
                 &client,
                 "46",
-                None,
                 200,
                 "text/xml; charset=utf-8",
                 b"<Response code=\"200\"/>",
@@ -713,7 +706,6 @@ mod tests {
             send_proxy_response(
                 &client,
                 "47",
-                None,
                 200,
                 "text/xml; charset=utf-8",
                 b"<Response code=\"200\"/>",
@@ -726,7 +718,6 @@ mod tests {
             send_proxy_response(
                 &replacement,
                 "47",
-                None,
                 200,
                 "text/xml; charset=utf-8",
                 b"<Response code=\"200\"/>",
@@ -882,7 +873,6 @@ mod tests {
             send_proxy_response(
                 &client,
                 "2",
-                None,
                 200,
                 "application/xml; charset=utf-8",
                 b"<Response code=\"200\"/>",
@@ -895,7 +885,6 @@ mod tests {
             send_proxy_response(
                 &client,
                 "",
-                None,
                 200,
                 "application/xml; charset=utf-8",
                 b"<Response code=\"200\"/>",

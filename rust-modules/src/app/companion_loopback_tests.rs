@@ -2441,6 +2441,7 @@ fn suite13_proxy_reply_queue_retains_disconnect_when_inflight_saturated() {
             super::InflightGuard::try_acquire(
                 &rig.owner.proxy_reply_inflight,
                 super::MAX_PROXY_REPLY_INFLIGHT,
+                None,
             )
             .expect("acquire inflight slot")
         })
@@ -2450,6 +2451,7 @@ fn suite13_proxy_reply_queue_retains_disconnect_when_inflight_saturated() {
             super::InflightGuard::try_acquire(
                 &rig.owner.disconnect_reply_inflight,
                 super::MAX_DISCONNECT_REPLY_INFLIGHT,
+                None,
             )
             .expect("acquire disconnect inflight slot")
         })
@@ -2674,6 +2676,7 @@ fn suite16_try_spawn_proxy_reply_refusal_preserves_pending_and_releases_slot() {
     let inflight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let pending = super::PendingProxyReply {
         is_disconnect: true,
+        origin_sid: sid,
         client,
         proxy_cmd_id: "cmd-refuse-16".to_owned(),
         target_client_id: Some("ctrl-16".to_owned()),
@@ -2692,6 +2695,7 @@ fn suite16_try_spawn_proxy_reply_refusal_preserves_pending_and_releases_slot() {
     let res = super::try_spawn_proxy_reply_with(
         Arc::clone(&inflight),
         super::MAX_DISCONNECT_REPLY_INFLIGHT,
+        None,
         pending,
         |_| false,
     );
@@ -2761,6 +2765,7 @@ fn suite17_remote_backpressure_reserves_batch_capacity_without_dropping_envelope
             super::InflightGuard::try_acquire(
                 &rig.owner.proxy_reply_inflight,
                 super::MAX_PROXY_REPLY_INFLIGHT,
+                None,
             )
             .expect("acquire inflight slot")
         })
@@ -2962,6 +2967,7 @@ fn suite18_remote_drain_preserves_arrival_order_across_proxy_and_pubsub() {
             super::InflightGuard::try_acquire(
                 &rig.owner.proxy_reply_inflight,
                 super::MAX_PROXY_REPLY_INFLIGHT,
+                None,
             )
             .expect("acquire inflight slot")
         })
@@ -3025,6 +3031,211 @@ fn suite18_remote_drain_preserves_arrival_order_across_proxy_and_pubsub() {
 
     let off_out = rig.pump(16, false, true, true, None);
     assert!(!off_out.active);
+    let _ = hold_poll.send(());
+    assert!(rig.owner.join_remote_for_test(Duration::from_secs(2)));
+    drop(rig.owner);
+    plx_plex::plex::reset_servers_for_test();
+}
+
+#[test]
+fn suite19_ownership_recheck_drops_downgraded_shared_replies_and_keeps_other_owned() {
+    let _serial = plx_base::testlock::serial();
+    plx_plex::plex::reset_servers_for_test();
+
+    let srv_a = MockProxyServer::start();
+    let srv_b = MockProxyServer::start();
+    let srv_c = MockProxyServer::start();
+    let hold_a = srv_a.queue_poll_hold();
+    let hold_b = srv_b.queue_poll_hold();
+    let hold_c = srv_c.queue_poll_hold();
+
+    let sid_a = plx_plex::plex::register_for_test("m-own-a-19", "127.0.0.1", i32::from(srv_a.port), "tok-a-19", "cid-19");
+    plx_plex::plex::describe_server(sid_a, "Owned A", "own-a-19", plx_plex::plex::GrantEvidence::ours());
+    plx_plex::plex::client_for(sid_a)
+        .unwrap()
+        .set_link(plx_plex::plex::probe::Location::Local);
+
+    let sid_b = plx_plex::plex::register_for_test("m-own-b-19", "127.0.0.1", i32::from(srv_b.port), "tok-b-19", "cid-19");
+    plx_plex::plex::describe_server(sid_b, "Owned B", "own-b-19", plx_plex::plex::GrantEvidence::ours());
+    plx_plex::plex::client_for(sid_b)
+        .unwrap()
+        .set_link(plx_plex::plex::probe::Location::Local);
+
+    let sid_c = plx_plex::plex::register_for_test("m-own-c-19", "127.0.0.1", i32::from(srv_c.port), "tok-c-19", "cid-19");
+    plx_plex::plex::describe_server(sid_c, "Owned C", "own-c-19", plx_plex::plex::GrantEvidence::ours());
+    plx_plex::plex::client_for(sid_c)
+        .unwrap()
+        .set_link(plx_plex::plex::probe::Location::Local);
+    plx_plex::plex::set_current(sid_a);
+
+    let (mut rig, _) = LoopbackRig::start_with_remote("tv-own-19", "Owner TV", None);
+    let _ = srv_a.recv_poll();
+
+    // Park wait=1 polls from sid_a (191) and sid_b (192), then switch current to sid_c.
+    if let super::Resources::Live(live) = &rig.owner.resources {
+        live.push_proxy_for_test(
+            sid_a,
+            live.proxy_epoch,
+            br#"<MediaContainer><Command commandID="191" path="/player/timeline/poll" query="wait=1&amp;commandID=1" clientIdentifier="ctrl-a-19"/></MediaContainer>"#.to_vec(),
+        );
+    }
+    rig.pump_until(16, 200, |o| o.active_waiter_count() == 1);
+
+    plx_plex::plex::set_current(sid_b);
+    let _ = rig.pump(16, true, true, true, None);
+    let _ = srv_b.recv_poll();
+    if let super::Resources::Live(live) = &rig.owner.resources {
+        live.push_proxy_for_test(
+            sid_b,
+            live.proxy_epoch,
+            br#"<MediaContainer><Command commandID="192" path="/player/timeline/poll" query="wait=1&amp;commandID=2" clientIdentifier="ctrl-b-19"/></MediaContainer>"#.to_vec(),
+        );
+    }
+    rig.pump_until(16, 200, |o| o.active_waiter_count() == 2);
+
+    plx_plex::plex::set_current(sid_c);
+    let _ = rig.pump(16, true, true, true, None);
+    let _ = srv_c.recv_poll();
+
+    // Downgrade sid_a to shared while sid_b remains owned (non-current), then wake both waiters.
+    plx_plex::plex::describe_server(
+        sid_a,
+        "Shared A",
+        "own-a-19",
+        plx_plex::plex::GrantEvidence::outside(),
+    );
+    let _ = rig.pump(16, true, true, true, Some(playing_timeline("55", 1_000)));
+    srv_a.assert_no_response(Duration::from_millis(80));
+    let r192 = srv_b.recv_response();
+    assert!(r192.path.contains("commandID=192"), "{}", r192.path);
+
+    // Wait for sid_b worker to release inflight slot, then saturate proxy_reply_inflight, queue
+    // a reply for sid_b, downgrade sid_b to shared while queued, and verify drain drops it.
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while rig.owner.proxy_reply_inflight.load(Ordering::Acquire) != 0 {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let inflight_guards: Vec<_> = (0..super::MAX_PROXY_REPLY_INFLIGHT)
+        .map(|_| {
+            super::InflightGuard::try_acquire(
+                &rig.owner.proxy_reply_inflight,
+                super::MAX_PROXY_REPLY_INFLIGHT,
+                None,
+            )
+            .expect("acquire inflight slot")
+        })
+        .collect();
+    let origin_epoch = match &rig.owner.resources {
+        super::Resources::Live(live) => live.proxy_epoch,
+        super::Resources::Disabled => panic!("expected live resources"),
+    };
+    let mut queued_fx = vec![CompanionEffect::ProxyReply {
+        origin_sid: sid_b,
+        origin_epoch,
+        is_disconnect: false,
+        proxy_cmd_id: Some("193".to_owned()),
+        client_id: Some("ctrl-b-19".to_owned()),
+        reply: super::HttpResponse {
+            status: 200,
+            reason: "OK",
+            content_type: "application/xml; charset=utf-8",
+            client_identifier: "tv-own-19".to_owned(),
+            cors_origin: None,
+            cors_preflight: false,
+            body: b"<MediaContainer commandID=\"2\"/>".to_vec(),
+        },
+    }];
+    let _ = rig.owner.execute_io_effects(&mut queued_fx);
+    assert_eq!(rig.owner.pending_proxy_replies.len(), 1);
+
+    plx_plex::plex::describe_server(
+        sid_b,
+        "Shared B",
+        "own-b-19",
+        plx_plex::plex::GrantEvidence::outside(),
+    );
+    drop(inflight_guards);
+    let _ = rig.pump(16, true, true, true, None);
+    assert!(rig.owner.pending_proxy_replies.is_empty());
+    srv_b.assert_no_response(Duration::from_millis(80));
+
+    let off_out = rig.pump(16, false, true, true, None);
+    assert!(!off_out.active);
+    let _ = hold_a.send(());
+    let _ = hold_b.send(());
+    let _ = hold_c.send(());
+    assert!(rig.owner.join_remote_for_test(Duration::from_secs(2)));
+    drop(rig.owner);
+    plx_plex::plex::reset_servers_for_test();
+}
+
+#[test]
+fn suite20_shutdown_drains_more_than_eight_disconnect_replies() {
+    let _serial = plx_base::testlock::serial();
+    plx_plex::plex::reset_servers_for_test();
+
+    let owned_srv = MockProxyServer::start();
+    let hold_poll = owned_srv.queue_poll_hold();
+    let owned_sid = plx_plex::plex::register_for_test(
+        "m-sd-20",
+        "127.0.0.1",
+        i32::from(owned_srv.port),
+        "tok-20",
+        "cid-20",
+    );
+    plx_plex::plex::describe_server(
+        owned_sid,
+        "Home 20",
+        "home-20",
+        plx_plex::plex::GrantEvidence::ours(),
+    );
+    plx_plex::plex::client_for(owned_sid)
+        .unwrap()
+        .set_link(plx_plex::plex::probe::Location::Local);
+    plx_plex::plex::set_current(owned_sid);
+
+    let (mut rig, _) = LoopbackRig::start_with_remote("tv-sd-20", "Shutdown TV", None);
+    let _ = owned_srv.recv_poll();
+
+    let origin_epoch = match &rig.owner.resources {
+        super::Resources::Live(live) => live.proxy_epoch,
+        super::Resources::Disabled => panic!("expected live resources"),
+    };
+    let count = super::MAX_DISCONNECT_REPLY_INFLIGHT + 2; // 10 (> 8)
+    for i in 0..count {
+        if let super::Resources::Live(live) = &rig.owner.resources {
+            live.push_proxy_for_test(
+                owned_sid,
+                origin_epoch,
+                format!(
+                    r#"<MediaContainer><Command commandID="{}" path="/player/timeline/poll" query="wait=1&amp;commandID=1" clientIdentifier="ctrl-sd-{i}"/></MediaContainer>"#,
+                    2000 + i
+                )
+                .into_bytes(),
+            );
+        }
+    }
+    rig.pump_until(16, 200, |o| o.active_waiter_count() == count);
+
+    rig.tick = rig.tick.wrapping_add(16);
+    rig.owner.shutdown(rig.tick);
+    assert!(rig.owner.pending_proxy_replies.is_empty());
+
+    let mut seen_ids = Vec::new();
+    for _ in 0..count {
+        let resp = owned_srv.recv_response();
+        assert!(resp.body.contains("disconnected=\"1\""), "{}", resp.body);
+        seen_ids.push(resp.path);
+    }
+    for i in 0..count {
+        let needle = format!("commandID={}", 2000 + i);
+        assert!(
+            seen_ids.iter().any(|p| p.contains(&needle)),
+            "missing {needle} in {seen_ids:?}"
+        );
+    }
+
     let _ = hold_poll.send(());
     assert!(rig.owner.join_remote_for_test(Duration::from_secs(2)));
     drop(rig.owner);

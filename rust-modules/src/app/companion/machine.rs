@@ -92,16 +92,22 @@ impl ControllerBook {
                 return (entry.last_command_id, false);
             }
         }
-        if self.entries.len() >= MAX_COMPANION_CONTROLLERS {
-            let mut oldest_idx = 0;
-            let mut oldest_seen = self.entries[0].last_seen_ms;
-            for (idx, entry) in self.entries.iter().enumerate().skip(1) {
-                if entry.last_seen_ms < oldest_seen {
-                    oldest_seen = entry.last_seen_ms;
-                    oldest_idx = idx;
+        let scope_count = self.entries.iter().filter(|e| e.scope == scope).count();
+        if scope_count >= MAX_COMPANION_CONTROLLERS {
+            let mut oldest: Option<(usize, u64)> = None;
+            for (idx, entry) in self.entries.iter().enumerate() {
+                if entry.scope == scope
+                    && match oldest {
+                        Some((_, best_seen)) => entry.last_seen_ms < best_seen,
+                        None => true,
+                    }
+                {
+                    oldest = Some((idx, entry.last_seen_ms));
                 }
             }
-            self.entries.swap_remove(oldest_idx);
+            if let Some((oldest_idx, _)) = oldest {
+                self.entries.swap_remove(oldest_idx);
+            }
         }
         let initial = incoming_cmd_id.unwrap_or(0).max(0);
         self.entries.push(ControllerEntry {
@@ -325,19 +331,26 @@ impl WaiterBook {
         taken
     }
 
-    fn take_oldest(&mut self) -> Option<PollWaiter> {
-        if self.entries.is_empty() {
-            return None;
-        }
-        let mut oldest_idx = 0;
-        let mut oldest_deadline = self.entries[0].deadline_ms;
-        for (idx, w) in self.entries.iter().enumerate().skip(1) {
-            if w.deadline_ms < oldest_deadline {
-                oldest_deadline = w.deadline_ms;
-                oldest_idx = idx;
+    fn count_in_scope(&self, scope: TransportScope) -> usize {
+        self.entries
+            .iter()
+            .filter(|w| w.target.transport_scope() == scope)
+            .count()
+    }
+
+    fn take_oldest_in_scope(&mut self, scope: TransportScope) -> Option<PollWaiter> {
+        let mut oldest: Option<(usize, u64)> = None;
+        for (idx, w) in self.entries.iter().enumerate() {
+            if w.target.transport_scope() == scope
+                && match oldest {
+                    Some((_, best_deadline)) => w.deadline_ms < best_deadline,
+                    None => true,
+                }
+            {
+                oldest = Some((idx, w.deadline_ms));
             }
         }
-        Some(self.entries.remove(oldest_idx))
+        oldest.map(|(idx, _)| self.entries.remove(idx))
     }
 
     fn take_expired(&mut self, now_ms: u64) -> Vec<PollWaiter> {
@@ -1395,8 +1408,8 @@ impl CompanionMachine {
                                 fx,
                             );
                         }
-                        if self.waiters.len() >= MAX_PENDING_POLL_WAITERS {
-                            if let Some(oldest) = self.waiters.take_oldest() {
+                        if self.waiters.count_in_scope(scope) >= MAX_PENDING_POLL_WAITERS {
+                            if let Some(oldest) = self.waiters.take_oldest_in_scope(scope) {
                                 let xml = format_timeline_xml(
                                     oldest.command_id,
                                     &self.timeline,
@@ -3249,5 +3262,129 @@ mod tests {
             }]
         ));
         assert_eq!(m.subscriber_count(), 0);
+    }
+
+    #[test]
+    fn remote_controller_burst_does_not_evict_lan_subscriber_watermark() {
+        let mut m = boot_active_machine();
+        let lan = LanIp::from_ip(IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 50))).unwrap();
+
+        let fx_sub = http_get(
+            &mut m,
+            150,
+            10,
+            Some(lan),
+            "/player/timeline/subscribe?port=32550&commandID=7",
+            "X-Plex-Client-Identifier: lan-sub\r\n",
+        );
+        assert!(fx_sub.iter().any(|e| matches!(
+            e,
+            CompanionEffect::HttpReply {
+                conn_id: 10,
+                reply: HttpResponse { status: 200, .. },
+            }
+        )));
+        assert_eq!(
+            m.controller_command_id_in_scope(TransportScope::Lan, "lan-sub"),
+            Some(7)
+        );
+
+        // Fill and overflow MAX_COMPANION_CONTROLLERS in Remote scope.
+        let sid_1 = ServerId::from_raw(9);
+        for i in 0..=MAX_COMPANION_CONTROLLERS + 2 {
+            let xml = format!(
+                "<MediaContainer><Command commandID=\"{}\" path=\"/player/playback/play\" clientIdentifier=\"rem-{i}\"/></MediaContainer>",
+                i + 100
+            );
+            m.step(CompanionEvent::ProxyEnvelope {
+                now_ms: 200 + i as u64,
+                origin_sid: sid_1,
+                origin_epoch: 1,
+                xml_bytes: xml.into_bytes(),
+            });
+        }
+
+        // Oldest Remote entries evicted within Remote scope, while LAN watermark remains intact.
+        assert_eq!(
+            m.controller_command_id_in_scope(TransportScope::Remote, "rem-0"),
+            None
+        );
+        assert_eq!(
+            m.controller_command_id_in_scope(
+                TransportScope::Remote,
+                &format!("rem-{}", MAX_COMPANION_CONTROLLERS + 2),
+            ),
+            Some((MAX_COMPANION_CONTROLLERS + 2 + 100) as i64)
+        );
+        assert_eq!(
+            m.controller_command_id_in_scope(TransportScope::Lan, "lan-sub"),
+            Some(7)
+        );
+
+        let mut playing = TimelineState::stopped();
+        playing.state = TimelinePlaybackState::Playing;
+        let fx_edge = m.step(CompanionEvent::PlayerReadout {
+            now_ms: 500,
+            timeline: playing,
+        });
+        assert!(fx_edge.iter().any(|e| {
+            if let CompanionEffect::PostSubscriberTimeline { client_id, xml, .. } = e {
+                client_id == "lan-sub" && xml.contains("commandID=\"7\"")
+            } else {
+                false
+            }
+        }));
+    }
+
+    #[test]
+    fn remote_waiter_does_not_evict_full_lan_waiter_book_and_caps_enforce_per_scope() {
+        let mut m = boot_active_machine();
+        let lan = LanIp::from_ip(IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 50))).unwrap();
+
+        for i in 0..MAX_PENDING_POLL_WAITERS {
+            let fx = http_get(
+                &mut m,
+                200 + i as u64,
+                100 + i as u64,
+                Some(lan),
+                &format!("/player/timeline/poll?wait=1&commandID={}", i + 1),
+                &format!("X-Plex-Client-Identifier: lan-w-{i}\r\n"),
+            );
+            assert!(fx.is_empty());
+        }
+        assert_eq!(m.active_waiter_count(), MAX_PENDING_POLL_WAITERS);
+        assert_eq!(m.proxy_waiter_count(), 0);
+
+        // An incoming Proxy wait=1 poll must NOT evict any parked LAN waiter.
+        let sid_1 = ServerId::from_raw(11);
+        let proxy_poll = br#"<MediaContainer><Command commandID="50" path="/player/timeline/poll" query="wait=1&amp;commandID=50" clientIdentifier="remote-w-0"/></MediaContainer>"#;
+        let fx_proxy = m.step(CompanionEvent::ProxyEnvelope {
+            now_ms: 300,
+            origin_sid: sid_1,
+            origin_epoch: 1,
+            xml_bytes: proxy_poll.to_vec(),
+        });
+        assert!(fx_proxy.is_empty());
+        assert_eq!(m.active_waiter_count(), MAX_PENDING_POLL_WAITERS + 1);
+        assert_eq!(m.proxy_waiter_count(), 1);
+
+        // Another LAN wait=1 poll evicts only the oldest LAN waiter (conn_id 100), preserving the Remote waiter.
+        let fx_lan_over = http_get(
+            &mut m,
+            310,
+            999,
+            Some(lan),
+            "/player/timeline/poll?wait=1&commandID=99",
+            "X-Plex-Client-Identifier: lan-w-overflow\r\n",
+        );
+        assert!(matches!(
+            fx_lan_over.as_slice(),
+            [CompanionEffect::HttpReply {
+                conn_id: 100,
+                reply: HttpResponse { status: 200, .. },
+            }]
+        ));
+        assert_eq!(m.active_waiter_count(), MAX_PENDING_POLL_WAITERS + 1);
+        assert_eq!(m.proxy_waiter_count(), 1);
     }
 }

@@ -1749,6 +1749,6 @@
   },
   "settings.audio.page_copy": {
     "value": "Audio and subtitle language preferences sync with your Plex account. Playback settings belong to each profile.",
-    "description": "Sentence beside the Audio & subtitles page when no row has a sentence of its own: the account preferences sync with Plex, the Look group belongs to each profile. Two sentences."
+    "description": "Sentence beside the Audio & subtitles page when no row has a sentence of its own: the account preferences sync with Plex, the Style group belongs to each profile. Two sentences."
   }
 }

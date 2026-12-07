@@ -28,7 +28,7 @@ libass worker. They have no header in the file, so `player::ass_source` synthesi
 bold, underline, colour and `{\an}` placement honoured, everything else shown as plain text; a SubRip
 `<font color>` that is plain white is the file's default ink spelled out, so it is dropped and the viewer's colour pick applies). Such a
 source has `Origin::Text`: it renders into the full 1920x1080 logical screen, not the video viewport,
-and the screen lifts its bottom-anchored cues clear of the transport. A change of the size, position or colour
+and the screen lifts its bottom-anchored cues clear of the transport. A change of the size, position, font or colour
 pick (a gray tone is a draw-time tint, so only a colour counts) re-synthesizes the header of the selected track lazily (the revision bumps once; the renderer swaps
 the track in place). The track's events are a newest-wins view of the cues: a cue's end is clipped to
 the start of the next cue of the same alignment class, so an overlap never leaves the old text up beside
@@ -62,8 +62,8 @@ scans its fonts (`ass_set_fonts`) only on its first load; a replaced track keeps
 and does not extract its own `[Fonts]` section again, and a font added after the load is opened
 alone at the next frame (libass's `ass_update_embedded_fonts`), so `font_scans` stays 1. The engine uses the replace for two
 cases: sliding the window of a long sidecar script, and a restyle (a Text-origin source whose
-synthesized header or script changed with the viewer's text size or position, same fonts): the
-track is replaced, the held events are appended again and the line spacing of the new header's size
+synthesized header or script changed with the viewer's text size, position or font; a newly picked
+face is handed to the renderer and every face it holds stays): the track is replaced, the held events are appended again and the line spacing of the new header's size
 is set. Any other change of source either re-feeds the
 same renderer (the same embedded source with the same header and fonts) or opens a new one. A
 Text-origin renderer, however it was reached, breaks lines by the Unicode rules and carries the line

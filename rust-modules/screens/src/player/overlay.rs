@@ -557,7 +557,7 @@ impl PlayerOverlayScreen {
                 TrackOk::OpenStyle => {
                     // Style: close the panel, pause (the page covers the picture and the viewer resumes on
                     // their return), and ask for Settings' subtitle style page. It stands alone on the
-                    // Settings surface, so its save or BACK lands back on the player.
+                    // Settings surface, so its BACK lands back on the player.
                     self.dismiss(fx);
                     Self::ask(fx, PlayerReq::Transport(Some(false)));
                     fx.push(Fx::App(AppFx::Loop(crate::registry::LoopReq::OpenSettings(

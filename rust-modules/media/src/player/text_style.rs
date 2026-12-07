@@ -1,6 +1,7 @@
 //! The look of a text subtitle, as numbers: the viewer's size and position picks mapped to the
 //! constants the synthesized ASS header (`text_ass::header`) and the screen's HUD lift are built
-//! from. Pure; nothing here touches libass, a font or the screen.
+//! from. Pure, but for [`read_system_face`], the boot-time read of the television face's cmap (and
+//! [`system_face_letters`], the host's read of what it found); nothing here touches libass or the screen.
 //!
 //! Media cannot use appkit and the synthesized header needs these values, so the mapping lives
 //! here and appkit reads it (plan `libass-text-subs` §2.5). [`today_baseline`] and its companions

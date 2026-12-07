@@ -18,7 +18,7 @@ picture letterboxed or pillarboxed to it), which only change the picture and are
 move between the rows; Left and Right step the focused row's value (a held key walks it), and OK steps a
 list (Font, Color, Scene, Aspect) forward; the sample follows at once. The focused row wears a `‹` and a `›`
 around its value, the one toward the end of a range dimmed.
-**Position** is the gap between the caption's last line and the picture's bottom edge, 10 to 420 px in
+**Position** is the gap between the caption's last line and the screen's bottom edge, 10 to 420 px in
 10 px steps (the named Low, Middle and High are 100, 260 and 420); **Size** is the caption's px size,
 18 to 72 px in 2 px steps (the named Small to Huge are 28, 36, 45, 54 and 65 px); **Font** is Inter (the
 default), the television's own LG Display, or Arimo, a free font shipped with the app

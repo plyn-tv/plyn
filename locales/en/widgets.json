@@ -752,11 +752,11 @@
   },
   "widgets.tracks.style_size": {
     "value": "Size",
-    "description": "Subtitle style page (Settings > Audio & Subtitles, and Style in the player's Subtitles menu): the row for the caption size, read out in pixels (\"44 px\")."
+    "description": "Subtitle style page (Settings > Audio & Subtitles) and the player's Subtitles > Style page: the row label for the caption size. The style page reads it out in pixels (\"44 px\"); the player's Size picker lists the named sizes (Small to Huge), and a size set between them in pixels."
   },
   "widgets.tracks.style_font": {
     "value": "Font",
-    "description": "Subtitle style page (Settings > Audio & Subtitles, and Style in the player's Subtitles menu): tab label for the typeface of text subtitles."
+    "description": "Subtitle style page (Settings > Audio & Subtitles) and the player's Subtitles > Style page: the row label for the typeface of text subtitles."
   },
   "widgets.tracks.style_font_fallback": {
     "value": "No {language} letters, shown in Noto",
@@ -774,19 +774,19 @@
   },
   "widgets.tracks.style_position": {
     "value": "Position",
-    "description": "Subtitle style page (Settings > Audio & Subtitles, and Style in the player's Subtitles menu): tab label for how high the caption sits, read out in pixels above the picture's bottom edge."
+    "description": "Subtitle style page (Settings > Audio & Subtitles) and the player's Subtitles > Style page: the row label for how high the caption sits, read out in pixels above the screen's bottom edge."
   },
   "widgets.tracks.style_image_note": {
     "value": "Image subtitles keep their look; gray only dims.",
-    "description": "Note under the Style row of the player's Subtitles menu when the subtitle on screen is a picture (PGS, VobSub): the position, size and font set on the style page do not reach it because the picture carries its own, and a color such as yellow does not either (only the gray choices dim it). No jargon."
+    "description": "Note under the rows of the player's Subtitles > Style page when the subtitle on screen is a picture (PGS, VobSub): the position, size and font set on the style page do not reach it because the picture carries its own, and a color such as yellow does not either (only the gray choices dim it). No jargon."
   },
   "widgets.tracks.style_styled_note": {
     "value": "Styled subtitles keep their look; white follows the color.",
-    "description": "Note under the Style row of the player's Subtitles menu when the subtitle on screen is a styled script (ASS/SSA) that positions, sizes and colors its own text and draws some of it in plain white (its default ink): the position, size and font set on the style page do not reach it, the plain-white text follows the chosen color and every other color in the script is kept. No jargon."
+    "description": "Note under the rows of the player's Subtitles > Style page when the subtitle on screen is a styled script (ASS/SSA) that positions, sizes and colors its own text and draws some of it in plain white (its default ink): the position, size and font set on the style page do not reach it, the plain-white text follows the chosen color and every other color in the script is kept. No jargon."
   },
   "widgets.tracks.style_fixed_note": {
     "value": "This subtitle sets its own colors; gray only dims.",
-    "description": "Note under the Style row of the player's Subtitles menu when the subtitle on screen is a styled script (ASS/SSA) that sets all of its own colors and draws none of its text in plain white: neither the style page's position, size and font nor a color such as yellow reach it; only the gray choices still dim it. No jargon."
+    "description": "Note under the rows of the player's Subtitles > Style page when the subtitle on screen is a styled script (ASS/SSA) that sets all of its own colors and draws none of its text in plain white: neither the style page's position, size and font nor a color such as yellow reach it; only the gray choices still dim it. No jargon."
   },
   "widgets.tracks.timing": {
     "value": "Timing",

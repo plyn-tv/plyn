@@ -1828,6 +1828,9 @@ expected = {
     # `*.plex.direct` server whose certificate chains to a 2025 Let's Encrypt root is unreachable on
     # a 2020 firmware, silently — the fallback just never engages.
     "le-roots.pem",
+    # The subtitle Font choice's shipped face with its licence, and the Subtitle style page's sample
+    # scenes: without them Arimo silently draws as Inter and the page shows its plain ground.
+    "subfont-arimo-bold.ttf", "OFL-subtitle-fonts.txt", "subscene-day.jpg", "subscene-night.jpg", "subscene-dusk.jpg",
     "THIRD-PARTY-NOTICES.md", "LICENSE", "LICENSING.md", "TRADEMARKS.md", *NEEDED_LICENCES,
 }
 data_blob = None

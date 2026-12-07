@@ -165,7 +165,7 @@ impl SettingsPage {
     /// builds. `RouteSurface::new` issues one request per page and the inner stack keeps only the newest request, so
     /// what stands is the LAST page alone and BACK from it dismisses the surface instead of popping to its parent
     /// (seen for the Player HUD page and two pickers). The Subtitle style page stands alone the same way, which the
-    /// player's Style relies on: its save or BACK returns to the player. Every other page is booted as the surface's root.
+    /// player's Style relies on: its BACK returns to the player. Every other page is booted as the surface's root.
     pub fn boot_trail(self) -> Vec<SettingsPage> {
         match self {
             SettingsPage::Picker(kind) if kind.parent() == SettingsPage::Root => vec![SettingsPage::Root, self],

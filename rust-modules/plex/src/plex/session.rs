@@ -1087,7 +1087,7 @@ pub enum SubtitleFont {
 }
 
 impl SubtitleFont {
-    /// Every face, in the order the subtitle style page's Font tab steps through them.
+    /// Every face, in the order the subtitle style page's Font row steps through them.
     pub const LADDER: [SubtitleFont; 3] = [SubtitleFont::Inter, SubtitleFont::LgDisplay, SubtitleFont::Arimo];
 
     /// An in-memory index back to a face (the live cell packs it): out of range is `Inter`, never a
@@ -1139,7 +1139,7 @@ impl SubtitleSize {
     /// The smallest and largest size the style page offers (half and twice Medium), in px.
     pub const MIN_PX: u16 = 18;
     pub const MAX_PX: u16 = 72;
-    /// One Up/Down step of the style page: the even px between the ends (a named size between two,
+    /// One Left/Right step of the style page: the even px between the ends (a named size between two,
     /// 45 or 65, steps to its neighbour in the step's direction).
     pub const STEP_PX: u16 = 2;
 

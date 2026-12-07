@@ -81,8 +81,8 @@
 //! open ([`TrackOk::Commit`]'s `keep_open`), so a run of picks is felt at once.
 //!
 //! **What Style can reach depends on the active renderer** ([`SubRenderer`]): only the client's
-//! plain-text caption follows Size and Position, so under an image (PGS/VobSub) or native ASS/SSA
-//! subtitle those two rows are dim, focusable and inert, with a separate note each. Color stays
+//! plain-text caption follows Size, Position and Font, so under an image (PGS/VobSub) or native ASS/SSA
+//! subtitle those three rows are dim, focusable and inert, with a separate note each. Color stays
 //! pickable under every renderer: a gray tints any of them (the bitmap tint,
 //! `player_hud::subtitle_tint`); Yellow is the colour of a synthesized text header and of the
 //! client's own drawn text, and in an authored ASS/SSA script it replaces the pure-white primary of
@@ -269,7 +269,8 @@ impl StyleField {
 /// page stack, not a value of this type (`docs/player-submenus.md`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrackPage {
-    /// Size, Position and Color, each a drill-in showing its current value.
+    /// Size, Position, Color and Font, each a drill-in showing its current value, then the Style editor
+    /// row ([`TrackRow::StyleEditor`]), which opens Settings' subtitle style page.
     Style,
     /// One field's picker: a checked [`TrackRow::Choice`] per rung.
     Picker(StyleField),
@@ -1298,9 +1299,9 @@ impl TrackCore {
         self.search.as_ref()
     }
 
-    /// The Style page: one drill-in per field, each reading out its current value. Under an image
-    /// or styled subtitle Size and Position are disabled (dim, focusable, inert) and one note names
-    /// why. Color stays pickable under every renderer: a gray tints any of them
+    /// The Style page: one drill-in per field, each reading out its current value, then the Style editor
+    /// row. Under an image or styled subtitle Size, Position and Font are disabled (dim, focusable, inert)
+    /// and one note names why. Color stays pickable under every renderer: a gray tints any of them
     /// (`player_hud::subtitle_tint`); Yellow reaches a synthesized text track and the pure-white
     /// primaries of an authored ASS/SSA script (`plx_media::player::ass_ink`), never a picture. Where the
     /// media fact `takes_colour` says it cannot reach, [`Self::picker_form`] disables the Yellow rung and

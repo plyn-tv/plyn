@@ -77,7 +77,7 @@ pub mod sub_charset; // legacy-encoding text subtitles (GBK, Big5, Shift_JIS, ..
 pub mod subside; // the media half of the side subtitle reader (the thread is `plx_play_feed::side_reader`; dev trigger `plxnative-subside`)
 pub(crate) mod subtitle_cue; // embedded/side-reader cue bridge; caption stores remain common. Gated: it calls `push/close_subtitle_bitmap_for_generation` and `ass_source::begin_inventory`, which exist only with the Feed
 pub mod text_ass; // text subtitles to ASS: dialect converter, synthesized header, sidecar scripts (pure)
-pub mod text_style; // the viewer's size/position picks as the numbers that converter and the screen's lift use (pure)
+pub mod text_style; // the viewer's size/position picks as the numbers that converter and the screen's lift use (pure but for the boot read of the TV face)
 mod timeline;
 pub mod transport;
 pub mod video_geometry;

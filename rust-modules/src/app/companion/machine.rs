@@ -255,6 +255,7 @@ enum ReplyTarget {
     Proxy {
         origin_sid: ServerId,
         origin_epoch: u64,
+        origin_grant: u32,
         proxy_cmd_id: Option<String>,
         client_id: Option<String>,
     },
@@ -429,6 +430,7 @@ pub(crate) enum CompanionEvent {
         now_ms: u64,
         origin_sid: ServerId,
         origin_epoch: u64,
+        origin_grant: u32,
         xml_bytes: Vec<u8>,
     },
     /// Incoming Cloud PubSub XML command envelope (one-way push).
@@ -487,6 +489,7 @@ pub(crate) enum CompanionEffect {
     ProxyReply {
         origin_sid: ServerId,
         origin_epoch: u64,
+        origin_grant: u32,
         is_disconnect: bool,
         proxy_cmd_id: Option<String>,
         client_id: Option<String>,
@@ -560,12 +563,14 @@ fn emit_reply(
         ReplyTarget::Proxy {
             origin_sid,
             origin_epoch,
+            origin_grant,
             proxy_cmd_id,
             client_id,
         } => {
             fx.push(CompanionEffect::ProxyReply {
                 origin_sid,
                 origin_epoch,
+                origin_grant,
                 is_disconnect,
                 proxy_cmd_id,
                 client_id,
@@ -1030,6 +1035,7 @@ impl CompanionMachine {
                 now_ms,
                 origin_sid,
                 origin_epoch,
+                origin_grant,
                 xml_bytes,
             } => {
                 if let Ok(cmds) = parse_proxy_envelope(&xml_bytes) {
@@ -1041,6 +1047,7 @@ impl CompanionMachine {
                             target: ReplyTarget::Proxy {
                                 origin_sid,
                                 origin_epoch,
+                                origin_grant,
                                 proxy_cmd_id,
                                 client_id: cmd.client_id.clone(),
                             },
@@ -2082,6 +2089,7 @@ mod tests {
             now_ms: 500,
             origin_sid: sid_1,
             origin_epoch: 7,
+            origin_grant: 1,
             xml_bytes: mismatch.to_vec(),
         });
         assert!(matches!(
@@ -2089,6 +2097,7 @@ mod tests {
             [CompanionEffect::ProxyReply {
                 origin_sid,
                 origin_epoch: 7,
+                origin_grant: 1,
                 is_disconnect: false,
                 proxy_cmd_id: Some(_),
                 reply: HttpResponse { status: 404, .. },
@@ -2102,6 +2111,7 @@ mod tests {
             now_ms: 600,
             origin_sid: sid_1,
             origin_epoch: 7,
+            origin_grant: 1,
             xml_bytes: poll.to_vec(),
         });
         assert!(fx.is_empty());
@@ -2117,6 +2127,7 @@ mod tests {
             if let CompanionEffect::ProxyReply {
                 origin_sid,
                 origin_epoch: 7,
+                origin_grant: 1,
                 is_disconnect: false,
                 proxy_cmd_id: Some(pid),
                 reply,
@@ -2301,6 +2312,7 @@ mod tests {
             now_ms: 100,
             origin_sid: sid_1,
             origin_epoch: 3,
+            origin_grant: 2,
             xml_bytes: poll.to_vec(),
         });
         assert!(fx.is_empty());
@@ -2317,6 +2329,7 @@ mod tests {
             if let CompanionEffect::ProxyReply {
                 origin_sid,
                 origin_epoch: 3,
+                origin_grant: 2,
                 is_disconnect: true,
                 proxy_cmd_id: Some(pid),
                 reply,
@@ -2340,6 +2353,7 @@ mod tests {
             now_ms: 250,
             origin_sid: sid_1,
             origin_epoch: 3,
+            origin_grant: 2,
             xml_bytes: play.to_vec(),
         });
         assert!(matches!(
@@ -2347,6 +2361,7 @@ mod tests {
             [CompanionEffect::ProxyReply {
                 origin_sid,
                 origin_epoch: 3,
+                origin_grant: 2,
                 is_disconnect: false,
                 proxy_cmd_id: Some(_),
                 reply: HttpResponse { status: 503, .. },
@@ -2370,12 +2385,14 @@ mod tests {
             now_ms: 320,
             origin_sid: sid_1,
             origin_epoch: 3,
+            origin_grant: 2,
             xml_bytes: repoll.to_vec(),
         });
         assert!(fx.iter().any(|e| {
             if let CompanionEffect::ProxyReply {
                 origin_sid,
                 origin_epoch: 3,
+                origin_grant: 2,
                 proxy_cmd_id: Some(pid),
                 reply,
                 ..
@@ -2855,6 +2872,7 @@ mod tests {
             now_ms: 500,
             origin_sid: sid_1,
             origin_epoch: 11,
+            origin_grant: 5,
             xml_bytes: poll.to_vec(),
         });
         assert!(fx.is_empty());
@@ -2871,6 +2889,7 @@ mod tests {
             if let CompanionEffect::ProxyReply {
                 origin_sid,
                 origin_epoch: 11,
+                origin_grant: 5,
                 is_disconnect: false,
                 proxy_cmd_id: Some(pid),
                 client_id: Some(cid),
@@ -2894,6 +2913,7 @@ mod tests {
             now_ms: 700,
             origin_sid: sid_1,
             origin_epoch: 11,
+            origin_grant: 5,
             xml_bytes: play.to_vec(),
         });
         assert_eq!(m.controller_command_id("ctrl-1"), Some(99));
@@ -2903,6 +2923,7 @@ mod tests {
             CompanionEffect::ProxyReply {
                 origin_sid,
                 origin_epoch: 11,
+                origin_grant: 5,
                 is_disconnect: false,
                 proxy_cmd_id: Some(pid),
                 client_id: Some(cid),
@@ -2926,6 +2947,7 @@ mod tests {
                 now_ms: 500,
                 origin_sid: sid_a,
                 origin_epoch: 100,
+                origin_grant: 1,
                 xml_bytes: poll_a.to_vec(),
             })
             .is_empty());
@@ -2934,6 +2956,7 @@ mod tests {
                 now_ms: 510,
                 origin_sid: sid_b,
                 origin_epoch: 200,
+                origin_grant: 2,
                 xml_bytes: poll_b.to_vec(),
             })
             .is_empty());
@@ -2945,6 +2968,7 @@ mod tests {
             now_ms: 520,
             origin_sid: sid_c,
             origin_epoch: 300,
+            origin_grant: 3,
             xml_bytes: play_c.to_vec(),
         });
         assert!(fx_c.iter().any(|e| matches!(
@@ -2952,6 +2976,7 @@ mod tests {
             CompanionEffect::ProxyReply {
                 origin_sid,
                 origin_epoch: 300,
+                origin_grant: 3,
                 is_disconnect: false,
                 proxy_cmd_id: Some(pid),
                 client_id: Some(cid),
@@ -2960,7 +2985,7 @@ mod tests {
         )));
         assert_eq!(m.active_waiter_count(), 2);
 
-        // Significant readout edge wakes both parked waiters: each keeps its own (origin_sid, origin_epoch) and is_disconnect == false.
+        // Significant readout edge wakes both parked waiters: each keeps its own (origin_sid, origin_epoch, origin_grant) and is_disconnect == false.
         let mut playing = TimelineState::stopped();
         playing.state = TimelinePlaybackState::Playing;
         let fx_edge = m.step(CompanionEvent::PlayerReadout {
@@ -2979,6 +3004,7 @@ mod tests {
             CompanionEffect::ProxyReply {
                 origin_sid,
                 origin_epoch: 100,
+                origin_grant: 1,
                 is_disconnect: false,
                 proxy_cmd_id: Some(pid),
                 client_id: Some(cid),
@@ -2990,6 +3016,7 @@ mod tests {
             CompanionEffect::ProxyReply {
                 origin_sid,
                 origin_epoch: 200,
+                origin_grant: 2,
                 is_disconnect: false,
                 proxy_cmd_id: Some(pid),
                 client_id: Some(cid),
@@ -3003,6 +3030,7 @@ mod tests {
                 now_ms: 700,
                 origin_sid: sid_a,
                 origin_epoch: 101,
+                origin_grant: 1,
                 xml_bytes: poll_a.to_vec(),
             })
             .is_empty());
@@ -3014,6 +3042,7 @@ mod tests {
             CompanionEffect::ProxyReply {
                 origin_sid,
                 origin_epoch: 101,
+                origin_grant: 1,
                 is_disconnect: false,
                 proxy_cmd_id: Some(pid),
                 client_id: Some(cid),
@@ -3027,6 +3056,7 @@ mod tests {
                 now_ms: 1_000 + POLL_HOLD_MS,
                 origin_sid: sid_a,
                 origin_epoch: 102,
+                origin_grant: 1,
                 xml_bytes: poll_a.to_vec(),
             })
             .is_empty());
@@ -3035,6 +3065,7 @@ mod tests {
                 now_ms: 1_010 + POLL_HOLD_MS,
                 origin_sid: sid_b,
                 origin_epoch: 202,
+                origin_grant: 2,
                 xml_bytes: poll_b.to_vec(),
             })
             .is_empty());
@@ -3049,6 +3080,7 @@ mod tests {
             CompanionEffect::ProxyReply {
                 origin_sid,
                 origin_epoch: 102,
+                origin_grant: 1,
                 is_disconnect: true,
                 proxy_cmd_id: Some(pid),
                 client_id: Some(cid),
@@ -3060,6 +3092,7 @@ mod tests {
             CompanionEffect::ProxyReply {
                 origin_sid,
                 origin_epoch: 202,
+                origin_grant: 2,
                 is_disconnect: true,
                 proxy_cmd_id: Some(pid),
                 client_id: Some(cid),
@@ -3079,6 +3112,7 @@ mod tests {
                 now_ms: 2_010 + POLL_HOLD_MS,
                 origin_sid: sid_b,
                 origin_epoch: 203,
+                origin_grant: 2,
                 xml_bytes: poll_b.to_vec(),
             })
             .is_empty());
@@ -3090,6 +3124,7 @@ mod tests {
             CompanionEffect::ProxyReply {
                 origin_sid,
                 origin_epoch: 203,
+                origin_grant: 2,
                 is_disconnect: true,
                 proxy_cmd_id: Some(pid),
                 client_id: Some(cid),
@@ -3164,6 +3199,7 @@ mod tests {
                 now_ms: 170,
                 origin_sid: sid_1,
                 origin_epoch: 1,
+                origin_grant: 1,
                 xml_bytes: proxy_poll.to_vec(),
             })
             .is_empty());
@@ -3177,6 +3213,7 @@ mod tests {
             now_ms: 180,
             origin_sid: sid_1,
             origin_epoch: 1,
+            origin_grant: 1,
             xml_bytes: remote_unsub.to_vec(),
         });
         assert!(matches!(
@@ -3184,6 +3221,7 @@ mod tests {
             [CompanionEffect::ProxyReply {
                 origin_sid,
                 origin_epoch: 1,
+                origin_grant: 1,
                 is_disconnect: false,
                 proxy_cmd_id: Some(pid),
                 reply: HttpResponse { status: 403, .. },
@@ -3207,6 +3245,7 @@ mod tests {
             now_ms: 182,
             origin_sid: sid_1,
             origin_epoch: 1,
+            origin_grant: 1,
             xml_bytes: remote_unsub_waiter.to_vec(),
         });
         assert!(matches!(
@@ -3231,6 +3270,7 @@ mod tests {
             now_ms: 185,
             origin_sid: sid_1,
             origin_epoch: 1,
+            origin_grant: 1,
             xml_bytes: remote_play_same_cid.to_vec(),
         });
         assert_eq!(m.active_waiter_count(), 2);
@@ -3300,6 +3340,7 @@ mod tests {
                 now_ms: 200 + i as u64,
                 origin_sid: sid_1,
                 origin_epoch: 1,
+                origin_grant: 1,
                 xml_bytes: xml.into_bytes(),
             });
         }
@@ -3362,6 +3403,7 @@ mod tests {
             now_ms: 300,
             origin_sid: sid_1,
             origin_epoch: 1,
+            origin_grant: 1,
             xml_bytes: proxy_poll.to_vec(),
         });
         assert!(fx_proxy.is_empty());
@@ -3386,5 +3428,96 @@ mod tests {
         ));
         assert_eq!(m.active_waiter_count(), MAX_PENDING_POLL_WAITERS + 1);
         assert_eq!(m.proxy_waiter_count(), 1);
+    }
+
+    #[test]
+    fn parked_proxy_waiter_retains_original_origin_grant_into_reply_effects() {
+        let mut m = boot_active_machine();
+        let sid_1 = ServerId::from_raw(5);
+
+        // Admit a wait=1 poll under (sid_1, epoch=7, origin_grant=41).
+        let poll_1 = br#"<MediaContainer><Command commandID="1" path="/player/timeline/poll" query="wait=1&amp;commandID=1" clientIdentifier="ctrl-grant-1"/></MediaContainer>"#;
+        assert!(m
+            .step(CompanionEvent::ProxyEnvelope {
+                now_ms: 500,
+                origin_sid: sid_1,
+                origin_epoch: 7,
+                origin_grant: 41,
+                xml_bytes: poll_1.to_vec(),
+            })
+            .is_empty());
+        assert_eq!(m.proxy_waiter_count(), 1);
+
+        // Even after a replacement grant (99) arrives on the same (sid_1, epoch=7),
+        // the immediate reply uses 99 while the parked waiter keeps original origin_grant=41.
+        let immediate = br#"<MediaContainer><Command commandID="2" path="/player/playback/play" clientIdentifier="ctrl-grant-2"/></MediaContainer>"#;
+        let fx_imm = m.step(CompanionEvent::ProxyEnvelope {
+            now_ms: 510,
+            origin_sid: sid_1,
+            origin_epoch: 7,
+            origin_grant: 99,
+            xml_bytes: immediate.to_vec(),
+        });
+        assert!(fx_imm.iter().any(|e| matches!(
+            e,
+            CompanionEffect::ProxyReply {
+                origin_sid,
+                origin_epoch: 7,
+                origin_grant: 99,
+                is_disconnect: false,
+                proxy_cmd_id: Some(pid),
+                client_id: Some(cid),
+                reply: HttpResponse { status: 200, .. },
+            } if *origin_sid == sid_1 && pid == "2" && cid == "ctrl-grant-2"
+        )));
+
+        let mut playing = TimelineState::stopped();
+        playing.state = TimelinePlaybackState::Playing;
+        let fx_edge = m.step(CompanionEvent::PlayerReadout {
+            now_ms: 600,
+            timeline: playing,
+        });
+        assert!(fx_edge.iter().any(|e| matches!(
+            e,
+            CompanionEffect::ProxyReply {
+                origin_sid,
+                origin_epoch: 7,
+                origin_grant: 41,
+                is_disconnect: false,
+                proxy_cmd_id: Some(pid),
+                client_id: Some(cid),
+                reply: HttpResponse { status: 200, .. },
+            } if *origin_sid == sid_1 && pid == "1" && cid == "ctrl-grant-1"
+        )));
+
+        // Disconnect flush also preserves the parked waiter's original origin_grant=55.
+        let poll_2 = br#"<MediaContainer><Command commandID="3" path="/player/timeline/poll" query="wait=1&amp;commandID=3" clientIdentifier="ctrl-grant-1"/></MediaContainer>"#;
+        assert!(m
+            .step(CompanionEvent::ProxyEnvelope {
+                now_ms: 650,
+                origin_sid: sid_1,
+                origin_epoch: 7,
+                origin_grant: 55,
+                xml_bytes: poll_2.to_vec(),
+            })
+            .is_empty());
+        let fx_off = m.step(CompanionEvent::SetPolicy {
+            now_ms: 660,
+            remote_control_on: false,
+            session_ready: true,
+            foreground: true,
+        });
+        assert!(fx_off.iter().any(|e| matches!(
+            e,
+            CompanionEffect::ProxyReply {
+                origin_sid,
+                origin_epoch: 7,
+                origin_grant: 55,
+                is_disconnect: true,
+                proxy_cmd_id: Some(pid),
+                client_id: Some(cid),
+                reply: HttpResponse { status: 200, .. },
+            } if *origin_sid == sid_1 && pid == "3" && cid == "ctrl-grant-1"
+        )));
     }
 }

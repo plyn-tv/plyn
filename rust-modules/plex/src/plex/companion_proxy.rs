@@ -25,6 +25,7 @@ pub enum ProxyPollOutcome {
     Ok { xml_bytes: Vec<u8> },
     Status(u16),
     Cancelled,
+    StaleGrant,
     Transport,
 }
 
@@ -44,12 +45,20 @@ pub fn select_proxy_server() -> Option<super::ServerId> {
 }
 
 /// Perform one blocking `GET /player/proxy/poll?wait=1...` turn against `client`.
+///
+/// When `expected_grant` is `Some(grant)`, snapshots the token atomically only while `client`'s
+/// `grant_epoch` equals `grant`; a mismatch returns [`ProxyPollOutcome::StaleGrant`] without
+/// issuing any HTTP request.
 pub fn poll_once(
     client: &super::Client,
     command_id: u64,
+    expected_grant: Option<u32>,
     cancel: &AtomicBool,
 ) -> ProxyPollOutcome {
-    if client.data_io_disabled() || !client.has_token() {
+    if cancel.load(std::sync::atomic::Ordering::Acquire) {
+        return ProxyPollOutcome::Cancelled;
+    }
+    if client.data_io_disabled() {
         return ProxyPollOutcome::Transport;
     }
     let q = super::client::QueryBuilder::new("/player/proxy/poll")
@@ -61,7 +70,17 @@ pub fn poll_once(
             "protocolCapabilities",
             "timeline,playback,navigation,mirror,playqueues",
         );
-    let path = client.with_token(&q.build());
+    let built = q.build();
+    let path = match expected_grant {
+        Some(grant) => match client.with_token_for_grant(&built, grant) {
+            Some(p) => p,
+            None => return ProxyPollOutcome::StaleGrant,
+        },
+        None => match client.with_nonempty_token(&built) {
+            Some(p) => p,
+            None => return ProxyPollOutcome::Transport,
+        },
+    };
     let hdrs = client.pms_headers(&["Accept: application/xml", "Connection: close"]);
     let hdr_refs: Vec<&str> = hdrs.iter().map(String::as_str).collect();
     let mut buf = Vec::new();
@@ -263,7 +282,7 @@ mod tests {
             );
             sock.write_all(reply.as_bytes()).unwrap();
         });
-        let out = poll_once(&client, 7, &cancel);
+        let out = poll_once(&client, 7, Some(client.grant_epoch()), &cancel);
         server.join().unwrap();
         assert_eq!(out, ProxyPollOutcome::Ok { xml_bytes: xml.to_vec() });
 
@@ -277,7 +296,7 @@ mod tests {
             sock.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").unwrap();
             done_rx.recv_timeout(Duration::from_secs(5)).is_ok()
         });
-        let out2 = poll_once(&client, 8, &cancel);
+        let out2 = poll_once(&client, 8, None, &cancel);
         let _ = done_tx.send(());
         assert!(
             server2.join().unwrap(),
@@ -297,9 +316,56 @@ mod tests {
             let _ = sock.write_all(head.as_bytes());
             let _ = sock.write_all(&big);
         });
-        let out3 = poll_once(&client, 9, &cancel);
+        let out3 = poll_once(&client, 9, Some(client.grant_epoch()), &cancel);
         server3.join().unwrap();
         assert_eq!(out3, ProxyPollOutcome::Transport);
+    }
+
+    #[test]
+    fn poll_once_rejects_stale_grant_without_dialling_and_succeeds_on_matching_grant() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let client = Client::new(
+            ServerId::from_raw(4),
+            "m-poll-grant",
+            Origin::http("127.0.0.1", port as i32),
+            "tok-v1",
+            "cid-grant",
+        );
+        let stale_grant = client.grant_epoch();
+        client.set_token("");
+        client.set_token("tok-v2");
+        let fresh_grant = client.grant_epoch();
+        assert_ne!(fresh_grant, stale_grant);
+
+        let cancel = AtomicBool::new(false);
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            poll_once(&client, 1, Some(stale_grant), &cancel),
+            ProxyPollOutcome::StaleGrant
+        );
+        assert!(
+            matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "stale grant must issue 0 HTTP poll requests"
+        );
+
+        listener.set_nonblocking(false).unwrap();
+        let server = testnet::serve_once(listener, CLIENT_WAIT, move |mut sock| {
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).unwrap();
+            let head = String::from_utf8_lossy(&buf[..n]);
+            assert!(head.contains("X-Plex-Token=tok-v2"), "{head}");
+            assert!(head.contains("commandID=1"), "{head}");
+            sock.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                .unwrap();
+        });
+        assert_eq!(
+            poll_once(&client, 1, Some(fresh_grant), &cancel),
+            ProxyPollOutcome::Ok {
+                xml_bytes: Vec::new()
+            }
+        );
+        server.join().unwrap();
     }
 
     #[test]
@@ -339,15 +405,15 @@ mod tests {
         )
         .with_resolve_pin(Some(pin));
         let cancel = AtomicBool::new(false);
+        let grant = client.grant_epoch();
         assert_eq!(
-            poll_once(&client, 1, &cancel),
+            poll_once(&client, 1, Some(grant), &cancel),
             ProxyPollOutcome::Ok {
                 xml_bytes: poll_xml
             }
         );
 
         let reply_xml = b"<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<Response code=\"200\" status=\"OK\"/>";
-        let grant = client.grant_epoch();
         assert!(send_proxy_response(
             &client,
             "42",

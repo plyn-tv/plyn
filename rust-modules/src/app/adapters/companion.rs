@@ -222,6 +222,8 @@ pub(crate) struct CompanionOwner {
     fail_reply_spawns: bool,
     #[cfg(test)]
     reply_worker_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    reply_worker_pre_send_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 enum Resources {
@@ -275,6 +277,8 @@ impl CompanionOwner {
             fail_reply_spawns: false,
             #[cfg(test)]
             reply_worker_hook: None,
+            #[cfg(test)]
+            reply_worker_pre_send_hook: None,
         }
     }
 
@@ -448,6 +452,7 @@ impl CompanionOwner {
                             now_ms,
                             origin_sid: source_sid,
                             origin_epoch: worker_epoch,
+                            origin_grant: poll_grant_epoch,
                             xml_bytes,
                         },
                         fx,
@@ -691,6 +696,14 @@ impl CompanionOwner {
         hook: Option<Arc<dyn Fn() + Send + Sync>>,
     ) {
         self.reply_worker_hook = hook;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_reply_worker_pre_send_hook_for_test(
+        &mut self,
+        hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) {
+        self.reply_worker_pre_send_hook = hook;
     }
 
     fn reset_remote_tracking(&mut self) {
@@ -956,6 +969,7 @@ impl CompanionOwner {
                     cap,
                     slot_signal,
                     self.reply_worker_hook.clone(),
+                    self.reply_worker_pre_send_hook.clone(),
                     item,
                     |_| false,
                 )
@@ -965,6 +979,7 @@ impl CompanionOwner {
                     cap,
                     slot_signal,
                     self.reply_worker_hook.clone(),
+                    self.reply_worker_pre_send_hook.clone(),
                     item,
                 )
             };
@@ -1047,6 +1062,7 @@ impl CompanionOwner {
                 CompanionEffect::ProxyReply {
                     origin_sid,
                     origin_epoch: _,
+                    origin_grant,
                     is_disconnect,
                     proxy_cmd_id,
                     client_id,
@@ -1056,8 +1072,8 @@ impl CompanionOwner {
                         let maybe_pending = if let Resources::Live(live) = &self.resources {
                             if is_owned_proxy_origin(origin_sid) {
                                 plx_plex::plex::client_for(origin_sid)
-                                    .filter(|c| c.has_token())
-                                    .map(|client| {
+                                    .filter(|c| c.has_token() && c.grant_epoch() == origin_grant)
+                                    .map(|_client| {
                                         let cancel = if is_disconnect {
                                             Arc::clone(&live.disconnect_reply_cancel)
                                         } else {
@@ -1066,7 +1082,7 @@ impl CompanionOwner {
                                         PendingProxyReply {
                                             is_disconnect,
                                             origin_sid,
-                                            origin_grant_epoch: client.grant_epoch(),
+                                            origin_grant_epoch: origin_grant,
                                             proxy_cmd_id: cmd_id,
                                             target_client_id: client_id,
                                             reply,
@@ -1101,6 +1117,7 @@ impl CompanionOwner {
                                         cap,
                                         slot_signal,
                                         self.reply_worker_hook.clone(),
+                                        self.reply_worker_pre_send_hook.clone(),
                                         pending,
                                         |_| false,
                                     )
@@ -1110,6 +1127,7 @@ impl CompanionOwner {
                                         cap,
                                         slot_signal,
                                         self.reply_worker_hook.clone(),
+                                        self.reply_worker_pre_send_hook.clone(),
                                         pending,
                                     )
                                 };
@@ -1233,6 +1251,7 @@ impl Drop for ExitSignal {
 #[derive(Default)]
 struct ArrivalOrderState {
     next_seq: u64,
+    live_proxy_epoch: u64,
     retained_proxy: Option<(u64, u64)>,
 }
 
@@ -1370,6 +1389,7 @@ impl LiveNet {
         self.peeked_proxy = None;
         self.peeked_pubsub = None;
         if let Ok(mut order) = self.arrival_order.lock() {
+            order.live_proxy_epoch = self.proxy_epoch;
             order.retained_proxy = None;
         }
         while self.arrival_rx.try_recv().is_ok() {}
@@ -1385,6 +1405,7 @@ impl LiveNet {
         self.proxy_epoch = self.proxy_epoch.wrapping_add(1);
         self.peeked_proxy = None;
         if let Ok(mut order) = self.arrival_order.lock() {
+            order.live_proxy_epoch = self.proxy_epoch;
             order.retained_proxy = None;
         }
         if let Some(handle) = self.proxy.take() {
@@ -3192,7 +3213,9 @@ fn reserve_seq_and_try_send(
     let res = tx.try_send((seq, Arrival { generation, kind }));
     if matches!(res, Err(mpsc::TrySendError::Full(_))) {
         if let Some(ep) = retained_proxy_epoch {
-            order.retained_proxy = Some((ep, seq));
+            if ep == order.live_proxy_epoch {
+                order.retained_proxy = Some((ep, seq));
+            }
         }
     }
     res
@@ -3282,7 +3305,12 @@ fn run_proxy_worker(
             break;
         };
         let poll_grant_epoch = client.grant_epoch();
-        match plx_plex::plex::companion_proxy::poll_once(&client, poll_cmd_id, &cancel) {
+        match plx_plex::plex::companion_proxy::poll_once(
+            &client,
+            poll_cmd_id,
+            Some(poll_grant_epoch),
+            &cancel,
+        ) {
             plx_plex::plex::companion_proxy::ProxyPollOutcome::Ok { xml_bytes } => {
                 backoff_ms = PROXY_BACKOFF_BASE_MS;
                 poll_cmd_id = poll_cmd_id.saturating_add(1);
@@ -3334,6 +3362,10 @@ fn run_proxy_worker(
                 }
             }
             plx_plex::plex::companion_proxy::ProxyPollOutcome::Cancelled => break,
+            plx_plex::plex::companion_proxy::ProxyPollOutcome::StaleGrant => {
+                plx_base::eventlog::log("companion: proxy poll stale grant");
+                break;
+            }
             plx_plex::plex::companion_proxy::ProxyPollOutcome::Status(status) => {
                 plx_base::eventlog::log(&format!("companion: proxy poll status={status}"));
                 if cancel.load(Ordering::Acquire) {
@@ -3367,6 +3399,7 @@ fn try_spawn_proxy_reply(
     cap: usize,
     slot_signal: Option<Arc<(Mutex<()>, Condvar)>>,
     #[cfg(test)] worker_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)] pre_send_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     pending: PendingProxyReply,
 ) -> Result<(), PendingProxyReply> {
     try_spawn_proxy_reply_with(
@@ -3375,6 +3408,8 @@ fn try_spawn_proxy_reply(
         slot_signal,
         #[cfg(test)]
         worker_hook,
+        #[cfg(test)]
+        pre_send_hook,
         pending,
         |f| plx_base::task::spawn_off_frame("comp-proxy-resp", move |_off| f()),
     )
@@ -3385,6 +3420,7 @@ fn try_spawn_proxy_reply_with(
     cap: usize,
     slot_signal: Option<Arc<(Mutex<()>, Condvar)>>,
     #[cfg(test)] worker_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)] pre_send_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     pending: PendingProxyReply,
     spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> bool,
 ) -> Result<(), PendingProxyReply> {
@@ -3408,6 +3444,10 @@ fn try_spawn_proxy_reply_with(
                 if let Some(client) = plx_plex::plex::client_for(pending.origin_sid).filter(|c| {
                     c.has_token() && c.grant_epoch() == pending.origin_grant_epoch
                 }) {
+                    #[cfg(test)]
+                    if let Some(ref hook) = pre_send_hook {
+                        hook();
+                    }
                     let _ = plx_plex::plex::companion_proxy::send_proxy_response(
                         client,
                         &pending.proxy_cmd_id,

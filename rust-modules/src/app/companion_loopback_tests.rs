@@ -2458,10 +2458,12 @@ fn suite13_proxy_reply_queue_retains_disconnect_when_inflight_saturated() {
         .collect();
 
     // Fill pending_proxy_replies to MAX_PENDING_PROXY_REPLIES (64) with ordinary !is_disconnect replies.
+    let owned_grant = plx_plex::plex::client_for(owned_sid).unwrap().grant_epoch();
     let mut overflow_fx: Vec<CompanionEffect> = (0..super::MAX_PENDING_PROXY_REPLIES)
         .map(|i| CompanionEffect::ProxyReply {
             origin_sid: owned_sid,
             origin_epoch,
+            origin_grant: owned_grant,
             is_disconnect: false,
             proxy_cmd_id: Some(format!("ord-{i}")),
             client_id: Some("ctrl-13".to_owned()),
@@ -2697,6 +2699,7 @@ fn suite16_try_spawn_proxy_reply_refusal_preserves_pending_and_releases_slot() {
         super::MAX_DISCONNECT_REPLY_INFLIGHT,
         None,
         None,
+        None,
         pending,
         |_| false,
     );
@@ -2772,10 +2775,12 @@ fn suite17_remote_backpressure_reserves_batch_capacity_without_dropping_envelope
         })
         .collect();
     let tight_threshold = super::MAX_PENDING_PROXY_REPLIES - super::MAX_PROXY_COMMANDS;
+    let tight_grant = plx_plex::plex::client_for(owned_sid).unwrap().grant_epoch();
     let mut fill_fx: Vec<CompanionEffect> = (0..tight_threshold)
         .map(|i| CompanionEffect::ProxyReply {
             origin_sid: owned_sid,
             origin_epoch,
+            origin_grant: tight_grant,
             is_disconnect: false,
             proxy_cmd_id: Some(format!("bp-{i}")),
             client_id: Some("ctrl-17".to_owned()),
@@ -2974,10 +2979,12 @@ fn suite18_remote_drain_preserves_arrival_order_across_proxy_and_pubsub() {
         })
         .collect();
     let over_threshold = super::MAX_PENDING_PROXY_REPLIES - super::MAX_PROXY_COMMANDS + 1;
+    let ord_grant = plx_plex::plex::client_for(owned_sid).unwrap().grant_epoch();
     let mut fill_fx: Vec<CompanionEffect> = (0..over_threshold)
         .map(|i| CompanionEffect::ProxyReply {
             origin_sid: owned_sid,
             origin_epoch,
+            origin_grant: ord_grant,
             is_disconnect: false,
             proxy_cmd_id: Some(format!("ord18-{i}")),
             client_id: Some("ctrl-18".to_owned()),
@@ -3134,6 +3141,7 @@ fn suite19_ownership_recheck_drops_downgraded_shared_replies_and_keeps_other_own
     let mut queued_fx = vec![CompanionEffect::ProxyReply {
         origin_sid: sid_b,
         origin_epoch,
+        origin_grant: plx_plex::plex::client_for(sid_b).unwrap().grant_epoch(),
         is_disconnect: false,
         proxy_cmd_id: Some("193".to_owned()),
         client_id: Some("ctrl-b-19".to_owned()),
@@ -3295,6 +3303,7 @@ fn suite21_proxy_reply_resolves_live_client_and_drops_on_grant_epoch_change() {
     let mut fx1 = vec![CompanionEffect::ProxyReply {
         origin_sid: sid,
         origin_epoch,
+        origin_grant: g0,
         is_disconnect: false,
         proxy_cmd_id: Some("210".to_owned()),
         client_id: Some("ctrl-21".to_owned()),
@@ -3348,6 +3357,7 @@ fn suite21_proxy_reply_resolves_live_client_and_drops_on_grant_epoch_change() {
     let mut fx2 = vec![CompanionEffect::ProxyReply {
         origin_sid: sid,
         origin_epoch,
+        origin_grant: g0,
         is_disconnect: false,
         proxy_cmd_id: Some("211".to_owned()),
         client_id: Some("ctrl-21".to_owned()),
@@ -3404,6 +3414,7 @@ fn suite21_proxy_reply_resolves_live_client_and_drops_on_grant_epoch_change() {
     let mut fx3 = vec![CompanionEffect::ProxyReply {
         origin_sid: sid,
         origin_epoch,
+        origin_grant: g1,
         is_disconnect: false,
         proxy_cmd_id: Some("212".to_owned()),
         client_id: Some("ctrl-21".to_owned()),
@@ -3461,6 +3472,7 @@ fn suite21_proxy_reply_resolves_live_client_and_drops_on_grant_epoch_change() {
     let mut fx4 = vec![CompanionEffect::ProxyReply {
         origin_sid: sid,
         origin_epoch,
+        origin_grant: g2,
         is_disconnect: false,
         proxy_cmd_id: Some("213".to_owned()),
         client_id: Some("ctrl-21".to_owned()),
@@ -3492,6 +3504,145 @@ fn suite21_proxy_reply_resolves_live_client_and_drops_on_grant_epoch_change() {
     let r213 = srv_new.recv_response();
     assert!(r213.path.contains("commandID=213"), "{}", r213.path);
     rig.owner.set_reply_worker_hook_for_test(None);
+
+    // 4. Adapter pass-through race: worker pauses *after* grant_epoch check and *before*
+    //    send_proxy_response snapshots the token; revoke+regrant in between -> 0 POSTs,
+    //    whereas same-grant control delivers POST.
+    let deadline4 = std::time::Instant::now() + Duration::from_secs(2);
+    while rig.owner.proxy_reply_inflight.load(Ordering::Acquire) != 0 {
+        assert!(std::time::Instant::now() < deadline4);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let (pre_entered_tx, pre_entered_rx) = mpsc::channel();
+    let (pre_release_tx, pre_release_rx) = mpsc::channel();
+    let pre_release_rx = Arc::new(std::sync::Mutex::new(pre_release_rx));
+    rig.owner.set_reply_worker_pre_send_hook_for_test(Some(Arc::new(move || {
+        let _ = pre_entered_tx.send(());
+        let _ = pre_release_rx
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(3));
+    })));
+    let mut fx5 = vec![CompanionEffect::ProxyReply {
+        origin_sid: sid,
+        origin_epoch,
+        origin_grant: g2,
+        is_disconnect: false,
+        proxy_cmd_id: Some("214".to_owned()),
+        client_id: Some("ctrl-21".to_owned()),
+        reply: super::HttpResponse {
+            status: 200,
+            reason: "OK",
+            content_type: "application/xml; charset=utf-8",
+            client_identifier: "tv-grant-21".to_owned(),
+            cors_origin: None,
+            cors_preflight: false,
+            body: b"<MediaContainer commandID=\"5\"/>".to_vec(),
+        },
+    }];
+    let _ = rig.owner.execute_io_effects(&mut fx5);
+    pre_entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("worker entered pre_send hook for 214");
+
+    plx_plex::plex::revoke_for_profile_switch();
+    let _ = plx_plex::plex::register_for_test(
+        "m-grant-21",
+        "127.0.0.1",
+        i32::from(srv_new.port),
+        "tok-prof4-21",
+        "cid-21",
+    );
+    plx_plex::plex::describe_server(
+        sid,
+        "Grant 21 Profile 4",
+        "grant-21",
+        plx_plex::plex::GrantEvidence::ours(),
+    );
+    let g3 = plx_plex::plex::client_for(sid).unwrap().grant_epoch();
+    assert_ne!(g3, g2);
+
+    let _ = pre_release_tx.send(());
+    let deadline4b = std::time::Instant::now() + Duration::from_secs(2);
+    while rig.owner.proxy_reply_inflight.load(Ordering::Acquire) != 0 {
+        assert!(std::time::Instant::now() < deadline4b);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    srv_new.assert_no_response(Duration::from_millis(80));
+
+    // Control with unchanged grant g3 across pre_send hook -> POST delivers.
+    let (pre_ctrl_entered_tx, pre_ctrl_entered_rx) = mpsc::channel();
+    let (pre_ctrl_release_tx, pre_ctrl_release_rx) = mpsc::channel();
+    let pre_ctrl_release_rx = Arc::new(std::sync::Mutex::new(pre_ctrl_release_rx));
+    rig.owner.set_reply_worker_pre_send_hook_for_test(Some(Arc::new(move || {
+        let _ = pre_ctrl_entered_tx.send(());
+        let _ = pre_ctrl_release_rx
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(3));
+    })));
+    let mut fx6 = vec![CompanionEffect::ProxyReply {
+        origin_sid: sid,
+        origin_epoch,
+        origin_grant: g3,
+        is_disconnect: false,
+        proxy_cmd_id: Some("215".to_owned()),
+        client_id: Some("ctrl-21".to_owned()),
+        reply: super::HttpResponse {
+            status: 200,
+            reason: "OK",
+            content_type: "application/xml; charset=utf-8",
+            client_identifier: "tv-grant-21".to_owned(),
+            cors_origin: None,
+            cors_preflight: false,
+            body: b"<MediaContainer commandID=\"6\"/>".to_vec(),
+        },
+    }];
+    let _ = rig.owner.execute_io_effects(&mut fx6);
+    pre_ctrl_entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("worker entered pre_send hook for 215");
+    let _ = pre_ctrl_release_tx.send(());
+    let r215 = srv_new.recv_response();
+    assert!(r215.path.contains("commandID=215"), "{}", r215.path);
+    rig.owner.set_reply_worker_pre_send_hook_for_test(None);
+
+    // 5. Parked wait=1 waiter retains origin_grant (g3) across revoke+regrant (g4) on same server:
+    //    timeline completion emits ProxyReply(origin_grant=g3), dropped before hitting PMS.
+    let live_epoch = match &rig.owner.resources {
+        super::Resources::Live(live) => {
+            live.push_proxy_for_test(
+                sid,
+                live.proxy_epoch,
+                br#"<MediaContainer><Command commandID="216" path="/player/timeline/poll" query="wait=1&amp;commandID=1" clientIdentifier="ctrl-park-21"/></MediaContainer>"#.to_vec(),
+            );
+            live.proxy_epoch
+        }
+        super::Resources::Disabled => panic!("expected live resources"),
+    };
+    let _ = live_epoch;
+    rig.pump_until(16, 200, |o| o.active_waiter_count() == 1);
+
+    plx_plex::plex::revoke_for_profile_switch();
+    let _ = plx_plex::plex::register_for_test(
+        "m-grant-21",
+        "127.0.0.1",
+        i32::from(srv_new.port),
+        "tok-prof5-21",
+        "cid-21",
+    );
+    plx_plex::plex::describe_server(
+        sid,
+        "Grant 21 Profile 5",
+        "grant-21",
+        plx_plex::plex::GrantEvidence::ours(),
+    );
+    let g4 = plx_plex::plex::client_for(sid).unwrap().grant_epoch();
+    assert_ne!(g4, g3);
+
+    let _ = rig.pump(16, true, true, true, Some(playing_timeline("55", 1_000)));
+    assert_eq!(rig.owner.active_waiter_count(), 0);
+    srv_new.assert_no_response(Duration::from_millis(80));
 
     let off_out = rig.pump(16, false, true, true, None);
     assert!(!off_out.active);
@@ -3704,6 +3855,7 @@ fn suite23_poll_grant_epoch_drops_revoked_envelope_and_retained_proxy_orders_ahe
         .map(|i| CompanionEffect::ProxyReply {
             origin_sid: owned_sid,
             origin_epoch: origin_epoch2,
+            origin_grant: plx_plex::plex::client_for(owned_sid).unwrap().grant_epoch(),
             is_disconnect: false,
             proxy_cmd_id: Some(format!("ret23-{i}")),
             client_id: Some("ctrl-23".to_owned()),
@@ -3746,4 +3898,41 @@ fn suite23_poll_grant_epoch_drops_revoked_envelope_and_retained_proxy_orders_ahe
     assert!(rig.owner.join_remote_for_test(Duration::from_secs(2)));
     drop(rig.owner);
     plx_plex::plex::reset_servers_for_test();
+}
+
+#[test]
+fn suite24_cancelled_proxy_epoch_cannot_overwrite_retained_proxy() {
+    let (proxy_tx, _proxy_rx) = std::sync::mpsc::sync_channel(1);
+    let order = Arc::new(std::sync::Mutex::new(super::ArrivalOrderState {
+        next_seq: 1,
+        live_proxy_epoch: 2,
+        retained_proxy: Some((2, 99)),
+    }));
+    // Fill proxy_tx (capacity 1) with an item from live epoch 2.
+    assert!(super::reserve_seq_and_try_send(
+        &order,
+        &proxy_tx,
+        Some(2),
+        1,
+        super::ArrivalKind::PubsubEnvelope {
+            worker_epoch: 0,
+            xml_bytes: Vec::new(),
+        },
+    )
+    .is_ok());
+
+    // Simulate a cancelled worker from stale epoch 1 hitting Full after live_proxy_epoch became 2:
+    // it must NOT overwrite live epoch 2's retained_proxy mark!
+    let err = super::reserve_seq_and_try_send(
+        &order,
+        &proxy_tx,
+        Some(1),
+        1,
+        super::ArrivalKind::PubsubEnvelope {
+            worker_epoch: 0,
+            xml_bytes: Vec::new(),
+        },
+    );
+    assert!(matches!(err, Err(std::sync::mpsc::TrySendError::Full(_))));
+    assert_eq!(order.lock().unwrap().retained_proxy, Some((2, 99)));
 }

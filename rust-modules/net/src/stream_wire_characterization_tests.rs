@@ -337,17 +337,22 @@ fn http_open_with_body_cancellable_aborts_before_dial_and_during_stalled_headers
 
     // 2. Mid-header stall aborts promptly once cancel flips.
     srv.set_nonblocking(false).unwrap();
+    let (seen_tx, seen_rx) = std::sync::mpsc::channel();
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     let server = std::thread::spawn(move || {
-        let (mut sock, _) = srv.accept().expect("accept");
+        let (mut sock, _) = plx_base::testnet::accept_client(&srv, plx_base::testnet::CLIENT_WAIT);
         let mut req = [0u8; 1024];
-        let _ = sock.read(&mut req);
-        let _ = done_rx.recv_timeout(std::time::Duration::from_secs(5));
+        let n = sock.read(&mut req).unwrap_or(0);
+        assert!(n > 0, "server must observe request before stalling");
+        let _ = seen_tx.send(());
+        let _ = done_rx.recv_timeout(plx_base::testnet::CLIENT_WAIT);
     });
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let cancel_w = std::sync::Arc::clone(&cancel);
     let killer = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(80));
+        seen_rx
+            .recv_timeout(plx_base::testnet::CLIENT_WAIT)
+            .expect("server did not observe client request in time");
         cancel_w.store(true, Ordering::Release);
     });
     let mut hs2 = http_stream_boxed();

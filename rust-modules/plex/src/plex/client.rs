@@ -1024,7 +1024,7 @@ impl Client {
         Some(format!("{path_no_token}{sep}X-Plex-Token={tok}"))
     }
 
-    fn with_nonempty_token(&self, path_no_token: &str) -> Option<String> {
+    pub(super) fn with_nonempty_token(&self, path_no_token: &str) -> Option<String> {
         let sep = if path_no_token.contains('?') { '&' } else { '?' };
         let tok = self.token.read().ok()?;
         if tok.is_empty() {

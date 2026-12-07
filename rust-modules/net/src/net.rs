@@ -2264,6 +2264,28 @@ enum SinkMode<'s, 'a> {
     Stream(&'s StreamSink<'a>),
 }
 
+fn acquire_fallback_serial(
+    cancel: Option<&AtomicBool>,
+) -> Result<std::sync::MutexGuard<'static, ()>, RequestFailure> {
+    let Some(cancel) = cancel else {
+        return Ok(CURL_FALLBACK_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()));
+    };
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return Err(RequestError::Transport.into());
+        }
+        match CURL_FALLBACK_SERIAL.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(std::sync::TryLockError::Poisoned(e)) => return Ok(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[track_caller]
 fn request_tls_sink(
@@ -2338,11 +2360,7 @@ fn request_tls_sink(
     let _fallback_serial = if threaded_tls_ready() {
         None
     } else {
-        Some(
-            CURL_FALLBACK_SERIAL
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()),
-        )
+        Some(acquire_fallback_serial(cancel)?)
     };
     // **Key mode (issue #378) and roots mode are only ever considered for a strictly verified,
     // redirect-free https request** — never [`Tls::Pinned`] (which has already turned verification
@@ -4800,6 +4818,52 @@ mod request_tests {
         assert!(
             elapsed < std::time::Duration::from_secs(4),
             "cancellable HTTPS transfer should abort far faster than 15s total_s ({elapsed:?})"
+        );
+    }
+
+    #[test]
+    fn request_cancellable_exits_fallback_serial_wait_promptly_on_cancel() {
+        use std::sync::Arc;
+        let _serial = plx_base::testlock::serial();
+        if !global_init() {
+            return;
+        }
+        let _tls_guard = SerialTlsGuard::force();
+        let _held = CURL_FALLBACK_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let srv = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        srv.set_nonblocking(true).unwrap();
+        let port = srv.local_addr().unwrap().port();
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_w = Arc::clone(&cancel);
+        let killer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            cancel_w.store(true, Ordering::Release);
+        });
+        let started = std::time::Instant::now();
+        let resp = request_cancellable(
+            &format!("https://127.0.0.1:{port}/player/proxy/response"),
+            &[],
+            "POST",
+            Some(b"<Response/>"),
+            API,
+            false,
+            None,
+            None,
+            &cancel,
+        );
+        let elapsed = started.elapsed();
+        killer.join().unwrap();
+        assert!(resp.is_none(), "cancelled wait on fallback lock must return None");
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "fallback lock wait did not abort promptly on cancel: {elapsed:?}"
+        );
+        assert!(
+            matches!(srv.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "must never dial after aborting fallback lock wait"
         );
     }
 }

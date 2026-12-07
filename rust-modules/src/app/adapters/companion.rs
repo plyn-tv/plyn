@@ -252,6 +252,7 @@ pub(crate) struct CompanionOwner {
     pending_proxy_replies: VecDeque<PendingProxyReply>,
     proxy_timeline_inflight: Arc<AtomicBool>,
     pending_proxy_timeline: Option<PendingProxyTimeline>,
+    last_logged_proxy_tl: Option<(bool, i64, &'static str)>,
     last_gdm_suppressed: bool,
     device_reg_inflight: Arc<AtomicBool>,
     device_reg_outcome: Arc<AtomicU32>,
@@ -318,6 +319,7 @@ impl CompanionOwner {
             pending_proxy_replies: VecDeque::new(),
             proxy_timeline_inflight: Arc::new(AtomicBool::new(false)),
             pending_proxy_timeline: None,
+            last_logged_proxy_tl: None,
             last_gdm_suppressed: false,
             device_reg_inflight: Arc::new(AtomicBool::new(false)),
             device_reg_outcome: Arc::new(AtomicU32::new(0)),
@@ -682,6 +684,7 @@ impl CompanionOwner {
         self.pending_pq_refresh = None;
         self.pending_sub_timelines.clear();
         let mut fx = self.machine.step(CompanionEvent::Shutdown { now_ms });
+        self.last_logged_proxy_tl = None;
         self.last_gdm_suppressed = false;
         let _ = self.execute_io_effects(&mut fx);
         self.sync_device_registration(now_ms, false, None, false);
@@ -1371,6 +1374,7 @@ impl CompanionOwner {
                         .pending_proxy_timeline
                         .take()
                         .filter(|t| t.is_disconnect);
+                    self.last_logged_proxy_tl = None;
                     self.reset_remote_tracking();
                     if let Resources::Live(live) = &mut self.resources {
                         live.stop_listeners();
@@ -1552,6 +1556,19 @@ impl CompanionOwner {
                         None
                     };
                     if let Some(pending) = maybe_pending {
+                        let tl_state = if pending.is_disconnect {
+                            "disconnected"
+                        } else {
+                            extract_video_state(&pending.xml)
+                        };
+                        let log_key = (pending.is_disconnect, pending.command_id, tl_state);
+                        if self.last_logged_proxy_tl != Some(log_key) {
+                            self.last_logged_proxy_tl = Some(log_key);
+                            plx_base::eventlog::log(&format!(
+                                "companion: proxy timeline cmd={} state={tl_state}",
+                                pending.command_id
+                            ));
+                        }
                         if pending.is_disconnect {
                             if let Err(returned) = try_spawn_proxy_timeline_disconnect(
                                 Arc::clone(&self.disconnect_reply_inflight),
@@ -3933,44 +3950,94 @@ impl Drop for InflightFlagGuard {
     }
 }
 
+fn extract_video_state(xml: &str) -> &'static str {
+    let needle = "type=\"video\" state=\"";
+    let Some(start) = xml.find(needle) else {
+        return "other";
+    };
+    let rest = &xml[start + needle.len()..];
+    if rest.starts_with("playing\"") {
+        "playing"
+    } else if rest.starts_with("paused\"") {
+        "paused"
+    } else if rest.starts_with("buffering\"") {
+        "buffering"
+    } else if rest.starts_with("stopped\"") {
+        "stopped"
+    } else {
+        "other"
+    }
+}
+
+fn log_proxy_send_failure(
+    kind: &str,
+    cmd: &str,
+    outcome: plx_plex::plex::companion_proxy::ProxySendOutcome,
+) {
+    use plx_plex::plex::companion_proxy::ProxySendOutcome;
+    match outcome {
+        ProxySendOutcome::Status(status) => {
+            plx_base::eventlog::log(&format!(
+                "companion: {kind} failed status={status} cmd={cmd}"
+            ));
+        }
+        ProxySendOutcome::Transport => {
+            plx_base::eventlog::log(&format!(
+                "companion: {kind} failed transport cmd={cmd}"
+            ));
+        }
+        ProxySendOutcome::Sent
+        | ProxySendOutcome::StaleGrant
+        | ProxySendOutcome::Cancelled => {}
+    }
+}
+
 fn send_with_repoint_retry(
     origin_sid: plx_plex::plex::ServerId,
     origin_grant_epoch: u32,
     cancel: &AtomicBool,
     label: &str,
     mut send: impl FnMut(&plx_plex::plex::Client) -> plx_plex::plex::companion_proxy::ProxySendOutcome,
-) {
+) -> plx_plex::plex::companion_proxy::ProxySendOutcome {
+    use plx_plex::plex::companion_proxy::ProxySendOutcome;
+    if cancel.load(Ordering::Acquire) {
+        return ProxySendOutcome::Cancelled;
+    }
     if !is_owned_proxy_origin(origin_sid) {
-        return;
+        return ProxySendOutcome::StaleGrant;
     }
     let Some(mut client) = plx_plex::plex::client_for(origin_sid)
         .filter(|c| c.has_token() && c.grant_epoch() == origin_grant_epoch)
     else {
-        return;
+        return ProxySendOutcome::StaleGrant;
     };
     const REPOINT_RETRY_LIMIT: usize = 4;
     let mut retries = 0usize;
     loop {
-        if cancel.load(Ordering::Acquire) || !is_owned_proxy_origin(origin_sid) {
-            break;
+        if cancel.load(Ordering::Acquire) {
+            return ProxySendOutcome::Cancelled;
+        }
+        if !is_owned_proxy_origin(origin_sid) {
+            return ProxySendOutcome::StaleGrant;
         }
         if client.has_token() && client.grant_epoch() == origin_grant_epoch {
             match send(client) {
-                plx_plex::plex::companion_proxy::ProxySendOutcome::StaleGrant => {}
-                plx_plex::plex::companion_proxy::ProxySendOutcome::Sent
-                | plx_plex::plex::companion_proxy::ProxySendOutcome::Cancelled
-                | plx_plex::plex::companion_proxy::ProxySendOutcome::Failed => break,
+                ProxySendOutcome::StaleGrant => {}
+                other @ (ProxySendOutcome::Sent
+                | ProxySendOutcome::Cancelled
+                | ProxySendOutcome::Status(_)
+                | ProxySendOutcome::Transport) => return other,
             }
         }
         if retries >= REPOINT_RETRY_LIMIT {
-            break;
+            return ProxySendOutcome::StaleGrant;
         }
         let Some(fresh) = plx_plex::plex::client_for(origin_sid).filter(|c| {
             c.instance_gen() != client.instance_gen()
                 && c.has_token()
                 && c.grant_epoch() == origin_grant_epoch
         }) else {
-            break;
+            return ProxySendOutcome::StaleGrant;
         };
         plx_base::eventlog::log(&format!(
             "companion: {label} server re-pointed; retrying with refreshed client"
@@ -3978,6 +4045,31 @@ fn send_with_repoint_retry(
         client = fresh;
         retries += 1;
     }
+}
+
+fn spawn_proxy_timeline_send(
+    pending: PendingProxyTimeline,
+    slot_guard: Option<InflightFlagGuard>,
+    disconnect_guard: Option<InflightGuard>,
+) {
+    let _flag_guard = slot_guard;
+    let _disc_guard = disconnect_guard;
+    let outcome = send_with_repoint_retry(
+        pending.origin_sid,
+        pending.origin_grant_epoch,
+        &pending.cancel,
+        "proxy timeline",
+        |client| {
+            plx_plex::plex::companion_proxy::send_proxy_timeline(
+                client,
+                pending.command_id,
+                &pending.xml,
+                Some(pending.origin_grant_epoch),
+                &pending.cancel,
+            )
+        },
+    );
+    log_proxy_send_failure("proxy timeline", &pending.command_id.to_string(), outcome);
 }
 
 fn try_spawn_proxy_timeline(
@@ -3990,27 +4082,12 @@ fn try_spawn_proxy_timeline(
     let slot = Arc::new(Mutex::new(Some(pending)));
     let slot_for_worker = Arc::clone(&slot);
     let spawned = plx_base::task::spawn_off_frame("comp-proxy-tl", move |_off| {
-        let _guard = guard;
         let pending = slot_for_worker
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
         if let Some(pending) = pending {
-            send_with_repoint_retry(
-                pending.origin_sid,
-                pending.origin_grant_epoch,
-                &pending.cancel,
-                "proxy timeline",
-                |client| {
-                    plx_plex::plex::companion_proxy::send_proxy_timeline(
-                        client,
-                        pending.command_id,
-                        &pending.xml,
-                        Some(pending.origin_grant_epoch),
-                        &pending.cancel,
-                    )
-                },
-            );
+            spawn_proxy_timeline_send(pending, Some(guard), None);
         }
     });
     if spawned {
@@ -4040,22 +4117,7 @@ fn try_spawn_proxy_timeline_disconnect(
             .unwrap_or_else(|e| e.into_inner())
             .take();
         if let Some(pending) = pending {
-            let _guard = guard;
-            send_with_repoint_retry(
-                pending.origin_sid,
-                pending.origin_grant_epoch,
-                &pending.cancel,
-                "proxy timeline",
-                |client| {
-                    plx_plex::plex::companion_proxy::send_proxy_timeline(
-                        client,
-                        pending.command_id,
-                        &pending.xml,
-                        Some(pending.origin_grant_epoch),
-                        &pending.cancel,
-                    )
-                },
-            );
+            spawn_proxy_timeline_send(pending, None, Some(guard));
         }
         plx_machine::present::wake_from_worker();
     });
@@ -4154,7 +4216,7 @@ fn try_spawn_proxy_reply_with(
             }
             #[cfg(test)]
             let mut first = true;
-            send_with_repoint_retry(
+            let outcome = send_with_repoint_retry(
                 pending.origin_sid,
                 pending.origin_grant_epoch,
                 &pending.cancel,
@@ -4179,6 +4241,7 @@ fn try_spawn_proxy_reply_with(
                     )
                 },
             );
+            log_proxy_send_failure("proxy reply", &pending.proxy_cmd_id, outcome);
         }
         plx_machine::present::wake_from_worker();
     }));

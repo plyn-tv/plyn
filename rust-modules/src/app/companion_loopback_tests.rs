@@ -4347,7 +4347,6 @@ fn suite27_pms_query_attrs_and_proxy_timeline_push() {
         r#"<MediaContainer><Command commandID="51" path="/player/playback/playMedia" clientIdentifier="ctrl-web" deviceName="Plex Web" queryKey="/library/metadata/99" queryOffset="12000" queryContainerKey="/playQueues/7?own=1" queryPlayqueueid="7" queryMachineIdentifier="m-owned-27" queryType="video" queryCommandID="80"/></MediaContainer>"#,
     );
     let _ = owned_srv.recv_poll();
-    let hold = owned_srv.queue_poll_hold();
 
     let mut saw_pm = None;
     for _ in 0..200 {
@@ -4372,11 +4371,18 @@ fn suite27_pms_query_attrs_and_proxy_timeline_push() {
     assert!(r51.path.contains("commandID=51"), "{}", r51.path);
     assert!(decode_proxy_form_field(&r51, "response").contains("commandID=\"80\""));
 
-    let tl1 = owned_srv.recv_timeline();
-    assert!(tl1.path.starts_with("/player/proxy/timeline?commandID=50"), "{}", tl1.path);
+    // PlayMedia must NOT synchronously push a stale state="stopped" timeline.
+    std::thread::sleep(Duration::from_millis(30));
+    let _ = rig.pump(16, true, true, true, None);
+    assert!(
+        owned_srv.timelines.try_recv().is_err(),
+        "PlayMedia must not emit premature state=stopped /player/proxy/timeline"
+    );
 
-    // 3. Playback readout edge pushes updated /player/proxy/timeline with ratingKey="99" and sub commandID=50.
-    let _ = rig.pump(16, true, true, true, Some(playing_timeline("99", 5_000)));
+    // 3. Playback readout edge pushes /player/proxy/timeline?commandID=51 with full active attributes and no Expect: 100-continue.
+    let mut play_tl = playing_timeline("99", 5_000);
+    play_tl.pq_id = "7".to_owned();
+    let _ = rig.pump(16, true, true, true, Some(play_tl.clone()));
     let mut tl_play = None;
     for _ in 0..200 {
         if let Ok(req) = owned_srv.timelines.try_recv() {
@@ -4387,18 +4393,85 @@ fn suite27_pms_query_attrs_and_proxy_timeline_push() {
         let _ = rig.pump(16, true, true, true, None);
     }
     let tl_play = tl_play.expect("expected playing /player/proxy/timeline");
-    assert!(tl_play.path.starts_with("/player/proxy/timeline?commandID=50"), "{}", tl_play.path);
+    assert!(tl_play.path.starts_with("/player/proxy/timeline?commandID=51"), "{}", tl_play.path);
+    assert!(
+        !tl_play.head.to_ascii_lowercase().contains("expect: 100-continue"),
+        "proxy timeline POST must suppress Expect: 100-continue: {}",
+        tl_play.head
+    );
     let tl_play_xml = decode_proxy_form_field(&tl_play, "timeline");
-    assert!(tl_play_xml.contains("commandID=\"50\""), "{tl_play_xml}");
+    assert!(tl_play_xml.contains("commandID=\"51\""), "{tl_play_xml}");
     assert!(tl_play_xml.contains("ratingKey=\"99\""), "{tl_play_xml}");
     assert!(tl_play_xml.contains("state=\"playing\""), "{tl_play_xml}");
+    assert!(tl_play_xml.contains("containerKey=\"/playQueues/7\""), "{tl_play_xml}");
+    assert!(
+        tl_play_xml.contains("providerIdentifier=\"com.plexapp.plugins.library\""),
+        "{tl_play_xml}"
+    );
+    assert!(tl_play_xml.contains("itemType=\"video\""), "{tl_play_xml}");
+    assert!(tl_play_xml.contains("mediaIndex=\"0\""), "{tl_play_xml}");
+    assert!(tl_play_xml.contains("partIndex=\"0\""), "{tl_play_xml}");
 
-    // 4. Shutdown pushes disconnected="1" on /player/proxy/timeline and waits for it cleanly.
+    // 4. Pause while Playing advances commandID=52 without emitting a stale playing push,
+    //    then Paused readout pushes /player/proxy/timeline?commandID=52.
+    owned_srv.queue_poll_xml(
+        r#"<MediaContainer><Command commandID="52" path="/player/playback/pause" clientIdentifier="ctrl-web" queryCommandID="81"/></MediaContainer>"#,
+    );
+    let _ = owned_srv.recv_poll();
+    let hold = owned_srv.queue_poll_hold();
+
+    let mut saw_pause = false;
+    for _ in 0..200 {
+        let out = rig.pump(16, true, true, true, None);
+        if out
+            .effects
+            .iter()
+            .any(|fx| matches!(fx, CompanionEffect::Playback(PlaybackCommand::Pause)))
+        {
+            saw_pause = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(saw_pause, "expected PlaybackCommand::Pause from proxy");
+    let r52 = owned_srv.recv_response();
+    assert!(r52.path.contains("commandID=52"), "{}", r52.path);
+    assert!(decode_proxy_form_field(&r52, "response").contains("commandID=\"81\""));
+
+    std::thread::sleep(Duration::from_millis(30));
+    let _ = rig.pump(16, true, true, true, None);
+    assert!(
+        owned_srv.timelines.try_recv().is_err(),
+        "Pause while Playing must not emit premature state=playing /player/proxy/timeline"
+    );
+
+    play_tl.state = TimelinePlaybackState::Paused;
+    let _ = rig.pump(16, true, true, true, Some(play_tl));
+    let mut tl_paused = None;
+    for _ in 0..200 {
+        if let Ok(req) = owned_srv.timelines.try_recv() {
+            tl_paused = Some(req);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+        let _ = rig.pump(16, true, true, true, None);
+    }
+    let tl_paused = tl_paused.expect("expected paused /player/proxy/timeline");
+    assert!(
+        tl_paused.path.starts_with("/player/proxy/timeline?commandID=52"),
+        "{}",
+        tl_paused.path
+    );
+    let tl_paused_xml = decode_proxy_form_field(&tl_paused, "timeline");
+    assert!(tl_paused_xml.contains("commandID=\"52\""), "{tl_paused_xml}");
+    assert!(tl_paused_xml.contains("state=\"paused\""), "{tl_paused_xml}");
+
+    // 5. Shutdown pushes disconnected="1" on /player/proxy/timeline?commandID=52 and waits for it cleanly.
     let _ = hold.send(());
     rig.tick = rig.tick.wrapping_add(16);
     rig.owner.shutdown(rig.tick);
     let tl_disc = owned_srv.recv_timeline();
-    assert!(tl_disc.path.starts_with("/player/proxy/timeline?commandID=50"), "{}", tl_disc.path);
+    assert!(tl_disc.path.starts_with("/player/proxy/timeline?commandID=52"), "{}", tl_disc.path);
     let tl_disc_xml = decode_proxy_form_field(&tl_disc, "timeline");
     assert!(tl_disc_xml.contains("disconnected=\"1\""), "{tl_disc_xml}");
 

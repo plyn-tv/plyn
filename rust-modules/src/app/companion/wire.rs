@@ -1402,11 +1402,22 @@ fn format_video_timeline_element(t: &TimelineState) -> String {
         if duration_ms > 0 {
             out.push_str(&format!(" seekRange=\"0-{duration_ms}\""));
         }
+        out.push_str(" providerIdentifier=\"com.plexapp.plugins.library\" itemType=\"video\"");
         if !t.rk.is_empty() {
             out.push_str(&format!(" ratingKey=\"{}\"", xml_escape(&t.rk)));
         }
         if !t.key.is_empty() {
             out.push_str(&format!(" key=\"{}\"", xml_escape(&t.key)));
+        }
+        let container_key = if !t.pq_id.is_empty() {
+            Some(format!("/playQueues/{}", t.pq_id))
+        } else if !t.key.is_empty() {
+            Some(t.key.clone())
+        } else {
+            None
+        };
+        if let Some(container_key) = container_key {
+            out.push_str(&format!(" containerKey=\"{}\"", xml_escape(&container_key)));
         }
         if !t.machine_id.is_empty() {
             out.push_str(&format!(
@@ -1426,6 +1437,7 @@ fn format_video_timeline_element(t: &TimelineState) -> String {
         if t.pq_version > 0 {
             out.push_str(&format!(" playQueueVersion=\"{}\"", t.pq_version));
         }
+        out.push_str(" mediaIndex=\"0\" partIndex=\"0\"");
         if t.audio_stream_id > 0 {
             out.push_str(&format!(" audioStreamID=\"{}\"", t.audio_stream_id));
         }
@@ -2469,6 +2481,11 @@ mod tests {
         assert!(xml_stopped.contains("state=\"stopped\""));
         assert!(xml_stopped.contains("continuing=\"1\""));
         assert!(!xml_stopped.contains("volume"));
+        assert!(!xml_stopped.contains("containerKey="));
+        assert!(!xml_stopped.contains("providerIdentifier="));
+        assert!(!xml_stopped.contains("itemType="));
+        assert!(!xml_stopped.contains("mediaIndex="));
+        assert!(!xml_stopped.contains("partIndex="));
 
         t.state = TimelinePlaybackState::Playing;
         t.machine_id = "srv-1".to_owned();
@@ -2486,6 +2503,11 @@ mod tests {
 
         let xml_video = format_timeline_xml(8, &t, Some("video"), false);
         assert!(xml_video.contains("location=\"fullScreenVideo\""));
+        assert!(xml_video.contains("providerIdentifier=\"com.plexapp.plugins.library\""));
+        assert!(xml_video.contains("itemType=\"video\""));
+        assert!(xml_video.contains("containerKey=\"/playQueues/88\""));
+        assert!(xml_video.contains("mediaIndex=\"0\""));
+        assert!(xml_video.contains("partIndex=\"0\""));
         assert!(xml_video.contains("playQueueID=\"88\""));
         assert!(xml_video.contains("playQueueItemID=\"99\""));
         assert!(xml_video.contains("playQueueVersion=\"3\""));
@@ -2494,6 +2516,11 @@ mod tests {
         assert!(xml_video.contains("controllable=\"playPause,stop,seekTo,stepBack,stepForward,skipPrevious,skipNext,skipTo,audioStream,subtitleStream\""));
         assert!(!xml_video.contains("volume"));
         assert!(!xml_video.contains("type=\"music\""));
+
+        let mut t_no_pq = t.clone();
+        t_no_pq.pq_id.clear();
+        let xml_no_pq = format_timeline_xml(8, &t_no_pq, Some("video"), false);
+        assert!(xml_no_pq.contains("containerKey=\"/library/metadata/101\""), "{xml_no_pq}");
 
         let xml_music = format_timeline_xml(8, &t, Some("music"), false);
         assert!(xml_music.contains("type=\"music\""));

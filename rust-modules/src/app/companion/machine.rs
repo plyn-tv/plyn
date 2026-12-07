@@ -607,6 +607,36 @@ fn emit_reply(
     }
 }
 
+fn defer_proxy_timeline_for_readout(
+    endpoint: &CompanionEndpoint,
+    state: TimelinePlaybackState,
+) -> bool {
+    match endpoint {
+        CompanionEndpoint::Playback(cmd) => match cmd {
+            PlaybackWireCmd::PlayMedia(_) => true,
+            PlaybackWireCmd::Pause => state == TimelinePlaybackState::Playing,
+            PlaybackWireCmd::Play => state == TimelinePlaybackState::Paused,
+            PlaybackWireCmd::Stop => state != TimelinePlaybackState::Stopped,
+            PlaybackWireCmd::SeekTo { .. }
+            | PlaybackWireCmd::SkipNext
+            | PlaybackWireCmd::SkipPrevious
+            | PlaybackWireCmd::StepForward
+            | PlaybackWireCmd::StepBack
+            | PlaybackWireCmd::SkipTo { .. }
+            | PlaybackWireCmd::SetParametersIgnored
+            | PlaybackWireCmd::SetStreams { .. }
+            | PlaybackWireCmd::RefreshPlayQueue { .. } => false,
+        },
+        CompanionEndpoint::Resources
+        | CompanionEndpoint::TimelinePoll { .. }
+        | CompanionEndpoint::TimelineSubscribe { .. }
+        | CompanionEndpoint::TimelineUnsubscribe
+        | CompanionEndpoint::Navigation(_)
+        | CompanionEndpoint::Text(_)
+        | CompanionEndpoint::MirrorDetails(_) => false,
+    }
+}
+
 fn emit_proxy_timeline_push(
     sub: &ProxySubscription,
     timeline: &TimelineState,
@@ -1519,13 +1549,15 @@ impl CompanionMachine {
                 } => Some((origin_sid, origin_epoch, origin_grant)),
                 ReplyTarget::Http { .. } | ReplyTarget::None => None,
             };
-            let should_push_proxy_timeline = !matches!(
+            let is_proxy_command = !matches!(
                 endpoint,
                 CompanionEndpoint::Resources
                     | CompanionEndpoint::TimelinePoll { .. }
                     | CompanionEndpoint::TimelineSubscribe { .. }
                     | CompanionEndpoint::TimelineUnsubscribe
             );
+            let should_push_proxy_timeline = is_proxy_command
+                && !defer_proxy_timeline_for_readout(&endpoint, self.timeline.state);
 
             match endpoint {
                 CompanionEndpoint::Resources => {
@@ -1673,7 +1705,11 @@ impl CompanionMachine {
                             origin_grant,
                             ..
                         } => {
-                            let sub_cmd_id = incoming_cmd_id.unwrap_or(cmd_id);
+                            let sub_cmd_id = req
+                                .proxy_cmd_id_attr
+                                .filter(|&id| id > 0)
+                                .or(incoming_cmd_id)
+                                .unwrap_or(cmd_id);
                             let sub = ProxySubscription {
                                 origin_sid,
                                 origin_epoch,
@@ -1859,14 +1895,19 @@ impl CompanionMachine {
                     fx.push(CompanionEffect::MirrorDetails(mirror));
                 }
             }
-            if should_push_proxy_timeline {
+            if is_proxy_command {
                 if let Some((origin_sid, origin_epoch, origin_grant)) = proxy_origin {
                     if let Some(sub) = self.proxy_sub.as_mut() {
                         if sub.origin_sid == origin_sid && sub.origin_epoch == origin_epoch {
                             sub.origin_grant = origin_grant;
-                            sub.next_push_ms =
-                                dispatch_now_ms.saturating_add(SUBSCRIBER_PUSH_INTERVAL_MS);
-                            emit_proxy_timeline_push(sub, &self.timeline, fx);
+                            if let Some(env_cmd_id) = req.proxy_cmd_id_attr {
+                                sub.command_id = sub.command_id.max(env_cmd_id);
+                            }
+                            if should_push_proxy_timeline {
+                                sub.next_push_ms =
+                                    dispatch_now_ms.saturating_add(SUBSCRIBER_PUSH_INTERVAL_MS);
+                                emit_proxy_timeline_push(sub, &self.timeline, fx);
+                            }
                         }
                     }
                 }
@@ -3929,7 +3970,7 @@ mod tests {
             } if *origin_sid == sid && xml.contains("commandID=\"50\"")
         )));
 
-        // Command from proxy emits PostProxyTimeline while retaining subscribe's commandID (50 < 55).
+        // Command from proxy (not in Playing/Paused transition) emits PostProxyTimeline and advances sub.command_id to envelope commandID=55.
         let play_xml = br#"<MediaContainer><Command path="/player/playback/play" commandID="55" clientIdentifier="ctrl-web"/></MediaContainer>"#;
         let fx_cmd = m.step(CompanionEvent::ProxyEnvelope {
             now_ms: 250,
@@ -3945,14 +3986,14 @@ mod tests {
         assert!(fx_cmd.iter().any(|e| matches!(
             e,
             CompanionEffect::PostProxyTimeline {
-                command_id: 50,
+                command_id: 55,
                 is_disconnect: false,
                 xml,
                 ..
-            } if xml.contains("commandID=\"50\"")
+            } if xml.contains("commandID=\"55\"")
         )));
 
-        // PlayerReadout edge emits PostProxyTimeline immediately and schedules 1 Hz wake.
+        // PlayerReadout edge emits PostProxyTimeline immediately with updated command_id=55 and schedules 1 Hz wake.
         let mut t = TimelineState::stopped();
         t.state = TimelinePlaybackState::Playing;
         t.rk = "42".to_owned();
@@ -3963,11 +4004,11 @@ mod tests {
         assert!(fx_edge.iter().any(|e| matches!(
             e,
             CompanionEffect::PostProxyTimeline {
-                command_id: 50,
+                command_id: 55,
                 is_disconnect: false,
                 xml,
                 ..
-            } if xml.contains("ratingKey=\"42\"")
+            } if xml.contains("ratingKey=\"42\"") && xml.contains("commandID=\"55\"")
         )));
         assert_eq!(m.next_wake_ms(), Some(300 + SUBSCRIBER_PUSH_INTERVAL_MS));
 
@@ -3977,13 +4018,13 @@ mod tests {
         assert!(fx_wake.iter().any(|e| matches!(
             e,
             CompanionEffect::PostProxyTimeline {
-                command_id: 50,
+                command_id: 55,
                 is_disconnect: false,
                 ..
             }
         )));
 
-        // Teardown emits PostProxyTimeline disconnected="1".
+        // Teardown emits PostProxyTimeline disconnected="1" with latest command_id=55.
         let fx_off = m.step(CompanionEvent::SetPolicy {
             now_ms: 2_000,
             remote_control_on: false,
@@ -3997,9 +4038,192 @@ mod tests {
                 origin_epoch: 2,
                 origin_grant: 9,
                 is_disconnect: true,
-                command_id: 50,
+                command_id: 55,
                 xml,
             } if *origin_sid == sid && xml.contains("disconnected=\"1\"")
+        )));
+    }
+
+    #[test]
+    fn proxy_subscription_advances_envelope_command_id_and_defers_stale_pre_execution_pushes() {
+        let mut m = boot_active_machine();
+        let sid = ServerId::from_raw(3);
+
+        // 1. Initial subscribe uses PMS envelope commandID="1".
+        let sub1 = br#"<MediaContainer><Command path="/player/timeline/subscribe" commandID="1" clientIdentifier="ServerProxy" queryProtocol="ServerProxy"/></MediaContainer>"#;
+        let fx_sub1 = m.step(CompanionEvent::ProxyEnvelope {
+            now_ms: 100,
+            origin_sid: sid,
+            origin_epoch: 1,
+            origin_grant: 1,
+            xml_bytes: sub1.to_vec(),
+        });
+        assert!(fx_sub1.iter().any(|e| matches!(
+            e,
+            CompanionEffect::PostProxyTimeline { command_id: 1, .. }
+        )));
+
+        // 2. PlayMedia (envelope commandID="2", queryCommandID="1") must advance sub.command_id to 2
+        //    and MUST NOT emit a premature state="stopped" PostProxyTimeline before playback starts.
+        let play_media = br#"<MediaContainer><Command commandID="2" path="/player/playback/playMedia" clientIdentifier="ctrl-a" queryCommandID="1" queryKey="/library/metadata/99" queryPlayqueueid="7" queryMachineIdentifier="m-1"/></MediaContainer>"#;
+        let fx_pm = m.step(CompanionEvent::ProxyEnvelope {
+            now_ms: 120,
+            origin_sid: sid,
+            origin_epoch: 1,
+            origin_grant: 1,
+            xml_bytes: play_media.to_vec(),
+        });
+        assert!(fx_pm.iter().any(|e| matches!(e, CompanionEffect::PlayMedia(_))));
+        assert!(
+            !fx_pm
+                .iter()
+                .any(|e| matches!(e, CompanionEffect::PostProxyTimeline { .. })),
+            "PlayMedia must not push stale state=stopped timeline: {fx_pm:?}"
+        );
+
+        // Buffering readout with continuing=true pushes immediately with command_id=2.
+        let mut tl = TimelineState::stopped();
+        tl.state = TimelinePlaybackState::Buffering;
+        tl.continuing = true;
+        tl.rk = "99".to_owned();
+        tl.key = "/library/metadata/99".to_owned();
+        tl.pq_id = "7".to_owned();
+        let fx_buf = m.step(CompanionEvent::PlayerReadout {
+            now_ms: 130,
+            timeline: tl.clone(),
+        });
+        assert!(fx_buf.iter().any(|e| matches!(
+            e,
+            CompanionEffect::PostProxyTimeline {
+                command_id: 2,
+                xml,
+                ..
+            } if xml.contains("state=\"buffering\"") && xml.contains("continuing=\"1\"")
+        )));
+
+        // Playing readout pushes with command_id=2.
+        tl.state = TimelinePlaybackState::Playing;
+        tl.continuing = false;
+        let fx_play = m.step(CompanionEvent::PlayerReadout {
+            now_ms: 150,
+            timeline: tl.clone(),
+        });
+        assert!(fx_play.iter().any(|e| matches!(
+            e,
+            CompanionEffect::PostProxyTimeline {
+                command_id: 2,
+                xml,
+                ..
+            } if xml.contains("state=\"playing\"") && xml.contains("commandID=\"2\"")
+        )));
+
+        // 3. Pause while Playing advances sub.command_id=3 (even when queryCommandID=2 is smaller)
+        //    and defers synchronous stale state="playing" push until readout becomes Paused.
+        let pause_xml = br#"<MediaContainer><Command commandID="3" path="/player/playback/pause" clientIdentifier="ctrl-a" queryCommandID="2"/></MediaContainer>"#;
+        let fx_pause = m.step(CompanionEvent::ProxyEnvelope {
+            now_ms: 200,
+            origin_sid: sid,
+            origin_epoch: 1,
+            origin_grant: 2,
+            xml_bytes: pause_xml.to_vec(),
+        });
+        assert!(fx_pause.iter().any(|e| matches!(e, CompanionEffect::Playback(PlaybackCommand::Pause))));
+        assert!(
+            !fx_pause
+                .iter()
+                .any(|e| matches!(e, CompanionEffect::PostProxyTimeline { .. })),
+            "Pause while Playing must defer stale playing push: {fx_pause:?}"
+        );
+        tl.state = TimelinePlaybackState::Paused;
+        let fx_paused = m.step(CompanionEvent::PlayerReadout {
+            now_ms: 205,
+            timeline: tl.clone(),
+        });
+        assert!(fx_paused.iter().any(|e| matches!(
+            e,
+            CompanionEffect::PostProxyTimeline {
+                origin_grant: 2,
+                command_id: 3,
+                xml,
+                ..
+            } if xml.contains("state=\"paused\"") && xml.contains("commandID=\"3\"")
+        )));
+
+        // 4. Play while Paused advances sub.command_id=4 and defers stale paused push.
+        let resume_xml = br#"<MediaContainer><Command commandID="4" path="/player/playback/play" clientIdentifier="ctrl-b" queryCommandID="1"/></MediaContainer>"#;
+        let fx_resume = m.step(CompanionEvent::ProxyEnvelope {
+            now_ms: 250,
+            origin_sid: sid,
+            origin_epoch: 1,
+            origin_grant: 2,
+            xml_bytes: resume_xml.to_vec(),
+        });
+        assert!(fx_resume.iter().any(|e| matches!(e, CompanionEffect::Playback(PlaybackCommand::Play))));
+        assert!(
+            !fx_resume
+                .iter()
+                .any(|e| matches!(e, CompanionEffect::PostProxyTimeline { .. })),
+            "Play while Paused must defer stale paused push: {fx_resume:?}"
+        );
+        tl.state = TimelinePlaybackState::Playing;
+        let fx_resumed = m.step(CompanionEvent::PlayerReadout {
+            now_ms: 255,
+            timeline: tl,
+        });
+        assert!(fx_resumed.iter().any(|e| matches!(
+            e,
+            CompanionEffect::PostProxyTimeline {
+                command_id: 4,
+                xml,
+                ..
+            } if xml.contains("state=\"playing\"") && xml.contains("commandID=\"4\"")
+        )));
+
+        // 5. Stop while Playing advances sub.command_id=5 and defers stale playing push.
+        let stop_xml = br#"<MediaContainer><Command commandID="5" path="/player/playback/stop" clientIdentifier="ctrl-a" queryCommandID="3"/></MediaContainer>"#;
+        let fx_stop = m.step(CompanionEvent::ProxyEnvelope {
+            now_ms: 300,
+            origin_sid: sid,
+            origin_epoch: 1,
+            origin_grant: 2,
+            xml_bytes: stop_xml.to_vec(),
+        });
+        assert!(fx_stop.iter().any(|e| matches!(e, CompanionEffect::Playback(PlaybackCommand::Stop))));
+        assert!(
+            !fx_stop
+                .iter()
+                .any(|e| matches!(e, CompanionEffect::PostProxyTimeline { .. })),
+            "Stop while Playing must defer stale playing push: {fx_stop:?}"
+        );
+        let fx_stopped = m.step(CompanionEvent::PlayerReadout {
+            now_ms: 305,
+            timeline: TimelineState::stopped(),
+        });
+        assert!(fx_stopped.iter().any(|e| matches!(
+            e,
+            CompanionEffect::PostProxyTimeline {
+                command_id: 5,
+                xml,
+                ..
+            } if xml.contains("state=\"stopped\"") && xml.contains("commandID=\"5\"")
+        )));
+
+        // 6. Fresh TimelineSubscribe on the same origin resets command_id (e.g. PMS restart).
+        let sub_reset = br#"<MediaContainer><Command path="/player/timeline/subscribe" commandID="1" clientIdentifier="ServerProxy" queryProtocol="ServerProxy"/></MediaContainer>"#;
+        let fx_reset = m.step(CompanionEvent::ProxyEnvelope {
+            now_ms: 400,
+            origin_sid: sid,
+            origin_epoch: 1,
+            origin_grant: 2,
+            xml_bytes: sub_reset.to_vec(),
+        });
+        assert!(fx_reset.iter().any(|e| matches!(
+            e,
+            CompanionEffect::PostProxyTimeline {
+                command_id: 1,
+                xml,
+                ..
+            } if xml.contains("commandID=\"1\"")
         )));
     }
 

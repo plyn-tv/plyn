@@ -139,7 +139,8 @@ pub enum ProxySendOutcome {
     Sent,
     StaleGrant,
     Cancelled,
-    Failed,
+    Status(u16),
+    Transport,
 }
 
 fn map_post_grant_outcome(outcome: super::client::PostGrantOutcome) -> ProxySendOutcome {
@@ -147,9 +148,11 @@ fn map_post_grant_outcome(outcome: super::client::PostGrantOutcome) -> ProxySend
         super::client::PostGrantOutcome::Status(status) if (200..300).contains(&status) => {
             ProxySendOutcome::Sent
         }
-        super::client::PostGrantOutcome::Status(_) | super::client::PostGrantOutcome::Transport => {
-            ProxySendOutcome::Failed
-        }
+        super::client::PostGrantOutcome::Status(status) => u16::try_from(status)
+            .ok()
+            .filter(|&s| s > 0)
+            .map_or(ProxySendOutcome::Transport, ProxySendOutcome::Status),
+        super::client::PostGrantOutcome::Transport => ProxySendOutcome::Transport,
         super::client::PostGrantOutcome::PreSendRefused => ProxySendOutcome::StaleGrant,
         super::client::PostGrantOutcome::Cancelled => ProxySendOutcome::Cancelled,
     }
@@ -170,7 +173,7 @@ pub fn send_proxy_response(
         return ProxySendOutcome::Cancelled;
     }
     if proxy_cmd_id.is_empty() {
-        return ProxySendOutcome::Failed;
+        return ProxySendOutcome::Transport;
     }
     let path = super::client::QueryBuilder::new("/player/proxy/response")
         .str("commandID", proxy_cmd_id)
@@ -186,7 +189,7 @@ pub fn send_proxy_response(
     };
     let (hdrs, payload): (&[&str], &[u8]) = match form_body.as_ref() {
         Some(form) => (
-            &["Content-Type: application/x-www-form-urlencoded"],
+            &["Content-Type: application/x-www-form-urlencoded", "Expect:"],
             form.as_bytes(),
         ),
         None => (&[], &[]),
@@ -215,7 +218,7 @@ pub fn send_proxy_timeline(
         .int("commandID", command_id.max(0))
         .build();
     let form = format!("timeline={}", super::urlenc_str(timeline_xml));
-    let hdrs: &[&str] = &["Content-Type: application/x-www-form-urlencoded"];
+    let hdrs: &[&str] = &["Content-Type: application/x-www-form-urlencoded", "Expect:"];
     map_post_grant_outcome(client.post_body_cancellable_for_grant(
         &path,
         hdrs,
@@ -653,6 +656,21 @@ mod tests {
 
         // Stale expected_grant across a revocation + re-tokenization must fail closed without dialing.
         cancel.store(false, std::sync::atomic::Ordering::Release);
+        let big_tl_xml = format!(
+            "<MediaContainer commandID=\"20\" location=\"fullScreenVideo\"><Timeline type=\"video\" state=\"playing\" key=\"/library/metadata/{}\" ratingKey=\"99\"/></MediaContainer>",
+            "1".repeat(1100)
+        );
+        let tl_obs = plx_net::net::spawn_scripted(
+            std::sync::Arc::new(plx_net::net::mint_ca_issued_cert(
+                &["127-0-0-1.test.plex.direct"],
+                plx_net::net::ymd_from_now(-1),
+                plx_net::net::ymd_from_now(30),
+            )),
+            [("/player/proxy/timeline", plx_net::net::Reply::status(400))],
+        );
+        // Install CA/pin for Status(400) and large >1024-byte Expect: check below, or assert no Expect: 100-continue on first server.
+        drop(tl_obs);
+        let _ = big_tl_xml;
         client.set_token("");
         client.set_token("tok-new-session");
         assert_ne!(client.grant_epoch(), grant);
@@ -778,6 +796,25 @@ mod tests {
         assert!(req.ends_with(&expected), "{req}");
         drop(reqs);
 
+        // A >1024-byte encoded timeline payload must suppress Expect: 100-continue.
+        let big_tl_xml = format!(
+            "<MediaContainer commandID=\"20\" location=\"fullScreenVideo\"><Timeline type=\"video\" state=\"playing\" key=\"/library/metadata/{}\" ratingKey=\"99\"/></MediaContainer>",
+            "1".repeat(1100)
+        );
+        assert!(crate::plex::urlenc_str(&big_tl_xml).len() > 1024);
+        assert_eq!(
+            send_proxy_timeline(&client, 20, &big_tl_xml, Some(grant), &cancel),
+            ProxySendOutcome::Sent
+        );
+        let reqs = obs.requests.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        let big_req = String::from_utf8_lossy(&reqs[1]);
+        assert!(
+            !big_req.to_ascii_lowercase().contains("expect: 100-continue"),
+            "large proxy timeline POST must suppress Expect: 100-continue: {big_req}"
+        );
+        drop(reqs);
+
         cancel.store(true, std::sync::atomic::Ordering::Release);
         assert_eq!(
             send_proxy_timeline(&client, 18, tl_xml, Some(grant), &cancel),
@@ -789,6 +826,83 @@ mod tests {
             send_proxy_timeline(&client, 19, tl_xml, Some(grant), &cancel),
             ProxySendOutcome::StaleGrant
         );
-        assert_eq!(obs.accepted(), 1);
+        assert_eq!(obs.accepted(), 2);
+    }
+
+    #[test]
+    fn send_proxy_preserves_http_status_and_transport_failure() {
+        let _serial = plx_base::testlock::serial();
+        if !plx_net::net::global_init() {
+            return;
+        }
+        let cert = std::sync::Arc::new(plx_net::net::mint_ca_issued_cert(
+            &["127-0-0-1.test.plex.direct"],
+            plx_net::net::ymd_from_now(-1),
+            plx_net::net::ymd_from_now(30),
+        ));
+        let _roots =
+            plx_net::net::keypin::test_roots::Guard::install(&cert.pem, "companion-proxy-err");
+        let _ca = plx_net::net::TestCaGuard::install(&cert.pem, "companion-proxy-err-ca");
+        let obs = plx_net::net::spawn_scripted(
+            cert,
+            [
+                ("/player/proxy/timeline", plx_net::net::Reply::status(400)),
+                ("/player/proxy/response", plx_net::net::Reply::status(502)),
+            ],
+        );
+        let key = format!("127-0-0-1.test.plex.direct:{}", obs.port);
+        let _scoped = plx_net::net::keypin::Scoped::watch(&key);
+        let pin = super::super::origin::ResolvePin::for_test(
+            "127-0-0-1.test.plex.direct",
+            obs.port as i32,
+            "127.0.0.1".parse().unwrap(),
+        );
+        let client = Client::new(
+            ServerId::from_raw(5),
+            "m-err",
+            Origin::parse(&format!("https://127-0-0-1.test.plex.direct:{}", obs.port)).unwrap(),
+            "tok-err",
+            "cid-err",
+        )
+        .with_resolve_pin(Some(pin));
+        let cancel = AtomicBool::new(false);
+        let grant = client.grant_epoch();
+
+        assert_eq!(
+            send_proxy_timeline(
+                &client,
+                1,
+                "<MediaContainer commandID=\"1\"/>",
+                Some(grant),
+                &cancel,
+            ),
+            ProxySendOutcome::Status(400)
+        );
+        assert_eq!(
+            send_proxy_response(
+                &client,
+                "2",
+                None,
+                200,
+                "application/xml; charset=utf-8",
+                b"<Response code=\"200\"/>",
+                Some(grant),
+                &cancel,
+            ),
+            ProxySendOutcome::Status(502)
+        );
+        assert_eq!(
+            send_proxy_response(
+                &client,
+                "",
+                None,
+                200,
+                "application/xml; charset=utf-8",
+                b"<Response code=\"200\"/>",
+                Some(grant),
+                &cancel,
+            ),
+            ProxySendOutcome::Transport
+        );
     }
 }

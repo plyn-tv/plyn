@@ -53,6 +53,14 @@ pub(super) enum JsonStatusOutcome {
     Transport,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PostGrantOutcome {
+    Status(i32),
+    Cancelled,
+    PreSendRefused,
+    Transport,
+}
+
 /// Immutable after construction (apart from the token + its generation, both interior-mutable).
 /// Cheap to share by `&ref` across threads (poster workers, the timeline reporter, the detail
 /// loader all read it). Its address is an [`Origin`] — see the field, and `origin.rs` for why a
@@ -963,25 +971,39 @@ impl Client {
         body: &[u8],
         expected_grant: Option<u32>,
         cancel: &std::sync::atomic::AtomicBool,
-    ) -> Option<i32> {
-        if !self.may_send() || cancel.load(std::sync::atomic::Ordering::Acquire) {
-            return None;
+    ) -> PostGrantOutcome {
+        if cancel.load(std::sync::atomic::Ordering::Acquire) {
+            return PostGrantOutcome::Cancelled;
+        }
+        if !self.may_send() {
+            return PostGrantOutcome::PreSendRefused;
         }
         let path = match expected_grant {
-            Some(expected) => self.with_token_for_grant(path_no_token, expected)?,
-            None => self.with_nonempty_token(path_no_token)?,
+            Some(expected) => match self.with_token_for_grant(path_no_token, expected) {
+                Some(p) => p,
+                None => return PostGrantOutcome::PreSendRefused,
+            },
+            None => match self.with_nonempty_token(path_no_token) {
+                Some(p) => p,
+                None => return PostGrantOutcome::PreSendRefused,
+            },
         };
         let owned = self.pms_headers(headers);
         let headers: Vec<&str> = owned.iter().map(String::as_str).collect();
-        http::post_body_cancellable(
+        match http::post_body_cancellable(
             &self.origin,
             &path,
             &headers,
             body,
             self.resolve_pin.as_ref(),
             cancel,
-        )
-        .map(|reply| reply.status)
+        ) {
+            Some(reply) => PostGrantOutcome::Status(reply.status),
+            None if cancel.load(std::sync::atomic::Ordering::Acquire) => {
+                PostGrantOutcome::Cancelled
+            }
+            None => PostGrantOutcome::Transport,
+        }
     }
 
     pub(super) fn post_accepting_json(&self, path_no_token: &str) -> Option<Vec<u8>> {

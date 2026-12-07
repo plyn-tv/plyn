@@ -4099,3 +4099,129 @@ fn suite25_same_grant_server_repoint_preserves_proxy_worker_and_queued_envelopes
     rig.shutdown_and_drop();
     plx_plex::plex::reset_servers_for_test();
 }
+
+#[test]
+fn suite26_reply_worker_recovers_on_same_grant_server_repoint_in_pre_send_hook() {
+    let _serial = plx_base::testlock::serial();
+    plx_plex::plex::reset_servers_for_test();
+
+    let srv_old = MockProxyServer::start();
+    let srv_new = MockProxyServer::start();
+    let hold_poll = srv_old.queue_poll_hold();
+
+    let sid = plx_plex::plex::register_for_test(
+        "m-repoint-26",
+        "127.0.0.1",
+        i32::from(srv_old.port),
+        "tok-repoint-26",
+        "cid-26",
+    );
+    plx_plex::plex::describe_server(
+        sid,
+        "Repoint 26",
+        "repoint-26",
+        plx_plex::plex::GrantEvidence::ours(),
+    );
+    plx_plex::plex::client_for(sid)
+        .expect("owned client")
+        .set_link(plx_plex::plex::probe::Location::Local);
+    plx_plex::plex::set_current(sid);
+    let g0 = plx_plex::plex::client_for(sid).unwrap().grant_epoch();
+
+    let (mut rig, _) = LoopbackRig::start_with_remote("tv-repoint-26", "TV", None);
+    let _ = rig.pump(16, true, true, true, None);
+    let _ = srv_old.recv_poll();
+
+    let origin_epoch = match &rig.owner.resources {
+        super::Resources::Live(live) => live.proxy_epoch,
+        super::Resources::Disabled => panic!("expected live resources"),
+    };
+
+    // 1. Ordinary reply pauses in pre_send_hook holding old_client while a same-grant
+    //    re-point moves sid to srv_new and defangs old_client: worker recovers and
+    //    delivers the POST to srv_new (0 POSTs to srv_old).
+    let (pre_entered_tx, pre_entered_rx) = mpsc::channel();
+    let (pre_release_tx, pre_release_rx) = mpsc::channel();
+    let pre_release_rx = Arc::new(std::sync::Mutex::new(pre_release_rx));
+    rig.owner.set_reply_worker_pre_send_hook_for_test(Some(Arc::new(move || {
+        let _ = pre_entered_tx.send(());
+        let _ = pre_release_rx
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(3));
+    })));
+
+    let old_client = plx_plex::plex::client_for(sid).unwrap();
+    let mut fx1 = vec![CompanionEffect::ProxyReply {
+        origin_sid: sid,
+        origin_epoch,
+        origin_grant: g0,
+        is_disconnect: false,
+        proxy_cmd_id: Some("260".to_owned()),
+        client_id: Some("ctrl-26".to_owned()),
+        reply: super::HttpResponse {
+            status: 200,
+            reason: "OK",
+            content_type: "application/xml; charset=utf-8",
+            client_identifier: "tv-repoint-26".to_owned(),
+            cors_origin: None,
+            cors_preflight: false,
+            body: b"<MediaContainer commandID=\"1\"/>".to_vec(),
+        },
+    }];
+    let _ = rig.owner.execute_io_effects(&mut fx1);
+    pre_entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("reply worker entered pre_send_hook for 260");
+
+    let sid2 = plx_plex::plex::register_for_test(
+        "m-repoint-26",
+        "127.0.0.1",
+        i32::from(srv_new.port),
+        "tok-repoint-26-new",
+        "cid-26",
+    );
+    assert_eq!(sid2, sid);
+    let new_client = plx_plex::plex::client_for(sid).unwrap();
+    assert_ne!(old_client.grant_epoch(), g0);
+    assert_ne!(new_client.instance_gen(), old_client.instance_gen());
+    assert_eq!(new_client.grant_epoch(), g0);
+
+    let _ = pre_release_tx.send(());
+    let r260 = srv_new.recv_response();
+    assert!(r260.path.contains("commandID=260"), "{}", r260.path);
+    srv_old.assert_no_response(Duration::from_millis(60));
+    rig.owner.set_reply_worker_pre_send_hook_for_test(None);
+
+    // 2. Parked wait=1 timeline waiter survives same-grant re-point back to srv_old and
+    //    delivers its wakeup POST to the new endpoint.
+    if let super::Resources::Live(live) = &rig.owner.resources {
+        live.push_proxy_for_test(
+            sid,
+            live.proxy_epoch,
+            br#"<MediaContainer><Command commandID="261" path="/player/timeline/poll" query="wait=1&amp;commandID=1" clientIdentifier="ctrl-park-26"/></MediaContainer>"#.to_vec(),
+        );
+    }
+    rig.pump_until(16, 200, |o| o.active_waiter_count() == 1);
+
+    let _ = plx_plex::plex::register_for_test(
+        "m-repoint-26",
+        "127.0.0.1",
+        i32::from(srv_old.port),
+        "tok-repoint-26-back",
+        "cid-26",
+    );
+    assert_eq!(plx_plex::plex::client_for(sid).unwrap().grant_epoch(), g0);
+
+    let _ = rig.pump(16, true, true, true, Some(playing_timeline("99", 5_000)));
+    let r261 = srv_old.recv_response();
+    assert!(r261.path.contains("commandID=261"), "{}", r261.path);
+    srv_new.assert_no_response(Duration::from_millis(60));
+
+    let off_out = rig.pump(16, false, true, true, None);
+    assert!(!off_out.active);
+    let _ = hold_poll.send(());
+    assert!(rig.owner.join_remote_for_test(Duration::from_secs(2)));
+    drop(rig.owner);
+    plx_plex::plex::reset_servers_for_test();
+}

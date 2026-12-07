@@ -2906,18 +2906,25 @@ mod tests {
         assert_eq!(c1.grant_epoch(), g0);
 
         // Concurrent lock-free readers across live-to-live re-points must never observe a
-        // transient blank token or bumped grant_epoch between defanging and publish.
+        // transient blank token or bumped grant_epoch while `cur` is still the published slot
+        // pointer. If the writer published a replacement and defanged `cur` between `client_for`
+        // and the observations, re-checking `latest` detects the superseded pointer cleanly.
         let stop = std::sync::atomic::AtomicBool::new(false);
         std::thread::scope(|s| {
             let stop_ref = &stop;
             let reader = s.spawn(move || {
                 while !stop_ref.load(Ordering::Acquire) {
                     let cur = client_for(id).expect("slot remains populated");
-                    assert!(cur.has_token(), "re-point must not expose a blank token window");
-                    assert_eq!(cur.grant_epoch(), g0, "re-point must preserve grant_epoch atomically");
+                    let has_tok = cur.has_token();
+                    let ge = cur.grant_epoch();
+                    let latest = client_for(id).expect("slot remains populated");
+                    if std::ptr::eq(cur, latest) {
+                        assert!(has_tok, "re-point must not expose a blank token window");
+                        assert_eq!(ge, g0, "re-point must preserve grant_epoch atomically");
+                    }
                 }
             });
-            for idx in 0..32u16 {
+            for idx in 0..96u16 {
                 let next_origin = Origin::parse(&format!(
                     "https://127-0-0-1.h4sh.plex.direct:{}",
                     32410 + idx

@@ -3518,23 +3518,60 @@ fn try_spawn_proxy_reply_with(
                 hook();
             }
             if is_owned_proxy_origin(pending.origin_sid) {
-                if let Some(client) = plx_plex::plex::client_for(pending.origin_sid).filter(|c| {
+                if let Some(mut client) = plx_plex::plex::client_for(pending.origin_sid).filter(|c| {
                     c.has_token() && c.grant_epoch() == pending.origin_grant_epoch
                 }) {
                     #[cfg(test)]
                     if let Some(ref hook) = pre_send_hook {
                         hook();
                     }
-                    let _ = plx_plex::plex::companion_proxy::send_proxy_response(
-                        client,
-                        &pending.proxy_cmd_id,
-                        pending.target_client_id.as_deref(),
-                        pending.reply.status,
-                        pending.reply.content_type,
-                        &pending.reply.body,
-                        Some(pending.origin_grant_epoch),
-                        &pending.cancel,
-                    );
+                    const REPOINT_RETRY_LIMIT: usize = 4;
+                    let mut retries = 0usize;
+                    loop {
+                        if pending.cancel.load(Ordering::Acquire)
+                            || !is_owned_proxy_origin(pending.origin_sid)
+                        {
+                            break;
+                        }
+                        if client.has_token()
+                            && client.grant_epoch() == pending.origin_grant_epoch
+                        {
+                            match plx_plex::plex::companion_proxy::send_proxy_response(
+                                client,
+                                &pending.proxy_cmd_id,
+                                pending.target_client_id.as_deref(),
+                                pending.reply.status,
+                                pending.reply.content_type,
+                                &pending.reply.body,
+                                Some(pending.origin_grant_epoch),
+                                &pending.cancel,
+                            ) {
+                                plx_plex::plex::companion_proxy::ProxySendOutcome::StaleGrant => {}
+                                plx_plex::plex::companion_proxy::ProxySendOutcome::Sent
+                                | plx_plex::plex::companion_proxy::ProxySendOutcome::Cancelled
+                                | plx_plex::plex::companion_proxy::ProxySendOutcome::Failed => {
+                                    break;
+                                }
+                            }
+                        }
+                        if retries >= REPOINT_RETRY_LIMIT {
+                            break;
+                        }
+                        let Some(fresh) = plx_plex::plex::client_for(pending.origin_sid).filter(
+                            |c| {
+                                c.instance_gen() != client.instance_gen()
+                                    && c.has_token()
+                                    && c.grant_epoch() == pending.origin_grant_epoch
+                            },
+                        ) else {
+                            break;
+                        };
+                        plx_base::eventlog::log(
+                            "companion: proxy reply server re-pointed; retrying with refreshed client",
+                        );
+                        client = fresh;
+                        retries += 1;
+                    }
                 }
             }
         }

@@ -119,6 +119,14 @@ pub fn poll_once(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxySendOutcome {
+    Sent,
+    StaleGrant,
+    Cancelled,
+    Failed,
+}
+
 /// Post a Companion command reply back to PMS via `POST /player/proxy/response?commandID=<id>`.
 pub fn send_proxy_response(
     client: &super::Client,
@@ -129,9 +137,12 @@ pub fn send_proxy_response(
     body: &[u8],
     expected_grant: Option<u32>,
     cancel: &AtomicBool,
-) -> bool {
-    if cancel.load(std::sync::atomic::Ordering::Acquire) || proxy_cmd_id.is_empty() {
-        return false;
+) -> ProxySendOutcome {
+    if cancel.load(std::sync::atomic::Ordering::Acquire) {
+        return ProxySendOutcome::Cancelled;
+    }
+    if proxy_cmd_id.is_empty() {
+        return ProxySendOutcome::Failed;
     }
     let path = super::client::QueryBuilder::new("/player/proxy/response")
         .str("commandID", proxy_cmd_id)
@@ -152,9 +163,16 @@ pub fn send_proxy_response(
         &[]
     };
     let payload = if reply_status == 204 { &[][..] } else { body };
-    client
-        .post_body_cancellable_for_grant(&path, hdrs, payload, expected_grant, cancel)
-        .is_some_and(|status| (200..300).contains(&status))
+    match client.post_body_cancellable_for_grant(&path, hdrs, payload, expected_grant, cancel) {
+        super::client::PostGrantOutcome::Status(status) if (200..300).contains(&status) => {
+            ProxySendOutcome::Sent
+        }
+        super::client::PostGrantOutcome::Status(_) | super::client::PostGrantOutcome::Transport => {
+            ProxySendOutcome::Failed
+        }
+        super::client::PostGrantOutcome::PreSendRefused => ProxySendOutcome::StaleGrant,
+        super::client::PostGrantOutcome::Cancelled => ProxySendOutcome::Cancelled,
+    }
 }
 
 #[cfg(test)]
@@ -414,26 +432,32 @@ mod tests {
         );
 
         let reply_xml = b"<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<Response code=\"200\" status=\"OK\"/>";
-        assert!(send_proxy_response(
-            &client,
-            "42",
-            Some("ctrl-9"),
-            200,
-            "text/xml; charset=utf-8",
-            reply_xml,
-            Some(grant),
-            &cancel,
-        ));
-        assert!(send_proxy_response(
-            &client,
-            "43",
-            None,
-            204,
-            "text/xml; charset=utf-8",
-            b"ignored",
-            Some(grant),
-            &cancel,
-        ));
+        assert_eq!(
+            send_proxy_response(
+                &client,
+                "42",
+                Some("ctrl-9"),
+                200,
+                "text/xml; charset=utf-8",
+                reply_xml,
+                Some(grant),
+                &cancel,
+            ),
+            ProxySendOutcome::Sent
+        );
+        assert_eq!(
+            send_proxy_response(
+                &client,
+                "43",
+                None,
+                204,
+                "text/xml; charset=utf-8",
+                b"ignored",
+                Some(grant),
+                &cancel,
+            ),
+            ProxySendOutcome::Sent
+        );
 
         let reqs = obs.requests.lock().unwrap();
         let resp_xml_req = String::from_utf8_lossy(&reqs[1]);
@@ -491,7 +515,7 @@ mod tests {
 
         let cancel = AtomicBool::new(false);
         let grant = client.grant_epoch();
-        assert!(
+        assert_eq!(
             send_proxy_response(
                 &client,
                 "44",
@@ -502,6 +526,7 @@ mod tests {
                 Some(grant),
                 &cancel,
             ),
+            ProxySendOutcome::Sent,
             "control HTTPS request must be admitted and accepted when not cancelled"
         );
         assert_eq!(obs.accepted(), 1);
@@ -511,16 +536,19 @@ mod tests {
         );
 
         cancel.store(true, std::sync::atomic::Ordering::Release);
-        assert!(!send_proxy_response(
-            &client,
-            "45",
-            None,
-            200,
-            "text/xml; charset=utf-8",
-            b"<Response code=\"200\"/>",
-            Some(grant),
-            &cancel,
-        ));
+        assert_eq!(
+            send_proxy_response(
+                &client,
+                "45",
+                None,
+                200,
+                "text/xml; charset=utf-8",
+                b"<Response code=\"200\"/>",
+                Some(grant),
+                &cancel,
+            ),
+            ProxySendOutcome::Cancelled
+        );
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(
             obs.accepted(),
@@ -534,8 +562,8 @@ mod tests {
         client.set_token("");
         client.set_token("tok-new-session");
         assert_ne!(client.grant_epoch(), grant);
-        assert!(
-            !send_proxy_response(
+        assert_eq!(
+            send_proxy_response(
                 &client,
                 "46",
                 None,
@@ -545,10 +573,56 @@ mod tests {
                 Some(grant),
                 &cancel,
             ),
-            "stale expected_grant must not dial even after re-tokenization"
+            ProxySendOutcome::StaleGrant,
+            "stale expected_grant must return StaleGrant without dialing even after re-tokenization"
         );
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(obs.accepted(), 1);
         assert_eq!(obs.requests.lock().unwrap().len(), 1);
+
+        // Superseded client cleared during a live-to-live same-grant re-point returns StaleGrant
+        // without dialing so the worker can re-resolve the replacement client.
+        let replacement = Client::new(
+            ServerId::from_raw(3),
+            "m-cancel",
+            Origin::parse(&format!("https://127-0-0-1.test.plex.direct:{}", obs.port)).unwrap(),
+            "tok-repoint",
+            "cid-cancel",
+        )
+        .with_resolve_pin(Some(super::super::origin::ResolvePin::for_test(
+            "127-0-0-1.test.plex.direct",
+            obs.port as i32,
+            "127.0.0.1".parse().unwrap(),
+        )))
+        .with_grant_epoch(client.grant_epoch());
+        let same_grant = replacement.grant_epoch();
+        client.set_token("");
+        assert_eq!(
+            send_proxy_response(
+                &client,
+                "47",
+                None,
+                200,
+                "text/xml; charset=utf-8",
+                b"<Response code=\"200\"/>",
+                Some(same_grant),
+                &cancel,
+            ),
+            ProxySendOutcome::StaleGrant
+        );
+        assert_eq!(
+            send_proxy_response(
+                &replacement,
+                "47",
+                None,
+                200,
+                "text/xml; charset=utf-8",
+                b"<Response code=\"200\"/>",
+                Some(same_grant),
+                &cancel,
+            ),
+            ProxySendOutcome::Sent
+        );
+        assert_eq!(obs.accepted(), 2);
     }
 }

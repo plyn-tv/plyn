@@ -1330,6 +1330,7 @@ const STREAM_CHECK_SLICE: std::time::Duration = std::time::Duration::from_millis
 /// has arrived for `idle`, and remembers which, because [`Flow::Stop`] carries no reason.
 struct CancelIdle<'a> {
     cancel: &'a std::sync::atomic::AtomicBool,
+    still_valid: Option<&'a (dyn Fn() -> bool + Sync)>,
     idle: std::time::Duration,
     /// The last moment a body byte was delivered, or the stream's start.
     last: Instant,
@@ -1340,6 +1341,10 @@ impl Checkpoint for CancelIdle<'_> {
     fn check(&mut self) -> Flow {
         if self.cancel.load(Ordering::Acquire) {
             self.why = Some(crate::net::StreamEnd::Cancelled);
+            return Flow::Stop;
+        }
+        if self.still_valid.is_some_and(|f| !f()) {
+            self.why = Some(crate::net::StreamEnd::Refused);
             return Flow::Stop;
         }
         let now = Instant::now();
@@ -1428,6 +1433,7 @@ fn http_stream_plain_impl(
     }
     let mut gate = CancelIdle {
         cancel,
+        still_valid,
         idle,
         last: Instant::now(),
         why: None,

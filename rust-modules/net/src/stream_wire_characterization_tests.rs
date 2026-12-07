@@ -452,3 +452,125 @@ fn http_open_with_body_checkpoint_aborts_stalled_headers_when_checkpoint_stops_w
     assert_eq!(rv, -1);
     assert!(elapsed < std::time::Duration::from_secs(2), "checkpoint abort took {elapsed:?}");
 }
+
+#[test]
+fn http_stream_plain_guarded_returns_refused_before_dial_and_on_mid_stream_invalidation() {
+    use std::io::{Read, Write};
+    let srv = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    srv.set_nonblocking(true).unwrap();
+    let port = srv.local_addr().unwrap().port();
+
+    // 1. Pre-invalidated never dials.
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let pre_valid = std::sync::atomic::AtomicBool::new(false);
+    let end_pre = http_stream_plain_guarded(
+        "127.0.0.1",
+        port as c_int,
+        "/player/proxy/poll",
+        &[],
+        std::time::Duration::from_secs(15),
+        &cancel,
+        &|| pre_valid.load(Ordering::Acquire),
+        &mut |_| true,
+    );
+    assert_eq!(end_pre, crate::net::StreamEnd::Refused);
+    assert!(
+        matches!(srv.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "pre-invalidated http_stream_plain_guarded must not dial"
+    );
+
+    // 2. Stalled response-head wait aborts within STREAM_CHECK_SLICE with StreamEnd::Refused.
+    srv.set_nonblocking(false).unwrap();
+    let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let srv2 = srv.try_clone().unwrap();
+    let server_head = std::thread::spawn(move || {
+        let (mut sock, _) = plx_base::testnet::accept_client(&srv2, plx_base::testnet::CLIENT_WAIT);
+        let mut req = [0u8; 1024];
+        let n = sock.read(&mut req).unwrap_or(0);
+        assert!(n > 0, "server must observe poll GET before stalling");
+        let _ = seen_tx.send(());
+        let _ = done_rx.recv_timeout(plx_base::testnet::CLIENT_WAIT);
+    });
+
+    let valid_head = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let valid_head_w = std::sync::Arc::clone(&valid_head);
+    let killer_head = std::thread::spawn(move || {
+        seen_rx
+            .recv_timeout(plx_base::testnet::CLIENT_WAIT)
+            .expect("server did not observe poll GET in time");
+        valid_head_w.store(false, Ordering::Release);
+    });
+
+    let started_head = std::time::Instant::now();
+    let end_head = http_stream_plain_guarded(
+        "127.0.0.1",
+        port as c_int,
+        "/player/proxy/poll",
+        &[],
+        std::time::Duration::from_secs(15),
+        &cancel,
+        &|| valid_head.load(Ordering::Acquire),
+        &mut |_| true,
+    );
+    let elapsed_head = started_head.elapsed();
+    killer_head.join().unwrap();
+    let _ = done_tx.send(());
+    server_head.join().unwrap();
+    assert!(!cancel.load(Ordering::Acquire));
+    assert_eq!(end_head, crate::net::StreamEnd::Refused);
+    assert!(
+        elapsed_head < std::time::Duration::from_secs(2),
+        "stalled plaintext header poll abort took {elapsed_head:?}"
+    );
+
+    // 3. Stalled body read after 200 OK aborts within STREAM_CHECK_SLICE with StreamEnd::Refused.
+    let (body_seen_tx, body_seen_rx) = std::sync::mpsc::channel();
+    let (body_done_tx, body_done_rx) = std::sync::mpsc::channel();
+    let server_body = std::thread::spawn(move || {
+        let (mut sock, _) = plx_base::testnet::accept_client(&srv, plx_base::testnet::CLIENT_WAIT);
+        let mut req = [0u8; 1024];
+        let n = sock.read(&mut req).unwrap_or(0);
+        assert!(n > 0);
+        sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nhi")
+            .unwrap();
+        let _ = sock.flush();
+        let _ = body_seen_tx.send(());
+        let _ = body_done_rx.recv_timeout(plx_base::testnet::CLIENT_WAIT);
+    });
+
+    let valid_body = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let valid_body_w = std::sync::Arc::clone(&valid_body);
+    let killer_body = std::thread::spawn(move || {
+        body_seen_rx
+            .recv_timeout(plx_base::testnet::CLIENT_WAIT)
+            .expect("server did not write initial body bytes in time");
+        valid_body_w.store(false, Ordering::Release);
+    });
+
+    let started_body = std::time::Instant::now();
+    let mut got = Vec::new();
+    let end_body = http_stream_plain_guarded(
+        "127.0.0.1",
+        port as c_int,
+        "/player/proxy/poll",
+        &[],
+        std::time::Duration::from_secs(15),
+        &cancel,
+        &|| valid_body.load(Ordering::Acquire),
+        &mut |chunk| {
+            got.extend_from_slice(chunk);
+            true
+        },
+    );
+    let elapsed_body = started_body.elapsed();
+    killer_body.join().unwrap();
+    let _ = body_done_tx.send(());
+    server_body.join().unwrap();
+    assert_eq!(got, b"hi");
+    assert_eq!(end_body, crate::net::StreamEnd::Refused);
+    assert!(
+        elapsed_body < std::time::Duration::from_secs(2),
+        "stalled plaintext body poll abort took {elapsed_body:?}"
+    );
+}

@@ -3609,6 +3609,10 @@ fn suite21_proxy_reply_resolves_live_client_and_drops_on_grant_epoch_change() {
 
     // 5. Parked wait=1 waiter retains origin_grant (g3) across revoke+regrant (g4) on same server:
     //    timeline completion emits ProxyReply(origin_grant=g3), dropped before hitting PMS.
+    //    Wait for g0's proxy worker (woken by CancelIdle on revoke) to exit and settle
+    //    live.proxy_epoch before injecting the g3 test envelope.
+    assert!(rig.owner.join_proxy_for_test(Duration::from_secs(2)));
+    let _ = rig.pump(16, true, true, true, None);
     let live_epoch = match &rig.owner.resources {
         super::Resources::Live(live) => {
             live.push_proxy_for_test(
@@ -3788,6 +3792,8 @@ fn suite23_poll_grant_epoch_drops_revoked_envelope_and_retained_proxy_orders_ahe
     // 2. Retained proxy seq ahead of newer PubSub seq: while proxy_admissible is true and the
     //    retained proxy envelope has not yet entered proxy_rx, PubSub defers; once flushed,
     //    both dispatch in [Play, Pause] receipt order.
+    assert!(rig.owner.join_proxy_for_test(Duration::from_secs(2)));
+    let _ = rig.pump(16, true, true, true, None);
     let origin_epoch2 = match &rig.owner.resources {
         super::Resources::Live(live) => live.proxy_epoch,
         super::Resources::Disabled => panic!("expected live resources"),

@@ -1863,7 +1863,6 @@ impl CompanionMachine {
                     if let Some(sub) = self.proxy_sub.as_mut() {
                         if sub.origin_sid == origin_sid && sub.origin_epoch == origin_epoch {
                             sub.origin_grant = origin_grant;
-                            sub.command_id = sub.command_id.max(cmd_id);
                             sub.next_push_ms =
                                 dispatch_now_ms.saturating_add(SUBSCRIBER_PUSH_INTERVAL_MS);
                             emit_proxy_timeline_push(sub, &self.timeline, fx);
@@ -3929,7 +3928,7 @@ mod tests {
             } if *origin_sid == sid && xml.contains("commandID=\"50\"")
         )));
 
-        // Command from proxy bumps sub.command_id and emits PostProxyTimeline.
+        // Command from proxy emits PostProxyTimeline while retaining subscribe's commandID (50 < 55).
         let play_xml = br#"<MediaContainer><Command path="/player/playback/play" commandID="55" clientIdentifier="ctrl-web"/></MediaContainer>"#;
         let fx_cmd = m.step(CompanionEvent::ProxyEnvelope {
             now_ms: 250,
@@ -3945,11 +3944,11 @@ mod tests {
         assert!(fx_cmd.iter().any(|e| matches!(
             e,
             CompanionEffect::PostProxyTimeline {
-                command_id: 55,
+                command_id: 50,
                 is_disconnect: false,
                 xml,
                 ..
-            } if xml.contains("commandID=\"55\"")
+            } if xml.contains("commandID=\"50\"")
         )));
 
         // PlayerReadout edge emits PostProxyTimeline immediately and schedules 1 Hz wake.
@@ -3963,7 +3962,7 @@ mod tests {
         assert!(fx_edge.iter().any(|e| matches!(
             e,
             CompanionEffect::PostProxyTimeline {
-                command_id: 55,
+                command_id: 50,
                 is_disconnect: false,
                 xml,
                 ..
@@ -3977,7 +3976,7 @@ mod tests {
         assert!(fx_wake.iter().any(|e| matches!(
             e,
             CompanionEffect::PostProxyTimeline {
-                command_id: 55,
+                command_id: 50,
                 is_disconnect: false,
                 ..
             }
@@ -3997,7 +3996,7 @@ mod tests {
                 origin_epoch: 2,
                 origin_grant: 9,
                 is_disconnect: true,
-                command_id: 55,
+                command_id: 50,
                 xml,
             } if *origin_sid == sid && xml.contains("disconnected=\"1\"")
         )));

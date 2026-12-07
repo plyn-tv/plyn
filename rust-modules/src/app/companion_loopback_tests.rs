@@ -4342,9 +4342,9 @@ fn suite27_pms_query_attrs_and_proxy_timeline_push() {
     let tl0_xml = decode_proxy_form_field(&tl0, "timeline");
     assert!(tl0_xml.contains("commandID=\"50\""), "{tl0_xml}");
 
-    // 2. PMS delivers playMedia using real query* attributes + deviceName + queryCommandID=8.
+    // 2. PMS delivers playMedia using real query* attributes + deviceName + queryCommandID=80 (> sub 50).
     owned_srv.queue_poll_xml(
-        r#"<MediaContainer><Command commandID="51" path="/player/playback/playMedia" clientIdentifier="ctrl-web" deviceName="Plex Web" queryKey="/library/metadata/99" queryOffset="12000" queryContainerKey="/playQueues/7?own=1" queryPlayqueueid="7" queryMachineIdentifier="m-owned-27" queryType="video" queryCommandID="8"/></MediaContainer>"#,
+        r#"<MediaContainer><Command commandID="51" path="/player/playback/playMedia" clientIdentifier="ctrl-web" deviceName="Plex Web" queryKey="/library/metadata/99" queryOffset="12000" queryContainerKey="/playQueues/7?own=1" queryPlayqueueid="7" queryMachineIdentifier="m-owned-27" queryType="video" queryCommandID="80"/></MediaContainer>"#,
     );
     let _ = owned_srv.recv_poll();
     let hold = owned_srv.queue_poll_hold();
@@ -4370,12 +4370,12 @@ fn suite27_pms_query_attrs_and_proxy_timeline_push() {
 
     let r51 = owned_srv.recv_response();
     assert!(r51.path.contains("commandID=51"), "{}", r51.path);
-    assert!(decode_proxy_form_field(&r51, "response").contains("commandID=\"8\""));
+    assert!(decode_proxy_form_field(&r51, "response").contains("commandID=\"80\""));
 
     let tl1 = owned_srv.recv_timeline();
     assert!(tl1.path.starts_with("/player/proxy/timeline?commandID=50"), "{}", tl1.path);
 
-    // 3. Playback readout edge pushes updated /player/proxy/timeline with ratingKey="99".
+    // 3. Playback readout edge pushes updated /player/proxy/timeline with ratingKey="99" and sub commandID=50.
     let _ = rig.pump(16, true, true, true, Some(playing_timeline("99", 5_000)));
     let mut tl_play = None;
     for _ in 0..200 {
@@ -4387,7 +4387,9 @@ fn suite27_pms_query_attrs_and_proxy_timeline_push() {
         let _ = rig.pump(16, true, true, true, None);
     }
     let tl_play = tl_play.expect("expected playing /player/proxy/timeline");
+    assert!(tl_play.path.starts_with("/player/proxy/timeline?commandID=50"), "{}", tl_play.path);
     let tl_play_xml = decode_proxy_form_field(&tl_play, "timeline");
+    assert!(tl_play_xml.contains("commandID=\"50\""), "{tl_play_xml}");
     assert!(tl_play_xml.contains("ratingKey=\"99\""), "{tl_play_xml}");
     assert!(tl_play_xml.contains("state=\"playing\""), "{tl_play_xml}");
 
@@ -4396,6 +4398,7 @@ fn suite27_pms_query_attrs_and_proxy_timeline_push() {
     rig.tick = rig.tick.wrapping_add(16);
     rig.owner.shutdown(rig.tick);
     let tl_disc = owned_srv.recv_timeline();
+    assert!(tl_disc.path.starts_with("/player/proxy/timeline?commandID=50"), "{}", tl_disc.path);
     let tl_disc_xml = decode_proxy_form_field(&tl_disc, "timeline");
     assert!(tl_disc_xml.contains("disconnected=\"1\""), "{tl_disc_xml}");
 

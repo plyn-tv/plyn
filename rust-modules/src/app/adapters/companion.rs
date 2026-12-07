@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, SocketAddrV4, SocketAddrV6, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -44,6 +44,37 @@ const PUBSUB_IDLE_TIMEOUT: Duration = Duration::from_secs(65);
 const PUBSUB_BACKOFF_BASE_MS: u64 = 1_000;
 const PUBSUB_BACKOFF_CEIL_MS: u64 = 30_000;
 const DEVICE_REG_RETRY_MS: u64 = 60_000;
+const REG_IDLE: u32 = 0;
+const REG_OK_ACTIVE: u32 = 1;
+const REG_OK_CLEARED: u32 = 2;
+const REG_FAILED: u32 = 3;
+const REG_GEN_MASK: u32 = 0x3FFF_FFFF;
+
+fn next_reg_gen(gen: u32) -> u32 {
+    let next = gen.wrapping_add(1) & REG_GEN_MASK;
+    if next == 0 {
+        1
+    } else {
+        next
+    }
+}
+
+fn pack_reg_outcome(gen: u32, code: u32) -> u32 {
+    ((gen & REG_GEN_MASK) << 2) | (code & 0b11)
+}
+
+fn unpack_reg_outcome(raw: u32) -> (u32, u32) {
+    (raw >> 2, raw & 0b11)
+}
+
+fn token_fingerprint(token: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in token.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
 
 #[derive(Default)]
 struct Monotonic {
@@ -222,10 +253,12 @@ pub(crate) struct CompanionOwner {
     pending_proxy_timeline: Option<PendingProxyTimeline>,
     last_gdm_suppressed: bool,
     device_reg_inflight: Arc<AtomicBool>,
-    device_reg_failed: Arc<AtomicBool>,
+    device_reg_outcome: Arc<AtomicU32>,
+    device_reg_gen: u32,
     device_reg_retry_at_ms: Option<u64>,
-    pending_device_reg: Option<(String, String, String, Option<String>)>,
-    last_sent_device_reg: Option<(String, String, String, Option<String>)>,
+    plextv_proxy_registered: bool,
+    pending_device_reg: Option<(u32, String, String, String, Option<String>)>,
+    last_sent_device_reg: Option<(String, u64, String, Option<String>)>,
     last_dev_reg_creds: Option<(String, String)>,
     last_server_roster_gen: Option<u32>,
     last_server_facts_gen: Option<u32>,
@@ -286,8 +319,10 @@ impl CompanionOwner {
             pending_proxy_timeline: None,
             last_gdm_suppressed: false,
             device_reg_inflight: Arc::new(AtomicBool::new(false)),
-            device_reg_failed: Arc::new(AtomicBool::new(false)),
+            device_reg_outcome: Arc::new(AtomicU32::new(0)),
+            device_reg_gen: 0,
             device_reg_retry_at_ms: None,
+            plextv_proxy_registered: false,
             pending_device_reg: None,
             last_sent_device_reg: None,
             last_dev_reg_creds: None,
@@ -652,15 +687,23 @@ impl CompanionOwner {
         while timeout_slices > 0 && wakeup_budget > 0 {
             self.drain_pending_proxy_replies();
             self.drain_pending_proxy_timeline();
+            self.drain_pending_device_reg();
             let has_pending_disc = self.pending_proxy_replies.iter().any(|r| r.is_disconnect)
-                || self.pending_proxy_timeline.as_ref().is_some_and(|t| t.is_disconnect);
-            let inflight = self.disconnect_reply_inflight.load(Ordering::Acquire);
+                || self.pending_proxy_timeline.as_ref().is_some_and(|t| t.is_disconnect)
+                || self.pending_device_reg.is_some();
+            let inflight = self
+                .disconnect_reply_inflight
+                .load(Ordering::Acquire)
+                .saturating_add(usize::from(self.device_reg_inflight.load(Ordering::Acquire)));
             if !has_pending_disc && inflight == 0 {
                 break;
             }
             let (lock, cvar) = &*self.disconnect_slot_signal;
             if let Ok(guard) = lock.lock() {
-                let live_inflight = self.disconnect_reply_inflight.load(Ordering::Acquire);
+                let live_reply_inflight = self.disconnect_reply_inflight.load(Ordering::Acquire);
+                let live_dev_inflight =
+                    usize::from(self.device_reg_inflight.load(Ordering::Acquire));
+                let live_inflight = live_reply_inflight.saturating_add(live_dev_inflight);
                 let should_wait = if has_pending_disc {
                     live_inflight >= MAX_DISCONNECT_REPLY_INFLIGHT || live_inflight == inflight
                 } else {
@@ -671,8 +714,11 @@ impl CompanionOwner {
                         .wait_timeout(guard, Duration::from_millis(25))
                         .unwrap_or_else(|e| e.into_inner());
                     drop(wait_guard);
-                    let spawn_refused_retry =
-                        has_pending_disc && inflight < MAX_DISCONNECT_REPLY_INFLIGHT;
+                    let spawn_refused_retry = has_pending_disc
+                        && ((live_reply_inflight < MAX_DISCONNECT_REPLY_INFLIGHT
+                            && (!self.pending_proxy_replies.is_empty()
+                                || self.pending_proxy_timeline.is_some()))
+                            || (live_dev_inflight == 0 && self.pending_device_reg.is_some()));
                     if wait_res.timed_out() || spawn_refused_retry {
                         timeout_slices = timeout_slices.saturating_sub(1);
                     } else {
@@ -680,6 +726,11 @@ impl CompanionOwner {
                     }
                 }
             }
+        }
+        self.last_dev_reg_creds = None;
+        let (out_gen, code) = unpack_reg_outcome(self.device_reg_outcome.swap(0, Ordering::AcqRel));
+        if out_gen == self.device_reg_gen && code == REG_OK_CLEARED {
+            self.plextv_proxy_registered = false;
         }
     }
 
@@ -967,8 +1018,23 @@ impl CompanionOwner {
         active_proxy_sid: Option<plx_plex::plex::ServerId>,
         has_pubsub: bool,
     ) {
-        if self.device_reg_failed.swap(false, Ordering::AcqRel) {
-            self.device_reg_retry_at_ms = Some(now_ms.saturating_add(DEVICE_REG_RETRY_MS));
+        let (out_gen, out_code) =
+            unpack_reg_outcome(self.device_reg_outcome.swap(0, Ordering::AcqRel));
+        if out_code != REG_IDLE && out_gen == self.device_reg_gen {
+            match out_code {
+                REG_OK_CLEARED => {
+                    self.plextv_proxy_registered = false;
+                    self.last_dev_reg_creds = None;
+                }
+                REG_OK_ACTIVE => {
+                    self.plextv_proxy_registered = true;
+                }
+                REG_FAILED => {
+                    self.device_reg_retry_at_ms =
+                        Some(now_ms.saturating_add(DEVICE_REG_RETRY_MS));
+                }
+                _ => {}
+            }
         }
         if self
             .device_reg_retry_at_ms
@@ -995,56 +1061,84 @@ impl CompanionOwner {
         };
         let target = match desired {
             Some(reg) => Some(reg),
-            None if self
-                .last_sent_device_reg
-                .as_ref()
-                .is_some_and(|(_, _, _, prox)| prox.is_some()) =>
-            {
+            None if self.plextv_proxy_registered => {
                 Some((plx_plex::plex::identity::PROVIDES.to_owned(), None))
             }
-            None => None,
+            None => {
+                self.last_dev_reg_creds = None;
+                None
+            }
         };
         let Some((provides, proxied_by)) = target else {
             return;
         };
-        let creds = if proxied_by.is_some() {
+        let (creds, signed_out) = if proxied_by.is_some() {
             let ses = plx_plex::plex::session::peek();
             let c = plx_plex::plex::companion_device_registration_credentials(&ses);
             if let Some(ref pair) = c {
                 self.last_dev_reg_creds = Some(pair.clone());
             }
-            c
+            (c, false)
         } else {
             let ses = plx_plex::plex::session::peek();
-            plx_plex::plex::companion_device_registration_credentials(&ses)
-                .or_else(|| self.last_dev_reg_creds.clone())
+            let live = plx_plex::plex::companion_device_registration_credentials(&ses);
+            if live.is_some() {
+                (live, false)
+            } else {
+                (self.last_dev_reg_creds.take(), true)
+            }
         };
         let Some((client_id, token)) = creds else {
+            if signed_out {
+                self.plextv_proxy_registered = false;
+                self.last_sent_device_reg = None;
+                self.device_reg_retry_at_ms = None;
+            }
             return;
         };
-        let target_key = (client_id.clone(), token.clone(), provides.clone(), proxied_by.clone());
+        let target_key = (
+            client_id.clone(),
+            token_fingerprint(&token),
+            provides.clone(),
+            proxied_by.clone(),
+        );
         if self.last_sent_device_reg.as_ref() == Some(&target_key) {
             return;
         }
+        if proxied_by.is_some() {
+            self.plextv_proxy_registered = true;
+        }
         self.device_reg_retry_at_ms = None;
-        self.device_reg_failed.store(false, Ordering::Release);
+        self.device_reg_gen = next_reg_gen(self.device_reg_gen);
+        self.device_reg_outcome.store(0, Ordering::Release);
         self.last_sent_device_reg = Some(target_key);
-        self.pending_device_reg = Some((client_id, token, provides, proxied_by));
+        self.pending_device_reg = Some((
+            self.device_reg_gen,
+            client_id,
+            token,
+            provides,
+            proxied_by,
+        ));
     }
 
     fn drain_pending_device_reg(&mut self) {
-        let Some((client_id, token, provides, proxied_by)) = self.pending_device_reg.take() else {
+        let Some((reg_gen, client_id, token, provides, proxied_by)) =
+            self.pending_device_reg.take()
+        else {
             return;
         };
         if !try_spawn_device_reg(
             Arc::clone(&self.device_reg_inflight),
-            Arc::clone(&self.device_reg_failed),
+            Arc::clone(&self.device_reg_outcome),
+            Arc::clone(&self.disconnect_slot_signal),
+            reg_gen,
             client_id.clone(),
             token.clone(),
             provides.clone(),
             proxied_by.clone(),
         ) {
-            self.pending_device_reg = Some((client_id, token, provides, proxied_by));
+            self.pending_device_reg =
+                Some((reg_gen, client_id, token, provides, proxied_by));
         }
     }
 
@@ -3784,16 +3878,21 @@ fn run_proxy_worker(
 
 struct InflightFlagGuard {
     flag: Arc<AtomicBool>,
+    slot_signal: Option<Arc<(Mutex<()>, Condvar)>>,
 }
 
 impl InflightFlagGuard {
-    fn try_acquire(flag: &Arc<AtomicBool>) -> Option<Self> {
+    fn try_acquire(
+        flag: &Arc<AtomicBool>,
+        slot_signal: Option<Arc<(Mutex<()>, Condvar)>>,
+    ) -> Option<Self> {
         if flag
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
             Some(Self {
                 flag: Arc::clone(flag),
+                slot_signal,
             })
         } else {
             None
@@ -3804,6 +3903,11 @@ impl InflightFlagGuard {
 impl Drop for InflightFlagGuard {
     fn drop(&mut self) {
         self.flag.store(false, Ordering::Release);
+        if let Some(ref sig) = self.slot_signal {
+            let (lock, cvar) = &**sig;
+            let _g = lock.lock();
+            cvar.notify_all();
+        }
         plx_machine::present::wake_from_worker();
     }
 }
@@ -3859,7 +3963,7 @@ fn try_spawn_proxy_timeline(
     inflight: Arc<AtomicBool>,
     pending: PendingProxyTimeline,
 ) -> Result<(), PendingProxyTimeline> {
-    let Some(guard) = InflightFlagGuard::try_acquire(&inflight) else {
+    let Some(guard) = InflightFlagGuard::try_acquire(&inflight, None) else {
         return Err(pending);
     };
     let slot = Arc::new(Mutex::new(Some(pending)));
@@ -3944,23 +4048,34 @@ fn try_spawn_proxy_timeline_disconnect(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn try_spawn_device_reg(
     inflight: Arc<AtomicBool>,
-    failed: Arc<AtomicBool>,
+    outcome: Arc<AtomicU32>,
+    slot_signal: Arc<(Mutex<()>, Condvar)>,
+    reg_gen: u32,
     client_id: String,
     token: String,
     provides: String,
     proxied_by: Option<String>,
 ) -> bool {
-    let Some(guard) = InflightFlagGuard::try_acquire(&inflight) else {
+    let Some(guard) = InflightFlagGuard::try_acquire(&inflight, Some(slot_signal)) else {
         return false;
     };
+    let is_unregister = proxied_by.is_none();
     let spawned = plx_base::task::spawn_off_frame("comp-dev-reg", move |_off| {
         let _guard = guard;
         let acct = plx_plex::plex::account::AccountClient::new(&client_id, Some(&token));
         let ok = acct.update_companion_device(&provides, proxied_by.as_deref());
-        if !ok {
-            failed.store(true, Ordering::Release);
+        if ok {
+            let next = if is_unregister {
+                REG_OK_CLEARED
+            } else {
+                REG_OK_ACTIVE
+            };
+            outcome.store(pack_reg_outcome(reg_gen, next), Ordering::Release);
+        } else {
+            outcome.store(pack_reg_outcome(reg_gen, REG_FAILED), Ordering::Release);
             plx_base::eventlog::log("companion: plex.tv device registration failed");
             plx_machine::present::wake_from_worker();
         }
@@ -4289,6 +4404,138 @@ mod poll_index_tests {
         assert!(!woke);
         assert_eq!(conns.len(), 1);
         assert_eq!(conns[0].id, 2);
+    }
+
+    #[test]
+    fn device_registration_retries_failed_unregister_and_clears_creds() {
+        let _serial = plx_base::testlock::serial();
+        let _session = plx_plex::plex::session::TempSession::new("dev-reg-retry");
+        plx_plex::plex::reset_servers_for_test();
+
+        let sid = plx_plex::plex::register_for_test(
+            "m-reg-test",
+            "127.0.0.1",
+            32400,
+            "srv-tok",
+            "cid-1",
+        );
+
+        let save_admin_session = |token: &str| {
+            let mut s = plx_plex::plex::session::Session::default();
+            s.client_id = "cid-1".into();
+            s.account_token = token.into();
+            s.user.id = 10;
+            s.user.uuid = "u-1".into();
+            s.home_users = vec![plx_plex::plex::session::HomeUserRef {
+                id: 10,
+                uuid: "u-1".into(),
+                admin: true,
+                ..Default::default()
+            }];
+            plx_plex::plex::session::save(&s);
+        };
+
+        save_admin_session("tok-a");
+        let mut owner = CompanionOwner::disabled();
+        owner.sync_device_registration(1_000, true, Some(sid), true);
+        let (_, cid, tok, prov, prox) = owner.pending_device_reg.take().expect("reg 1");
+        assert_eq!(
+            (cid, tok, prov, prox),
+            (
+                "cid-1".into(),
+                "tok-a".into(),
+                plx_plex::plex::identity::PROVIDES_PUBSUB.into(),
+                Some("m-reg-test".into()),
+            )
+        );
+        assert!(owner.plextv_proxy_registered);
+        assert_eq!(
+            owner.last_dev_reg_creds,
+            Some(("cid-1".into(), "tok-a".into()))
+        );
+
+        // Switching token re-enqueues registration with updated credentials.
+        save_admin_session("tok-b");
+        owner.sync_device_registration(1_500, true, Some(sid), true);
+        let (_, cid, tok, prov, prox) = owner.pending_device_reg.take().expect("reg 2");
+        assert_eq!(
+            (cid, tok, prov, prox),
+            (
+                "cid-1".into(),
+                "tok-b".into(),
+                plx_plex::plex::identity::PROVIDES_PUBSUB.into(),
+                Some("m-reg-test".into()),
+            )
+        );
+
+        // Leaving active remote queues unregister; a failed unregister retries after 60 s.
+        owner.sync_device_registration(2_000, false, None, false);
+        let (unreg_gen, cid, tok, prov, prox) = owner.pending_device_reg.take().expect("unreg 1");
+        assert_eq!(
+            (cid, tok, prov, prox),
+            (
+                "cid-1".into(),
+                "tok-b".into(),
+                plx_plex::plex::identity::PROVIDES.into(),
+                None,
+            )
+        );
+        owner
+            .device_reg_outcome
+            .store(pack_reg_outcome(unreg_gen, REG_FAILED), Ordering::Release);
+        owner.sync_device_registration(2_100, false, None, false);
+        assert!(owner.pending_device_reg.is_none());
+        assert!(owner.plextv_proxy_registered);
+
+        owner.sync_device_registration(2_100 + DEVICE_REG_RETRY_MS, false, None, false);
+        let (retry_gen, cid, tok, prov, prox) = owner.pending_device_reg.take().expect("unreg retry");
+        assert_eq!(
+            (cid, tok, prov, prox),
+            (
+                "cid-1".into(),
+                "tok-b".into(),
+                plx_plex::plex::identity::PROVIDES.into(),
+                None,
+            )
+        );
+
+        // Stale generation completion cannot clear a newer registration attempt.
+        owner.device_reg_outcome.store(
+            pack_reg_outcome(unreg_gen, REG_OK_CLEARED),
+            Ordering::Release,
+        );
+        owner.sync_device_registration(65_000, false, None, false);
+        assert!(owner.plextv_proxy_registered);
+
+        // Confirmed current-gen unregister clears registration flag and cached credentials.
+        owner.device_reg_outcome.store(
+            pack_reg_outcome(retry_gen, REG_OK_CLEARED),
+            Ordering::Release,
+        );
+        owner.sync_device_registration(70_000, false, None, false);
+        assert!(!owner.plextv_proxy_registered);
+        assert!(owner.last_dev_reg_creds.is_none());
+        assert!(owner.pending_device_reg.is_none());
+
+        // Sign-out takes cached credentials once to unregister and scrubs them immediately.
+        save_admin_session("tok-c");
+        owner.sync_device_registration(75_000, true, Some(sid), true);
+        let _ = owner.pending_device_reg.take();
+        let _ = plx_plex::plex::session::clear();
+        owner.sync_device_registration(80_000, false, None, false);
+        let (_, cid, tok, prov, prox) = owner.pending_device_reg.take().expect("sign-out unreg");
+        assert_eq!(
+            (cid, tok, prov, prox),
+            (
+                "cid-1".into(),
+                "tok-c".into(),
+                plx_plex::plex::identity::PROVIDES.into(),
+                None,
+            )
+        );
+        assert!(owner.last_dev_reg_creds.is_none());
+
+        plx_plex::plex::reset_servers_for_test();
     }
 }
 

@@ -473,7 +473,6 @@ pub(crate) enum WatchPartyStep {
     Refuse(&'static str),
     Call { name: String, base: String, request: plx_owp::party::Request },
     InRoom(plx_owp::party::Request),
-    Watch,
 }
 
 #[cfg(any(test, feature = "devtriggers"))]
@@ -489,9 +488,8 @@ pub(crate) fn watch_party_step(command: &str, relay: Option<&str>, name: Option<
         None if command == "leave" => Request::Leave,
         None if command == "accept" => return WatchPartyStep::InRoom(Request::AcceptMismatch),
         None if command == "decline" => return WatchPartyStep::InRoom(Request::DeclineMismatch),
-        None if command == "watch" => return WatchPartyStep::Watch,
         Some(_) | None => {
-            return WatchPartyStep::Refuse("the command is create, join <code>, leave, watch, accept or decline")
+            return WatchPartyStep::Refuse("the command is create, join <code>, leave, accept or decline")
         }
     };
     WatchPartyStep::Call { name: name.to_owned(), base: base.to_owned(), request }
@@ -524,11 +522,6 @@ pub(crate) fn watch_party_trigger(party: &mut crate::app::watch_party::WatchPart
                 Some(call) => plx_base::eventlog::log(&format!("watchparty: call {call}: {verb}")),
                 None => plx_base::eventlog::log(&format!("watchparty: {verb:?} refused: no room was started")),
             }
-        }
-        WatchPartyStep::Watch => {
-            let _ = std::fs::remove_file(plx_base::devtrig::path("owp"));
-            party.want_watch();
-            plx_base::eventlog::log("watchparty: watch asked");
         }
         WatchPartyStep::Call { name, base, request } => {
             let _ = std::fs::remove_file(plx_base::devtrig::path("owp"));
@@ -1571,8 +1564,7 @@ mod tests {
             super::WatchPartyStep::Call { request, .. } => Some(request),
             super::WatchPartyStep::Wait
             | super::WatchPartyStep::Refuse(_)
-            | super::WatchPartyStep::InRoom(_)
-            | super::WatchPartyStep::Watch => None,
+            | super::WatchPartyStep::InRoom(_) => None,
         };
         assert_eq!(request("create"), Some(Request::Create));
         assert_eq!(request("leave"), Some(Request::Leave));
@@ -1582,9 +1574,7 @@ mod tests {
         let step = |command: &str| super::watch_party_step(command, base, Some("Ann"));
         assert_eq!(step("accept"), super::WatchPartyStep::InRoom(Request::AcceptMismatch));
         assert_eq!(step("decline"), super::WatchPartyStep::InRoom(Request::DeclineMismatch));
-        assert_eq!(step("watch"), super::WatchPartyStep::Watch);
-        assert!(matches!(step("watch now"), super::WatchPartyStep::Refuse(why) if why.contains("watch, accept or decline")));
-        assert!(matches!(super::watch_party_step("watch", None, Some("Ann")), super::WatchPartyStep::Refuse(_)), "only with a relay armed");
+        assert!(matches!(step("watch"), super::WatchPartyStep::Refuse(why) if why.contains("leave, accept or decline")), "the page watches now");
     }
 
     /// **One vocabulary for a rung, in both directions.** `plxnative-quality` and

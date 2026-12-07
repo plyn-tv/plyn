@@ -509,16 +509,14 @@ mod room_player {
     }
 
     #[test]
-    fn watch_asks_once_for_the_chosen_copy() {
+    fn the_launch_is_the_chosen_copy_and_its_version_at_the_room_position() {
         let mut party = rig(Some(BASE));
         guest_with_choice(&mut party, 1000);
-        assert_eq!(party.take_watch(1100), None, "nothing was asked");
-        party.want_watch();
-        assert_eq!(party.take_watch(1100), Some(("m1".to_owned(), "11".to_owned(), None)), "the room clock is not known yet");
-        assert_eq!(party.take_watch(1200), None, "once");
+        let launch = Launch { machine: "m1".to_owned(), rating_key: "11".to_owned(), version: 101, resume_ns: None };
+        assert_eq!(party.launch(1100), Some(launch.clone()), "the room clock is not known yet");
+        assert_eq!(party.launch(1200), Some(launch), "asked again, the same copy");
         let mut alone = rig(Some(BASE));
-        alone.want_watch();
-        assert_eq!(alone.take_watch(1100), None, "no room, no choice");
+        assert_eq!(alone.launch(1100), None, "no room, no choice");
     }
 
     #[test]

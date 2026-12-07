@@ -84,6 +84,33 @@ impl Bridge<'_> {
     }
 }
 
+pub(crate) fn watch_with_room(
+    pages: &mut plx_ui::dispatch::Dispatcher<super::bridge::AppHost>,
+    bridge: &mut Bridge<'_>,
+    wait: &mut Option<super::input::MenuPlayAwait>,
+    now: u32,
+) {
+    let Some(launch) = bridge.watch_party_launch(now) else {
+        plx_base::eventlog::log("watchparty: watch refused: no copy is chosen");
+        return;
+    };
+    let Some(sid) = plx_plex::plex::id_of_machine(&launch.machine) else {
+        plx_base::eventlog::log("watchparty: watch refused: the chosen copy's server is not in this profile");
+        return;
+    };
+    super::bridge::dismiss_surfaces(pages);
+    bridge.metadata_run(plx_data::stores::metadata::MetadataCmd::RequestDetail { sid, rk: launch.rating_key.clone() });
+    let version = Some(plx_plex::plex::MediaId(launch.version));
+    *wait = Some(
+        super::input::MenuPlayAwait::for_external_launch(sid, launch.rating_key, false, launch.resume_ns, None, true, now)
+            .with_version(version),
+    );
+    plx_base::eventlog::log(&format!(
+        "watchparty: watch opens the chosen copy{}",
+        if launch.resume_ns.is_some() { " at the room position" } else { "" }
+    ));
+}
+
 #[cfg(test)]
 #[path = "watch_party_ui_tests.rs"]
 mod tests;

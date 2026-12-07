@@ -146,13 +146,14 @@ thread per connection running `plx_net::ws`, one per list fetch running `plx_net
 - The party runs with a resolver (`app/watch_party_media.rs`), and a player attaches when one is on screen
   (`app/watch_party_player.rs`). The sections below say how.
 
-Until the interface lands, a developer build reaches it through two triggers. `/tmp/plxnative-owprelay` holds a
+Besides the page, a developer build reaches it through two triggers. `/tmp/plxnative-owprelay` holds a
 relay base, such as `http://192.168.1.5:8080`, and `/tmp/plxnative-owp` one command: `create`, `join <code>`,
-`leave`, `watch`, `accept` or `decline`. The command runs once a profile is seated, then its file is removed; without `owprelay` it is refused,
+`leave`, `accept` or `decline`. The command runs once a profile is seated, then its file is removed; without `owprelay` it is refused,
 so a developer build never reaches the public relays. `create` and `join` start a new party with the current
 relay base and profile, so they get `already_in_room` until the last room has closed; `leave`, `accept` and
-`decline` go to the current party and start none. `watch` opens the party's chosen copy through the
-`plxnative-play` path, at the room position when the room clock is known. The log carries `watchparty:` lines for every outcome, event and state. A local
+`decline` go to the current party and start none. The page's Watch with the room
+(`LoopReq::WatchWithRoom`, `app/watch_party_ui.rs::watch_with_room`) opens the party's chosen copy, its version
+included (`MenuPlayAwait::with_version`), at the room position when the room clock is known. The log carries `watchparty:` lines for every outcome, event and state. A local
 relay for a television on the LAN:
 
 ```sh

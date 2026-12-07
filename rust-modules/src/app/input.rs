@@ -387,6 +387,7 @@ pub(crate) struct MenuPlayAwait {
     offset_ns: Option<i64>,
     /// Existing server-side PlayQueue id to adopt for Companion `playMedia`.
     play_queue_id: Option<i64>,
+    version: Option<plx_plex::plex::MediaId>,
     /// Stay on Home without opening Detail when a loaded item has nothing playable (Companion
     /// `playMedia`), whereas ordinary launcher `for_link` keeps the `open_detail` fallback.
     suppress_unplayable_detail: bool,
@@ -415,7 +416,7 @@ impl MenuPlayAwait {
     fn new(sid: plx_plex::plex::ServerId, expect: String, season_index: Option<i64>, hud_ms: u32, now: u32) -> Self {
         Self {
             sid, expect, season_index, hud_ms, deadline: now.wrapping_add(12_000), phase: MenuPlayPhase::Detail,
-            open: false, stay_on_miss: false, offset_ns: None, play_queue_id: None,
+            open: false, stay_on_miss: false, offset_ns: None, play_queue_id: None, version: None,
             suppress_unplayable_detail: false,
             from_companion: false,
             #[cfg(feature = "devtriggers")]
@@ -449,6 +450,11 @@ impl MenuPlayAwait {
             suppress_unplayable_detail,
             ..Self::new(sid, rk, None, plx_screens::player::input::HUD_LINGER_MS, now)
         }
+    }
+
+    pub(crate) fn with_version(mut self, version: Option<plx_plex::plex::MediaId>) -> Self {
+        self.version = version;
+        self
     }
 
     pub(crate) fn with_companion(mut self, from_companion: bool) -> Self {
@@ -648,6 +654,7 @@ pub(crate) unsafe fn menu_play_tick_with(
         stay_on_miss,
         offset_ns,
         play_queue_id,
+        version,
         suppress_unplayable_detail,
         ..
     } = wait;
@@ -708,7 +715,7 @@ pub(crate) unsafe fn menu_play_tick_with(
             return;
         }
         *menu_play_await = None;
-        play_loaded_hero(ps, pa, pages, bridge, sid, expect, hud_ms, suppress_unplayable_detail, offset_ns, play_queue_id);
+        play_loaded_hero(ps, pa, pages, bridge, sid, expect, hud_ms, suppress_unplayable_detail, offset_ns, play_queue_id, version);
         *companion_resolve_gen = (is_companion && plx_media::route::play_pending())
             .then(plx_media::route::resolve_gen);
         return;
@@ -774,7 +781,7 @@ pub(crate) unsafe fn menu_play_tick_with(
         return;
     }
     *menu_play_await = None;
-    play_loaded_hero(ps, pa, pages, bridge, sid, expect, hud_ms, suppress_unplayable_detail, offset_ns, play_queue_id);
+    play_loaded_hero(ps, pa, pages, bridge, sid, expect, hud_ms, suppress_unplayable_detail, offset_ns, play_queue_id, version);
     *companion_resolve_gen = (is_companion && plx_media::route::play_pending())
         .then(plx_media::route::resolve_gen);
 }
@@ -823,12 +830,14 @@ unsafe fn play_loaded_hero(
     suppress_unplayable_detail: bool,
     offset_ns: Option<i64>,
     play_queue_id: Option<i64>,
+    version: Option<plx_plex::plex::MediaId>,
 ) {
     if let Some(resume_ns) = super::playback::request_loaded_hero_with(
         ps,
         bridge.metadata_mut(),
         play_queue_id,
         offset_ns,
+        version,
     ) {
         start_playback(ps, pa, resume_ns, Origin::Here, hud_ms, None, pages, bridge);
     } else if suppress_unplayable_detail || plx_plex::plex::is_ephemeral_server(sid) {

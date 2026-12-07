@@ -3521,10 +3521,6 @@ fn try_spawn_proxy_reply_with(
                 if let Some(mut client) = plx_plex::plex::client_for(pending.origin_sid).filter(|c| {
                     c.has_token() && c.grant_epoch() == pending.origin_grant_epoch
                 }) {
-                    #[cfg(test)]
-                    if let Some(ref hook) = pre_send_hook {
-                        hook();
-                    }
                     const REPOINT_RETRY_LIMIT: usize = 4;
                     let mut retries = 0usize;
                     loop {
@@ -3536,6 +3532,12 @@ fn try_spawn_proxy_reply_with(
                         if client.has_token()
                             && client.grant_epoch() == pending.origin_grant_epoch
                         {
+                            #[cfg(test)]
+                            if retries == 0 {
+                                if let Some(ref hook) = pre_send_hook {
+                                    hook();
+                                }
+                            }
                             match plx_plex::plex::companion_proxy::send_proxy_response(
                                 client,
                                 &pending.proxy_cmd_id,

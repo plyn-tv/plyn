@@ -992,6 +992,65 @@ pub fn request_cancellable(
     resolve: Option<&str>,
     cancel: &AtomicBool,
 ) -> Option<Resp> {
+    request_cancellable_impl(
+        url,
+        headers,
+        verb,
+        body,
+        t,
+        follow_redirects,
+        max_body,
+        resolve,
+        cancel,
+        None,
+    )
+}
+
+/// [`request_cancellable`] that also aborts whenever `still_valid()` returns `false`
+/// (before acquiring the fallback lock, while waiting on it, right before `curl_easy_perform`,
+/// and during libcurl's progress polling).
+#[allow(clippy::too_many_arguments)]
+#[track_caller]
+pub fn request_cancellable_guarded(
+    url: &str,
+    headers: &[String],
+    verb: &str,
+    body: Option<&[u8]>,
+    t: Timeouts,
+    follow_redirects: bool,
+    max_body: Option<usize>,
+    resolve: Option<&str>,
+    cancel: &AtomicBool,
+    still_valid: &(dyn Fn() -> bool + Sync),
+) -> Option<Resp> {
+    request_cancellable_impl(
+        url,
+        headers,
+        verb,
+        body,
+        t,
+        follow_redirects,
+        max_body,
+        resolve,
+        cancel,
+        Some(still_valid),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[track_caller]
+fn request_cancellable_impl(
+    url: &str,
+    headers: &[String],
+    verb: &str,
+    body: Option<&[u8]>,
+    t: Timeouts,
+    follow_redirects: bool,
+    max_body: Option<usize>,
+    resolve: Option<&str>,
+    cancel: &AtomicBool,
+    still_valid: Option<&(dyn Fn() -> bool + Sync)>,
+) -> Option<Resp> {
     request_result_evidence_with_cancel(
         url,
         headers,
@@ -1003,6 +1062,7 @@ pub fn request_cancellable(
         resolve,
         false,
         Some(cancel),
+        still_valid,
     )
     .ok()
 }
@@ -1037,6 +1097,7 @@ pub fn request_result_evidence(
         resolve,
         learn_pin,
         None,
+        None,
     )
 }
 
@@ -1053,6 +1114,7 @@ fn request_result_evidence_with_cancel(
     resolve: Option<&str>,
     learn_pin: bool,
     cancel: Option<&AtomicBool>,
+    still_valid: Option<&(dyn Fn() -> bool + Sync)>,
 ) -> Result<Resp, RequestFailure> {
     // A host test that needs to drive the REAL discovery-probe path (`auth::get_identity`, and
     // through it `http::request_probe` or `http::request_probe_learning_key`) against a loopback
@@ -1077,6 +1139,7 @@ fn request_result_evidence_with_cancel(
             resolve,
             learn_pin,
             cancel,
+            still_valid,
         );
     }
     request_tls_evidence_with_cancel(
@@ -1091,6 +1154,7 @@ fn request_result_evidence_with_cancel(
         resolve,
         learn_pin,
         cancel,
+        still_valid,
     )
 }
 
@@ -2123,16 +2187,28 @@ extern "C" fn cancel_progress_cb(
     cancel_poll(clientp)
 }
 
+struct CancelGuard<'a> {
+    cancel: Option<&'a AtomicBool>,
+    still_valid: Option<&'a (dyn Fn() -> bool + Sync)>,
+}
+
+impl CancelGuard<'_> {
+    fn aborted(&self) -> bool {
+        self.cancel.is_some_and(|c| c.load(Ordering::Acquire))
+            || self.still_valid.is_some_and(|f| !f())
+    }
+}
+
 fn cancel_poll(clientp: *mut c_void) -> c_int {
     if clientp.is_null() {
         return 1;
     }
-    let cancel = unsafe { &*(clientp as *const AtomicBool) };
-    c_int::from(cancel.load(Ordering::Acquire))
+    let guard = unsafe { &*(clientp as *const CancelGuard<'_>) };
+    c_int::from(guard.aborted())
 }
 
-unsafe fn install_cancel_poll(easy: *mut CURL, cancel: &AtomicBool) -> bool {
-    let data = (cancel as *const AtomicBool) as *const c_void;
+unsafe fn install_cancel_poll(easy: *mut CURL, guard: &CancelGuard<'_>) -> bool {
+    let data = (guard as *const CancelGuard<'_>) as *const c_void;
     let version = curl_version_num();
     let mut installed = false;
     if curl_easy_setopt_long(easy, CURLOPT_NOPROGRESS, 0 as c_long) == 0 {
@@ -2192,7 +2268,7 @@ pub fn stream_tls(
         return StreamEnd::Cancelled;
     }
     let sink = StreamSink::new(on_bytes, cancel, idle);
-    let result = request_tls_sink(url, headers, "GET", None, STREAM, false, None, tls, resolve, false, None, &SinkMode::Stream(&sink));
+    let result = request_tls_sink(url, headers, "GET", None, STREAM, false, None, tls, resolve, false, None, None, &SinkMode::Stream(&sink));
     if let Some(end) = sink.ended() {
         return end;
     }
@@ -2241,7 +2317,7 @@ fn request_tls_evidence(
     follow_redirects: bool, max_body: Option<usize>, tls: Tls<'_>, resolve: Option<&str>,
     learn_pin: bool,
 ) -> Result<Resp, RequestFailure> {
-    request_tls_sink(url, headers, verb, body, t, follow_redirects, max_body, tls, resolve, learn_pin, None, &SinkMode::Buffer)
+    request_tls_sink(url, headers, verb, body, t, follow_redirects, max_body, tls, resolve, learn_pin, None, None, &SinkMode::Buffer)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2249,9 +2325,9 @@ fn request_tls_evidence(
 fn request_tls_evidence_with_cancel(
     url: &str, headers: &[String], verb: &str, body: Option<&[u8]>, t: Timeouts,
     follow_redirects: bool, max_body: Option<usize>, tls: Tls<'_>, resolve: Option<&str>,
-    learn_pin: bool, cancel: Option<&AtomicBool>,
+    learn_pin: bool, cancel: Option<&AtomicBool>, still_valid: Option<&(dyn Fn() -> bool + Sync)>,
 ) -> Result<Resp, RequestFailure> {
-    request_tls_sink(url, headers, verb, body, t, follow_redirects, max_body, tls, resolve, learn_pin, cancel, &SinkMode::Buffer)
+    request_tls_sink(url, headers, verb, body, t, follow_redirects, max_body, tls, resolve, learn_pin, cancel, still_valid, &SinkMode::Buffer)
 }
 
 /// Where a request's body goes: into the bounded in-memory [`BodySink`] a caller gets back as
@@ -2291,19 +2367,19 @@ impl Drop for FallbackWaitHookGuard {
 }
 
 fn acquire_fallback_serial(
-    cancel: Option<&AtomicBool>,
+    guard: Option<&CancelGuard<'_>>,
 ) -> Result<std::sync::MutexGuard<'static, ()>, RequestFailure> {
-    let Some(cancel) = cancel else {
+    let Some(guard) = guard else {
         return Ok(CURL_FALLBACK_SERIAL
             .lock()
             .unwrap_or_else(|e| e.into_inner()));
     };
     loop {
-        if cancel.load(Ordering::Acquire) {
+        if guard.aborted() {
             return Err(RequestError::Transport.into());
         }
         match CURL_FALLBACK_SERIAL.try_lock() {
-            Ok(guard) => return Ok(guard),
+            Ok(lock_guard) => return Ok(lock_guard),
             Err(std::sync::TryLockError::Poisoned(e)) => return Ok(e.into_inner()),
             Err(std::sync::TryLockError::WouldBlock) => {
                 #[cfg(test)]
@@ -2325,9 +2401,12 @@ fn acquire_fallback_serial(
 fn request_tls_sink(
     url: &str, headers: &[String], verb: &str, body: Option<&[u8]>, t: Timeouts,
     follow_redirects: bool, max_body: Option<usize>, tls: Tls<'_>, resolve: Option<&str>,
-    learn_pin: bool, cancel: Option<&AtomicBool>, sink_mode: &SinkMode<'_, '_>,
+    learn_pin: bool, cancel: Option<&AtomicBool>, still_valid: Option<&(dyn Fn() -> bool + Sync)>,
+    sink_mode: &SinkMode<'_, '_>,
 ) -> Result<Resp, RequestFailure> {
-    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+    let cancel_guard = (cancel.is_some() || still_valid.is_some())
+        .then_some(CancelGuard { cancel, still_valid });
+    if cancel_guard.as_ref().is_some_and(CancelGuard::aborted) {
         return Err(RequestError::Transport.into());
     }
     let stream = match sink_mode {
@@ -2394,7 +2473,7 @@ fn request_tls_sink(
     let _fallback_serial = if threaded_tls_ready() {
         None
     } else {
-        Some(acquire_fallback_serial(cancel)?)
+        Some(acquire_fallback_serial(cancel_guard.as_ref())?)
     };
     // **Key mode (issue #378) and roots mode are only ever considered for a strictly verified,
     // redirect-free https request** — never [`Tls::Pinned`] (which has already turned verification
@@ -2465,8 +2544,8 @@ fn request_tls_sink(
                             (&mut sink as *mut BodySink) as *mut c_void,
                         );
                     }
-                    if let Some(cancel_flag) = cancel {
-                        let _ = install_cancel_poll(easy.0, cancel_flag);
+                    if let Some(ref cg) = cancel_guard {
+                        let _ = install_cancel_poll(easy.0, cg);
                     }
                 }
                 Some(stream) => {
@@ -2670,7 +2749,7 @@ fn request_tls_sink(
                 );
             }
 
-            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            if cancel_guard.as_ref().is_some_and(CancelGuard::aborted) {
                 return Err(RequestError::Transport.into());
             }
             let mut rc = curl_easy_perform(easy.0);
@@ -2709,7 +2788,7 @@ fn request_tls_sink(
             // clock fails them too.
             // A stream this layer ended itself (cancel, idle, consumer, a refusal status) is not a
             // transport failure worth a line.
-            let cancelled = cancel.is_some_and(|c| c.load(Ordering::Acquire));
+            let cancelled = cancel_guard.as_ref().is_some_and(CancelGuard::aborted);
             let ended_here = stream.is_some_and(|s| s.ended().is_some()) || cancelled;
             let why = (rc != 0 && !sink.overflowed && !ended_here).then(|| {
                 tls_failure_reason(easy.0, rc).unwrap_or_else(|| match rc {
@@ -2736,10 +2815,10 @@ fn request_tls_sink(
             // libcurl would not be put in key or roots mode. Never relax anything: the request
             // fails as it would have (the failure that led here held), or, when the mode was the
             // latched START, goes strict after all.
-            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-            return Err(RequestError::Transport.into());
-        }
-        if let Some(key) = &key {
+            if cancel_guard.as_ref().is_some_and(CancelGuard::aborted) {
+                return Err(RequestError::Transport.into());
+            }
+            if let Some(key) = &key {
                 keypin::unlatch(key);
             }
             match held.take() {
@@ -2750,7 +2829,7 @@ fn request_tls_sink(
                 }
             }
         };
-        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        if cancel_guard.as_ref().is_some_and(CancelGuard::aborted) {
             return Err(RequestError::Transport.into());
         }
         if let Some(key) = &key {
@@ -4920,6 +4999,77 @@ mod request_tests {
         assert!(
             matches!(srv.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
             "must never dial after aborting fallback lock wait"
+        );
+    }
+
+    #[test]
+    fn request_cancellable_guarded_aborts_before_dial_when_still_valid_flips_false_on_fallback_lock() {
+        use std::sync::Arc;
+        let _serial = plx_base::testlock::serial();
+        if !global_init() {
+            return;
+        }
+        let _tls_guard = SerialTlsGuard::force();
+        let mut held = Some(
+            CURL_FALLBACK_SERIAL
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        let srv = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        srv.set_nonblocking(true).unwrap();
+        let port = srv.local_addr().unwrap().port();
+
+        let (wait_tx, wait_rx) = std::sync::mpsc::channel();
+        let _wait_hook = FallbackWaitHookGuard::install(wait_tx);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let valid = Arc::new(AtomicBool::new(true));
+        let cancel_req = Arc::clone(&cancel);
+        let valid_req = Arc::clone(&valid);
+        let worker = std::thread::spawn(move || {
+            let resp = request_cancellable_guarded(
+                &format!("https://127.0.0.1:{port}/player/proxy/response"),
+                &[],
+                "POST",
+                Some(b"<Response/>"),
+                API,
+                false,
+                None,
+                None,
+                &cancel_req,
+                &|| valid_req.load(Ordering::Acquire),
+            );
+            let _ = done_tx.send(resp.is_none());
+        });
+
+        if wait_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .is_err()
+        {
+            drop(held.take());
+            let _ = worker.join();
+            panic!("worker never entered fallback lock wait loop");
+        }
+
+        // Invalidate the grant/token guard while the main thread STILL holds CURL_FALLBACK_SERIAL
+        // and cancel remains false.
+        valid.store(false, Ordering::Release);
+        match done_rx.recv_timeout(std::time::Duration::from_secs(1)) {
+            Ok(is_none) => {
+                assert!(is_none, "invalidated wait on fallback lock must return None");
+                drop(held.take());
+                worker.join().unwrap();
+            }
+            Err(_) => {
+                drop(held.take());
+                let _ = worker.join();
+                panic!("fallback lock wait did not abort promptly when still_valid turned false");
+            }
+        }
+        assert!(
+            matches!(srv.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "must never dial after still_valid becomes false during fallback lock wait"
         );
     }
 }

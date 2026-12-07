@@ -179,14 +179,11 @@ pub fn send_proxy_response(
 mod tests {
     use super::super::origin::Origin;
     use super::super::servers::{
-        describe, register_ephemeral_companion_with_client_id, register_with_client_id,
-        reset_for_test, set_current, GrantEvidence, ServerId,
+        describe, register_ephemeral_companion_with_client_id, register_pinned_with_client_id,
+        reset_for_test, set_current, ConnectionFacts, GrantEvidence, ServerId,
     };
     use super::super::Client;
     use super::*;
-    use plx_base::testnet::{self, CLIENT_WAIT};
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
 
     #[test]
     fn select_proxy_server_skips_shared_ephemeral_and_tokenless_slots() {
@@ -196,7 +193,14 @@ mod tests {
 
         assert_eq!(select_proxy_server(), None);
 
-        let shared = register_with_client_id("shared-m", "127.0.0.1", 32401, "tok-shared", "cid-test");
+        let shared = register_pinned_with_client_id(
+            "shared-m",
+            &Origin::parse("https://127-0-0-1.h4sh.plex.direct:32401").unwrap(),
+            "tok-shared",
+            None,
+            "cid-test",
+            ConnectionFacts::default(),
+        );
         describe(
             shared,
             "Friend",
@@ -208,7 +212,7 @@ mod tests {
 
         let eph = register_ephemeral_companion_with_client_id(
             "eph-m",
-            &Origin::http("127.0.0.1", 32402),
+            &Origin::parse("https://guest.example.invalid:32402").unwrap(),
             "tok-eph",
             None,
             "cid-test",
@@ -226,7 +230,14 @@ mod tests {
             "ephemeral companion slot must never run proxy poll even when marked owned"
         );
 
-        let owned_a = register_with_client_id("owned-a", "127.0.0.1", 32403, "tok-a", "cid-test");
+        let owned_a = register_pinned_with_client_id(
+            "owned-a",
+            &Origin::parse("https://127-0-0-1.h4sh.plex.direct:32403").unwrap(),
+            "tok-a",
+            None,
+            "cid-test",
+            ConnectionFacts::default(),
+        );
         describe(
             owned_a,
             "Home A",
@@ -239,7 +250,14 @@ mod tests {
             "falls back to first owned non-ephemeral slot when current is ineligible"
         );
 
-        let owned_b = register_with_client_id("owned-b", "127.0.0.1", 32404, "tok-b", "cid-test");
+        let owned_b = register_pinned_with_client_id(
+            "owned-b",
+            &Origin::parse("https://127-0-0-1.h4sh.plex.direct:32404").unwrap(),
+            "tok-b",
+            None,
+            "cid-test",
+            ConnectionFacts::default(),
+        );
         describe(
             owned_b,
             "Home B",
@@ -262,94 +280,115 @@ mod tests {
     #[test]
     fn poll_once_sends_pms_query_and_identity_headers_and_handles_200_204_and_overflow() {
         let _serial = plx_base::testlock::serial();
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-        let port = listener.local_addr().unwrap().port();
-        let client = Client::new(
-            ServerId::from_raw(1),
-            "m-poll",
-            Origin::http("127.0.0.1", port as i32),
-            "tok-poll",
-            "cid-poll",
-        );
+        if !plx_net::net::global_init() {
+            return;
+        }
+        let cert = std::sync::Arc::new(plx_net::net::mint_ca_issued_cert(
+            &["127-0-0-1.test.plex.direct"],
+            plx_net::net::ymd_from_now(-1),
+            plx_net::net::ymd_from_now(30),
+        ));
+        let _roots =
+            plx_net::net::keypin::test_roots::Guard::install(&cert.pem, "companion-proxy-poll");
+        let _ca = plx_net::net::TestCaGuard::install(&cert.pem, "companion-proxy-poll-ca");
         let cancel = AtomicBool::new(false);
+
+        let make_client = |port: u16| {
+            let pin = super::super::origin::ResolvePin::for_test(
+                "127-0-0-1.test.plex.direct",
+                port as i32,
+                "127.0.0.1".parse().unwrap(),
+            );
+            Client::new(
+                ServerId::from_raw(1),
+                "m-poll",
+                Origin::parse(&format!("https://127-0-0-1.test.plex.direct:{port}")).unwrap(),
+                "tok-poll",
+                "cid-poll",
+            )
+            .with_resolve_pin(Some(pin))
+        };
 
         // 1. 200 XML response
         let xml = b"<MediaContainer><Command commandID=\"42\" path=\"/player/playback/play\"/></MediaContainer>";
-        let server = testnet::serve_once(listener.try_clone().unwrap(), CLIENT_WAIT, move |mut sock| {
-            let mut buf = [0u8; 4096];
-            let n = sock.read(&mut buf).unwrap();
-            let head = String::from_utf8_lossy(&buf[..n]);
-            assert!(head.starts_with("GET /player/proxy/poll?"), "{head}");
-            assert!(head.contains("wait=1"), "{head}");
-            assert!(head.contains("commandID=7"), "{head}");
-            assert!(head.contains("deviceClass=tv"), "{head}");
-            assert!(head.contains("protocolVersion=3"), "{head}");
-            assert!(
-                head.contains("protocolCapabilities=timeline%2Cplayback%2Cnavigation%2Cmirror%2Cplayqueues"),
-                "{head}"
-            );
-            assert!(head.contains("X-Plex-Token=tok-poll"), "{head}");
-            assert!(head.to_ascii_lowercase().contains("accept: application/xml"), "{head}");
-            assert!(head.contains("X-Plex-Client-Identifier: cid-poll"), "{head}");
-            assert!(head.contains("X-Plex-Product:"), "{head}");
-            assert!(head.contains("X-Plex-Device-Name:"), "{head}");
-            let reply = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                xml.len(),
-                std::str::from_utf8(xml).unwrap()
-            );
-            sock.write_all(reply.as_bytes()).unwrap();
-        });
-        let out = poll_once(&client, 7, Some(client.grant_epoch()), &cancel);
-        server.join().unwrap();
+        let obs1 = plx_net::net::spawn_observed(std::sync::Arc::clone(&cert), xml.to_vec());
+        let _scoped1 =
+            plx_net::net::keypin::Scoped::watch(&format!("127-0-0-1.test.plex.direct:{}", obs1.port));
+        let client1 = make_client(obs1.port);
+        let out = poll_once(&client1, 7, Some(client1.grant_epoch()), &cancel);
         assert_eq!(out, ProxyPollOutcome::Ok { xml_bytes: xml.to_vec() });
-
-        // 2. 204 No Content (HTTP/1.1 keep-alive)
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
-        let listener2 = listener.try_clone().unwrap();
-        let server2 = std::thread::spawn(move || {
-            let (mut sock, _) = testnet::accept_client(&listener2, CLIENT_WAIT);
-            let mut buf = [0u8; 4096];
-            let _ = sock.read(&mut buf);
-            sock.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").unwrap();
-            done_rx.recv_timeout(Duration::from_secs(5)).is_ok()
-        });
-        let out2 = poll_once(&client, 8, None, &cancel);
-        let _ = done_tx.send(());
+        let reqs1 = obs1.requests.lock().unwrap();
+        let head = String::from_utf8_lossy(&reqs1[0]);
+        assert!(head.starts_with("GET /player/proxy/poll?"), "{head}");
+        assert!(head.contains("wait=1"), "{head}");
+        assert!(head.contains("commandID=7"), "{head}");
+        assert!(head.contains("deviceClass=tv"), "{head}");
+        assert!(head.contains("protocolVersion=3"), "{head}");
         assert!(
-            server2.join().unwrap(),
-            "204 poll must finish before server closes socket"
+            head.contains("protocolCapabilities=timeline%2Cplayback%2Cnavigation%2Cmirror%2Cplayqueues"),
+            "{head}"
         );
+        assert!(head.contains("X-Plex-Token=tok-poll"), "{head}");
+        assert!(head.to_ascii_lowercase().contains("accept: application/xml"), "{head}");
+        assert!(head.contains("X-Plex-Client-Identifier: cid-poll"), "{head}");
+        assert!(head.contains("X-Plex-Product:"), "{head}");
+        assert!(head.contains("X-Plex-Device-Name:"), "{head}");
+
+        // 2. 204 No Content
+        let obs2 = plx_net::net::spawn_scripted(
+            std::sync::Arc::clone(&cert),
+            [("/player/proxy/poll", plx_net::net::Reply::status(204))],
+        );
+        let _scoped2 =
+            plx_net::net::keypin::Scoped::watch(&format!("127-0-0-1.test.plex.direct:{}", obs2.port));
+        let client2 = make_client(obs2.port);
+        let out2 = poll_once(&client2, 8, None, &cancel);
         assert_eq!(out2, ProxyPollOutcome::Ok { xml_bytes: Vec::new() });
 
         // 3. Overflow past MAX_PROXY_POLL_BYTES -> Transport
-        let server3 = testnet::serve_once(listener, CLIENT_WAIT, move |mut sock| {
-            let mut buf = [0u8; 4096];
-            let _ = sock.read(&mut buf);
-            let big = vec![b'a'; MAX_PROXY_POLL_BYTES + 32];
-            let head = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                big.len()
-            );
-            let _ = sock.write_all(head.as_bytes());
-            let _ = sock.write_all(&big);
-        });
-        let out3 = poll_once(&client, 9, Some(client.grant_epoch()), &cancel);
-        server3.join().unwrap();
+        let obs3 = plx_net::net::spawn_observed(cert, vec![b'a'; MAX_PROXY_POLL_BYTES + 32]);
+        let _scoped3 =
+            plx_net::net::keypin::Scoped::watch(&format!("127-0-0-1.test.plex.direct:{}", obs3.port));
+        let client3 = make_client(obs3.port);
+        let out3 = poll_once(&client3, 9, Some(client3.grant_epoch()), &cancel);
         assert_eq!(out3, ProxyPollOutcome::Transport);
     }
 
     #[test]
     fn poll_once_rejects_stale_grant_without_dialling_and_succeeds_on_matching_grant() {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-        let port = listener.local_addr().unwrap().port();
+        let _serial = plx_base::testlock::serial();
+        if !plx_net::net::global_init() {
+            return;
+        }
+        let cert = std::sync::Arc::new(plx_net::net::mint_ca_issued_cert(
+            &["127-0-0-1.test.plex.direct"],
+            plx_net::net::ymd_from_now(-1),
+            plx_net::net::ymd_from_now(30),
+        ));
+        let _roots = plx_net::net::keypin::test_roots::Guard::install(
+            &cert.pem,
+            "companion-proxy-poll-grant",
+        );
+        let _ca = plx_net::net::TestCaGuard::install(&cert.pem, "companion-proxy-poll-grant-ca");
+        let obs = plx_net::net::spawn_scripted(
+            cert,
+            [("/player/proxy/poll", plx_net::net::Reply::status(204))],
+        );
+        let key = format!("127-0-0-1.test.plex.direct:{}", obs.port);
+        let _scoped = plx_net::net::keypin::Scoped::watch(&key);
+        let pin = super::super::origin::ResolvePin::for_test(
+            "127-0-0-1.test.plex.direct",
+            obs.port as i32,
+            "127.0.0.1".parse().unwrap(),
+        );
         let client = Client::new(
             ServerId::from_raw(4),
             "m-poll-grant",
-            Origin::http("127.0.0.1", port as i32),
+            Origin::parse(&format!("https://127-0-0-1.test.plex.direct:{}", obs.port)).unwrap(),
             "tok-v1",
             "cid-grant",
-        );
+        )
+        .with_resolve_pin(Some(pin));
         let stale_grant = client.grant_epoch();
         client.set_token("");
         client.set_token("tok-v2");
@@ -357,33 +396,28 @@ mod tests {
         assert_ne!(fresh_grant, stale_grant);
 
         let cancel = AtomicBool::new(false);
-        listener.set_nonblocking(true).unwrap();
         assert_eq!(
             poll_once(&client, 1, Some(stale_grant), &cancel),
             ProxyPollOutcome::StaleGrant
         );
-        assert!(
-            matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(
+            obs.accepted(),
+            0,
             "stale grant must issue 0 HTTP poll requests"
         );
 
-        listener.set_nonblocking(false).unwrap();
-        let server = testnet::serve_once(listener, CLIENT_WAIT, move |mut sock| {
-            let mut buf = [0u8; 4096];
-            let n = sock.read(&mut buf).unwrap();
-            let head = String::from_utf8_lossy(&buf[..n]);
-            assert!(head.contains("X-Plex-Token=tok-v2"), "{head}");
-            assert!(head.contains("commandID=1"), "{head}");
-            sock.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
-                .unwrap();
-        });
         assert_eq!(
             poll_once(&client, 1, Some(fresh_grant), &cancel),
             ProxyPollOutcome::Ok {
                 xml_bytes: Vec::new()
             }
         );
-        server.join().unwrap();
+        let reqs = obs.requests.lock().unwrap();
+        assert_eq!(reqs.len(), 1, "fresh grant must issue exactly 1 HTTP poll request");
+        let head = String::from_utf8_lossy(&reqs[0]);
+        assert!(head.contains("X-Plex-Token=tok-v2"), "{head}");
+        assert!(head.contains("commandID=1"), "{head}");
     }
 
     #[test]

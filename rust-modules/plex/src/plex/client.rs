@@ -990,18 +990,27 @@ impl Client {
         };
         let owned = self.pms_headers(headers);
         let headers: Vec<&str> = owned.iter().map(String::as_str).collect();
-        match http::post_body_cancellable(
+        let still_valid = || {
+            self.may_send()
+                && expected_grant.map_or_else(
+                    || self.has_token(),
+                    |expected| self.has_token() && self.grant_epoch() == expected,
+                )
+        };
+        match http::post_body_cancellable_if(
             &self.origin,
             &path,
             &headers,
             body,
             self.resolve_pin.as_ref(),
             cancel,
+            &still_valid,
         ) {
             Some(reply) => PostGrantOutcome::Status(reply.status),
             None if cancel.load(std::sync::atomic::Ordering::Acquire) => {
                 PostGrantOutcome::Cancelled
             }
+            None if !still_valid() => PostGrantOutcome::PreSendRefused,
             None => PostGrantOutcome::Transport,
         }
     }
@@ -1606,44 +1615,50 @@ mod tests {
 
     #[test]
     fn has_token_reflects_non_empty_token_and_post_body_sends_payload_with_token() {
-        use std::io::{Read, Write};
         let client_empty = a_client("m-tok", "");
         assert!(!client_empty.has_token());
-        let srv = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let port = srv.local_addr().unwrap().port();
-        let client = Client::new(
-            ServerId::from_raw(9),
-            "m-post",
-            Origin::http("127.0.0.1", port as i32),
-            "tok-body",
-            "cid-9",
-        );
-        assert!(client.has_token());
+        let client_tok = a_client("m-tok-nonempty", "tok-body");
+        assert!(client_tok.has_token());
 
-        let xml = b"<Response code=\"200\" status=\"OK\"/>";
-        let expected_len = xml.len();
-        let server = std::thread::spawn(move || {
-            let (mut sock, _) = plx_base::testnet::accept_client(&srv, plx_base::testnet::CLIENT_WAIT);
-            let mut head = Vec::new();
-            let mut b = [0u8; 1];
-            while !head.ends_with(b"\r\n\r\n") {
-                assert_eq!(sock.read(&mut b).unwrap(), 1);
-                head.push(b[0]);
-            }
-            let mut body = vec![0u8; expected_len];
-            sock.read_exact(&mut body).unwrap();
-            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-            (String::from_utf8_lossy(&head).into_owned(), body)
-        });
-        let status = client.post_body(
-            "/player/proxy/response?commandID=7",
-            &["Content-Type: text/xml; charset=utf-8"],
-            xml,
-        );
-        assert_eq!(status, Some(200));
-        let (head, rx_body) = server.join().unwrap();
-        assert!(head.contains("POST /player/proxy/response?commandID=7&X-Plex-Token=tok-body HTTP/1.1\r\n"), "{head}");
-        assert_eq!(rx_body, xml);
+        #[cfg(feature = "devtriggers")]
+        {
+            use std::io::{Read, Write};
+            let srv = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            let port = srv.local_addr().unwrap().port();
+            let client = Client::new(
+                ServerId::from_raw(9),
+                "m-post",
+                Origin::http("127.0.0.1", port as i32),
+                "tok-body",
+                "cid-9",
+            );
+            assert!(client.has_token());
+
+            let xml = b"<Response code=\"200\" status=\"OK\"/>";
+            let expected_len = xml.len();
+            let server = std::thread::spawn(move || {
+                let (mut sock, _) = plx_base::testnet::accept_client(&srv, plx_base::testnet::CLIENT_WAIT);
+                let mut head = Vec::new();
+                let mut b = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    assert_eq!(sock.read(&mut b).unwrap(), 1);
+                    head.push(b[0]);
+                }
+                let mut body = vec![0u8; expected_len];
+                sock.read_exact(&mut body).unwrap();
+                let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                (String::from_utf8_lossy(&head).into_owned(), body)
+            });
+            let status = client.post_body(
+                "/player/proxy/response?commandID=7",
+                &["Content-Type: text/xml; charset=utf-8"],
+                xml,
+            );
+            assert_eq!(status, Some(200));
+            let (head, rx_body) = server.join().unwrap();
+            assert!(head.contains("POST /player/proxy/response?commandID=7&X-Plex-Token=tok-body HTTP/1.1\r\n"), "{head}");
+            assert_eq!(rx_body, xml);
+        }
     }
 }
 

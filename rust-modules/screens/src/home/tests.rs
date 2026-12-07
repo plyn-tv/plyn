@@ -7823,6 +7823,45 @@ fn art_that_arrives_at_the_draw_is_not_named_until_it_has_dissolved_in() {
     );
 }
 
+/// **Home's backdrop vignette fades in with the art's reveal spring instead of snapping on.**
+/// When `tex` is bound with `art` still at 0.0, `backdrop_shade` returns `None`; at mid-reveal it
+/// scales proportionally (taking the max of incoming and outgoing layers) up to full strength.
+#[test]
+fn home_backdrop_shade_fades_in_with_art_reveal() {
+    let mut s = HomeScreen::new(EntryId(1), InstanceId(1));
+    let env = s.env(0.0);
+    s.backdrop.tex = (42, 16.0, 9.0);
+    s.backdrop.outgoing_tex = (0, 0.0, 0.0);
+
+    s.backdrop.art = Spring::at(0.0);
+    assert!(
+        s.backdrop_shade(&env).is_none(),
+        "unrevealed art must not flash a full-strength vignette"
+    );
+
+    s.backdrop.art = Spring::at(0.5);
+    let mid = s.backdrop_shade(&env).expect("mid-reveal art carries a partial vignette");
+    s.backdrop.art = Spring::at(1.0);
+    let full = s.backdrop_shade(&env).expect("settled art carries the full vignette");
+    assert!(
+        mid.alpha(96.0, 600.0) > 0.0 && mid.alpha(96.0, 600.0) < full.alpha(96.0, 600.0),
+        "vignette should scale with art reveal ({} vs {})",
+        mid.alpha(96.0, 600.0),
+        full.alpha(96.0, 600.0)
+    );
+
+    // During a hero crossfade, the outgoing layer keeps the vignette alive proportionally.
+    s.backdrop.art = Spring::at(0.0);
+    s.backdrop.outgoing_tex = (7, 16.0, 9.0);
+    s.backdrop.outgoing_art = Spring::at(0.6);
+    let outgoing = s.backdrop_shade(&env).expect("outgoing layer keeps the vignette proportional");
+    assert!(
+        outgoing.alpha(96.0, 600.0) > mid.alpha(96.0, 600.0)
+            && outgoing.alpha(96.0, 600.0) < full.alpha(96.0, 600.0),
+        "outgoing reveal 0.6 sits between 0.5 and 1.0"
+    );
+}
+
 /// **What the backdrop asks of the renderer, end to end** (the draw through `Painter::cached_ground` to
 /// the renderer's door, `gfx::region_asks`; the host has no GL, so the ask is all there is to see): a
 /// settled backdrop asks for its region BY NAME, once per draw; one that is moving asks without a name,

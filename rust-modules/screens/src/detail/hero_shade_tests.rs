@@ -45,12 +45,19 @@ fn the_edge_shade_rises_with_the_preview_and_clears_for_full_trailer() {
     let x = plx_ui::detail_layout::PREVIEW_LOGO_X;
     let y = plx_ui::detail_layout::PREVIEW_LOGO_Y;
     let mut previous = screen.hero_shade(1.0).alpha(x, y);
+    let mid_right_rest = screen.hero_shade(1.0).alpha(1200.0, 650.0);
     assert!(previous < 0.35, "rest vignette is light at the top-left corner ({previous})");
-    for t in [0.25, 0.5, 0.75, 1.0] {
+    for t in [0.01, 0.25, 0.5, 0.75, 1.0] {
         screen.preview_logo = Spring::at(t);
-        let alpha = screen.hero_shade(1.0).alpha(x, y);
-        if t > 0.25 {
-            assert!(alpha >= previous, "the fade should follow the logo at {t}");
+        let shade = screen.hero_shade(1.0);
+        let alpha = shade.alpha(x, y);
+        assert!(alpha >= previous, "the fade should follow the logo monotonically at {t} ({previous} -> {alpha})");
+        if t == 0.01 {
+            assert!(
+                (shade.alpha(1200.0, 650.0) - mid_right_rest).abs() < 0.02,
+                "leaving rest must not jump at (1200, 650): rest={mid_right_rest}, t=0.01={}",
+                shade.alpha(1200.0, 650.0)
+            );
         }
         previous = alpha;
     }

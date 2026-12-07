@@ -601,7 +601,7 @@ impl PlayerOverlayScreen {
                     self.closing(fx);
                 }
                 // a disabled row: nothing happens and the menu stays up
-                Out::Stay | Out::Edge => {}
+                Out::Stay | Out::Edge | Out::Stepped(..) => {}
             },
             // Unreachable in practice: Timing publishes no focus group and no `ElemKind::Bare`
             // row (`Focusable::groups` answers empty, `key()` returns `Handled::Yes` for every

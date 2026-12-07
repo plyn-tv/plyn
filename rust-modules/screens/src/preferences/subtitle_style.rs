@@ -1,53 +1,60 @@
 //! **Settings > Audio & Subtitles > Subtitle style** (`SettingsPage::SubtitleStyle`), also what the player's
-//! Subtitles > Style editor row opens: the page where every caption look is set over a still. A sample
-//! frame fills the screen at one of five aspect ratios (16:9, 1.85:1, 2.00:1, 2.39:1, 4:3), letterboxed or
-//! pillarboxed as a film of that ratio plays on a 16:9 panel, and a two-line sample subtitle is drawn over it
-//! as the player draws a plain-text cue (`player_hud::draw_caption_sample`: the face, size, colour, outline
-//! and the gap above the bottom edge the page is set to). The frame is generated in code
-//! (`theme::SUBTITLE_SAMPLE_GROUND`, the bars around it black): the package ships no picture for it.
+//! Subtitles > Style editor row opens: a full-screen sample picture with the sample subtitle drawn over it exactly
+//! as the player draws a plain-text cue (the same size, face, outline and gap from the bottom edge of the screen,
+//! [`plx_appkit::player_hud::draw_caption_sample`]), and a list panel at the top right.
 //!
-//! **Keys.** The top row is the shared full-image preview chrome (`plx_ui::preview_controls`, built
-//! `with_confirm`): Back, a tab per setting (Position, Size, Font, Color and Aspect), and a confirm button.
-//! Left and Right travel the row; Up and Down change the focused tab's setting and the sample follows at
-//! once: Position by one px rung (`SubtitlePosition::STEP_PX`), Size by `SubtitleSize::STEP_PX`, Font,
-//! Color and Aspect to the next or previous choice (a held key repeats; the lists wrap). The focused tab's
-//! value hangs under it between an up and a down chevron; that is the page's only read-out, but for one
-//! line under the Font value when the face lacks the letters of the account's subtitle language (they
-//! are drawn in the bundled Noto faces: `plx_media::player::text_style::falls_back`). OK (on a tab
-//! or the confirm button) saves every setting the page changed, Back (the button or the remote's key)
-//! leaves without saving.
+//! **The panel is the shared menu** ([`plx_ui::menu::Menu`], [`Host::Page`]): a standard table on the page's own
+//! picture as live glass, under the page's header (`‹ SUBTITLE STYLE`, whose back mark, like BACK, leaves the
+//! page). Its rows are steppers ([`RowKind::Stepper`]): Position, Size, Font and Color, the saved settings, then a
+//! **Preview** section with Scene and Aspect, which only change the picture and are never saved. New options
+//! (a background box, an edge style) are more rows, so the list grows downwards.
 //!
-//! **The save** is the pickers' local transaction ([`Txn::save_local`]), once per changed setting, one
-//! after the other: each publishes its live value before the write lands, and the page pops on the last
-//! durable receipt. A setting already in force and stored is not written; a failed write stops the run and
-//! the page stays, saying so.
+//! **Keys.** Up and Down move between the rows; Left and Right step the focused row's value (a held key walks it)
+//! and the picture follows at once; OK steps a row that is a list (Font, Color, Scene, Aspect) forward. Every
+//! change of a saved setting is written as it is made, through the same local transaction the pickers use
+//! ([`Txn::save_local`], one write in flight at a time; whatever changed meanwhile is written after it lands),
+//! so the page has no save button: BACK leaves. A write that fails says so in a note under the saved settings
+//! until the next one lands; a font that lacks the subtitle language's letters says so in a note under Font.
+//!
+//! **The picture.** A bundled 1920x1080 scene ([`SCENES`]; "Neutral" is the plain ground drawn in code),
+//! letterboxed or pillarboxed to the aspect ratio chosen ([`RATIOS`], [`picture_rect`]): position is measured
+//! from the bottom of the SCREEN, so the bars show where a line lands against a scope film's picture.
 use super::*;
 use plx_plex::plex::session::{stored_effective, SubtitleFontPref, SubtitlePositionPref, SubtitleSizePref, SubtitleTonePref};
-use plx_ui::a11y::{A11y, A11yPath, Role, Seg};
-use plx_ui::preview_controls::PreviewControls;
+use plx_ui::a11y::{A11y, A11yPath};
+use plx_ui::menu::{Class, Event, Host, Menu, Out, Page};
 use plx_ui::screen::{At, Dir, Focusable, GroupSpec, Placed, Step};
+use plx_ui::table::Steps;
 use plx_ui::theme;
-use plx_ui::hstack::Item;
-use plx_ui::icons::Icon;
-use plx_ui::label::{HAlign, Label, VAlign};
-use plx_ui::vstack::{Anchor, VStack};
-use plx_ui::widgets::TabStrip;
+use plx_ui::widgets::Art;
+use std::convert::Infallible;
 
-pub const SHAPE: &str = "SubtitleStyleV1{field:u8,gap:u16,size:u16,font:u8,tone:u8,ratio:u8,selected:u32,busy:bool,status:str}";
+pub const SHAPE: &str = "SubtitleStyleV1{field:u8,gap:u16,size:u16,font:u8,tone:u8,scene:u8,ratio:u8,selected:u32,busy:bool,status:str}";
 
-/// The settings the top row's tabs adjust, in tab order.
+/// The panel's rows, in order (the first [`SAVED_FIELDS`] are saved settings, the rest only change the picture).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Field {
     Position,
     Size,
     Font,
     Color,
+    Scene,
     Aspect,
 }
 
-const FIELDS: [Field; 5] = [Field::Position, Field::Size, Field::Font, Field::Color, Field::Aspect];
+const FIELDS: [Field; 6] = [Field::Position, Field::Size, Field::Font, Field::Color, Field::Scene, Field::Aspect];
+/// How many of [`FIELDS`] are in the first section (the saved settings).
+const SAVED_FIELDS: usize = 4;
 
 impl Field {
+    fn index(self) -> usize {
+        FIELDS.iter().position(|f| *f == self).unwrap_or(0)
+    }
+
+    fn saved(self) -> bool {
+        self.index() < SAVED_FIELDS
+    }
+
     fn label(self) -> &'static str {
         use plx_os::i18n::msg;
         match self {
@@ -55,19 +62,34 @@ impl Field {
             Field::Size => msg::widgets_tracks_style_size(),
             Field::Font => msg::widgets_tracks_style_font(),
             Field::Color => msg::widgets_tracks_color(),
+            Field::Scene => msg::settings_subtitle_style_scene(),
             Field::Aspect => msg::settings_subtitle_style_aspect(),
         }
     }
+}
 
-    /// The tab's name in the page's accessibility ids.
-    fn a11y_name(self) -> &'static str {
-        match self {
+impl FormId for Field {
+    /// Hand-assigned, never the discriminant: a row keeps its focus key whatever the order.
+    fn key(&self) -> RowKey {
+        RowKey(match self {
+            Field::Position => 1,
+            Field::Size => 2,
+            Field::Font => 3,
+            Field::Color => 4,
+            Field::Scene => 5,
+            Field::Aspect => 6,
+        })
+    }
+
+    fn a11y(&self) -> Option<&'static str> {
+        Some(match self {
             Field::Position => "position",
             Field::Size => "size",
             Field::Font => "font",
             Field::Color => "color",
+            Field::Scene => "scene",
             Field::Aspect => "aspect",
-        }
+        })
     }
 }
 
@@ -76,13 +98,25 @@ fn cycle(index: usize, len: usize, steps: i32) -> usize {
     (index as i64 + steps as i64).rem_euclid(len as i64) as usize
 }
 
-/// One aspect ratio the sample frame is shown at: its read-out and its width over its height.
+/// One sample picture: its bundled image key (`None`: the neutral ground drawn in code) and its name.
+struct Scene {
+    key: Option<&'static str>,
+    label: fn() -> &'static str,
+}
+
+const SCENES: [Scene; 4] = [
+    Scene { key: Some("/plx/bundled/subscene-day.jpg"), label: plx_os::i18n::msg::settings_subtitle_style_scene_day },
+    Scene { key: Some("/plx/bundled/subscene-night.jpg"), label: plx_os::i18n::msg::settings_subtitle_style_scene_night },
+    Scene { key: Some("/plx/bundled/subscene-dusk.jpg"), label: plx_os::i18n::msg::settings_subtitle_style_scene_dusk },
+    Scene { key: None, label: plx_os::i18n::msg::settings_subtitle_style_scene_neutral },
+];
+
+/// One aspect ratio the sample picture is shown at: its read-out and its width over its height.
 struct Ratio {
     label: &'static str,
     aspect: f32,
 }
 
-/// The ratios the Aspect tab steps through, in order.
 const RATIOS: [Ratio; 5] = [
     Ratio { label: "16:9", aspect: 16.0 / 9.0 },
     Ratio { label: "1.85:1", aspect: 1.85 },
@@ -104,37 +138,82 @@ fn picture_rect(aspect: f32) -> Rect {
     }
 }
 
+/// What the panel's rows read: each field's value and the ways it can still step (in [`FIELDS`] order), the
+/// note under the Font row, and why the last write failed (a note under the saved settings).
+struct Readouts {
+    rows: [(String, Steps); FIELDS.len()],
+    font_note: Option<String>,
+    failed: Option<String>,
+}
+
+/// A face's name as the Font row reads it out: the player's Font picker's name, but the TV's own
+/// face by its short key, which fits between the step arrows in every language (the picker keeps
+/// the long one).
+fn font_readout(font: SubtitleFont) -> &'static str {
+    match font {
+        SubtitleFont::LgDisplay => plx_os::i18n::msg::settings_subtitle_style_font_lg_display_short(),
+        font => plx_appkit::track_menu::subtitle_font_label(font),
+    }
+}
+
+/// **The panel's one page**, built from its read-outs alone (so the fit test runs the real builder in every
+/// shipped language): one stepper per field, the saved settings first, then the Preview section.
+fn style_form(r: &Readouts) -> Form<Field, Field, Infallible> {
+    let item = |section: FormSection<Field, Field, Infallible>, field: &Field| {
+        let (value, steps) = &r.rows[field.index()];
+        let section = section.item(*field, RowKind::Stepper, *field, Row::new(field.label()).value(value.clone()).stepper(*steps));
+        // why the sample is not in the chosen face: a sentence, so a note that wraps under the
+        // row it is about rather than a sub-line the read-out would squeeze
+        match (field, &r.font_note) {
+            (Field::Font, Some(note)) => section.note(note.clone()),
+            _ => section,
+        }
+    };
+    let style = FIELDS[..SAVED_FIELDS].iter().fold(FormSection::new(""), item);
+    let style = match &r.failed {
+        Some(failed) => style.note(failed.clone()),
+        None => style,
+    };
+    let preview = FIELDS[SAVED_FIELDS..].iter().fold(FormSection::new(plx_os::i18n::msg::settings_subtitle_style_preview()), item);
+    Form::new().section(style).section(preview)
+}
+
+fn style_page(r: &Readouts) -> Page<Field, Field, Infallible> {
+    Page::new(style_form(r), plx_os::i18n::msg::settings_subtitle_style_title())
+}
+
 struct StyleState {
-    /// The focused setting's index in [`FIELDS`].
+    /// The focused row's index in [`FIELDS`].
     field: u8,
     gap: u16,
     size: u16,
     font: u8,
     tone: u8,
-    /// The aspect ratio shown, its index in [`RATIOS`] (not a setting: never saved).
+    /// The sample picture, its index in [`SCENES`] (never saved).
+    scene: u8,
+    /// The aspect ratio shown, its index in [`RATIOS`] (never saved).
     ratio: u8,
+    /// The focused row's key.
     selected: u32,
     io: Io,
 }
 
 impl LogicalState for StyleState {
     fn write(&self, c: &mut Canon) {
-        c.u8(self.field).u32(self.gap as u32).u32(self.size as u32).u8(self.font).u8(self.tone).u8(self.ratio)
+        c.u8(self.field).u32(self.gap as u32).u32(self.size as u32).u8(self.font).u8(self.tone).u8(self.scene).u8(self.ratio)
             .u32(self.selected).bool(self.io.busy).str(&self.io.status);
     }
     fn probe(&self, out: &mut String) {
-        out.push_str(&format!("subtitle-style field={} gap={} size={} font={} tone={} ratio={} busy={}", self.field, self.gap,
-            self.size, self.font, self.tone, self.ratio, self.io.busy));
+        out.push_str(&format!("subtitle-style field={} gap={} size={} font={} tone={} scene={} ratio={} busy={}", self.field,
+            self.gap, self.size, self.font, self.tone, self.scene, self.ratio, self.io.busy));
     }
 }
 
 pub struct SubtitleStylePage {
-    /// The host's captured inputs (the session, the seated profile and the effective preferences), taken
-    /// again at the head of every step: what the save compares the working settings against.
     inputs: crate::registry::ScreenInputs,
     entry: EntryId,
     state: StyleState,
-    /// The working settings: the effective ones at open, then whatever Up and Down set.
+    /// The working settings: the effective ones at open, then whatever Left and Right set.
     position: SubtitlePosition,
     size: SubtitleSize,
     font: SubtitleFont,
@@ -142,8 +221,10 @@ pub struct SubtitleStylePage {
     txn: Txn,
     /// The changed settings still to be written after the one in flight.
     queue: Vec<Value>,
-    controls: Option<PreviewControls>,
-    strip: TabStrip,
+    /// A saved setting changed since the last write was asked for.
+    dirty: bool,
+    /// The panel: the shared menu standing in this page, one root page ([`style_page`]).
+    menu: Menu<Infallible, Field, Field>,
 }
 
 impl SubtitleStylePage {
@@ -152,7 +233,7 @@ impl SubtitleStylePage {
         let size = inputs.preference::<SubtitleSizePref>();
         let font = inputs.preference::<SubtitleFontPref>();
         let tone = inputs.preference::<SubtitleTonePref>();
-        Self {
+        let mut page = Self {
             inputs: inputs.clone(),
             entry,
             state: StyleState {
@@ -161,9 +242,9 @@ impl SubtitleStylePage {
                 size: size.px(),
                 font: font.index(),
                 tone: tone.index(),
+                scene: 0,
                 ratio: 0,
-                // the first setting's tab (element 0 is the Back button)
-                selected: 1,
+                selected: Field::Position.key().0,
                 io: Io { busy: false, status: String::new() },
             },
             position,
@@ -172,18 +253,25 @@ impl SubtitleStylePage {
             tone,
             txn: Txn::new(true, &inputs.profile),
             queue: Vec::new(),
-            controls: None,
-            strip: TabStrip::new(),
-        }
+            dirty: false,
+            menu: Menu::new(Host::Page, Class::Picker, BAND),
+        };
+        let readouts = page.readouts();
+        page.menu.step(Event::ReplaceRoot { slide: None }, &mut |p: Option<Infallible>| p.is_none().then(|| style_page(&readouts)));
+        page
     }
 
-    fn field(&self) -> Field {
-        FIELDS[(self.state.field as usize).min(FIELDS.len() - 1)]
+    fn scene(&self) -> &'static Scene {
+        &SCENES[(self.state.scene as usize).min(SCENES.len() - 1)]
     }
 
-    /// Change the focused setting one step up (`steps` 1) or down (-1); `false` at the end of a range.
-    fn step_field(&mut self, steps: i32) -> bool {
-        match self.field() {
+    fn ratio(&self) -> &'static Ratio {
+        &RATIOS[(self.state.ratio as usize).min(RATIOS.len() - 1)]
+    }
+
+    /// Step `field`'s value one step up (`steps` 1) or down (-1); `false` when nothing moved (the end of a range).
+    fn step_field(&mut self, field: Field, steps: i32) -> bool {
+        match field {
             Field::Position => {
                 let moved = self.position.stepped(steps);
                 let changed = moved != self.position;
@@ -210,6 +298,10 @@ impl SubtitleStylePage {
                 self.state.tone = i as u8;
                 true
             }
+            Field::Scene => {
+                self.state.scene = cycle(self.state.scene as usize, SCENES.len(), steps) as u8;
+                true
+            }
             Field::Aspect => {
                 self.state.ratio = cycle(self.state.ratio as usize, RATIOS.len(), steps) as u8;
                 true
@@ -217,10 +309,17 @@ impl SubtitleStylePage {
         }
     }
 
-    /// The working settings the save writes: each one that is not already in force (the captured
-    /// effective value) AND stored for the profile seated now (its own value, else the legacy
-    /// install-wide key it falls back to: the pickers' `durable` rule, since an optimistic pick is
-    /// published before its write lands and can differ from disk after a failed write).
+    /// The ways `field` can still step: only Position and Size have ends; the lists wrap.
+    fn steps(&self, field: Field) -> Steps {
+        let can = |steps: i32| match field {
+            Field::Position => self.position.stepped(steps) != self.position,
+            Field::Size => self.size.stepped(steps) != self.size,
+            Field::Font | Field::Color | Field::Scene | Field::Aspect => true,
+        };
+        Steps { back: can(-1), fwd: can(1) }
+    }
+
+    /// The working settings not already in force AND stored for the profile seated now.
     fn changes(&self) -> Vec<Value> {
         let (inputs, seat) = (&self.inputs, self.inputs.profile.seat());
         let session = &inputs.session;
@@ -242,9 +341,41 @@ impl SubtitleStylePage {
         out
     }
 
-    fn focus(&self, fx: &mut Effects<'_, InnerHost>) {
+    /// `field` was stepped: the rows say its new value, and a saved setting is written.
+    fn changed(&mut self, field: Field, fx: &mut Effects<'_, InnerHost>) {
+        if field.saved() {
+            self.dirty = true;
+            self.flush(fx);
+        }
+        // after the write is asked for, so a failure note from the last one goes as this one starts
+        self.rebuild();
+        fx.invalidate(plx_machine::present::Provenance::Input);
+    }
+
+    /// Re-declare the panel's rows from the working values, the cursor kept on the row it stands on.
+    fn rebuild(&mut self) {
+        let readouts = self.readouts();
+        self.menu.step(Event::Refresh { keep: None }, &mut |p: Option<Infallible>| p.is_none().then(|| style_page(&readouts)));
+    }
+
+    /// Ask for the next write when none is in flight and something changed since the last one.
+    fn flush(&mut self, fx: &mut Effects<'_, InnerHost>) {
+        if self.state.io.busy {
+            return;
+        }
+        if self.queue.is_empty() && self.dirty {
+            self.dirty = false;
+            self.queue = self.changes();
+        }
+        if !self.queue.is_empty() {
+            let value = self.queue.remove(0);
+            self.txn.save_local(&mut self.state.io, value, fx);
+        }
+    }
+
+    fn seat(&self, fx: &mut Effects<'_, InnerHost>) {
         fx.push(Fx::Deliver(MachineId::Instance(InstanceId(0)), Delivery::Screen(ScreenEvent::Enter(Enter::Fresh {
-            focus: FocusTarget::Elem(FocusKey { entry: self.entry, elem: self.state.selected }),
+            focus: FocusTarget::Elem(self.menu.seat(self.entry)),
         }))));
     }
 
@@ -253,57 +384,8 @@ impl SubtitleStylePage {
         fx.invalidate(plx_machine::present::Provenance::Input);
     }
 
-    /// Write every changed setting, one after another, or pop at once when nothing changed.
-    fn save(&mut self, fx: &mut Effects<'_, InnerHost>) {
-        if self.state.io.busy {
-            return;
-        }
-        self.queue = self.changes();
-        if self.queue.is_empty() {
-            self.pop(fx);
-            return;
-        }
-        self.save_next(fx);
-    }
-
-    fn save_next(&mut self, fx: &mut Effects<'_, InnerHost>) {
-        let value = self.queue.remove(0);
-        self.txn.save_local(&mut self.state.io, value, fx);
-        fx.invalidate(plx_machine::present::Provenance::Input);
-    }
-
-    /// Back pops; OK on a tab or on the confirm button saves.
-    fn activate(&mut self, elem: u32, fx: &mut Effects<'_, InnerHost>) -> Handled {
-        if elem == 0 {
-            self.pop(fx);
-        } else {
-            self.save(fx);
-        }
-        Handled::Yes
-    }
-
-    /// The focused element's tab, `None` while Back or the confirm button has focus.
-    fn focused_tab(&self) -> Option<usize> {
-        self.controls.as_ref().and_then(|c| c.tab_of(self.state.selected))
-    }
-
-    fn ratio(&self) -> &'static Ratio {
-        &RATIOS[(self.state.ratio as usize).min(RATIOS.len() - 1)]
-    }
-
-    /// Whether Up (`steps` 1) or Down (-1) would move the focused setting: `false` at the end of a range.
-    /// The lists (Font, Color, Aspect) wrap, so only Position and Size have an end.
-    fn can_step(&self, steps: i32) -> bool {
-        match self.field() {
-            Field::Position => self.position.stepped(steps) != self.position,
-            Field::Size => self.size.stepped(steps) != self.size,
-            Field::Font | Field::Color | Field::Aspect => true,
-        }
-    }
-
-    /// What the read-out says under the Font value when the face lacks the letters of the account's
-    /// subtitle language, so libass draws them in the bundled Noto faces and the pick changes nothing
-    /// for them (`plx_media::player::text_style::falls_back`). `None` with no subtitle language set.
+    /// What the Font row says under its name when the face lacks the letters of the account's subtitle
+    /// language (`plx_media::player::text_style::falls_back`). `None` with no subtitle language set.
     fn font_note(&self) -> Option<String> {
         let code = self.txn.prefs()?.subtitle_language.as_deref().filter(|code| !code.is_empty())?;
         let code = plx_plex::plex::languages::canonical(code);
@@ -311,14 +393,51 @@ impl SubtitleStylePage {
             .then(|| plx_os::i18n::msg::widgets_tracks_style_font_fallback(plx_plex::plex::languages::label(code)))
     }
 
-    /// The focused setting's value as the read-out under its tab says it.
     fn value(&self, field: Field) -> String {
         match field {
             Field::Position => plx_appkit::track_menu::subtitle_gap_label(self.position),
             Field::Size => plx_appkit::track_menu::subtitle_size_px_label(self.size),
-            Field::Font => plx_appkit::track_menu::subtitle_font_label(self.font).into(),
+            Field::Font => font_readout(self.font).into(),
             Field::Color => plx_appkit::track_menu::subtitle_tone_label(self.tone).into(),
+            Field::Scene => (self.scene().label)().into(),
             Field::Aspect => self.ratio().label.into(),
+        }
+    }
+
+    fn readouts(&self) -> Readouts {
+        let io = &self.state.io;
+        Readouts {
+            rows: FIELDS.map(|field| (self.value(field), self.steps(field))),
+            font_note: self.font_note(),
+            // a write in flight says nothing (they land at once); one that failed says so until the next lands
+            failed: (!io.busy && !io.status.is_empty()).then(|| io.status.clone()),
+        }
+    }
+
+    /// What the menu answered: a step moves a value, OK steps a list forward, a dismissal leaves the page.
+    fn run(&mut self, out: Out<Field>, fx: &mut Effects<'_, InnerHost>) {
+        match out {
+            Out::Stepped(field, by) => {
+                if self.step_field(field, by) {
+                    self.changed(field, fx);
+                }
+            }
+            // Position and Size are ranges, stepped with Left and Right only
+            Out::Picked(field @ (Field::Font | Field::Color | Field::Scene | Field::Aspect)) => {
+                if self.step_field(field, 1) {
+                    self.changed(field, fx);
+                }
+            }
+            Out::Dismiss => self.pop(fx),
+            Out::Picked(Field::Position | Field::Size) | Out::Stay | Out::Moved | Out::Edge => {}
+        }
+    }
+
+    /// The focused row, as the canon records it.
+    fn note_cursor(&mut self) {
+        if let Some(field) = self.menu.form().selected_id().copied() {
+            self.state.field = field.index() as u8;
+            self.state.selected = field.key().0;
         }
     }
 }
@@ -327,114 +446,86 @@ impl Machine<InnerHost> for SubtitleStylePage {
     type Ev = ScreenEvent<InnerHost>;
     fn step(&mut self, ev: &Self::Ev, cx: &Cx<'_, InnerHost>, fx: &mut Effects<'_, InnerHost>) -> Handled {
         self.inputs = cx.views.inputs.clone();
-        match ev {
-            ScreenEvent::Tick(t) => {
-                if self.txn.stale(&self.inputs.profile) {
-                    // The profile changed under the page: nothing here can be saved any more.
-                    self.txn.snapshot = None;
-                    self.txn.pending = None;
-                    self.state.io.busy = false;
-                    self.queue.clear();
-                    self.pop(fx);
-                    return Handled::Yes;
-                }
-                match self.txn.poll(&mut self.state.io, fx, &self.inputs.profile) {
-                    Landed::Saved if self.queue.is_empty() => self.pop(fx),
-                    Landed::Saved => self.save_next(fx),
-                    Landed::Changed => {
-                        // a failed write: the rest are not attempted, and the status says why
-                        self.queue.clear();
-                        fx.invalidate(plx_machine::present::Provenance::Landing(MachineId::Session));
-                    }
-                    Landed::Nothing => {}
-                }
-                if self.controls.is_none() {
-                    self.controls = Some(PreviewControls::with_confirm(FIELDS.iter().map(|f| f.label().to_string()), cx.measure));
-                }
-                if let Some(controls) = &mut self.controls {
-                    controls.update(&mut self.strip, self.state.field as usize, cx.focus.current.map(|k| k.elem), t.dt());
-                    if cx.focus.current.is_none() {
-                        self.state.selected = controls.seat(self.entry, self.state.field as usize).elem;
-                        self.focus(fx);
-                    }
-                }
-                Handled::Yes
+        if let ScreenEvent::Tick(_) = ev {
+            if self.txn.stale(&self.inputs.profile) {
+                // The profile changed under the page: nothing here can be saved any more.
+                self.txn.snapshot = None;
+                self.txn.pending = None;
+                self.state.io.busy = false;
+                self.queue.clear();
+                self.pop(fx);
+                return Handled::Yes;
             }
-            ScreenEvent::FocusMoved { to, .. } => {
-                self.state.selected = to.elem;
-                // A setting's tab is the one Up and Down change as soon as it has focus.
-                if let Some(field) = self.focused_tab() {
-                    self.state.field = field as u8;
-                }
-                fx.invalidate(plx_machine::present::Provenance::Input);
-                Handled::Yes
+            let landed = self.txn.poll(&mut self.state.io, fx, &self.inputs.profile);
+            if landed == Landed::Changed {
+                // a failed write: the rest are not attempted, and the rows say what is in force
+                self.queue.clear();
+                self.dirty = false;
             }
-            ScreenEvent::Activate(key) => self.activate(*key, fx),
-            ScreenEvent::PressCommit(_) => match cx.focus.current.filter(|key| key.entry == self.entry) {
-                Some(key) => self.activate(key.elem, fx),
-                None => Handled::No,
-            },
-            ScreenEvent::Input(InputEvent { kind: InputKind::Key { key: key @ (Key::Up | Key::Down), edge, .. }, .. })
-                if *edge != Edge::Up =>
-            {
-                if !self.state.io.busy && self.focused_tab().is_some() && self.step_field(if *key == Key::Up { 1 } else { -1 }) {
-                    fx.invalidate(plx_machine::present::Provenance::Input);
-                }
-                Handled::Yes
+            if landed != Landed::Nothing {
+                // the failure note comes or goes with the write that landed
+                self.rebuild();
+                fx.invalidate(plx_machine::present::Provenance::Landing(MachineId::Session));
             }
-            _ => Handled::No,
+            if landed != Landed::Changed {
+                self.flush(fx);
+            }
+            if cx.focus.current.is_none() {
+                self.seat(fx);
+            }
+        }
+        // The rest is the menu's: the springs and the cursor, the focus, OK and a click, BACK and the header,
+        // and Left and Right on a stepper.
+        let handled = match self.menu.on_screen(ev, cx, self.entry, fx, &mut plx_ui::menu::no_pages) {
+            Some(glued) => {
+                self.run(glued.out, fx);
+                glued.handled
+            }
+            None => Handled::No,
+        };
+        self.note_cursor();
+        if matches!(ev, ScreenEvent::Tick(_)) {
+            Handled::Yes
+        } else {
+            handled
         }
     }
 }
 
 impl Focusable<InnerHost> for SubtitleStylePage {
-    fn groups(&self, _cx: &Cx<'_, InnerHost>, out: &mut Vec<GroupSpec>) {
-        if let Some(controls) = &self.controls {
-            out.push(controls.group(GroupId(0)));
-        }
+    fn groups(&self, cx: &Cx<'_, InnerHost>, out: &mut Vec<GroupSpec>) {
+        self.menu.groups(GroupId(0), cx.measure, out);
     }
     fn group_of(&self, key: &u32, _cx: &Cx<'_, InnerHost>) -> Option<GroupId> {
-        self.controls.as_ref().filter(|c| c.contains(*key)).map(|_| GroupId(0))
+        self.menu.group_of(key, GroupId(0))
     }
     fn neighbour(&self, key: FocusKey<u32>, dir: Dir, _cx: &Cx<'_, InnerHost>) -> Step<u32> {
-        self.controls.as_ref().map_or(Step::Edge, |c| c.neighbour(key, dir))
+        self.menu.neighbour(self.entry, key, dir)
     }
-    fn place(&self, key: &u32, _cx: &Cx<'_, InnerHost>, _at: At) -> Option<Placed> {
-        self.controls.as_ref()?.place(*key)
+    fn place(&self, key: &u32, cx: &Cx<'_, InnerHost>, _at: At) -> Option<Placed> {
+        self.menu.place(key, cx.measure)
     }
     fn reconcile(&self, want: FocusKey<u32>, _cx: &Cx<'_, InnerHost>) -> FocusKey<u32> {
-        self.controls.as_ref().map_or(want, |c| c.reconcile(want, self.state.field as usize))
+        self.menu.reconcile(self.entry, want, GroupId(0))
     }
     fn seat(&self, _g: GroupId, _from: Placed, _cx: &Cx<'_, InnerHost>) -> FocusKey<u32> {
-        self.controls
-            .as_ref()
-            .map_or(FocusKey { entry: self.entry, elem: self.state.selected }, |c| c.seat(self.entry, self.state.field as usize))
+        self.menu.seat(self.entry)
     }
-    // The controls answer `back`, one tab per setting (`position`, `size`, `font`, `color`, `aspect`) and `save`.
+    /// Each row is named by its field (`position`, `size`, `font`, `color`, `scene`, `aspect`).
     fn a11y(&self, key: &u32, _cx: &Cx<'_, InnerHost>) -> Option<A11y<'_>> {
-        let controls = self.controls.as_ref().filter(|c| c.contains(*key))?;
-        Some(match controls.tab_of(*key).and_then(|i| FIELDS.get(i)) {
-            Some(field) => A11y::new(A11yPath::new().name(field.a11y_name()), Role::Tab).with_label(field.label()),
-            None if Some(*key) == controls.confirm_elem() => {
-                A11y::new(A11yPath::new().name("save"), Role::Button).with_label(plx_os::i18n::msg::settings_subtitle_style_save())
-            }
-            None => A11y::new(A11yPath::new().name("back"), Role::Button),
-        })
+        let form = self.menu.form();
+        plx_ui::geom::table_a11y(&form.table, Some(form), form.index_of_key(RowKey(*key))?)
     }
     fn a11y_elems(&self, g: GroupId, _cx: &Cx<'_, InnerHost>, out: &mut Vec<u32>) {
-        if let Some(controls) = self.controls.as_ref().filter(|_| g == GroupId(0)) {
-            out.extend(0..controls.len() as u32);
+        if g == GroupId(0) {
+            let form = self.menu.form();
+            out.extend(plx_ui::geom::table_elems(&form.table, Some(form)).filter_map(|i| form.key_at(i)).map(|k| k.0));
         }
     }
     fn a11y_find(&self, path: &A11yPath, _cx: &Cx<'_, InnerHost>) -> Option<u32> {
-        let controls = self.controls.as_ref()?;
-        let mut segs = path.segs();
-        match (segs.next(), segs.next()) {
-            (Some(Seg::Name("back")), None) => Some(0),
-            (Some(Seg::Name("save")), None) => controls.confirm_elem(),
-            (Some(Seg::Name(name)), None) => FIELDS.iter().position(|f| f.a11y_name() == name).map(|i| i as u32 + 1),
-            _ => None,
-        }
+        let form = self.menu.form();
+        let slot = plx_ui::geom::table_a11y_find(&form.table, Some(form), path)?;
+        form.key_at(slot).map(|k| k.0)
     }
 }
 
@@ -448,13 +539,21 @@ impl Screen<InnerHost> for SubtitleStylePage {
     fn crumb(&self, _cx: &Cx<'_, InnerHost>) -> Option<Cow<'_, str>> {
         Some(Cow::Borrowed(plx_os::i18n::msg::settings_audio_title()))
     }
-    fn prepare(&mut self, _b: &mut Budget, _cx: &Cx<'_, InnerHost>) {}
+    fn prepare(&mut self, _b: &mut Budget, cx: &Cx<'_, InnerHost>) {
+        self.menu.prepare(cx.measure);
+    }
+    fn pointer_held(&self) -> bool {
+        self.menu.pointer_held()
+    }
     fn draw(&mut self, f: &mut DrawFrame<'_, '_, InnerHost>) {
         let p = f.painter.alpha(f.page_alpha);
         let black = theme::scrim_black(1.0);
         p.rect(Rect::FULL, 0.0, black, black, 0.0);
-        p.ambient(picture_rect(self.ratio().aspect), 1.0, theme::SUBTITLE_SAMPLE_GROUND.map(|c| [c[0], c[1], c[2]]), false);
-
+        let picture = picture_rect(self.ratio().aspect);
+        match self.scene().key {
+            Some(key) => plx_ui::widgets::card(p, picture, Art::bundled(key), 0.0, false, 1.0, 0.0),
+            None => p.ambient(picture, 1.0, theme::SUBTITLE_SAMPLE_GROUND.map(|c| [c[0], c[1], c[2]]), false),
+        }
         plx_appkit::player_hud::draw_caption_sample(
             p,
             plx_os::i18n::msg::settings_subtitle_style_sample(),
@@ -464,79 +563,8 @@ impl Screen<InnerHost> for SubtitleStylePage {
             self.font,
             f.cx.measure,
         );
-
-        // what the read-out under the focused tab says, taken before the controls are borrowed to draw
-        let readout = self.focused_tab().map(|i| {
-            let note = (self.field() == Field::Font).then(|| self.font_note()).flatten();
-            (i, self.value(self.field()), self.can_step(1), self.can_step(-1), note)
-        });
-        let Some(controls) = &mut self.controls else { return };
-        let focused = f.cx.focus.current.map(|k| k.elem);
-        controls.draw(p, &self.strip, focused);
-        for elem in 0..controls.len() as u32 {
-            if let Some(at) = controls.place(elem) {
-                f.stop(p, plx_ui::screen::Stop {
-                    key: FocusKey { entry: self.entry, elem },
-                    rect: at.rect,
-                    rest_rect: at.rest_rect,
-                    clip: at.clip,
-                    hover: plx_ui::screen::Hover::Focus,
-                    activate: plx_ui::screen::Activate::Press,
-                });
-            }
-        }
-        let row_bottom = controls.place(0).map_or(plx_ui::consts::SAFE.y, |at| at.rect.y + at.rect.h);
-        if !self.state.io.status.is_empty() {
-            // What the save is doing, centred under the row in the tab's place.
-            if let Ok(cs) = std::ffi::CString::new(self.state.io.status.as_str()) {
-                Label::new(cs.as_ptr(), theme::size::BODY, theme::TEXT_PRIMARY)
-                    .h(HAlign::Center)
-                    .v(VAlign::CapTop)
-                    .bold()
-                    .draw(p, Rect::new(0.0, row_bottom + theme::space::MD, Rect::FULL.w, theme::size::BODY as f32));
-            }
-            return;
-        }
-        // The focused tab's value, hung under the tab between the chevrons Up and Down step it by: dimmed
-        // at the end of a range. Nothing while Back or the confirm button has focus.
-        let Some((i, value, up, down, note)) = readout else { return };
-        let Some(tab) = controls.tab_rect(i) else { return };
-        let Ok(value) = std::ffi::CString::new(value) else { return };
-        // under the Font value: the face lacks the letters of the account's subtitle language
-        let note = note.and_then(|n| std::ffi::CString::new(n).ok());
-        let glyph = theme::size::BODY as f32;
-        let text_h = theme::size::BODY as f32;
-        let note_h = theme::size::CAPTION as f32;
-        let mut items = vec![Item::new(glyph), Item::new(text_h), Item::new(glyph)];
-        if note.is_some() {
-            items.push(Item::new(note_h));
-        }
-        let stack = VStack::new(&items, theme::space::XS, Anchor::Top(row_bottom + theme::space::SM));
-        let centre = tab.x + tab.w * 0.5;
-        let ink = |on: bool| if on { theme::TEXT_PRIMARY } else { theme::TEXT_TERTIARY };
-        // as wide as the screen allows around the tab's centre, so the value is centred on the tab
-        let half = centre.min(Rect::FULL.w - centre);
-        for span in stack.placed() {
-            match span.i {
-                0 => plx_ui::icons::draw(p, Icon::ChevronUp, Rect::new(centre - glyph * 0.5, span.y, glyph, glyph), ink(up)),
-                1 => {
-                    Label::new(value.as_ptr(), theme::size::BODY, theme::TEXT_PRIMARY)
-                        .h(HAlign::Center)
-                        .v(VAlign::CapTop)
-                        .bold()
-                        .draw(p, Rect::new(centre - half, span.y, 2.0 * half, text_h));
-                }
-                2 => plx_ui::icons::draw(p, Icon::ChevronDown, Rect::new(centre - glyph * 0.5, span.y, glyph, glyph), ink(down)),
-                _ => {
-                    if let Some(note) = &note {
-                        Label::new(note.as_ptr(), theme::size::CAPTION, theme::TEXT_SECONDARY)
-                            .h(HAlign::Center)
-                            .v(VAlign::CapTop)
-                            .draw(p, Rect::new(centre - half, span.y, 2.0 * half, note_h));
-                    }
-                }
-            }
-        }
+        // the panel over the picture: its glass, its header, its rows and their stops
+        self.menu.draw(f, self.entry);
     }
     fn render(&self) -> RenderStrategy {
         RenderStrategy::Page
@@ -553,9 +581,10 @@ impl Screen<InnerHost> for SubtitleStylePage {
 pub(super) mod tests {
     use super::*;
     use super::super::tests::{context, drive, tick};
+    use plx_ui::a11y::Role;
 
-    /// **The page's controls name themselves**: `back`, one tab per setting and `save`, each found again by
-    /// its id (the registry's accessibility census, `registry::a11y_coverage`).
+    /// **The page's rows name themselves** by their field, each found again by its id (the registry's
+    /// accessibility census, `registry::a11y_coverage`); the header is a pointer target, not a row.
     pub(crate) fn subtitle_style_conforms() -> plx_ui::a11y::Namespaces {
         let mut page = SubtitleStylePage::new(EntryId(0), &crate::registry::capture_fixture());
         drive(&mut page, tick(), 1);
@@ -563,17 +592,19 @@ pub(super) mod tests {
         let namespaces = vec![plx_ui::a11y::conform::<InnerHost, _>(&page, &cx)];
         let mut keys = Vec::new();
         Focusable::<InnerHost>::a11y_elems(&page, GroupId(0), &cx, &mut keys);
-        assert_eq!(keys, [0, 1, 2, 3, 4, 5, 6]);
-        for (key, id, role) in
-            [(0, "back", Role::Button), (1, "position", Role::Tab), (3, "font", Role::Tab), (5, "aspect", Role::Tab), (6, "save", Role::Button)]
-        {
-            let a = Focusable::<InnerHost>::a11y(&page, &key, &cx).expect("a control projects");
+        assert_eq!(keys, [1, 2, 3, 4, 5, 6]);
+        for (key, id) in [(1, "position"), (2, "size"), (3, "font"), (4, "color"), (5, "scene"), (6, "aspect")] {
+            let a = Focusable::<InnerHost>::a11y(&page, &key, &cx).expect("a row projects");
             let want = A11yPath::parse_relative(id).unwrap();
-            assert_eq!((a.path.clone(), a.role), (want.clone(), role));
+            assert_eq!((a.path.clone(), a.role), (want.clone(), Role::Row));
             assert_eq!(Focusable::<InnerHost>::a11y_find(&page, &want, &cx), Some(key));
         }
-        assert_eq!(Focusable::<InnerHost>::a11y_find(&page, &A11yPath::parse_relative("scene").unwrap(), &cx), None);
+        assert_eq!(Focusable::<InnerHost>::a11y_find(&page, &A11yPath::parse_relative("save").unwrap(), &cx), None);
         namespaces
+    }
+
+    fn page() -> SubtitleStylePage {
+        SubtitleStylePage::new(EntryId(1), &crate::registry::capture_fixture())
     }
 
     #[test]
@@ -587,59 +618,151 @@ pub(super) mod tests {
         assert_eq!(picture_rect(16.0 / 9.0), Rect::FULL);
     }
 
-    /// Up and Down change the focused tab's setting only: position and size in px steps within their
-    /// ranges, font, colour and aspect ratio to the next choice, wrapping.
+    /// **The panel is the shared menu standing in the page**: the page's title is its header, its rows are
+    /// steppers in two sections (the saved settings, then the Preview), and it stands at the top right.
     #[test]
-    fn up_and_down_change_the_focused_setting_only() {
-        let mut page = SubtitleStylePage::new(EntryId(1), &crate::registry::capture_fixture());
-        let (position, size, font, tone) = (page.position, page.size, page.font, page.tone);
-        page.state.field = 1; // Size
-        page.size = SubtitleSize::Medium;
-        assert!(page.step_field(1));
-        assert_eq!(page.size.px(), 38);
-        assert_eq!((page.position, page.font, page.tone), (position, font, tone), "only the focused setting moves");
-        page.size = SubtitleSize::Large; // 45 px, between two even rungs
-        assert!(page.step_field(-1));
-        assert_eq!(page.size.px(), 44, "an odd named size steps to the nearer even rung");
-        page.size = SubtitleSize::from_px(SubtitleSize::MAX_PX);
-        assert!(!page.step_field(1), "the top of the size range");
-        assert!(!page.can_step(1) && page.can_step(-1), "the read-out dims the Up chevron at the top");
-
-        page.state.field = 0; // Position
-        page.position = SubtitlePosition::LOW;
-        assert!(page.step_field(-1));
-        assert_eq!(page.position.gap_px(), SubtitlePosition::LOW.gap_px() - SubtitlePosition::STEP_PX);
-        page.position = SubtitlePosition::HIGH;
-        assert!(!page.step_field(1), "the top of the ladder");
-
-        page.state.field = 2; // Font
-        page.font = *SubtitleFont::LADDER.last().unwrap();
-        page.step_field(1);
-        assert_eq!(page.font, SubtitleFont::LADDER[0], "the fonts wrap");
-
-        page.state.field = 3; // Color
-        page.tone = SubtitleTone::LADDER[0];
-        page.step_field(-1);
-        assert_eq!(page.tone, *SubtitleTone::LADDER.last().unwrap(), "the colours wrap");
-
-        page.state.field = 4; // Aspect
-        page.state.ratio = 0;
-        page.step_field(1);
-        assert_eq!(page.ratio().label, "1.85:1");
-        assert_eq!(page.size, SubtitleSize::from_px(SubtitleSize::MAX_PX), "the aspect ratio is not a setting");
-        let _ = size;
+    fn the_panel_is_a_titled_list_of_steppers_in_two_sections() {
+        let page = page();
+        assert_eq!(page.menu.header(), Some(plx_os::i18n::msg::settings_subtitle_style_title()));
+        assert_eq!(page.menu.surface(), plx_ui::menu::Surface::Page);
+        let table = &page.menu.form().table;
+        assert_eq!(table.sections.len(), 2);
+        assert_eq!(table.sections[0].rows.len(), SAVED_FIELDS);
+        assert_eq!(table.sections[1].header, plx_os::i18n::msg::settings_subtitle_style_preview());
+        assert!(table.sections.iter().flat_map(|s| &s.rows).all(|r| r.stepper.is_some()), "every row is a stepper");
+        assert_eq!(page.menu.form().selected_id(), Some(&Field::Position), "focus opens on the first row");
     }
 
-    /// Only what differs from the captured (and stored) settings is written; the aspect ratio never is.
+    /// The font note is a sentence, so it is a note row that wraps under the Font row (never a stop), and the
+    /// TV's own face reads out by its short name while the player's picker keeps the long one.
     #[test]
-    fn the_save_writes_only_the_settings_that_changed() {
-        let mut page = SubtitleStylePage::new(EntryId(1), &crate::registry::capture_fixture());
-        page.state.field = 4;
-        page.step_field(1);
-        assert_eq!(page.changes(), Vec::new(), "the aspect ratio is not a setting");
-        page.state.field = 1;
-        page.step_field(1);
-        assert_eq!(page.changes(), vec![Value::SubtitleSize(page.size)], "the size adds one write");
+    fn the_font_note_wraps_under_the_font_row_and_the_tvs_face_reads_short() {
+        let mut page = page();
+        page.font = SubtitleFont::LgDisplay;
+        let mut readouts = page.readouts();
+        assert_eq!(readouts.rows[Field::Font.index()].0, plx_os::i18n::msg::settings_subtitle_style_font_lg_display_short());
+        assert_ne!(
+            plx_os::i18n::msg::settings_subtitle_style_font_lg_display_short(),
+            plx_appkit::track_menu::subtitle_font_label(SubtitleFont::LgDisplay),
+            "the picker's name is the long one"
+        );
+        readouts.font_note = Some("No letters".into());
+        let mut menu: Menu<Infallible, Field, Field> = Menu::new(Host::Page, Class::Picker, BAND);
+        menu.step(Event::ReplaceRoot { slide: None }, &mut |p: Option<Infallible>| p.is_none().then(|| style_page(&readouts)));
+        let rows = &menu.form().table.sections[0].rows;
+        let font = Field::Font.index();
+        assert!(rows[font + 1].is_note() && rows[font + 1].label == "No letters", "the note follows the Font row");
+        assert!(!rows[font + 1].selectable(), "and is no stop");
+        assert!(rows[font].detail.is_empty(), "the Font row itself carries no sub-line");
+        assert_eq!(rows.len(), SAVED_FIELDS + 1);
+    }
+
+    /// Left and Right step the setting they are pressed on only: position and size in px steps within their
+    /// ranges (the chevron toward an end goes quiet), font, colour, scene and aspect ratio to the next choice,
+    /// wrapping.
+    #[test]
+    fn left_and_right_step_the_focused_setting_only() {
+        let mut page = page();
+        let (position, font, tone) = (page.position, page.font, page.tone);
+        page.size = SubtitleSize::Medium;
+        assert!(page.step_field(Field::Size, 1));
+        assert_eq!(page.size.px(), 38);
+        assert_eq!((page.position, page.font, page.tone), (position, font, tone), "only the stepped setting moves");
+        page.size = SubtitleSize::Large; // 45 px, between two even rungs
+        assert!(page.step_field(Field::Size, -1));
+        assert_eq!(page.size.px(), 44, "an odd named size steps to the nearer even rung");
+        page.size = SubtitleSize::from_px(SubtitleSize::MAX_PX);
+        assert!(!page.step_field(Field::Size, 1), "the top of the size range");
+        assert_eq!(page.steps(Field::Size), Steps { back: true, fwd: false }, "the forward chevron goes quiet at the top");
+
+        page.position = SubtitlePosition::LOW;
+        assert!(page.step_field(Field::Position, -1));
+        assert_eq!(page.position.gap_px(), SubtitlePosition::LOW.gap_px() - SubtitlePosition::STEP_PX);
+        page.position = SubtitlePosition::HIGH;
+        assert!(!page.step_field(Field::Position, 1), "the top of the ladder");
+
+        page.font = *SubtitleFont::LADDER.last().unwrap();
+        page.step_field(Field::Font, 1);
+        assert_eq!(page.font, SubtitleFont::LADDER[0], "the fonts wrap");
+        assert_eq!(page.steps(Field::Font), Steps::BOTH, "a list never ends");
+
+        page.tone = SubtitleTone::LADDER[0];
+        page.step_field(Field::Color, -1);
+        assert_eq!(page.tone, *SubtitleTone::LADDER.last().unwrap(), "the colours wrap");
+
+        page.state.ratio = 0;
+        page.step_field(Field::Aspect, 1);
+        assert_eq!(page.ratio().label, "1.85:1");
+        page.state.scene = (SCENES.len() - 1) as u8;
+        page.step_field(Field::Scene, 1);
+        assert_eq!(page.state.scene, 0, "the scenes wrap");
+        assert_eq!(page.size, SubtitleSize::from_px(SubtitleSize::MAX_PX), "the picture is not a setting");
+    }
+
+    /// **A step is written as it is made, and only a saved setting is**: the menu's `Stepped` answer moves the
+    /// value, re-declares the row's read-out and writes the setting; the scene and the aspect ratio never are.
+    #[test]
+    fn a_step_writes_the_setting_at_once_and_the_picture_is_never_written() {
+        let mut page = page();
+        let mut out = Vec::new();
+        let mut present = plx_machine::present::Present::new();
+        let mut fx = Effects::new(&mut out, MachineId::Instance(InstanceId(0)), &mut present);
+        page.run(Out::Stepped(Field::Aspect, 1), &mut fx);
+        page.run(Out::Picked(Field::Scene), &mut fx);
+        assert_eq!(page.changes(), Vec::new(), "the picture is not a setting");
+        assert!(!page.state.io.busy, "nothing to write");
+        let before = page.size;
+        page.run(Out::Stepped(Field::Size, 1), &mut fx);
+        assert_ne!(page.size, before);
+        assert!(page.state.io.busy, "the size is written at once");
+        let size_row = &page.menu.form().table.sections[0].rows[Field::Size.index()];
+        assert_eq!(size_row.value.as_deref(), Some(plx_appkit::track_menu::subtitle_size_px_label(page.size).as_str()), "the row reads the new value");
+        drop(fx);
+        assert_eq!(super::super::tests::preference_commands(&out), 1, "one write");
+    }
+
+    /// **A write that fails says so** in a note under the saved settings (the rows read what is in force), and the
+    /// next write that lands takes the note away.
+    #[test]
+    fn a_failed_write_says_so_under_the_settings_until_one_lands() {
+        let mut page = page();
+        let notes = |page: &SubtitleStylePage| page.menu.form().table.sections[0].rows.iter().filter(|r| r.is_note()).count();
+        for (ok, want) in [(false, 1), (true, 0)] {
+            let mut out = Vec::new();
+            let mut present = plx_machine::present::Present::new();
+            let mut fx = Effects::new(&mut out, MachineId::Instance(InstanceId(0)), &mut present);
+            page.run(Out::Stepped(Field::Size, 1), &mut fx);
+            drop(fx);
+            let Some(Fx::App(AppFx::Preferences(PreferenceCmd::Choose(plx_media::route::Choice::SubtitleSize(_), reply)))) =
+                out.into_iter().map(|e| e.fx).find(|f| matches!(f, Fx::App(AppFx::Preferences(_))))
+            else {
+                panic!("a size step writes")
+            };
+            assert_eq!(notes(&page), 0, "a write in flight says nothing");
+            reply.send(ok).unwrap();
+            drive(&mut page, tick(), Field::Size.key().0);
+            assert_eq!(notes(&page), want, "written: {ok}");
+            assert!(!page.state.io.busy);
+        }
+    }
+
+    /// OK steps a list forward and leaves a range alone; BACK and the header leave the page.
+    #[test]
+    fn ok_steps_a_list_forward_and_back_leaves() {
+        let mut page = page();
+        let mut out = Vec::new();
+        let mut present = plx_machine::present::Present::new();
+        let mut fx = Effects::new(&mut out, MachineId::Instance(InstanceId(0)), &mut present);
+        let (position, size) = (page.position, page.size);
+        page.run(Out::Picked(Field::Position), &mut fx);
+        page.run(Out::Picked(Field::Size), &mut fx);
+        assert_eq!((page.position, page.size), (position, size), "a range is not stepped by OK");
+        let font = page.font;
+        page.run(Out::Picked(Field::Font), &mut fx);
+        assert_ne!(page.font, font, "OK steps a list forward");
+        page.run(Out::Dismiss, &mut fx);
+        drop(fx);
+        assert!(out.iter().any(|e| matches!(e.fx, Fx::Nav(plx_machine::machine::NavOp::Pop))), "BACK pops the page");
     }
 
     /// **A face that lacks the account's subtitle language's letters says so** under the Font read-out:
@@ -649,7 +772,7 @@ pub(super) mod tests {
     fn a_font_without_the_subtitle_languages_letters_says_so() {
         use plx_plex::plex::account::AudioPreferences;
         let _serial = plx_base::testlock::serial();
-        let mut page = SubtitleStylePage::new(EntryId(1), &crate::registry::capture_fixture());
+        let mut page = page();
         page.font = SubtitleFont::Inter;
         assert_eq!(page.font_note(), None, "no account settings yet: nothing to say");
         for (code, said) in [("ar", true), ("fa", true), ("fi", false), ("", false)] {
@@ -678,5 +801,57 @@ pub(super) mod tests {
         };
         let page = SubtitleStylePage::new(EntryId(1), &inputs);
         assert_eq!((page.size, page.font), (own, SubtitleFont::Arimo));
+    }
+
+    /// **Every row, value and note of the panel fits it in every shipped language**, through the real builder
+    /// ([`style_form`]) at the width the menu sizes it to: each field's widest read-out, both ways a row can
+    /// stand at a range's end, and the Font note named for a long language.
+    #[test]
+    fn every_row_of_the_panel_fits_in_every_language() {
+        use plx_os::i18n::{language_on_this_thread_for_test, SHIPPED};
+        let _serial = plx_base::testlock::serial();
+        let mut out = Vec::new();
+        for language in SHIPPED {
+            let _guard = language_on_this_thread_for_test(language);
+            let mut page = page();
+            for size in [SubtitleSize::from_px(SubtitleSize::MIN_PX), SubtitleSize::from_px(SubtitleSize::MAX_PX)] {
+                for position in [SubtitlePosition::LOW, SubtitlePosition::HIGH] {
+                    for (i, font) in SubtitleFont::LADDER.iter().enumerate() {
+                        let (scene, tone, ratio) = (i % SCENES.len(), i % SubtitleTone::LADDER.len(), i % RATIOS.len());
+                        (page.size, page.position, page.font) = (size, position, *font);
+                        page.tone = SubtitleTone::LADDER[tone];
+                        (page.state.scene, page.state.ratio) = (scene as u8, ratio as u8);
+                        let mut readouts = page.readouts();
+                        readouts.font_note = Some(plx_os::i18n::msg::widgets_tracks_style_font_fallback(
+                            plx_plex::plex::languages::label("ar"),
+                        ));
+                        readouts.failed = Some(plx_os::i18n::msg::settings_playback_save_failed().into());
+                        let mut menu: Menu<Infallible, Field, Field> = Menu::new(Host::Page, Class::Picker, BAND);
+                        menu.step(Event::ReplaceRoot { slide: None }, &mut |p: Option<Infallible>| p.is_none().then(|| style_page(&readouts)));
+                        for e in menu.form().table.app_fit_failures_hugged(language.tag()) {
+                            if !out.contains(&e) {
+                                out.push(e);
+                            }
+                        }
+                    }
+                }
+            }
+            // every scene and colour name, not only the ones the sweep above paired with a font
+            for scene in 0..SCENES.len() {
+                for tone in SubtitleTone::LADDER {
+                    page.state.scene = scene as u8;
+                    page.tone = tone;
+                    let readouts = page.readouts();
+                    let mut menu: Menu<Infallible, Field, Field> = Menu::new(Host::Page, Class::Picker, BAND);
+                    menu.step(Event::ReplaceRoot { slide: None }, &mut |p: Option<Infallible>| p.is_none().then(|| style_page(&readouts)));
+                    for e in menu.form().table.app_fit_failures_hugged(language.tag()) {
+                        if !out.contains(&e) {
+                            out.push(e);
+                        }
+                    }
+                }
+            }
+        }
+        plx_ui::table::assert_no_fit_failures(&out);
     }
 }

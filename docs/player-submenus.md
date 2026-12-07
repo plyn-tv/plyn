@@ -15,7 +15,7 @@ and Audio & Subtitles (with the same Other languages drill-in as here), are on `
 and so are the player's Tracks and More menus: there is no per-popover code left.) The replay anchors were re-recorded for PR 2 and again for PR 5
 because the overlay's state shape changed on purpose. The Style page has since gained a Font picker and a
 **Style editor** row that opens Settings' **Subtitle style** page (`screens::preferences::subtitle_style`),
-where every caption setting is set in px steps over a sample frame.
+where every caption setting is stepped in a list panel over sample pictures.
 
 ## Behaviour
 

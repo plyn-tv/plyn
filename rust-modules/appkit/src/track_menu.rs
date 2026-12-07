@@ -1300,7 +1300,7 @@ impl TrackCore {
         }
         // The page where every setting is set over a still, a value between the rungs included: under
         // every renderer, since its Color reaches them all.
-        let editor = FormSection::new("").item(TrackRow::StyleEditor, RowKind::Button, (), Row::new(plx_os::i18n::msg::widgets_tracks_style_editor()));
+        let editor = FormSection::new("").item(TrackRow::StyleEditor, RowKind::Button, (), Row::new(plx_os::i18n::msg::settings_subtitle_style_editor()));
         Form::new().section(sec).section(editor)
     }
 
@@ -1805,7 +1805,7 @@ impl TrackMenuState {
             Out::Moved => TrackOk::Navigated,
             Out::Dismiss => TrackOk::Dismiss,
             Out::Edge => TrackOk::Edge,
-            Out::Stay | Out::Picked(()) => TrackOk::Inert,
+            Out::Stay | Out::Picked(()) | Out::Stepped(..) => TrackOk::Inert,
         }
     }
 
@@ -1879,7 +1879,7 @@ impl TrackMenuState {
             // Timing and Style are declared disabled (`Self::layout`) — the text is already in
             // the pixels — and so are Size/Position under an image or styled subtitle: OK on any
             // of them is a no-op, and so is OK on a row with no action.
-            Out::Stay | Out::Dismiss | Out::Edge => return TrackOk::Inert,
+            Out::Stay | Out::Dismiss | Out::Edge | Out::Stepped(..) => return TrackOk::Inert,
             // a Nav row opened its page
             Out::Moved => return TrackOk::Navigated,
             Out::Picked(()) => {}

@@ -269,6 +269,5 @@
   "widgets.live.playing": "En cours",
   "widgets.tracks.style_font": "Police",
   "widgets.tracks.style_font_fallback": "Pas de lettres pour {language} : affiché en Noto",
-  "widgets.tracks.style_font_fallback_note": "Cette police n’a pas de lettres pour {language} : elles s’affichent en Noto.",
-  "widgets.tracks.style_editor": "Éditeur de style"
+  "widgets.tracks.style_font_fallback_note": "Cette police n’a pas de lettres pour {language} : elles s’affichent en Noto."
 }

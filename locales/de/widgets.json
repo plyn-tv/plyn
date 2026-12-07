@@ -265,6 +265,5 @@
   "widgets.live.playing": "Läuft",
   "widgets.tracks.style_font": "Schrift",
   "widgets.tracks.style_font_fallback": "Keine Zeichen für {language}, Anzeige in Noto",
-  "widgets.tracks.style_font_fallback_note": "Diese Schrift hat keine Zeichen für {language}, sie werden in Noto angezeigt.",
-  "widgets.tracks.style_editor": "Stil-Editor"
+  "widgets.tracks.style_font_fallback_note": "Diese Schrift hat keine Zeichen für {language}, sie werden in Noto angezeigt."
 }

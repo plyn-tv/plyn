@@ -204,7 +204,7 @@ fn every_field_row_pushes_its_picker_and_nothing_else() {
             assert_eq!(preference_commands(&emitted), 0);
         }
     }
-    // Look's one row pushes the Subtitle style page
+    // Style's one row, Style editor, pushes the Subtitle style page
     let key = RowId::SubtitleStyle.key().0;
     let emitted = drive(&mut audio, ScreenEvent::Activate(key), key);
     assert_eq!(pushed(&emitted), vec![SettingsPage::SubtitleStyle]);
@@ -251,7 +251,7 @@ fn the_field_list_rereads_a_local_value_a_picker_committed() {
 }
 
 /// Every field belongs to exactly the page whose list shows it: the Audio & subtitles page lists
-/// its four account fields and the one Look row (Subtitle style, this app's own) and nothing else, the Video &
+/// its four account fields and the one Style row (Style editor, this app's own) and nothing else, the Video &
 /// playback page the rest of the local ones, so a picker's
 /// `kind()` (its crumb, its copy, whether it loads the Plex account) can never disagree with the
 /// list that opened it.
@@ -384,9 +384,9 @@ fn playback_rows_are_read_only_while_no_profile_is_seated() {
         let row = audio.form.index_of(&RowId::Field(field)).expect("the account row is listed");
         assert!(!disabled_rows(&audio)[row], "{field:?}: the account fields are not read-only");
     }
-    // …but the Look row (Subtitle style) is this app's own per-profile picks, read-only like the Playback rows.
+    // …but the Style row (Style editor) is this app's own per-profile picks, read-only like the Playback rows.
     let key = RowId::SubtitleStyle.key().0;
-    let row = audio.form.index_of(&RowId::SubtitleStyle).expect("the Look row is still listed");
+    let row = audio.form.index_of(&RowId::SubtitleStyle).expect("the Style editor row is still listed");
     assert!(disabled_rows(&audio)[row], "Subtitle style: dimmed");
     let ok = drive(&mut audio, ScreenEvent::Activate(key), key);
     let right = drive(&mut audio, right_at_edge(), key);
@@ -527,10 +527,10 @@ fn intro_and_credits_skip_rows_follow_their_grants_in_the_player_group() {
         "the skips stand in the Player group, ahead of Up next: {order:?}");
 }
 
-/// **Audio & subtitles is Audio, Subtitles and Look**: the account groups wait for the account, the Look
+/// **Audio & subtitles is Audio, Subtitles and Style**: the account groups wait for the account, the Style
 /// rows (this app's own) join them once the page has settled, and a loading page lists nothing.
 #[test]
-fn audio_and_subtitles_lists_audio_subtitles_and_look_once_the_page_has_settled() {
+fn audio_and_subtitles_lists_audio_subtitles_and_style_once_the_page_has_settled() {
     use plx_os::i18n::msg;
     let _serial = plx_base::testlock::serial();
     let prefs = AudioPreferences::default();
@@ -541,30 +541,30 @@ fn audio_and_subtitles_lists_audio_subtitles_and_look_once_the_page_has_settled(
     let by_header = |h: &str| groups.iter().find(|(x, _)| x == h).map(|(_, f)| f.clone()).unwrap();
     assert_eq!(by_header(msg::settings_audio_group_audio()), vec![PickerKind::AudioLanguage]);
     assert_eq!(by_header(msg::settings_audio_group_subtitles()), vec![PickerKind::SubtitleMode, PickerKind::SubtitleLanguage, PickerKind::ForcedSubtitles]);
-    assert_eq!(look_labels(&loaded), vec![msg::settings_subtitle_style_title().to_string()], "Look is the one Subtitle style row");
+    assert_eq!(style_labels(&loaded), vec![msg::settings_subtitle_style_editor().to_string()], "Style is the one Style editor row");
     // loading: nothing listed, so the first landing seats the page's top row
     assert!(fields_of(&FieldListInputs { busy: true, show_retry: true, ..inputs_of(Kind::AudioSubtitles, None) }).is_empty());
-    assert!(look_labels(&FieldListInputs { busy: true, show_retry: true, ..inputs_of(Kind::AudioSubtitles, None) }).is_empty());
+    assert!(style_labels(&FieldListInputs { busy: true, show_retry: true, ..inputs_of(Kind::AudioSubtitles, None) }).is_empty());
     assert!(fields_of(&inputs_of(Kind::AudioSubtitles, None)).is_empty());
-    // a failed load: Retry and the Look row (it never needed the account)
+    // a failed load: Retry and the Style editor row (it never needed the account)
     assert!(fields_of(&FieldListInputs { show_retry: true, ..inputs_of(Kind::AudioSubtitles, None) }).is_empty());
-    assert_eq!(look_labels(&FieldListInputs { show_retry: true, ..inputs_of(Kind::AudioSubtitles, None) }),
-        vec![msg::settings_subtitle_style_title().to_string()]);
+    assert_eq!(style_labels(&FieldListInputs { show_retry: true, ..inputs_of(Kind::AudioSubtitles, None) }),
+        vec![msg::settings_subtitle_style_editor().to_string()]);
 }
 
-/// The labels of the Look group's rows as the page builds them.
-fn look_labels(inputs: &FieldListInputs<'_>) -> Vec<String> {
+/// The labels of the Style group's rows as the page builds them.
+fn style_labels(inputs: &FieldListInputs<'_>) -> Vec<String> {
     let mut form: FormTable<RowId, Action, SettingsPage> = FormTable::new(BAND);
     form.set(field_form(inputs), None);
     form.table.sections.iter()
-        .filter(|section| section.header == plx_os::i18n::msg::settings_audio_group_look())
+        .filter(|section| section.header == plx_os::i18n::msg::settings_audio_group_style())
         .flat_map(|section| section.rows.iter().map(|row| row.label.to_string()))
         .collect()
 }
 
-/// The Retry button stands after the account groups and ahead of Look, and only for the account page.
+/// The Retry button stands after the account groups and ahead of Style, and only for the account page.
 #[test]
-fn the_retry_button_stands_between_the_account_groups_and_look() {
+fn the_retry_button_stands_between_the_account_groups_and_style() {
     let _serial = plx_base::testlock::serial();
     let mut form: FormTable<RowId, Action, SettingsPage> = FormTable::new(BAND);
     form.set(field_form(&FieldListInputs { show_retry: true, ..inputs_of(Kind::AudioSubtitles, None) }), None);
@@ -589,10 +589,10 @@ fn default_quality_reads_overridden_while_direct_play_is_forced() {
     assert_ne!(field_readout(PickerKind::Quality, Quality::Original, DirectPlayMode::Auto, None, crate::registry::empty_fixture()), "Overridden");
 }
 
-/// **The sentence each field-list row states**: a Playback row and a Look row their own explanation,
+/// **The sentence each field-list row states**: a Playback row and the Style editor row their own explanation,
 /// an account row, the Retry button and the Player HUD the page's, a status the page's whatever has
 /// focus, Default quality under Force the overridden sentence ahead of its own, and nobody seated the
-/// page's (Playback) or the unseated sentence (Look).
+/// page's (Playback) or the unseated sentence (Style).
 #[test]
 fn every_field_list_row_states_its_own_sentence() {
     use plx_os::i18n::msg;
@@ -606,7 +606,7 @@ fn every_field_list_row_states_its_own_sentence() {
         assert_eq!(sentence(Kind::Playback, Some(&RowId::Field(field)), false, false, &seated), field.copy(), "{field:?}");
     }
     assert_eq!(sentence(Kind::AudioSubtitles, Some(&RowId::SubtitleStyle), false, false, &seated), msg::settings_subtitle_style_copy(),
-        "the Look row states its own");
+        "the Style editor row states its own");
     assert_eq!(sentence(Kind::AudioSubtitles, Some(&RowId::SubtitleStyle), false, false, &Whose::Nobody), msg::settings_playback_unseated(),
         "and names the missing seat");
     for field in [PickerKind::AudioLanguage, PickerKind::SubtitleMode, PickerKind::SubtitleLanguage, PickerKind::ForcedSubtitles] {

@@ -3,25 +3,31 @@
 Settings has **Video & playback** and **Audio & subtitles** pages. **Video & playback** holds
 Video (quality, Direct Play, Dolby Vision, Playback engine), Player (skip interval, D-pad seeking, HDR overlay,
 intro and credits skip, Player HUD) and Up next (next episode, Continue Watching). Subtitle position,
-size, font and color live in the Look group of **Audio & subtitles**, on one **Subtitle style** page: this
-app's own settings, kept per profile and never sent to the account. The page (also opened by the Style
-editor row of the player's Subtitles > Style menu, which pauses the playback first; that menu's own Size,
-Position, Color and Font pickers are the quick way, `docs/player-submenus.md`) fills the screen with a
-sample frame generated in code (`theme::SUBTITLE_SAMPLE_GROUND`; the package carries no picture) at one of
-five aspect ratios (16:9, 1.85:1, 2.00:1, 2.39:1, 4:3) and draws a two-line sample subtitle over it exactly
-as the player draws a plain-text cue. Its top row is the shared preview chrome (a Back button, a tab per
-setting: Position, Size, Font, Color, Aspect, and a save button); Left and Right travel the tabs and Up and
-Down change the focused one, and the sample follows at once. Under the focused tab its value reads
-between an up and a down chevron, the one at the end of a range dimmed.
+size, font and color live in the Style group of **Audio & subtitles**, on one **Subtitle style** page (its row there
+is **Style editor**, the name the player's menu gives it too): this app's own settings, kept per profile and
+never sent to the account. The page (also opened by the Style editor row of the player's Subtitles > Style menu,
+which pauses the playback first; that menu's own Size, Position, Color and Font pickers are the quick way,
+`docs/player-submenus.md`) fills the screen with a
+sample picture and draws a two-line sample subtitle over it exactly as the player draws a plain-text cue. At
+the top right stands a list panel, the shared menu (`ui::menu::Host::Page`): frosted live glass over the
+page's own picture, under the header `‹ SUBTITLE STYLE` (its back mark, like BACK, leaves the page). Its
+rows are steppers (`RowKind::Stepper`): **Position**, **Size**, **Font** and **Color**, then a **Preview**
+section with **Scene** (Day, Night and Dusk, three bundled 1920x1080 pictures, or Neutral, a plain ground
+drawn in code, `theme::SUBTITLE_SAMPLE_GROUND`) and **Aspect** (16:9, 1.85:1, 2.00:1, 2.39:1, 4:3, the
+picture letterboxed or pillarboxed to it), which only change the picture and are never saved. Up and Down
+move between the rows; Left and Right step the focused row's value (a held key walks it), and OK steps a
+list (Font, Color, Scene, Aspect) forward; the sample follows at once. The focused row wears a `‹` and a `›`
+around its value, the one toward the end of a range dimmed.
 **Position** is the gap between the caption's last line and the picture's bottom edge, 10 to 420 px in
 10 px steps (the named Low, Middle and High are 100, 260 and 420); **Size** is the caption's px size,
 18 to 72 px in 2 px steps (the named Small to Huge are 28, 36, 45, 54 and 65 px); **Font** is Inter (the
 default), the television's own LG Display, or Arimo, a free font shipped with the app
 (`THIRD-PARTY-NOTICES.md` 2.3). A font that lacks the letters of the account's subtitle language says so
-under its value ("No Arabic letters, shown in Noto"): the player draws those letters in the bundled Noto
-faces (`docs/ass-subtitles.md`). What LG Display draws is read from the set's own font file at boot, so a
-set sold with other letters in it is judged by its own file; when the file cannot be read nothing is said.
-The save button saves every setting the page changed, Back leaves without saving. **Subtitle color** is White (the
+in a note under the Font row ("No Arabic letters, shown in Noto"): the player draws those letters in the
+bundled Noto faces (`docs/ass-subtitles.md`). What LG Display draws is read from the set's own font file at
+boot, so a set sold with other letters in it is judged by its own file; when the file cannot be read nothing
+is said. A change to the four settings is saved as it is made (the page has no save button; BACK leaves), and a write that
+fails says so in a note under the four settings until the next one lands. **Subtitle color** is White (the
 default, the look of every earlier build), Yellow (a bright yellow for readability) or one of five grays
 that only dim the caption for HDR. A color
 (yellow) is the default color of text subtitles (SubRip, WebVTT and the other text codecs), so a

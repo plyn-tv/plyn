@@ -147,7 +147,7 @@ impl Whose {
         let name = account.name.unwrap_or_else(|| plx_os::i18n::msg::settings_account_title().to_string());
         (profile.generation, Self::Profile(name))
     }
-    /// The rows that are this app's own per-profile picks (every Playback row, and the Look group of
+    /// The rows that are this app's own per-profile picks (every Playback row, and the Style group of
     /// Audio & subtitles) cannot be changed.
     fn read_only(&self) -> bool { *self == Self::Nobody }
 }
@@ -363,7 +363,7 @@ impl FormId for RowId {
             Self::Field(PickerKind::ForcedSubtitles) => 3,
             // Moved from the Playback list to the Audio & subtitles page, whose own keys 0-3 they
             // must not meet.
-            // The one Look row, on the number the first of the four it replaced (Size) held.
+            // The one Style row, on the number the first of the four it replaced (Size) held.
             Self::SubtitleStyle => 15,
             Self::Field(PickerKind::NextEpisode) => 4,
             Self::Field(PickerKind::SkipInterval) => 5,
@@ -537,7 +537,7 @@ impl PreferencesPage {
 
 /// **The groups of a field-list page** (Settings v2), in the order the page draws them: each is its
 /// header and the fields it can show. Video & playback is Video, Player and Up next; Audio &
-/// subtitles is Audio and Subtitles (both from the Plex account) and Look (this app's own).
+/// subtitles is Audio and Subtitles (both from the Plex account) and Style (this app's own).
 fn groups_of(kind: Kind) -> [(&'static str, &'static [PickerKind]); 3] {
     use plx_os::i18n::msg;
     match kind {
@@ -549,15 +549,15 @@ fn groups_of(kind: Kind) -> [(&'static str, &'static [PickerKind]); 3] {
         Kind::AudioSubtitles => [
             (msg::settings_audio_group_audio(), &[PickerKind::AudioLanguage]),
             (msg::settings_audio_group_subtitles(), &[PickerKind::SubtitleMode, PickerKind::SubtitleLanguage, PickerKind::ForcedSubtitles]),
-            // The Look group's one row is the Subtitle style page's (`field_form`), not a picker.
-            (msg::settings_audio_group_look(), &[]),
+            // The Style group's one row, Style editor, opens the Subtitle style page (`field_form`), not a picker.
+            (msg::settings_audio_group_style(), &[]),
         ],
     }
 }
 
 /// Whether the page lists `field` now: a marker skip only when the marker prefs are granted, an
 /// account field (Audio & subtitles' first two groups) only once a snapshot has loaded, and the
-/// Look rows (this app's own, so they never wait for the account) once the page has settled, with
+/// Style rows (this app's own, so they never wait for the account) once the page has settled, with
 /// its rows or its Retry (a failed load): a page still loading lists nothing, so the first landing
 /// seats its top row.
 fn shown(field: PickerKind, inputs: &FieldListInputs<'_>) -> bool {
@@ -580,14 +580,14 @@ fn fields_of(inputs: &FieldListInputs<'_>) -> Vec<PickerKind> {
 /// * a status (loading, a failed save) is the page's, which holds it, whatever row has focus;
 /// * the rows this app owns per profile say, with nobody seated, that a profile has to be chosen
 ///   (Playback's page sentence says so itself);
-/// * a Playback row, and the Look group, state their own explanation (the one their picker opens
+/// * a Playback row, and the Style group, state their own explanation (the one their picker opens
 ///   on); Default quality, overridden by Force Direct Play, says so first;
 /// * the account rows (Audio, Subtitles), the Retry button and the Player HUD row have none of their
 ///   own: the page's sentence.
 fn row_sentence<'a>(kind: Kind, id: Option<&RowId>, page: &'a str, status: bool, direct_play: DirectPlayMode, whose: &Whose) -> Cow<'a, str> {
     use plx_os::i18n::msg;
     if id == Some(&RowId::SubtitleStyle) && !status {
-        // The Look row: this app's own per-profile picks, so it names the missing seat as the field rows do.
+        // The Style editor row: this app's own per-profile picks, so it names the missing seat as the field rows do.
         return Cow::Borrowed(if *whose == Whose::Nobody { msg::settings_playback_unseated() } else { msg::settings_subtitle_style_copy() });
     }
     let Some(RowId::Field(field)) = id else { return Cow::Borrowed(page) };
@@ -714,7 +714,7 @@ fn field_form(inputs: &FieldListInputs<'_>) -> Form<RowId, Action, SettingsPage>
     let mut form = Form::new();
     for (index, (header, fields)) in groups_of(inputs.kind).into_iter().enumerate() {
         // The Audio & subtitles Retry button belongs to the account groups (the first two), so it
-        // stands after them, ahead of Look.
+        // stands after them, ahead of Style.
         if inputs.kind == Kind::AudioSubtitles && index == 2 {
             form = form.section(FormSection::new("").visible(!inputs.busy && inputs.show_retry).item(
                 RowId::Retry, RowKind::Button, Action::Retry,
@@ -738,12 +738,12 @@ fn field_form(inputs: &FieldListInputs<'_>) -> Form<RowId, Action, SettingsPage>
                 Row::new(msg::settings_hud_title()).chevron(true).dim(inputs.busy))
                 .disabled(inputs.read_only);
         }
-        // Look: the Subtitle style page, this app's own per-profile picks, so it never waits for the
+        // Style: the Style editor row opens the Subtitle style page, this app's own per-profile picks, so it never waits for the
         // account; listed once the page has settled, with its rows or its Retry (a page still loading
         // lists nothing, so the first landing seats its top row).
         if inputs.kind == Kind::AudioSubtitles && index == 2 && (inputs.prefs.is_some() || (inputs.show_retry && !inputs.busy)) {
             section = section.visible(true).item(RowId::SubtitleStyle, RowKind::Nav(SettingsPage::SubtitleStyle), Action::Open,
-                Row::new(msg::settings_subtitle_style_title()).chevron(true).dim(inputs.busy))
+                Row::new(msg::settings_subtitle_style_editor()).chevron(true).dim(inputs.busy))
                 .disabled(inputs.read_only);
         }
         form = form.section(section);

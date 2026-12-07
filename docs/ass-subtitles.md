@@ -4,7 +4,7 @@ Direct playback preserves the authored script: styles, positioned signs, overlap
 drawings, font attachments, movement and karaoke. A re-encode still burns the
 selected subtitle on the server; over a remux the app draws a sidecar, and an embedded track when
 the link is local and the Part is 1..=30000 kbps, and otherwise the server burns it. ASS/SSA retains its authored layout.
-The viewer's timing control applies to every subtitle, and so does a gray tone (the Color tab of
+The viewer's timing control applies to every subtitle, and so does a gray tone (the Color row of
 Settings > Audio & subtitles > Subtitle style, or the Color picker under Style in the player's Subtitles menu), which only dims
 the drawn bitmaps. A COLOR tone (Yellow) is different: it is the default colour of a synthesized
 text track (below), and in an authored ASS/SSA script (embedded, or a sidecar file, including a
@@ -78,7 +78,7 @@ order. Each Noto face answers to "PlxSubs" and "Inter" too, carries nothing Inte
 has Inter Bold's win-metric proportions, so authored ASS naming an unknown family falls to a face
 that has the script instead of the CJK default's missing-glyph boxes. Add order is load-bearing
 (Inter first). The files are read at each create and not kept. The viewer's typeface pick (the Font picker under
-Style in the player's Subtitles menu, or the Font tab of Settings > Audio & subtitles > Subtitle style) is the one
+Style in the player's Subtitles menu, or the Font row of Settings > Audio & subtitles > Subtitle style) is the one
 addition: its face (`pkg/subfont-arimo-bold.ttf`, or the set's own LG Display from `/usr/share/fonts`, about 13 MB)
 is read once per process and lent to libass by reference (`fonts::choice`, `plx_ass_add_font_borrowed`), and the
 synthesized style names its family at the em that gives Inter Bold's cap height (`text_style::FontFace`). A letter

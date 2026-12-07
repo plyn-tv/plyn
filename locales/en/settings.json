@@ -685,7 +685,11 @@
   },
   "settings.subtitle_style.font.lg_display": {
     "value": "LG Display (the TV's own)",
-    "description": "Subtitle style page, Font tab: the television's own system typeface (LG Display), used from the set itself."
+    "description": "The player's Subtitles > Style > Font picker: the television's own system typeface (LG Display), used from the set itself. The Subtitle style page's Font row shows settings.subtitle_style.font.lg_display.short instead."
+  },
+  "settings.subtitle_style.font.lg_display.short": {
+    "value": "LG Display (TV)",
+    "description": "A SHORT trailing value: the Font row of the Subtitle style page's list panel, between the step arrows, when the television's own typeface is chosen (the player's Font picker still uses the long settings.subtitle_style.font.lg_display). Keep the name LG Display as it is; the brackets say it is the TV's own font, as short as the language allows."
   },
   "settings.subtitle_style.font.arimo": {
     "value": "Arimo (Arial style)",
@@ -693,7 +697,11 @@
   },
   "settings.subtitle_style.title": {
     "value": "Subtitle style",
-    "description": "Settings row (Audio & Subtitles, Look group) and page title: the one page where the position, size, font and color of text subtitles are set over sample pictures. Also opened by Style in the player's Subtitles menu."
+    "description": "The Subtitle style page's title and the header of its list panel (drawn in capitals with a back mark): the one page where the position, size, font and color of text subtitles are set over sample pictures. Opened by the Style editor row in Settings and in the player's Subtitles > Style page."
+  },
+  "settings.subtitle_style.editor": {
+    "value": "Style editor",
+    "description": "The button that opens the Subtitle style page, where every caption setting is set over sample pictures (fine steps between the named sizes and positions, aspect-ratio previews): the last row of the player's Subtitles > Style page, and the one row of the Style group on Settings > Audio & subtitles. Short."
   },
   "settings.subtitle_style.copy": {
     "value": "Position, size, font and color of text subtitles, set on one page over sample pictures of several aspect ratios. Picture and styled subtitles keep their own look, though a gray dims them too. Also under Style in the player's Subtitles menu.",
@@ -733,11 +741,31 @@
   },
   "settings.subtitle_style.aspect": {
     "value": "Aspect",
-    "description": "Subtitle style page: tab label (one word if possible) for the sample picture's shape, its aspect ratio (16:9, 2.39:1, 4:3...). Up and Down on it show the next picture."
+    "description": "Subtitle style page: row name (one word if possible) in the Preview section for the sample picture's shape, its aspect ratio (16:9, 2.39:1, 4:3...). Left and Right show the next one."
   },
-  "settings.subtitle_style.save": {
-    "value": "Save",
-    "description": "Subtitle style page: the name a screen reader says for the check-mark button at the top right that saves every setting changed on the page and leaves it."
+  "settings.subtitle_style.preview": {
+    "value": "Preview",
+    "description": "Subtitle style page: header of the panel's second section, which holds the controls that only change the sample picture (Scene, Aspect) and are never saved. One short word if possible."
+  },
+  "settings.subtitle_style.scene": {
+    "value": "Scene",
+    "description": "Subtitle style page: row name for the sample picture shown behind the sample subtitle (Day, Night, Dusk, Neutral). Left and Right show the next one."
+  },
+  "settings.subtitle_style.scene.day": {
+    "value": "Day",
+    "description": "Subtitle style page, Scene row: a sample picture of a bright daytime landscape."
+  },
+  "settings.subtitle_style.scene.night": {
+    "value": "Night",
+    "description": "Subtitle style page, Scene row: a sample picture of a city at night."
+  },
+  "settings.subtitle_style.scene.dusk": {
+    "value": "Dusk",
+    "description": "Subtitle style page, Scene row: a sample picture of a sunset over water."
+  },
+  "settings.subtitle_style.scene.neutral": {
+    "value": "Neutral",
+    "description": "Subtitle style page, Scene row: a plain neutral background drawn by the app instead of a picture (agrees with 'scene' where the language has gender)."
   },
   "settings.subtitle_style.sample": {
     "value": "This is how your subtitles will look.\nMove them to where they read best.",
@@ -1711,9 +1739,9 @@
     "value": "Subtitles",
     "description": "Header of the second group on the Audio & subtitles page: subtitles mode, language and forced subtitles. One word."
   },
-  "settings.audio.group_look": {
-    "value": "Look",
-    "description": "Header of the third group on the Audio & subtitles page: how subtitles look (size and position). One short word."
+  "settings.audio.group_style": {
+    "value": "Style",
+    "description": "Header of the third group on the Audio & subtitles page, over its one row, Style editor: how subtitles look. The same word as Style in the player's Subtitles menu. One short word."
   },
   "settings.playback.overridden_value": {
     "value": "Overridden",

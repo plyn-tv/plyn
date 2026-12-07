@@ -269,6 +269,5 @@
   "widgets.live.playing": "Reproduciendo",
   "widgets.tracks.style_font": "Fuente",
   "widgets.tracks.style_font_fallback": "Sin letras de {language}: se muestra en Noto",
-  "widgets.tracks.style_font_fallback_note": "Esta fuente no tiene letras de {language}; se muestran en Noto.",
-  "widgets.tracks.style_editor": "Editor de estilo"
+  "widgets.tracks.style_font_fallback_note": "Esta fuente no tiene letras de {language}; se muestran en Noto."
 }

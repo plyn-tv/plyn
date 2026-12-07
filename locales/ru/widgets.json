@@ -273,6 +273,5 @@
   "widgets.live.playing": "Идёт",
   "widgets.tracks.style_font": "Шрифт",
   "widgets.tracks.style_font_fallback": "Нет букв для {language}: показ в Noto",
-  "widgets.tracks.style_font_fallback_note": "В этом шрифте нет букв для {language}, поэтому они показываются шрифтом Noto.",
-  "widgets.tracks.style_editor": "Редактор стиля"
+  "widgets.tracks.style_font_fallback_note": "В этом шрифте нет букв для {language}, поэтому они показываются шрифтом Noto."
 }

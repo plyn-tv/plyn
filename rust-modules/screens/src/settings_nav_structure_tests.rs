@@ -169,12 +169,12 @@ fn every_audio_and_subtitles_field_pushes_its_picker() {
     }
     let _restore = Restore(previous);
     let user = plx_plex::plex::session::UserRef { id: 7, uuid: "nav-structure-audio".into(), plex_tv_token: Some("synthetic-token".into()), ..Default::default() };
-    // seated: the Look rows (this app's own per-profile picks) are read-only for nobody
+    // seated: the Style rows (this app's own per-profile picks) are read-only for nobody
     plx_plex::plex::session::publish_seat_for_test(Some(user.clone()), 81, "nav-structure-stamp".into());
     let (_, snapshot) = PreferenceRequest::fixture_for_test(user, 81, AudioPreferences::default());
     let request = PreferenceRequest::capture().expect("the host captures the stamped fixture seat");
     let items = super::super::preferences::nav_items_for_test(super::super::preferences::Kind::AudioSubtitles, Some(&AudioPreferences::default()));
-    assert_eq!(items.len(), 5, "the four account fields and the Look group's Subtitle style row: {items:?}");
+    assert_eq!(items.len(), 5, "the four account fields and the Style group's Style editor row: {items:?}");
     assert!(items.iter().any(|(_, dest)| *dest == SettingsPage::SubtitleStyle), "{items:?}");
     assert_every_nav_item_pushes_exactly_its_dest("audio & subtitles", &items, &|| {
         let (mut d, mut rig, id) = consent_opened(SettingsPage::AudioSubtitles);
@@ -354,7 +354,7 @@ fn assert_a_pushed_picker_opens_on_its_checked_line_and_pops_to_its_row(
 /// its ladder, so a first-row seat is a red row:
 /// Video & playback (Quality, Direct play, Dolby Vision, Playback engine, HDR overlay, Next episode, Continue Watching,
 /// Skip interval, Instant D-pad seeking), Audio & subtitles (Audio language, Subtitle mode, Subtitle language,
-/// Forced subtitles; the Look group's one row, Subtitle style, opens a full-screen page, not a picker), the Settings root (Language). The Interface
+/// Forced subtitles; the Style group's one row, Style editor, opens a full-screen page, not a picker), the Settings root (Language). The Interface
 /// resolution picker is not in the table: its row exists only where the platform offers it.
 #[test]
 fn every_pushed_picker_opens_on_its_checked_line_and_pops_to_its_row() {

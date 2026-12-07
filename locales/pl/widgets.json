@@ -273,6 +273,5 @@
   "widgets.live.playing": "Odtwarzany",
   "widgets.tracks.style_font": "Czcionka",
   "widgets.tracks.style_font_fallback": "Brak liter dla {language}, wyświetlane w Noto",
-  "widgets.tracks.style_font_fallback_note": "Ta czcionka nie ma liter dla {language}, więc są wyświetlane w Noto.",
-  "widgets.tracks.style_editor": "Edytor stylu"
+  "widgets.tracks.style_font_fallback_note": "Ta czcionka nie ma liter dla {language}, więc są wyświetlane w Noto."
 }

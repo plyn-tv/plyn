@@ -265,6 +265,5 @@
   "widgets.live.playing": "Po luhet",
   "widgets.tracks.style_font": "Shkronja",
   "widgets.tracks.style_font_fallback": "Pa shkronja për {language}, shfaqet me Noto",
-  "widgets.tracks.style_font_fallback_note": "Ky font nuk ka shkronja për {language}, prandaj shfaqen me Noto.",
-  "widgets.tracks.style_editor": "Redaktori i stilit"
+  "widgets.tracks.style_font_fallback_note": "Ky font nuk ka shkronja për {language}, prandaj shfaqen me Noto."
 }

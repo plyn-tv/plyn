@@ -748,7 +748,7 @@
   },
   "widgets.tracks.style": {
     "value": "Style",
-    "description": "Subtitles tab of the player's track selector: the row that opens the Subtitle style page (position, size, font and color over sample pictures)."
+    "description": "Subtitles tab of the player's track selector: the row that opens the Style page (quick pickers for size, position, color and font, and the Style editor row)."
   },
   "widgets.tracks.style_size": {
     "value": "Size",
@@ -771,10 +771,6 @@
     "args": {
       "language": "str"
     }
-  },
-  "widgets.tracks.style_editor": {
-    "value": "Style editor",
-    "description": "Player > Subtitles > Style page: the last row, a button that opens Settings' Subtitle style page, where every caption setting is set over a sample frame (fine steps between the named sizes and positions, aspect-ratio previews). Short."
   },
   "widgets.tracks.style_position": {
     "value": "Position",

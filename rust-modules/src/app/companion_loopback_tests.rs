@@ -2188,14 +2188,8 @@ fn suite11_worker_epoch_discards_stale_proxy_and_pubsub_arrivals() {
         .recv_timeout(Duration::from_secs(3))
         .expect("ws connected");
 
-    let (gen, stale_proxy_epoch, stale_pubsub_epoch, proxy_tx, pubsub_tx) = match &rig.owner.resources {
-        super::Resources::Live(live) => (
-            live.generation,
-            live.proxy_epoch,
-            live.pubsub_epoch,
-            live.proxy_tx.clone(),
-            live.pubsub_tx.clone(),
-        ),
+    let (stale_proxy_epoch, stale_pubsub_epoch) = match &rig.owner.resources {
+        super::Resources::Live(live) => (live.proxy_epoch, live.pubsub_epoch),
         super::Resources::Disabled => panic!("expected live resources"),
     };
 
@@ -2205,28 +2199,16 @@ fn suite11_worker_epoch_discards_stale_proxy_and_pubsub_arrivals() {
     plx_plex::plex::set_current(sid_b);
     if let super::Resources::Live(live) = &mut rig.owner.resources {
         live.cfg.pubsub_override_url = None;
+        live.push_proxy_for_test(
+            sid_a,
+            stale_proxy_epoch,
+            br#"<MediaContainer><Command commandID="111" path="/player/playback/play" query="commandID=1" clientIdentifier="ctrl-11"/></MediaContainer>"#.to_vec(),
+        );
+        live.push_pubsub_for_test(
+            stale_pubsub_epoch,
+            br#"<MediaContainer><Command commandID="112" path="/player/playback/pause" query="commandID=2" clientIdentifier="ctrl-11"/></MediaContainer>"#.to_vec(),
+        );
     }
-
-    // Queue stale-epoch proxy + pubsub envelopes BEFORE the rotation pump.
-    proxy_tx
-        .try_send(super::Arrival {
-            generation: gen,
-            kind: super::ArrivalKind::ProxyEnvelope {
-                source_sid: sid_a,
-                worker_epoch: stale_proxy_epoch,
-                xml_bytes: br#"<MediaContainer><Command commandID="111" path="/player/playback/play" query="commandID=1" clientIdentifier="ctrl-11"/></MediaContainer>"#.to_vec(),
-            },
-        })
-        .expect("enqueue stale proxy");
-    pubsub_tx
-        .try_send(super::Arrival {
-            generation: gen,
-            kind: super::ArrivalKind::PubsubEnvelope {
-                worker_epoch: stale_pubsub_epoch,
-                xml_bytes: br#"<MediaContainer><Command commandID="112" path="/player/playback/pause" query="commandID=2" clientIdentifier="ctrl-11"/></MediaContainer>"#.to_vec(),
-            },
-        })
-        .expect("enqueue stale pubsub");
 
     let out1 = rig.pump(16, true, true, true, None);
     assert!(
@@ -2243,21 +2225,16 @@ fn suite11_worker_epoch_discards_stale_proxy_and_pubsub_arrivals() {
         super::Resources::Live(live) => {
             assert!(live.proxy_epoch > stale_proxy_epoch);
             assert!(live.pubsub_epoch > stale_pubsub_epoch);
+            live.push_proxy_for_test(
+                sid_b,
+                live.proxy_epoch,
+                br#"<MediaContainer><Command commandID="113" path="/player/playback/stop" query="commandID=3" clientIdentifier="ctrl-11"/></MediaContainer>"#.to_vec(),
+            );
             live.proxy_epoch
         }
         super::Resources::Disabled => panic!("expected live resources"),
     };
-
-    proxy_tx
-        .try_send(super::Arrival {
-            generation: gen,
-            kind: super::ArrivalKind::ProxyEnvelope {
-                source_sid: sid_b,
-                worker_epoch: current_proxy_epoch,
-                xml_bytes: br#"<MediaContainer><Command commandID="113" path="/player/playback/stop" query="commandID=3" clientIdentifier="ctrl-11"/></MediaContainer>"#.to_vec(),
-            },
-        })
-        .expect("enqueue current proxy");
+    let _ = current_proxy_epoch;
 
     let out2 = rig.pump(16, true, true, true, None);
     assert!(
@@ -2444,22 +2421,18 @@ fn suite13_proxy_reply_queue_retains_disconnect_when_inflight_saturated() {
     let (mut rig, _) = LoopbackRig::start_with_remote("tv-q-13", "Queue TV", None);
     let _ = owned_srv.recv_poll();
 
-    let (origin_epoch, proxy_tx, gen) = match &rig.owner.resources {
-        super::Resources::Live(live) => (live.proxy_epoch, live.proxy_tx.clone(), live.generation),
+    let origin_epoch = match &rig.owner.resources {
+        super::Resources::Live(live) => {
+            // Park 1 wait=1 proxy waiter (commandID="999") that will emit is_disconnect=true on teardown.
+            live.push_proxy_for_test(
+                owned_sid,
+                live.proxy_epoch,
+                br#"<MediaContainer><Command commandID="999" path="/player/timeline/poll" query="wait=1&amp;commandID=1" clientIdentifier="ctrl-13"/></MediaContainer>"#.to_vec(),
+            );
+            live.proxy_epoch
+        }
         super::Resources::Disabled => panic!("expected live resources"),
     };
-
-    // Park 1 wait=1 proxy waiter (commandID="999") that will emit is_disconnect=true on teardown.
-    proxy_tx
-        .try_send(super::Arrival {
-            generation: gen,
-            kind: super::ArrivalKind::ProxyEnvelope {
-                source_sid: owned_sid,
-                worker_epoch: origin_epoch,
-                xml_bytes: br#"<MediaContainer><Command commandID="999" path="/player/timeline/poll" query="wait=1&amp;commandID=1" clientIdentifier="ctrl-13"/></MediaContainer>"#.to_vec(),
-            },
-        })
-        .expect("park wait=1");
     rig.pump_until(16, 200, |o| o.active_waiter_count() == 1);
 
     // Saturate all 8 proxy_reply_inflight slots AND all 8 disconnect_reply_inflight slots.
@@ -2760,14 +2733,8 @@ fn suite17_remote_backpressure_reserves_batch_capacity_without_dropping_envelope
     let (mut rig, _) = LoopbackRig::start_with_remote("tv-bp-17", "Backpressure TV", None);
     let _ = owned_srv.recv_poll();
 
-    let (origin_epoch, pubsub_epoch, proxy_tx, pubsub_tx, gen) = match &rig.owner.resources {
-        super::Resources::Live(live) => (
-            live.proxy_epoch,
-            live.pubsub_epoch,
-            live.proxy_tx.clone(),
-            live.pubsub_tx.clone(),
-            live.generation,
-        ),
+    let (origin_epoch, pubsub_epoch) = match &rig.owner.resources {
+        super::Resources::Live(live) => (live.proxy_epoch, live.pubsub_epoch),
         super::Resources::Disabled => panic!("expected live resources"),
     };
 
@@ -2829,26 +2796,14 @@ fn suite17_remote_backpressure_reserves_batch_capacity_without_dropping_envelope
         ));
     }
     batch_xml.push_str("</MediaContainer>");
-    proxy_tx
-        .try_send(super::Arrival {
-            generation: gen,
-            kind: super::ArrivalKind::ProxyEnvelope {
-                source_sid: owned_sid,
-                worker_epoch: origin_epoch,
-                xml_bytes: batch_xml.into_bytes(),
-            },
-        })
-        .expect("enqueue 16-command proxy batch");
-    proxy_tx
-        .try_send(super::Arrival {
-            generation: gen,
-            kind: super::ArrivalKind::ProxyEnvelope {
-                source_sid: owned_sid,
-                worker_epoch: origin_epoch,
-                xml_bytes: br#"<MediaContainer><Command commandID="1799" path="/player/playback/play" query="commandID=2" clientIdentifier="ctrl-17"/></MediaContainer>"#.to_vec(),
-            },
-        })
-        .expect("enqueue second backpressured proxy envelope");
+    if let super::Resources::Live(live) = &rig.owner.resources {
+        live.push_proxy_for_test(owned_sid, origin_epoch, batch_xml.into_bytes());
+        live.push_proxy_for_test(
+            owned_sid,
+            origin_epoch,
+            br#"<MediaContainer><Command commandID="1799" path="/player/playback/play" query="commandID=2" clientIdentifier="ctrl-17"/></MediaContainer>"#.to_vec(),
+        );
+    }
 
     // Pump ONCE: first 16-command batch is admitted and fills pending_proxy_replies to 64;
     // second proxy envelope stays queued in proxy_rx (no Play effect, no reply yet).
@@ -2869,15 +2824,12 @@ fn suite17_remote_backpressure_reserves_batch_capacity_without_dropping_envelope
 
     // PubSub arrives via independent pubsub_rx and is NOT blocked by full PMS reply queue
     // or parked LAN HTTP waiters (proxy_waiter_count == 0).
-    pubsub_tx
-        .try_send(super::Arrival {
-            generation: gen,
-            kind: super::ArrivalKind::PubsubEnvelope {
-                worker_epoch: pubsub_epoch,
-                xml_bytes: br#"<MediaContainer><Command commandID="1800" path="/player/playback/pause" query="commandID=3" clientIdentifier="ctrl-ws-17"/></MediaContainer>"#.to_vec(),
-            },
-        })
-        .expect("enqueue pubsub envelope under pms backpressure");
+    if let super::Resources::Live(live) = &rig.owner.resources {
+        live.push_pubsub_for_test(
+            pubsub_epoch,
+            br#"<MediaContainer><Command commandID="1800" path="/player/playback/pause" query="commandID=3" clientIdentifier="ctrl-ws-17"/></MediaContainer>"#.to_vec(),
+        );
+    }
     let pubsub_out = rig.pump(16, true, true, true, None);
     assert!(
         pubsub_out
@@ -2905,6 +2857,172 @@ fn suite17_remote_backpressure_reserves_batch_capacity_without_dropping_envelope
     assert!(r1799.path.contains("commandID=1799"), "{}", r1799.path);
 
     drop(lan_waiters);
+    let off_out = rig.pump(16, false, true, true, None);
+    assert!(!off_out.active);
+    let _ = hold_poll.send(());
+    assert!(rig.owner.join_remote_for_test(Duration::from_secs(2)));
+    drop(rig.owner);
+    plx_plex::plex::reset_servers_for_test();
+}
+
+#[test]
+fn suite18_remote_drain_preserves_arrival_order_across_proxy_and_pubsub() {
+    let _serial = plx_base::testlock::serial();
+    plx_plex::plex::reset_servers_for_test();
+
+    let owned_srv = MockProxyServer::start();
+    let hold_poll = owned_srv.queue_poll_hold();
+    let owned_sid = plx_plex::plex::register_for_test(
+        "m-ord-18",
+        "127.0.0.1",
+        i32::from(owned_srv.port),
+        "tok-18",
+        "cid-18",
+    );
+    plx_plex::plex::describe_server(
+        owned_sid,
+        "Home 18",
+        "home-18",
+        plx_plex::plex::GrantEvidence::ours(),
+    );
+    plx_plex::plex::client_for(owned_sid)
+        .unwrap()
+        .set_link(plx_plex::plex::probe::Location::Local);
+    plx_plex::plex::set_current(owned_sid);
+
+    let (mut rig, _) = LoopbackRig::start_with_remote("tv-ord-18", "Order TV", None);
+    let _ = owned_srv.recv_poll();
+
+    let (origin_epoch, pubsub_epoch) = match &rig.owner.resources {
+        super::Resources::Live(live) => (live.proxy_epoch, live.pubsub_epoch),
+        super::Resources::Disabled => panic!("expected live resources"),
+    };
+
+    // 1. Proxy arrives first (Play), then PubSub arrives second (Pause) -> dispatch [Play, Pause].
+    if let super::Resources::Live(live) = &rig.owner.resources {
+        live.push_proxy_for_test(
+            owned_sid,
+            origin_epoch,
+            br#"<MediaContainer><Command commandID="181" path="/player/playback/play" query="commandID=1" clientIdentifier="ctrl-18"/></MediaContainer>"#.to_vec(),
+        );
+        live.push_pubsub_for_test(
+            pubsub_epoch,
+            br#"<MediaContainer><Command commandID="182" path="/player/playback/pause" query="commandID=2" clientIdentifier="ctrl-ws-18"/></MediaContainer>"#.to_vec(),
+        );
+    }
+    let out1 = rig.pump(16, true, true, true, None);
+    let cmds1: Vec<_> = out1
+        .effects
+        .iter()
+        .filter_map(|e| match e {
+            CompanionEffect::Playback(cmd) => Some(cmd.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(cmds1, vec![PlaybackCommand::Play, PlaybackCommand::Pause]);
+    let r181 = owned_srv.recv_response();
+    assert!(r181.path.contains("commandID=181"), "{}", r181.path);
+
+    // 2. PubSub arrives first (Play), then Proxy arrives second (Pause) -> dispatch [Play, Pause].
+    if let super::Resources::Live(live) = &rig.owner.resources {
+        live.push_pubsub_for_test(
+            pubsub_epoch,
+            br#"<MediaContainer><Command commandID="183" path="/player/playback/play" query="commandID=3" clientIdentifier="ctrl-ws-18"/></MediaContainer>"#.to_vec(),
+        );
+        live.push_proxy_for_test(
+            owned_sid,
+            origin_epoch,
+            br#"<MediaContainer><Command commandID="184" path="/player/playback/pause" query="commandID=4" clientIdentifier="ctrl-18"/></MediaContainer>"#.to_vec(),
+        );
+    }
+    let out2 = rig.pump(16, true, true, true, None);
+    let cmds2: Vec<_> = out2
+        .effects
+        .iter()
+        .filter_map(|e| match e {
+            CompanionEffect::Playback(cmd) => Some(cmd.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(cmds2, vec![PlaybackCommand::Play, PlaybackCommand::Pause]);
+    let r184 = owned_srv.recv_response();
+    assert!(r184.path.contains("commandID=184"), "{}", r184.path);
+
+    // 3. Blocked proxy headroom: earlier proxy Stop stays held while later PubSub Play bypasses.
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while rig.owner.proxy_reply_inflight.load(Ordering::Acquire) != 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for previous proxy reply worker to drop inflight guard"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let inflight_guards: Vec<_> = (0..super::MAX_PROXY_REPLY_INFLIGHT)
+        .map(|_| {
+            super::InflightGuard::try_acquire(
+                &rig.owner.proxy_reply_inflight,
+                super::MAX_PROXY_REPLY_INFLIGHT,
+            )
+            .expect("acquire inflight slot")
+        })
+        .collect();
+    let over_threshold = super::MAX_PENDING_PROXY_REPLIES - super::MAX_PROXY_COMMANDS + 1;
+    let mut fill_fx: Vec<CompanionEffect> = (0..over_threshold)
+        .map(|i| CompanionEffect::ProxyReply {
+            origin_sid: owned_sid,
+            origin_epoch,
+            is_disconnect: false,
+            proxy_cmd_id: Some(format!("ord18-{i}")),
+            client_id: Some("ctrl-18".to_owned()),
+            reply: super::HttpResponse {
+                status: 200,
+                reason: "OK",
+                content_type: "application/xml; charset=utf-8",
+                client_identifier: "tv-ord-18".to_owned(),
+                cors_origin: None,
+                cors_preflight: false,
+                body: b"<MediaContainer commandID=\"1\"/>".to_vec(),
+            },
+        })
+        .collect();
+    let _ = rig.owner.execute_io_effects(&mut fill_fx);
+    if let super::Resources::Live(live) = &rig.owner.resources {
+        live.push_proxy_for_test(
+            owned_sid,
+            origin_epoch,
+            br#"<MediaContainer><Command commandID="185" path="/player/playback/stop" query="commandID=5" clientIdentifier="ctrl-18"/></MediaContainer>"#.to_vec(),
+        );
+        live.push_pubsub_for_test(
+            pubsub_epoch,
+            br#"<MediaContainer><Command commandID="186" path="/player/playback/play" query="commandID=6" clientIdentifier="ctrl-ws-18"/></MediaContainer>"#.to_vec(),
+        );
+    }
+    let out3 = rig.pump(16, true, true, true, None);
+    let cmds3: Vec<_> = out3
+        .effects
+        .iter()
+        .filter_map(|e| match e {
+            CompanionEffect::Playback(cmd) => Some(cmd.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(cmds3, vec![PlaybackCommand::Play]);
+
+    rig.owner.pending_proxy_replies.clear();
+    drop(inflight_guards);
+    let out4 = rig.pump(16, true, true, true, None);
+    let cmds4: Vec<_> = out4
+        .effects
+        .iter()
+        .filter_map(|e| match e {
+            CompanionEffect::Playback(cmd) => Some(cmd.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(cmds4, vec![PlaybackCommand::Stop]);
+    let r185 = owned_srv.recv_response();
+    assert!(r185.path.contains("commandID=185"), "{}", r185.path);
+
     let off_out = rig.pump(16, false, true, true, None);
     assert!(!off_out.active);
     let _ = hold_poll.send(());

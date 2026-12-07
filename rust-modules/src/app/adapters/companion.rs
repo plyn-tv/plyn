@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, SocketAddrV4, SocketAddrV6, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -329,39 +329,46 @@ impl CompanionOwner {
 
         let mut remote_drained = 0usize;
         while remote_drained < MAX_COMPANION_REMOTE_DRAIN_PER_PUMP {
-            let pubsub_headroom = self
-                .pending_proxy_replies
-                .len()
-                .saturating_add(self.machine.proxy_waiter_count());
-            if pubsub_headroom > MAX_PENDING_PROXY_REPLIES {
-                break;
-            }
-            let next_pubsub = match &mut self.resources {
-                Resources::Disabled => None,
-                Resources::Live(live) => live.try_recv_pubsub(),
-            };
-            let Some(kind) = next_pubsub else {
-                break;
-            };
-            remote_drained += 1;
-            self.handle_arrival(now_ms, kind, &mut fx);
-            app_effects.extend(self.execute_io_effects(&mut fx));
-        }
-
-        while remote_drained < MAX_COMPANION_REMOTE_DRAIN_PER_PUMP {
-            let reserved = self
+            let proxy_admissible = self
                 .pending_proxy_replies
                 .len()
                 .saturating_add(MAX_PROXY_COMMANDS)
-                .saturating_add(self.machine.proxy_waiter_count());
-            if reserved > MAX_PENDING_PROXY_REPLIES {
-                break;
-            }
-            let next_proxy = match &mut self.resources {
+                .saturating_add(self.machine.proxy_waiter_count())
+                <= MAX_PENDING_PROXY_REPLIES;
+            let pubsub_admissible = self
+                .pending_proxy_replies
+                .len()
+                .saturating_add(self.machine.proxy_waiter_count())
+                <= MAX_PENDING_PROXY_REPLIES;
+
+            let next_remote = match &mut self.resources {
                 Resources::Disabled => None,
-                Resources::Live(live) => live.try_recv_proxy(),
+                Resources::Live(live) => {
+                    let pubsub_seq = if pubsub_admissible {
+                        live.peek_pubsub_seq()
+                    } else {
+                        None
+                    };
+                    let proxy_seq = if proxy_admissible {
+                        live.peek_proxy_seq()
+                    } else {
+                        None
+                    };
+                    match (pubsub_seq, proxy_seq) {
+                        (Some(ps), Some(px)) => {
+                            if ps <= px {
+                                live.take_peeked_pubsub()
+                            } else {
+                                live.take_peeked_proxy()
+                            }
+                        }
+                        (Some(_), None) => live.take_peeked_pubsub(),
+                        (None, Some(_)) => live.take_peeked_proxy(),
+                        (None, None) => None,
+                    }
+                }
             };
-            let Some(kind) = next_proxy else {
+            let Some(kind) = next_remote else {
                 break;
             };
             remote_drained += 1;
@@ -1113,10 +1120,13 @@ struct LiveNet {
     arrival_rx: Receiver<Arrival>,
     gdm_tx: SyncSender<Arrival>,
     gdm_rx: Receiver<Arrival>,
-    proxy_tx: SyncSender<Arrival>,
-    proxy_rx: Receiver<Arrival>,
-    pubsub_tx: SyncSender<Arrival>,
-    pubsub_rx: Receiver<Arrival>,
+    proxy_tx: SyncSender<(u64, Arrival)>,
+    proxy_rx: Receiver<(u64, Arrival)>,
+    pubsub_tx: SyncSender<(u64, Arrival)>,
+    pubsub_rx: Receiver<(u64, Arrival)>,
+    next_arrival_seq: Arc<AtomicU64>,
+    peeked_proxy: Option<(u64, ArrivalKind)>,
+    peeked_pubsub: Option<(u64, ArrivalKind)>,
     sub_cancel: Arc<AtomicBool>,
     proxy_reply_cancel: Arc<AtomicBool>,
     disconnect_reply_cancel: Arc<AtomicBool>,
@@ -1154,6 +1164,9 @@ impl LiveNet {
             proxy_rx,
             pubsub_tx,
             pubsub_rx,
+            next_arrival_seq: Arc::new(AtomicU64::new(0)),
+            peeked_proxy: None,
+            peeked_pubsub: None,
             sub_cancel: Arc::new(AtomicBool::new(false)),
             proxy_reply_cancel: Arc::new(AtomicBool::new(false)),
             disconnect_reply_cancel: Arc::new(AtomicBool::new(false)),
@@ -1230,6 +1243,8 @@ impl LiveNet {
             http.wake.wake();
             plx_base::task::join("comp-http", http.handle);
         }
+        self.peeked_proxy = None;
+        self.peeked_pubsub = None;
         while self.arrival_rx.try_recv().is_ok() {}
         while self.gdm_rx.try_recv().is_ok() {}
         while self.proxy_rx.try_recv().is_ok() {}
@@ -1241,6 +1256,7 @@ impl LiveNet {
     fn cancel_proxy_worker(&mut self) {
         self.active_proxy_sid = None;
         self.proxy_epoch = self.proxy_epoch.wrapping_add(1);
+        self.peeked_proxy = None;
         if let Some(handle) = self.proxy.take() {
             handle.cancel();
             #[cfg(test)]
@@ -1251,6 +1267,7 @@ impl LiveNet {
     fn cancel_pubsub_worker(&mut self) {
         self.active_pubsub_url = None;
         self.pubsub_epoch = self.pubsub_epoch.wrapping_add(1);
+        self.peeked_pubsub = None;
         if let Some(handle) = self.pubsub.take() {
             handle.cancel();
             #[cfg(test)]
@@ -1342,6 +1359,7 @@ impl LiveNet {
         #[cfg(test)]
         let exited_w = Arc::clone(&exited);
         let proxy_tx = self.proxy_tx.clone();
+        let next_arrival_seq = Arc::clone(&self.next_arrival_seq);
         let generation = self.generation;
         let worker_epoch = self.proxy_epoch;
 
@@ -1351,7 +1369,15 @@ impl LiveNet {
                 #[cfg(test)]
                 cond: exited_w,
             };
-            run_proxy_worker(generation, worker_epoch, sid, cancel_w, wake_w, proxy_tx);
+            run_proxy_worker(
+                generation,
+                worker_epoch,
+                sid,
+                cancel_w,
+                wake_w,
+                proxy_tx,
+                next_arrival_seq,
+            );
         });
         if spawned {
             self.active_proxy_sid = Some(sid);
@@ -1400,6 +1426,7 @@ impl LiveNet {
         #[cfg(test)]
         let exited_w = Arc::clone(&exited);
         let pubsub_tx = self.pubsub_tx.clone();
+        let next_arrival_seq = Arc::clone(&self.next_arrival_seq);
         let generation = self.generation;
         let worker_epoch = self.pubsub_epoch;
         let url_for_store = url.clone();
@@ -1419,6 +1446,7 @@ impl LiveNet {
                 wake_w,
                 outbox_w,
                 pubsub_tx,
+                next_arrival_seq,
             );
         });
         if spawned {
@@ -1496,10 +1524,13 @@ impl LiveNet {
         out
     }
 
-    fn try_recv_pubsub(&mut self) -> Option<ArrivalKind> {
+    fn peek_pubsub_seq(&mut self) -> Option<u64> {
+        if let Some((seq, _)) = self.peeked_pubsub {
+            return Some(seq);
+        }
         loop {
             match self.pubsub_rx.try_recv() {
-                Ok(arrival) => {
+                Ok((seq, arrival)) => {
                     if arrival.generation != self.generation {
                         continue;
                     }
@@ -1510,7 +1541,8 @@ impl LiveNet {
                         _ => false,
                     };
                     if epoch_ok {
-                        return Some(arrival.kind);
+                        self.peeked_pubsub = Some((seq, arrival.kind));
+                        return Some(seq);
                     }
                 }
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => return None,
@@ -1518,10 +1550,13 @@ impl LiveNet {
         }
     }
 
-    fn try_recv_proxy(&mut self) -> Option<ArrivalKind> {
+    fn peek_proxy_seq(&mut self) -> Option<u64> {
+        if let Some((seq, _)) = self.peeked_proxy {
+            return Some(seq);
+        }
         loop {
             match self.proxy_rx.try_recv() {
-                Ok(arrival) => {
+                Ok((seq, arrival)) => {
                     if arrival.generation != self.generation {
                         continue;
                     }
@@ -1532,12 +1567,61 @@ impl LiveNet {
                         _ => false,
                     };
                     if epoch_ok {
-                        return Some(arrival.kind);
+                        self.peeked_proxy = Some((seq, arrival.kind));
+                        return Some(seq);
                     }
                 }
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => return None,
             }
         }
+    }
+
+    fn take_peeked_pubsub(&mut self) -> Option<ArrivalKind> {
+        self.peeked_pubsub.take().map(|(_, kind)| kind)
+    }
+
+    fn take_peeked_proxy(&mut self) -> Option<ArrivalKind> {
+        self.peeked_proxy.take().map(|(_, kind)| kind)
+    }
+
+    #[cfg(test)]
+    fn push_proxy_for_test(
+        &self,
+        source_sid: plx_plex::plex::ServerId,
+        worker_epoch: u64,
+        xml_bytes: Vec<u8>,
+    ) {
+        let seq = self.next_arrival_seq.fetch_add(1, Ordering::Relaxed);
+        self.proxy_tx
+            .try_send((
+                seq,
+                Arrival {
+                    generation: self.generation,
+                    kind: ArrivalKind::ProxyEnvelope {
+                        source_sid,
+                        worker_epoch,
+                        xml_bytes,
+                    },
+                },
+            ))
+            .expect("enqueue test proxy arrival");
+    }
+
+    #[cfg(test)]
+    fn push_pubsub_for_test(&self, worker_epoch: u64, xml_bytes: Vec<u8>) {
+        let seq = self.next_arrival_seq.fetch_add(1, Ordering::Relaxed);
+        self.pubsub_tx
+            .try_send((
+                seq,
+                Arrival {
+                    generation: self.generation,
+                    kind: ArrivalKind::PubsubEnvelope {
+                        worker_epoch,
+                        xml_bytes,
+                    },
+                },
+            ))
+            .expect("enqueue test pubsub arrival");
     }
 }
 
@@ -2868,33 +2952,40 @@ fn run_proxy_worker(
     sid: plx_plex::plex::ServerId,
     cancel: Arc<AtomicBool>,
     wake_gate: Arc<(Mutex<bool>, Condvar)>,
-    proxy_tx: SyncSender<Arrival>,
+    proxy_tx: SyncSender<(u64, Arrival)>,
+    next_arrival_seq: Arc<AtomicU64>,
 ) {
     plx_base::eventlog::log("companion: proxy poll start");
     let mut poll_cmd_id: u64 = 0;
     let mut backoff_ms: u64 = PROXY_BACKOFF_BASE_MS;
     let mut overflow_logged = false;
-    let mut pending_envelope: Option<Vec<u8>> = None;
+    let mut pending_envelope: Option<(u64, Vec<u8>)> = None;
 
     while !cancel.load(Ordering::Acquire) {
-        if let Some(xml_bytes) = pending_envelope.take() {
-            match proxy_tx.try_send(Arrival {
-                generation,
-                kind: ArrivalKind::ProxyEnvelope {
-                    source_sid: sid,
-                    worker_epoch,
-                    xml_bytes,
+        if let Some((seq, xml_bytes)) = pending_envelope.take() {
+            match proxy_tx.try_send((
+                seq,
+                Arrival {
+                    generation,
+                    kind: ArrivalKind::ProxyEnvelope {
+                        source_sid: sid,
+                        worker_epoch,
+                        xml_bytes,
+                    },
                 },
-            }) {
+            )) {
                 Ok(()) => {
                     overflow_logged = false;
                     plx_machine::present::wake_from_worker();
                 }
-                Err(mpsc::TrySendError::Full(Arrival {
-                    kind: ArrivalKind::ProxyEnvelope { xml_bytes, .. },
-                    ..
-                })) => {
-                    pending_envelope = Some(xml_bytes);
+                Err(mpsc::TrySendError::Full((
+                    seq,
+                    Arrival {
+                        kind: ArrivalKind::ProxyEnvelope { xml_bytes, .. },
+                        ..
+                    },
+                ))) => {
+                    pending_envelope = Some((seq, xml_bytes));
                     if !overflow_logged {
                         overflow_logged = true;
                         plx_base::eventlog::log(
@@ -2916,23 +3007,30 @@ fn run_proxy_worker(
                 backoff_ms = PROXY_BACKOFF_BASE_MS;
                 poll_cmd_id = poll_cmd_id.saturating_add(1);
                 if !xml_bytes.is_empty() {
-                    match proxy_tx.try_send(Arrival {
-                        generation,
-                        kind: ArrivalKind::ProxyEnvelope {
-                            source_sid: sid,
-                            worker_epoch,
-                            xml_bytes,
+                    let seq = next_arrival_seq.fetch_add(1, Ordering::Relaxed);
+                    match proxy_tx.try_send((
+                        seq,
+                        Arrival {
+                            generation,
+                            kind: ArrivalKind::ProxyEnvelope {
+                                source_sid: sid,
+                                worker_epoch,
+                                xml_bytes,
+                            },
                         },
-                    }) {
+                    )) {
                         Ok(()) => {
                             overflow_logged = false;
                             plx_machine::present::wake_from_worker();
                         }
-                        Err(mpsc::TrySendError::Full(Arrival {
-                            kind: ArrivalKind::ProxyEnvelope { xml_bytes, .. },
-                            ..
-                        })) => {
-                            pending_envelope = Some(xml_bytes);
+                        Err(mpsc::TrySendError::Full((
+                            seq,
+                            Arrival {
+                                kind: ArrivalKind::ProxyEnvelope { xml_bytes, .. },
+                                ..
+                            },
+                        ))) => {
+                            pending_envelope = Some((seq, xml_bytes));
                             if !overflow_logged {
                                 overflow_logged = true;
                                 plx_base::eventlog::log(
@@ -3038,7 +3136,8 @@ fn run_pubsub_worker(
     cancel: Arc<AtomicBool>,
     wake_gate: Arc<(Mutex<bool>, Condvar)>,
     outbox_slot: Arc<Mutex<Option<plx_net::ws::Outbox>>>,
-    pubsub_tx: SyncSender<Arrival>,
+    pubsub_tx: SyncSender<(u64, Arrival)>,
+    next_arrival_seq: Arc<AtomicU64>,
 ) {
     let mut backoff_ms: u64 = PUBSUB_BACKOFF_BASE_MS;
     let mut overflow_logged = false;
@@ -3091,13 +3190,17 @@ fn run_pubsub_worker(
                 }
                 plx_net::ws::Event::Text(text) => {
                     if let Some(xml_bytes) = extract_pubsub_envelope(&text) {
-                        match pubsub_tx.try_send(Arrival {
-                            generation,
-                            kind: ArrivalKind::PubsubEnvelope {
-                                worker_epoch,
-                                xml_bytes,
+                        let seq = next_arrival_seq.fetch_add(1, Ordering::Relaxed);
+                        match pubsub_tx.try_send((
+                            seq,
+                            Arrival {
+                                generation,
+                                kind: ArrivalKind::PubsubEnvelope {
+                                    worker_epoch,
+                                    xml_bytes,
+                                },
                             },
-                        }) {
+                        )) {
                             Ok(()) => {
                                 overflow_logged = false;
                                 plx_machine::present::wake_from_worker();

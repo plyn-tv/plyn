@@ -706,6 +706,19 @@ impl CompanionOwner {
         self.reply_worker_pre_send_hook = hook;
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_proxy_poll_pre_hook_for_test(
+        &mut self,
+        hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) {
+        if let Resources::Live(live) = &mut self.resources {
+            *live
+                .proxy_poll_pre_hook
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = hook;
+        }
+    }
+
     fn reset_remote_tracking(&mut self) {
         self.last_server_roster_gen = None;
         self.last_server_facts_gen = None;
@@ -1287,6 +1300,8 @@ struct LiveNet {
     fail_remote_spawns: bool,
     #[cfg(test)]
     remote_spawn_attempts: u32,
+    #[cfg(test)]
+    proxy_poll_pre_hook: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
 }
 
 impl LiveNet {
@@ -1327,6 +1342,8 @@ impl LiveNet {
             fail_remote_spawns: false,
             #[cfg(test)]
             remote_spawn_attempts: 0,
+            #[cfg(test)]
+            proxy_poll_pre_hook: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -1513,6 +1530,8 @@ impl LiveNet {
         let arrival_order = Arc::clone(&self.arrival_order);
         let generation = self.generation;
         let worker_epoch = self.proxy_epoch;
+        #[cfg(test)]
+        let proxy_poll_pre_hook = Arc::clone(&self.proxy_poll_pre_hook);
 
         let spawned = plx_base::task::spawn_small("comp-proxy", move || {
             let _exit = ExitSignal {
@@ -1528,6 +1547,8 @@ impl LiveNet {
                 wake_w,
                 proxy_tx,
                 arrival_order,
+                #[cfg(test)]
+                proxy_poll_pre_hook,
             );
         });
         if spawned {
@@ -1727,6 +1748,14 @@ impl LiveNet {
         }
     }
 
+    /// Picks the next remote arrival while preserving local receipt `seq` order
+    /// across `proxy_rx` and `pubsub_rx` (and any older `retained_proxy` waiting
+    /// in the proxy worker) whenever `proxy_admissible` is `true`.
+    ///
+    /// Intentional backpressure policy: when `proxy_admissible` is `false` (PMS
+    /// reply headroom is exhausted or pending PMS replies are queued), admissible
+    /// Cloud PubSub commands bypass `proxy_rx` and `retained_proxy` so a stalled
+    /// PMS reply worker cannot starve one-way PubSub playback/navigation.
     fn next_admissible_remote(
         &mut self,
         pubsub_admissible: bool,
@@ -3245,6 +3274,7 @@ fn run_proxy_worker(
     wake_gate: Arc<(Mutex<bool>, Condvar)>,
     proxy_tx: SyncSender<(u64, Arrival)>,
     arrival_order: Arc<Mutex<ArrivalOrderState>>,
+    #[cfg(test)] proxy_poll_pre_hook: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
 ) {
     plx_base::eventlog::log("companion: proxy poll start");
     let _retained_guard = RetainedProxyGuard {
@@ -3305,6 +3335,16 @@ fn run_proxy_worker(
             break;
         };
         let poll_grant_epoch = client.grant_epoch();
+        #[cfg(test)]
+        {
+            let hook = proxy_poll_pre_hook
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         match plx_plex::plex::companion_proxy::poll_once(
             &client,
             poll_cmd_id,
@@ -3363,6 +3403,20 @@ fn run_proxy_worker(
             }
             plx_plex::plex::companion_proxy::ProxyPollOutcome::Cancelled => break,
             plx_plex::plex::companion_proxy::ProxyPollOutcome::StaleGrant => {
+                // Re-pointing an owned server publishes a new `Client` with the
+                // same `grant_epoch` and blanks the previous `Client` snapshot.
+                // Retry immediately with the refreshed client instead of exiting
+                // and bumping `proxy_epoch` (which would drop queued envelopes).
+                if !cancel.load(Ordering::Acquire)
+                    && is_owned_proxy_origin(sid)
+                    && plx_plex::plex::client_for(sid)
+                        .is_some_and(|c| c.has_token() && c.grant_epoch() == poll_grant_epoch)
+                {
+                    plx_base::eventlog::log(
+                        "companion: proxy poll server re-pointed; retrying with refreshed client",
+                    );
+                    continue;
+                }
                 plx_base::eventlog::log("companion: proxy poll stale grant");
                 break;
             }

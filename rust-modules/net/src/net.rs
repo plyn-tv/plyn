@@ -2264,6 +2264,32 @@ enum SinkMode<'s, 'a> {
     Stream(&'s StreamSink<'a>),
 }
 
+#[cfg(test)]
+static FALLBACK_WAIT_HOOK: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+struct FallbackWaitHookGuard;
+
+#[cfg(test)]
+impl FallbackWaitHookGuard {
+    fn install(tx: std::sync::mpsc::Sender<()>) -> Self {
+        *FALLBACK_WAIT_HOOK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(tx);
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for FallbackWaitHookGuard {
+    fn drop(&mut self) {
+        *FALLBACK_WAIT_HOOK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
 fn acquire_fallback_serial(
     cancel: Option<&AtomicBool>,
 ) -> Result<std::sync::MutexGuard<'static, ()>, RequestFailure> {
@@ -2280,6 +2306,14 @@ fn acquire_fallback_serial(
             Ok(guard) => return Ok(guard),
             Err(std::sync::TryLockError::Poisoned(e)) => return Ok(e.into_inner()),
             Err(std::sync::TryLockError::WouldBlock) => {
+                #[cfg(test)]
+                if let Some(tx) = FALLBACK_WAIT_HOOK
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                {
+                    let _ = tx.send(());
+                }
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
         }
@@ -4829,38 +4863,60 @@ mod request_tests {
             return;
         }
         let _tls_guard = SerialTlsGuard::force();
-        let _held = CURL_FALLBACK_SERIAL
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut held = Some(
+            CURL_FALLBACK_SERIAL
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
         let srv = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         srv.set_nonblocking(true).unwrap();
         let port = srv.local_addr().unwrap().port();
 
+        let (wait_tx, wait_rx) = std::sync::mpsc::channel();
+        let _wait_hook = FallbackWaitHookGuard::install(wait_tx);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+
         let cancel = Arc::new(AtomicBool::new(false));
-        let cancel_w = Arc::clone(&cancel);
-        let killer = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            cancel_w.store(true, Ordering::Release);
+        let cancel_req = Arc::clone(&cancel);
+        let worker = std::thread::spawn(move || {
+            let resp = request_cancellable(
+                &format!("https://127.0.0.1:{port}/player/proxy/response"),
+                &[],
+                "POST",
+                Some(b"<Response/>"),
+                API,
+                false,
+                None,
+                None,
+                &cancel_req,
+            );
+            let _ = done_tx.send(resp.is_none());
         });
-        let started = std::time::Instant::now();
-        let resp = request_cancellable(
-            &format!("https://127.0.0.1:{port}/player/proxy/response"),
-            &[],
-            "POST",
-            Some(b"<Response/>"),
-            API,
-            false,
-            None,
-            None,
-            &cancel,
-        );
-        let elapsed = started.elapsed();
-        killer.join().unwrap();
-        assert!(resp.is_none(), "cancelled wait on fallback lock must return None");
-        assert!(
-            elapsed < std::time::Duration::from_secs(1),
-            "fallback lock wait did not abort promptly on cancel: {elapsed:?}"
-        );
+
+        if wait_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .is_err()
+        {
+            drop(held.take());
+            let _ = worker.join();
+            panic!("worker never entered fallback lock wait loop");
+        }
+
+        // Trigger cancel while the main thread STILL holds CURL_FALLBACK_SERIAL.
+        cancel.store(true, Ordering::Release);
+        match done_rx.recv_timeout(std::time::Duration::from_secs(1)) {
+            Ok(is_none) => {
+                assert!(is_none, "cancelled wait on fallback lock must return None");
+                drop(held.take());
+                worker.join().unwrap();
+            }
+            Err(_) => {
+                // Release lock before joining so regression to a blocking lock fails cleanly without hanging.
+                drop(held.take());
+                let _ = worker.join();
+                panic!("fallback lock wait did not abort promptly on cancel while lock was held");
+            }
+        }
         assert!(
             matches!(srv.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
             "must never dial after aborting fallback lock wait"

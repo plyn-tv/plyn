@@ -3936,3 +3936,161 @@ fn suite24_cancelled_proxy_epoch_cannot_overwrite_retained_proxy() {
     assert!(matches!(err, Err(std::sync::mpsc::TrySendError::Full(_))));
     assert_eq!(order.lock().unwrap().retained_proxy, Some((2, 99)));
 }
+
+#[test]
+fn suite25_same_grant_server_repoint_preserves_proxy_worker_and_queued_envelopes() {
+    let _serial = plx_base::testlock::serial();
+    plx_plex::plex::reset_servers_for_test();
+
+    let srv_old = MockProxyServer::start();
+    let srv_new = MockProxyServer::start();
+    let sid = plx_plex::plex::register_for_test(
+        "m-repoint-25",
+        "127.0.0.1",
+        i32::from(srv_old.port),
+        "tok-repoint-25",
+        "cid-25",
+    );
+    plx_plex::plex::describe_server(
+        sid,
+        "Repoint 25",
+        "repoint-25",
+        plx_plex::plex::GrantEvidence::ours(),
+    );
+    plx_plex::plex::client_for(sid)
+        .expect("owned client")
+        .set_link(plx_plex::plex::probe::Location::Local);
+    plx_plex::plex::set_current(sid);
+    let g0 = plx_plex::plex::client_for(sid).unwrap().grant_epoch();
+
+    let (mut rig, _) = LoopbackRig::start_with_remote("tv-repoint-25", "TV", None);
+    let hold_old = srv_old.queue_poll_hold();
+    let _ = rig.pump(16, true, true, true, None);
+    let p0 = srv_old.recv_poll();
+    assert!(p0.path.contains("commandID=0"), "{}", p0.path);
+
+    let initial_epoch = match &rig.owner.resources {
+        super::Resources::Live(live) => live.proxy_epoch,
+        super::Resources::Disabled => panic!("expected live resources"),
+    };
+
+    // Pause right after run_proxy_worker snapshots client_old (grant g0) and before poll_once.
+    let (pre_entered_tx, pre_entered_rx) = mpsc::channel();
+    let (pre_release_tx, pre_release_rx) = mpsc::channel();
+    let pre_release_rx = Arc::new(std::sync::Mutex::new(pre_release_rx));
+    let armed = Arc::new(AtomicBool::new(true));
+    rig.owner.set_proxy_poll_pre_hook_for_test(Some(Arc::new(move || {
+        if armed.swap(false, Ordering::AcqRel) {
+            let _ = pre_entered_tx.send(());
+            let _ = pre_release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(3));
+        }
+    })));
+
+    let _ = hold_old.send(());
+    pre_entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("proxy worker paused before poll 1");
+
+    // Same-grant re-point: blanks client_old and publishes client_new for srv_new with grant == g0.
+    let sid2 = plx_plex::plex::register_for_test(
+        "m-repoint-25",
+        "127.0.0.1",
+        i32::from(srv_new.port),
+        "tok-repoint-25-new",
+        "cid-25",
+    );
+    assert_eq!(sid2, sid);
+    assert_eq!(plx_plex::plex::client_for(sid).unwrap().grant_epoch(), g0);
+
+    // Queue an envelope at initial_epoch while paused across the re-point, plus a new command on srv_new.
+    if let super::Resources::Live(live) = &rig.owner.resources {
+        live.push_proxy_for_test(
+            sid,
+            initial_epoch,
+            br#"<MediaContainer><Command commandID="250" path="/player/playback/play" query="commandID=1" clientIdentifier="ctrl-25"/></MediaContainer>"#.to_vec(),
+        );
+    }
+    srv_new.queue_poll_xml(
+        r#"<MediaContainer><Command commandID="251" path="/player/playback/pause" query="commandID=2" clientIdentifier="ctrl-25"/></MediaContainer>"#,
+    );
+    let hold_new = srv_new.queue_poll_hold();
+
+    // Release worker: poll_once(&client_old) hits StaleGrant without dialing srv_old, then retries
+    // directly onto srv_new preserving poll commandID=1 and proxy_epoch == initial_epoch.
+    let _ = pre_release_tx.send(());
+    srv_old.assert_no_poll(Duration::from_millis(60));
+    let p1 = srv_new.recv_poll();
+    assert!(p1.path.contains("commandID=1"), "{}", p1.path);
+    let p2 = srv_new.recv_poll();
+    assert!(p2.path.contains("commandID=2"), "{}", p2.path);
+
+    let mut observed = Vec::new();
+    for _ in 0..200 {
+        let out = rig.pump(16, true, true, true, None);
+        for fx in out.effects {
+            if let CompanionEffect::Playback(cmd) = fx {
+                observed.push(cmd);
+            }
+        }
+        if observed.len() >= 2 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(observed, vec![PlaybackCommand::Play, PlaybackCommand::Pause]);
+
+    match &rig.owner.resources {
+        super::Resources::Live(live) => {
+            assert_eq!(live.proxy_epoch, initial_epoch);
+        }
+        super::Resources::Disabled => panic!("expected live resources"),
+    }
+
+    let ra = srv_new.recv_response();
+    let rb = srv_new.recv_response();
+    let mut cmd_ids = vec![ra.path, rb.path];
+    cmd_ids.sort();
+    assert!(cmd_ids[0].contains("commandID=250"), "{}", cmd_ids[0]);
+    assert!(cmd_ids[1].contains("commandID=251"), "{}", cmd_ids[1]);
+
+    // Contrast: real grant revocation still exits the proxy worker on StaleGrant.
+    let (rev_entered_tx, rev_entered_rx) = mpsc::channel();
+    let (rev_release_tx, rev_release_rx) = mpsc::channel();
+    let rev_release_rx = Arc::new(std::sync::Mutex::new(rev_release_rx));
+    let rev_armed = Arc::new(AtomicBool::new(true));
+    rig.owner.set_proxy_poll_pre_hook_for_test(Some(Arc::new(move || {
+        if rev_armed.swap(false, Ordering::AcqRel) {
+            let _ = rev_entered_tx.send(());
+            let _ = rev_release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(3));
+        }
+    })));
+    let _ = hold_new.send(());
+    rev_entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("proxy worker paused before poll 3");
+    plx_plex::plex::revoke_for_profile_switch();
+    let _ = rev_release_tx.send(());
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let _ = rig.pump(16, true, true, true, None);
+        if let super::Resources::Live(live) = &rig.owner.resources {
+            if live.proxy.is_none() && live.proxy_epoch > initial_epoch {
+                break;
+            }
+        }
+        assert!(std::time::Instant::now() < deadline, "revoked proxy worker did not exit");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    rig.owner.set_proxy_poll_pre_hook_for_test(None);
+    assert!(rig.owner.join_remote_for_test(Duration::from_secs(2)));
+    rig.shutdown_and_drop();
+    plx_plex::plex::reset_servers_for_test();
+}

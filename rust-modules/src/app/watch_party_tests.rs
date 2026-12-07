@@ -655,6 +655,72 @@ mod room_player {
     }
 
     #[test]
+    fn a_speed_reload_is_timed_apart_from_seeks_and_leads_the_next_speed_change() {
+        let mut party = rig(Some(BASE));
+        guest_with_choice(&mut party, 1000);
+        clocked(&mut party, 1000);
+        let mut player = FakePlayer::on("m1", "11");
+        player.progress.paused = true;
+        party.pump_with(1100, &mut player);
+        playing_from(&mut party, &mut player, 8, "1");
+        player.progress.paused = false;
+        party.pump_with(1250, &mut player);
+        party.landing_ms = 600;
+        room_update(&mut party, 9, "playing", "1.5", 1_000_300);
+        party.pump_with(1300, &mut player);
+        party.pump_with(1350, &mut player);
+        assert_eq!(sped(&player, 1.5), 1);
+        player.progress.settled = false;
+        party.pump_with(2000, &mut player);
+        assert_eq!(party.rate_landing_ms, None, "still reloading");
+        player.progress.settled = true;
+        party.pump_with(3950, &mut player);
+        assert_eq!(party.rate_landing_ms, Some(2600));
+        for tick in [4000, 4050] {
+            party.pump_with(tick, &mut player);
+        }
+        room_update(&mut party, 10, "playing", "2", 1_003_100);
+        party.pump_with(4100, &mut player);
+        party.pump_with(4150, &mut player);
+        let room_ms = party.state().and_then(|state| state.room_position_ms(4150)).expect("clocked");
+        let at = player.runs.iter().rposition(|action| *action == PlayerAction::SetRate { rate: 2.0 }).expect("the room speed was set");
+        assert_eq!(player.runs.get(at + 1), Some(&PlayerAction::Seek { position_ms: room_ms + 250 + 2600 * 2 - 250 }), "{:?}", player.runs);
+    }
+
+    #[test]
+    fn a_speed_reload_cut_short_or_out_of_time_is_not_a_landing() {
+        let mut party = rig(Some(BASE));
+        guest_with_choice(&mut party, 1000);
+        clocked(&mut party, 1000);
+        let mut player = FakePlayer::on("m1", "11");
+        player.progress.paused = true;
+        party.pump_with(1100, &mut player);
+        playing_from(&mut party, &mut player, 8, "1");
+        player.progress.paused = false;
+        party.pump_with(1250, &mut player);
+        room_update(&mut party, 9, "playing", "1.5", 1_000_300);
+        party.pump_with(1300, &mut player);
+        party.pump_with(1350, &mut player);
+        player.progress.settled = false;
+        party.pump_with(11_400, &mut player);
+        player.progress.settled = true;
+        party.pump_with(11_450, &mut player);
+        assert_eq!(party.rate_landing_ms, None, "past the 10 s limit");
+
+        room_update(&mut party, 10, "playing", "2", 1_010_500);
+        party.pump_with(11_500, &mut player);
+        party.pump_with(11_550, &mut player);
+        assert_eq!(sped(&player, 2.0), 1);
+        player.progress.settled = false;
+        let file = player.file.take();
+        party.pump_with(11_600, &mut player);
+        player.file = file;
+        player.progress.settled = true;
+        party.pump_with(11_700, &mut player);
+        assert_eq!(party.rate_landing_ms, None, "the file closed under it");
+    }
+
+    #[test]
     fn a_room_speed_change_while_it_plays_reloads_once_at_the_room_position() {
         let mut party = rig(Some(BASE));
         guest_with_choice(&mut party, 1000);

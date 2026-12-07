@@ -217,8 +217,10 @@ whether the player page is up):
   past 1 s (SDK.md §11.2), and never nudges the speed: a speed change here is a reload, and the playback offers
   only the 0.25 steps of `PLAY_RATES`. The runtime sets the room's speed on the player itself when it changes,
   never while a command runs, rounded to the nearest one the playback offers; one that rounds to the current
-  speed changes nothing. While the room plays, the speed reload goes straight to the room's position with
-  the same lead, so the change costs one reload. A viewer's speed
+  speed changes nothing. While the room plays, the speed reload goes straight to the room's position, led
+  by the last speed reload's own landing time, so the change costs one reload. Speed reloads are timed
+  apart from seeks: one restarts the stream, and on a webOS 7 set it took about 2.6 s where a seek of the
+  same playback took 0.6 s. Until one is timed, the seek's time leads it. A viewer's speed
   pick reaches the room only when this playback offers that speed on the Feed backend; otherwise it changes
   nothing.
 - With a player attached, the viewer's PLAY, PAUSE, scrub, chapters, Skip Intro and speed ask the room

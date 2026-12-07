@@ -115,6 +115,8 @@ pub(crate) struct WatchParty {
     landing_ms: i64,
     seek_started: Option<(u64, i64)>,
     room_rate_set: Option<f64>,
+    rate_landing_ms: Option<i64>,
+    rate_reload_started: Option<i64>,
     pressed: VecDeque<i64>,
     #[cfg(any(test, feature = "devtriggers"))]
     watch_wanted: bool,
@@ -152,6 +154,8 @@ impl WatchParty {
             landing_ms: 0,
             seek_started: None,
             room_rate_set: None,
+            rate_landing_ms: None,
+            rate_reload_started: None,
             pressed: VecDeque::new(),
             #[cfg(any(test, feature = "devtriggers"))]
             watch_wanted: false,
@@ -194,6 +198,8 @@ impl WatchParty {
         self.landing_ms = 0;
         self.seek_started = None;
         self.room_rate_set = None;
+        self.rate_landing_ms = None;
+        self.rate_reload_started = None;
         self.pressed.clear();
         Ok(())
     }
@@ -470,6 +476,7 @@ impl WatchParty {
             let observed = player.observe();
             self.reads = Some(observed.reads);
             self.track(TrackerEvent::Observed { now_ms: self.now_ms, progress: observed.progress });
+            self.rate_reload_landed(observed.progress.settled);
             self.follow_room_rate(player);
         }
     }
@@ -481,7 +488,10 @@ impl WatchParty {
         }
         self.room_rate_set = Some(rate);
         match player.run(PlayerAction::SetRate { rate }) {
-            Ok(Some(_)) => self.join_the_room(player),
+            Ok(Some(_)) => {
+                self.rate_reload_started = Some(self.now_ms);
+                self.join_the_room(player);
+            }
             Ok(None) => {}
             Err(_) => plx_base::eventlog::log("watchparty: this playback cannot play the room's speed"),
         }
@@ -491,9 +501,22 @@ impl WatchParty {
         let Some(state) = self.party.as_ref().map(Party::state).filter(|_| self.room_moves()) else { return };
         let Some(room_ms) = state.room_position_ms(self.now_ms) else { return };
         let target_ms = room_ms.saturating_add(state.offset_ms).saturating_add(SEEK_LEAD_MS).max(0);
-        let seek = self.ahead_of_landing(PlayerAction::Seek { position_ms: target_ms });
+        let landing_ms = self.rate_landing_ms.unwrap_or(self.landing_ms);
+        let duration_ms = self.reads.as_ref().and_then(|reads| reads.duration_ms);
+        let rate = self.room_rate().unwrap_or(1.0);
+        let seek = PlayerAction::Seek { position_ms: ahead_ms(target_ms, landing_ms, rate, duration_ms) };
         if player.run(seek).is_err() {
             plx_base::eventlog::log("watchparty: the speed reload could not move to the room position");
+        }
+    }
+
+    fn rate_reload_landed(&mut self, settled: bool) {
+        let Some(since_ms) = self.rate_reload_started.filter(|_| settled) else { return };
+        self.rate_reload_started = None;
+        let took_ms = self.now_ms - since_ms;
+        if took_ms < COMMAND_LIMIT_MS {
+            self.rate_landing_ms = Some(took_ms);
+            plx_base::eventlog::log(&format!("watchparty: speed reload landed in {took_ms} ms"));
         }
     }
 
@@ -513,6 +536,7 @@ impl WatchParty {
         let Some(attached) = self.attached.take() else { return };
         self.reads = None;
         self.seek_started = None;
+        self.rate_reload_started = None;
         self.pressed.clear();
         self.track(TrackerEvent::Detached);
         self.call(tick, Request::DetachPlayer { player: Some(attached.player) });

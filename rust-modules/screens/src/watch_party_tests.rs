@@ -10,17 +10,17 @@ fn keys(form: &Form<RowId, Act, SettingsPage>) -> Vec<RowId> {
 
 #[test]
 fn outside_a_room_the_page_offers_create_and_join_and_neither_while_connecting() {
-    assert_eq!(keys(&party_form(&outside())), [RowId::Create, RowId::Join]);
+    assert_eq!(keys(&party_form(&outside(), "")), [RowId::Create, RowId::Join]);
     let connecting = PartyView { phase: Phase::Connecting, ..outside() };
-    assert_eq!(keys(&party_form(&connecting)), [], "both rows stay drawn but take no focus");
+    assert_eq!(keys(&party_form(&connecting, "")), [], "both rows stay drawn but take no focus");
     let ended = PartyView { phase: Phase::Ended(plx_appkit::watch_party::Ending::Expired), ..outside() };
-    assert_eq!(keys(&party_form(&ended)), [RowId::Create, RowId::Join]);
+    assert_eq!(keys(&party_form(&ended, "")), [RowId::Create, RowId::Join]);
 }
 
 #[test]
 fn in_a_room_the_page_offers_leave() {
     for phase in [Phase::Room, Phase::Reconnecting] {
-        assert_eq!(keys(&party_form(&PartyView { phase, ..outside() })), [RowId::Leave]);
+        assert_eq!(keys(&party_form(&PartyView { phase, ..outside() }, "")), [RowId::Leave]);
     }
 }
 
@@ -32,7 +32,7 @@ fn the_sentence_says_what_the_page_is_doing() {
     assert_eq!(sentence(&PartyView { failure: full, ..outside() }), msg::watch_party_refused_relay_full());
     let joined = Some(Failure { asked: Asked::Join, refusal: Refusal::NotFound });
     assert_eq!(sentence(&PartyView { failure: joined, ..outside() }), msg::watch_party_copy(), "the join page says its own");
-    assert_eq!(sentence(&PartyView { failure: full, phase: Phase::Room, ..outside() }), msg::watch_party_copy());
+    assert_eq!(sentence(&PartyView { failure: full, phase: Phase::Room, ..outside() }), msg::watch_party_room_copy_guest(), "a refused create says nothing in a room");
 }
 
 #[test]
@@ -96,9 +96,10 @@ fn every_row_fits_its_column_and_the_code_fits_the_table_in_every_language() {
     let mut out = Vec::new();
     for language in SHIPPED {
         let _guard = language_on_this_thread_for_test(language);
-        for view in [outside(), PartyView { phase: Phase::Room, ..outside() }] {
+        let rooms = [room_page::room(true, plx_appkit::watch_party::Here::Mismatch { delta_ms: -134_000 }), room_page::room(false, plx_appkit::watch_party::Here::Away)];
+        for view in [outside(), PartyView { phase: Phase::Room, ..outside() }].into_iter().chain(rooms) {
             let mut form = FormTable::page(BAND);
-            form.set(party_form(&view), None);
+            form.set(party_form(&view, "1:23:45"), None);
             out.extend(form.table.app_fit_failures(frame_w, language.tag()));
         }
         for title in [msg::watch_party_title(), msg::watch_party_join_title()] {
@@ -109,4 +110,100 @@ fn every_row_fits_its_column_and_the_code_fits_the_table_in_every_language() {
         }
     }
     plx_ui::table::assert_no_fit_failures(&out);
+}
+
+mod room_page {
+    use super::*;
+    use plx_appkit::watch_party::{Here, Person, RoomClock, RoomMedia, Status};
+
+    fn person(name: &str, you: bool, host: bool, status: Option<Status>) -> Person {
+        Person { peer: name.to_lowercase(), name: name.to_owned(), you, host, status }
+    }
+
+    pub(super) fn room(host: bool, here: Here) -> PartyView {
+        PartyView {
+            phase: Phase::Room,
+            code: "K7M-Q2X".to_owned(),
+            host,
+            people: vec![
+                person("Sam", true, host, Some(Status::NotWatching)),
+                person("Anna", false, !host, Some(Status::Playing)),
+                person("Ben", false, false, Some(Status::Joining)),
+            ],
+            media: Some(RoomMedia { title: "Sintel".to_owned(), year: Some(2010), episode: None, duration_ms: Some(888_000) }),
+            here,
+            clock: Some(RoomClock { position_ms: 446_000, running: false, rate: 1.0, at_tick: 0 }),
+            ..PartyView::default()
+        }
+    }
+
+    fn ids(view: &PartyView) -> Vec<RowId> {
+        let mut table = FormTable::page(BAND);
+        table.set(party_form(view, "7:26"), None);
+        (0..table.table.n_rows() as usize).filter_map(|i| table.id_at(i).copied()).collect()
+    }
+
+    #[test]
+    fn a_guest_sees_the_way_back_the_people_and_leave_only() {
+        assert_eq!(ids(&room(false, Here::Away)), [RowId::Watch, RowId::Person(0), RowId::Person(1), RowId::Leave]);
+        assert_eq!(ids(&room(false, Here::Watching)), [RowId::Person(0), RowId::Person(1), RowId::Leave]);
+        assert_eq!(ids(&room(false, Here::Mismatch { delta_ms: -134_000 })), [RowId::PlayAnyway, RowId::DontPlay, RowId::Person(0), RowId::Person(1), RowId::Leave]);
+        assert_eq!(ids(&room(false, Here::NoCopy)), [RowId::SearchAgain, RowId::Person(0), RowId::Person(1), RowId::Leave]);
+    }
+
+    #[test]
+    fn the_host_also_has_the_room_switches_and_end_last() {
+        assert_eq!(
+            ids(&room(true, Here::Watching)),
+            [RowId::Person(0), RowId::Person(1), RowId::Control, RowId::Lock, RowId::Leave, RowId::End]
+        );
+    }
+
+    #[test]
+    fn the_host_makes_host_only_of_another_person_who_is_in() {
+        let host = room(true, Here::Watching);
+        let flags: Vec<bool> = host.people.iter().map(|p| room::makes_host(&host, p)).collect();
+        assert_eq!(flags, [false, true, false]);
+        let guest = room(false, Here::Watching);
+        assert!(guest.people.iter().all(|p| !room::makes_host(&guest, p)));
+        assert_eq!(row_sentence(&host, Some(RowId::Person(1))), Some(msg::watch_party_make_host_sentence("Anna")));
+        assert_eq!(row_sentence(&guest, Some(RowId::Person(1))), None);
+        assert_eq!(row_sentence(&host, Some(RowId::End)).as_deref(), Some(msg::watch_party_end_sentence()));
+    }
+
+    #[test]
+    fn the_switches_ask_for_the_opposite_of_the_room_s_rule() {
+        let open = room(true, Here::Watching);
+        assert_eq!(request_of(Act::Control, &open), Some(WatchPartyReq::EveryoneControls(true)));
+        assert_eq!(request_of(Act::Lock, &open), Some(WatchPartyReq::Lock(true)));
+        let set = PartyView { everyone_controls: true, locked: true, ..open };
+        assert_eq!(request_of(Act::Control, &set), Some(WatchPartyReq::EveryoneControls(false)));
+        assert_eq!(request_of(Act::Lock, &set), Some(WatchPartyReq::Lock(false)));
+        assert_eq!(request_of(Act::PlayAnyway, &set), Some(WatchPartyReq::AcceptMismatch));
+        assert_eq!(request_of(Act::DontPlay, &set), Some(WatchPartyReq::DeclineMismatch));
+        assert_eq!(request_of(Act::End, &set), Some(WatchPartyReq::End));
+        assert_eq!(request_of(Act::Watch, &set), None, "the loop opens the copy");
+        assert_eq!(request_of(Act::MakeHost(1), &set), None, "asked first");
+    }
+
+    #[test]
+    fn the_page_opens_on_the_room_s_way_back_or_on_leave() {
+        assert_eq!(room::opening_row(&room(false, Here::Away)), RowId::Watch);
+        assert_eq!(room::opening_row(&room(false, Here::Mismatch { delta_ms: 1 })), RowId::PlayAnyway);
+        assert_eq!(room::opening_row(&room(false, Here::NoCopy)), RowId::SearchAgain);
+        assert_eq!(room::opening_row(&room(false, Here::Watching)), RowId::Leave);
+    }
+
+    #[test]
+    fn the_lines_say_who_hosts_where_the_room_is_and_how_the_copy_differs() {
+        assert_eq!(room::status_line(&room(true, Here::Watching)), format!("{} · {}", msg::watch_party_status_you_host(), msg::watch_party_status_connected()));
+        let guest = PartyView { phase: Phase::Reconnecting, ..room(false, Here::Watching) };
+        assert_eq!(room::status_line(&guest), format!("{} · {}", msg::watch_party_status_hosted("Anna"), msg::watch_party_status_reconnecting()));
+        assert_eq!(room::here_text(&room(false, Here::Away), "7:26"), msg::watch_party_here_away("7:26"));
+        assert_eq!(room::delta_text(-134_000), msg::watch_party_here_shorter("2:14"));
+        assert_eq!(room::delta_text(134_000), msg::watch_party_here_longer("2:14"));
+        assert_eq!(room_time(&room(false, Here::Away), 5_000), "7:26");
+        assert_eq!(room::media_line(&room(false, Here::Away)).as_deref(), Some("Sintel · 2010"));
+        assert_eq!(room::person_label(&room(false, Here::Away).people[0]), msg::watch_party_you("Sam"));
+    }
 }

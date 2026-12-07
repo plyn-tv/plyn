@@ -26,15 +26,28 @@ use plx_ui::{code_boxes, error_flash, theme, Painter, Rect};
 use super::family::{form_focus, form_right_target, InnerHost, SettingsPage, ALERT_GROUP};
 use super::registry::{word, AppFx, ALERT, BAND};
 
+mod room;
+
 const NOTICE_ANSWERS: AlertAnswers = AlertAnswers::new(ALERT_GROUP, ALERT, ALERT + 1, "not_now", "continue");
+const HOST_ANSWERS: AlertAnswers = AlertAnswers::new(ALERT_GROUP, ALERT, ALERT + 1, "cancel", "make_host");
 const CODE_FIELD: u32 = 0;
 const CODE_GROUP: GroupId = GroupId(0);
+const PERSON_KEYS: u32 = 100;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum RowId {
     Create,
     Join,
     Leave,
+    Media,
+    Watch,
+    PlayAnyway,
+    DontPlay,
+    SearchAgain,
+    Person(u8),
+    Control,
+    Lock,
+    End,
 }
 
 impl FormId for RowId {
@@ -43,14 +56,32 @@ impl FormId for RowId {
             RowId::Create => 0,
             RowId::Join => 1,
             RowId::Leave => 2,
+            RowId::Media => 3,
+            RowId::Watch => 4,
+            RowId::PlayAnyway => 5,
+            RowId::DontPlay => 6,
+            RowId::SearchAgain => 7,
+            RowId::Control => 8,
+            RowId::Lock => 9,
+            RowId::End => 10,
+            RowId::Person(index) => PERSON_KEYS + u32::from(*index),
         })
     }
     fn a11y(&self) -> Option<&'static str> {
-        Some(match self {
-            RowId::Create => "create",
-            RowId::Join => "join",
-            RowId::Leave => "leave",
-        })
+        match self {
+            RowId::Create => Some("create"),
+            RowId::Join => Some("join"),
+            RowId::Leave => Some("leave"),
+            RowId::Media => None,
+            RowId::Watch => Some("watch"),
+            RowId::PlayAnyway => Some("play_anyway"),
+            RowId::DontPlay => Some("dont_play"),
+            RowId::SearchAgain => Some("search_again"),
+            RowId::Control => Some("everyone_controls"),
+            RowId::Lock => Some("lock"),
+            RowId::End => Some("end"),
+            RowId::Person(_) => None,
+        }
     }
 }
 
@@ -59,18 +90,19 @@ pub(crate) enum Act {
     Create,
     Join,
     Leave,
+    Watch,
+    PlayAnyway,
+    DontPlay,
+    SearchAgain,
+    MakeHost(u8),
+    Control,
+    Lock,
+    End,
 }
 
-pub(crate) fn party_form(view: &PartyView) -> Form<RowId, Act, SettingsPage> {
+pub(crate) fn party_form(view: &PartyView, room_time: &str) -> Form<RowId, Act, SettingsPage> {
     if view.in_room() {
-        return Form::new().section(
-            FormSection::new(msg::watch_party_room_section()).item(
-                RowId::Leave,
-                RowKind::Button,
-                Act::Leave,
-                Row::new(msg::watch_party_leave()),
-            ),
-        );
+        return room::room_form(view, room_time);
     }
     let connecting = view.phase == Phase::Connecting;
     Form::new().section(
@@ -111,8 +143,41 @@ pub(crate) fn sentence(view: &PartyView) -> &'static str {
     match view.failure {
         Some(Failure { asked: Asked::Create, refusal }) if !view.in_room() => create_refusal(refusal),
         Some(_) | None if view.phase == Phase::Connecting => msg::watch_party_connecting(),
+        Some(_) | None if matches!(view.here, plx_appkit::watch_party::Here::Mismatch { .. }) && view.in_room() => msg::watch_party_mismatch_sentence(),
+        Some(_) | None if view.in_room() && view.host => msg::watch_party_room_copy_host(),
+        Some(_) | None if view.in_room() => msg::watch_party_room_copy_guest(),
         Some(_) | None => msg::watch_party_copy(),
     }
+}
+
+pub(crate) fn row_sentence(view: &PartyView, id: Option<RowId>) -> Option<String> {
+    match id? {
+        RowId::Person(index) => view
+            .people
+            .get(usize::from(index))
+            .filter(|person| room::makes_host(view, person))
+            .map(|person| msg::watch_party_make_host_sentence(&person.name)),
+        RowId::Watch => Some(msg::watch_party_watch_sentence().to_owned()),
+        RowId::Control => Some(msg::watch_party_control_sentence().to_owned()),
+        RowId::Lock => Some(msg::watch_party_lock_sentence().to_owned()),
+        RowId::Leave if view.in_room() => Some(msg::watch_party_leave_sentence().to_owned()),
+        RowId::End => Some(msg::watch_party_end_sentence().to_owned()),
+        RowId::Create | RowId::Join | RowId::Leave | RowId::Media | RowId::PlayAnyway | RowId::DontPlay | RowId::SearchAgain => None,
+    }
+}
+
+pub(crate) fn request_of(act: Act, view: &PartyView) -> Option<WatchPartyReq> {
+    Some(match act {
+        Act::Create => WatchPartyReq::Create,
+        Act::Leave => WatchPartyReq::Leave,
+        Act::End => WatchPartyReq::End,
+        Act::PlayAnyway => WatchPartyReq::AcceptMismatch,
+        Act::DontPlay => WatchPartyReq::DeclineMismatch,
+        Act::SearchAgain => WatchPartyReq::SearchAgain,
+        Act::Control => WatchPartyReq::EveryoneControls(!view.everyone_controls),
+        Act::Lock => WatchPartyReq::Lock(!view.locked),
+        Act::Join | Act::Watch | Act::MakeHost(_) => return None,
+    })
 }
 
 pub(crate) fn notice_paragraphs(name: &str) -> Vec<Cow<'static, str>> {
@@ -130,12 +195,22 @@ pub(crate) fn privacy_line(name: &str) -> String {
     }
 }
 
+pub(crate) fn room_time(view: &PartyView, tick: u32) -> String {
+    view.clock.map(|clock| plx_ui::fmt::clock(clock.at(tick))).unwrap_or_default()
+}
+
 struct PrivacyLine(String);
 
 impl PictureSlot for PrivacyLine {
     fn draw(&self, p: Painter, slot: Rect, _measure: &dyn plx_machine::machine::Measure) {
         RouteLayout::copy_view(&self.0, theme::TEXT_SECONDARY).draw(p, slot);
     }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum Ask {
+    Notice(Act),
+    MakeHost(String),
 }
 
 struct PartyState {
@@ -158,9 +233,12 @@ pub struct PartyPage {
     form: FormTable<RowId, Act, SettingsPage>,
     follow: FollowCopy,
     privacy: PrivacyLine,
+    code: room::CodeBlock,
     view: PartyView,
-    prompt: DecisionPrompt,
-    pending: Option<Act>,
+    room_time: String,
+    notice: DecisionPrompt,
+    host: DecisionPrompt,
+    asking: Option<Ask>,
     state: PartyState,
 }
 
@@ -168,7 +246,8 @@ impl PartyPage {
     pub fn new(entry: EntryId, inputs: &super::registry::ScreenInputs) -> Self {
         let view = (*inputs.watch_party).clone();
         let mut form = FormTable::page(BAND);
-        form.set(party_form(&view), None);
+        let opening = view.in_room().then(|| room::opening_row(&view));
+        form.set(party_form(&view, ""), opening.as_ref());
         form.table.list_focused = true;
         let sel = form.key_at(form.table.sel.max(0) as usize).unwrap_or(RowKey(0));
         Self {
@@ -176,39 +255,75 @@ impl PartyPage {
             form,
             follow: FollowCopy::new(sentence(&view)),
             privacy: PrivacyLine(privacy_line(&view.name)),
-            prompt: DecisionPrompt::new(
+            code: Self::code_block(&view),
+            notice: DecisionPrompt::new(
                 ALERT_GROUP,
                 ALERT,
                 ALERT + 1,
                 msg::settings_plaintext_not_now_c(),
                 msg::settings_login_continue_unsaved_c(),
             ),
-            pending: None,
+            host: DecisionPrompt::new(ALERT_GROUP, ALERT, ALERT + 1, msg::settings_cancel_c(), msg::watch_party_make_host_confirm_c()),
+            asking: None,
+            room_time: String::new(),
             state: PartyState { sel, asking: false, in_room: view.in_room() },
             view,
+        }
+    }
+
+    fn code_block(view: &PartyView) -> room::CodeBlock {
+        room::CodeBlock { code: view.code.clone(), status: room::status_line(view), connected: view.phase == Phase::Room }
+    }
+
+    fn prompt(&self) -> &DecisionPrompt {
+        match self.asking {
+            Some(Ask::MakeHost(_)) => &self.host,
+            Some(Ask::Notice(_)) | None => &self.notice,
+        }
+    }
+
+    fn prompt_mut(&mut self) -> &mut DecisionPrompt {
+        match self.asking {
+            Some(Ask::MakeHost(_)) => &mut self.host,
+            Some(Ask::Notice(_)) | None => &mut self.notice,
+        }
+    }
+
+    fn answers(&self) -> AlertAnswers {
+        match self.asking {
+            Some(Ask::MakeHost(_)) => HOST_ANSWERS,
+            Some(Ask::Notice(_)) | None => NOTICE_ANSWERS,
         }
     }
 
     fn view(&self) -> TableScreen<'_> {
         let header = Header::new(RouteLayout::screen(), Some(msg::browse_chrome_home()), msg::watch_party_title(), msg::watch_party_copy())
             .with_follow(&self.follow);
-        let header = if self.view.in_room() { header } else { header.with_picture(&self.privacy) };
+        let header = if self.view.in_room() { header.with_picture(&self.code) } else { header.with_picture(&self.privacy) };
         TableScreen::new(header, &self.form.table, GroupId(0), self.entry).keyed(&self.form)
     }
 
-    fn refresh(&mut self, view: &PartyView) {
-        if *view == self.view {
+    fn refresh(&mut self, view: &PartyView, room_time: String) {
+        if *view == self.view && room_time == self.room_time {
             return;
         }
-        let keep = self.form.selected_id().copied();
-        self.form.refresh(party_form(view));
-        if let Some(keep) = keep {
-            self.form.set(party_form(view), Some(&keep));
-        }
-        self.follow.follow(sentence(view));
+        let entering = view.in_room() && !self.view.in_room();
+        let keep = if entering { Some(room::opening_row(view)) } else { self.form.selected_id().copied() };
+        self.form.set(party_form(view, &room_time), keep.as_ref());
         self.privacy = PrivacyLine(privacy_line(&view.name));
+        self.code = Self::code_block(view);
         self.state.in_room = view.in_room();
         self.view = view.clone();
+        self.room_time = room_time;
+        self.follow_row();
+    }
+
+    fn follow_row(&mut self) {
+        let said = row_sentence(&self.view, self.form.selected_id().copied());
+        match said {
+            Some(text) => self.follow.follow(&text),
+            None => self.follow.follow(sentence(&self.view)),
+        };
     }
 
     fn focus(&self, fx: &mut Effects<'_, InnerHost>, group: GroupId) {
@@ -224,29 +339,47 @@ impl PartyPage {
         ));
     }
 
+    fn ask(&mut self, ask: Ask, fx: &mut Effects<'_, InnerHost>) {
+        match &ask {
+            Ask::Notice(_) => self.notice.open_paragraphs(msg::watch_party_notice_title_c(), notice_paragraphs(&self.view.name)),
+            Ask::MakeHost(peer) => {
+                let name = self.view.people.iter().find(|person| person.peer == *peer).map(|person| person.name.clone()).unwrap_or_default();
+                self.host.open_paragraphs(msg::watch_party_make_host_question_c(), vec![Cow::Owned(msg::watch_party_make_host_body(&name))]);
+            }
+        }
+        self.asking = Some(ask);
+        self.state.asking = true;
+        self.focus(fx, ALERT_GROUP);
+    }
+
     fn act(&mut self, act: Act, fx: &mut Effects<'_, InnerHost>) {
         match act {
-            Act::Create | Act::Join if self.view.notice_due => {
-                self.pending = Some(act);
-                self.prompt.open_paragraphs(msg::watch_party_notice_title_c(), notice_paragraphs(&self.view.name));
-                self.state.asking = true;
-                self.focus(fx, ALERT_GROUP);
-            }
-            Act::Create => fx.push(Fx::App(AppFx::WatchParty(WatchPartyReq::Create))),
+            Act::Create | Act::Join if self.view.notice_due => self.ask(Ask::Notice(act), fx),
             Act::Join => fx.push(Fx::Nav(NavOp::Push(SettingsPage::WatchPartyJoin))),
-            Act::Leave => fx.push(Fx::App(AppFx::WatchParty(WatchPartyReq::Leave))),
+            Act::Watch => fx.push(Fx::App(AppFx::Loop(super::registry::LoopReq::WatchWithRoom))),
+            Act::MakeHost(index) => {
+                let Some(person) = self.view.people.get(usize::from(index)).filter(|person| room::makes_host(&self.view, person)) else { return };
+                let peer = person.peer.clone();
+                self.ask(Ask::MakeHost(peer), fx);
+            }
+            Act::Create | Act::Leave | Act::End | Act::PlayAnyway | Act::DontPlay | Act::SearchAgain | Act::Control | Act::Lock => {
+                if let Some(request) = request_of(act, &self.view) {
+                    fx.push(Fx::App(AppFx::WatchParty(request)));
+                }
+            }
         }
     }
 
     fn answer(&mut self, yes: bool, fx: &mut Effects<'_, InnerHost>) {
         self.state.asking = false;
-        let pending = self.pending.take();
-        if yes {
-            fx.push(Fx::App(AppFx::WatchParty(WatchPartyReq::AcceptNotice)));
-            self.view.notice_due = false;
-            if let Some(act) = pending {
+        match self.asking.take() {
+            Some(Ask::Notice(act)) if yes => {
+                fx.push(Fx::App(AppFx::WatchParty(WatchPartyReq::AcceptNotice)));
+                self.view.notice_due = false;
                 self.act(act, fx);
             }
+            Some(Ask::MakeHost(peer)) if yes => fx.push(Fx::App(AppFx::WatchParty(WatchPartyReq::MakeHost { peer }))),
+            Some(Ask::Notice(_) | Ask::MakeHost(_)) | None => {}
         }
         self.focus(fx, GroupId(0));
         fx.invalidate(plx_machine::present::Provenance::Input);
@@ -263,7 +396,7 @@ impl PartyPage {
 impl Machine<InnerHost> for PartyPage {
     type Ev = ScreenEvent<InnerHost>;
     fn step(&mut self, ev: &Self::Ev, cx: &Cx<'_, InnerHost>, fx: &mut Effects<'_, InnerHost>) -> Handled {
-        match self.prompt.step(ev, cx) {
+        match self.prompt_mut().step(ev, cx) {
             PromptStep::Pass => (),
             PromptStep::Done(handled) => return handled,
             PromptStep::Answer(yes) => {
@@ -274,10 +407,12 @@ impl Machine<InnerHost> for PartyPage {
         match ev {
             ScreenEvent::Tick(t) => {
                 let view = cx.views.inputs.watch_party.clone();
-                self.refresh(&view);
+                let time = room_time(&view, cx.tick.ms);
+                self.refresh(&view, time);
                 self.form.table.update(t.dt(), RouteLayout::screen().sectioned_table().h);
                 self.follow.update(t.dt());
-                self.prompt.update(t.dt());
+                self.notice.update(t.dt());
+                self.host.update(t.dt());
                 Handled::Yes
             }
             ScreenEvent::FocusMoved { to, .. } => {
@@ -285,6 +420,7 @@ impl Machine<InnerHost> for PartyPage {
                 if let Some(key) = self.form.key_at(self.form.table.sel.max(0) as usize) {
                     self.state.sel = key;
                 }
+                self.follow_row();
                 Handled::Yes
             }
             ScreenEvent::Activate(key) => {
@@ -304,59 +440,59 @@ impl Machine<InnerHost> for PartyPage {
 
 impl Focusable<InnerHost> for PartyPage {
     fn groups(&self, cx: &Cx<'_, InnerHost>, out: &mut Vec<GroupSpec>) {
-        if !self.prompt.groups(out, cx.measure) {
+        if !self.prompt().groups(out, cx.measure) {
             Focusable::<InnerHost>::groups(&self.view(), cx, out)
         }
     }
     fn group_of(&self, key: &u32, cx: &Cx<'_, InnerHost>) -> Option<GroupId> {
-        match self.prompt.group_of(*key) {
+        match self.prompt().group_of(*key) {
             Some(answer) => answer,
             None => Focusable::<InnerHost>::group_of(&self.view(), key, cx),
         }
     }
     fn neighbour(&self, key: FocusKey<u32>, dir: Dir, cx: &Cx<'_, InnerHost>) -> Step<u32> {
-        match self.prompt.neighbour(key, dir) {
+        match self.prompt().neighbour(key, dir) {
             Some(step) => step,
             None => Focusable::<InnerHost>::neighbour(&self.view(), key, dir, cx),
         }
     }
     fn place(&self, key: &u32, cx: &Cx<'_, InnerHost>, at: At) -> Option<Placed> {
-        match self.prompt.place(*key, cx.measure) {
+        match self.prompt().place(*key, cx.measure) {
             Some(placed) => placed,
             None => Focusable::<InnerHost>::place(&self.view(), key, cx, at),
         }
     }
     fn reconcile(&self, want: FocusKey<u32>, cx: &Cx<'_, InnerHost>) -> FocusKey<u32> {
-        if let Some(key) = self.prompt.reconcile(want) {
+        if let Some(key) = self.prompt().reconcile(want) {
             return key;
         }
-        if self.prompt.owns(want.elem) {
+        if self.prompt().owns(want.elem) {
             return FocusKey { entry: self.entry, elem: self.state.sel.0 };
         }
         Focusable::<InnerHost>::reconcile(&self.view(), want, cx)
     }
     fn seat(&self, g: GroupId, from: Placed, cx: &Cx<'_, InnerHost>) -> FocusKey<u32> {
-        match self.prompt.seat(g, self.entry) {
+        match self.prompt().seat(g, self.entry) {
             Some(key) => key,
             None => Focusable::<InnerHost>::seat(&self.view(), g, from, cx),
         }
     }
     fn a11y(&self, key: &u32, cx: &Cx<'_, InnerHost>) -> Option<A11y<'_>> {
-        if self.prompt.is_open() {
-            return NOTICE_ANSWERS.a11y(*key);
+        if self.prompt().is_open() {
+            return self.answers().a11y(*key);
         }
         Focusable::<InnerHost>::a11y(&self.view(), key, cx).map(A11y::into_owned)
     }
     fn a11y_elems(&self, g: GroupId, cx: &Cx<'_, InnerHost>, out: &mut Vec<u32>) {
-        if self.prompt.is_open() {
-            NOTICE_ANSWERS.elems(g, out);
+        if self.prompt().is_open() {
+            self.answers().elems(g, out);
             return;
         }
         Focusable::<InnerHost>::a11y_elems(&self.view(), g, cx, out)
     }
     fn a11y_find(&self, path: &A11yPath, cx: &Cx<'_, InnerHost>) -> Option<u32> {
-        if self.prompt.is_open() {
-            return NOTICE_ANSWERS.find(path);
+        if self.prompt().is_open() {
+            return self.answers().find(path);
         }
         Focusable::<InnerHost>::a11y_find(&self.view(), path, cx)
     }
@@ -376,7 +512,8 @@ impl Screen<InnerHost> for PartyPage {
     fn draw(&mut self, f: &mut DrawFrame<'_, '_, InnerHost>) {
         let mut v = self.view();
         Part::<InnerHost>::draw(&mut v, f, Rect::FULL);
-        self.prompt.draw(f, self.entry);
+        let entry = self.entry;
+        self.prompt_mut().draw(f, entry);
     }
     fn render(&self) -> RenderStrategy {
         RenderStrategy::Page

@@ -280,6 +280,17 @@ the keyboard stays up. A failed join flashes the six boxes like a wrong PIN and 
 starts over. The keyboard put down (Back, or webOS by itself) pops the page, since webOS 7.4 does not raise it a
 second time. A joined room pops it too.
 
+In a room the same page shows the room (`screens/src/watch_party/room.rs`). The picture slot holds the code block:
+the code, then who hosts and the connection, behind the green presence dot (`PRESENCE_ON`) while connected. Now
+playing names the room's title, with where the viewer stands on the same row (ready with the room's position,
+playing, looking, a shorter or longer copy, no copy) and the row's own action: Watch with the room, Play anyway
+and Don't play, or Search again; a copy of another length says why in the page's sentence, which a row's detail
+cannot hold in every language. People lists everyone in join order with HOST and a status that stays put; a
+joining person takes no focus. The host's OK on another person asks first (`DecisionPrompt`, Cancel seated), then
+sends `MakeHost`. The host also has Let everyone control and Lock room, as switch rows of the table (GLinnik21's
+board 07 points them there), and End room, last and red; everyone has Leave room. A guest's page opens on its
+way back (Watch with the room, the mismatch's Play anyway, Search again) or on Leave room.
+
 The pieces the pages share with the rest of the app sit in `plx_ui`: `error_flash`, the wrong-PIN blink the
 profile pad already had (1.4 s, four lit halves, `DANGER` dimmed to 0.16 between them), now read by the pad and
 the room code alike; `code_boxes`, the six boxes of a room code in two threes around a dash, the caret's box

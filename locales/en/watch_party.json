@@ -107,5 +107,185 @@
       "count": "i64"
     },
     "description": "The value of the Watch Party row in the account menu and the player's … menu while in a room: how many people are in it, the viewer included."
+  },
+  "watch_party.now_playing_section": {
+    "value": "Now playing",
+    "description": "Heading of the Watch Party page's rows about what the room is watching."
+  },
+  "watch_party.people_section": {
+    "value": "People · {count}",
+    "description": "Heading of the list of people in the room, with how many there are.",
+    "args": {
+      "count": "i64"
+    }
+  },
+  "watch_party.watch_with_room": {
+    "value": "Watch with the room",
+    "description": "A row that opens the viewer's copy of what the room is watching, at the room's position."
+  },
+  "watch_party.play_anyway": {
+    "value": "Play anyway",
+    "description": "A row: play the viewer's copy although its length differs from the room's."
+  },
+  "watch_party.dont_play": {
+    "value": "Don't play",
+    "description": "A row: do not play the copy of a different length."
+  },
+  "watch_party.search_again": {
+    "value": "Search again",
+    "description": "A row: look again for a copy of the room's title in the viewer's libraries."
+  },
+  "watch_party.you": {
+    "value": "{name} (you)",
+    "description": "A person's row in the room for the viewer themself. {name} is their name.",
+    "args": {
+      "name": "str"
+    }
+  },
+  "watch_party.host_badge": {
+    "value": "HOST",
+    "description": "A small badge beside the host's name in the list of people. Capitals, short."
+  },
+  "watch_party.status_playing": {
+    "value": "Playing",
+    "description": "A person's state in the room: their copy is open and in step."
+  },
+  "watch_party.status_joining": {
+    "value": "Joining…",
+    "description": "A person's state in the room: they are connecting."
+  },
+  "watch_party.status_choosing": {
+    "value": "Choosing",
+    "description": "A person's state in the room: they are finding or choosing their copy."
+  },
+  "watch_party.status_not_watching": {
+    "value": "Not watching",
+    "description": "A person's state in the room: in the room but not playing."
+  },
+  "watch_party.everyone_controls": {
+    "value": "Let everyone control",
+    "description": "A switch for the host: everyone in the room may play, pause and seek."
+  },
+  "watch_party.lock": {
+    "value": "Lock room",
+    "description": "A switch for the host: nobody new can join the room."
+  },
+  "watch_party.end": {
+    "value": "End room",
+    "description": "A row for the host: end the room for everyone."
+  },
+  "watch_party.here_watching": {
+    "value": "Playing here, with the room.",
+    "description": "Under the room's title when the viewer's copy is playing in step."
+  },
+  "watch_party.here_away": {
+    "value": "Your copy is ready. The room is at {time}.",
+    "description": "Under the room's title when the viewer's copy is found but not open. {time} is the room's position, like 7:26.",
+    "args": {
+      "time": "str"
+    }
+  },
+  "watch_party.here_looking": {
+    "value": "Looking for your copy…",
+    "description": "Under the room's title while the viewer's libraries are searched."
+  },
+  "watch_party.here_shorter": {
+    "value": "Your copy is {delta} shorter.",
+    "description": "On the row of the room's title when the closest copy is shorter. {delta} is a length like 2:14.",
+    "args": {
+      "delta": "str"
+    }
+  },
+  "watch_party.here_longer": {
+    "value": "Your copy is {delta} longer.",
+    "description": "On the row of the room's title when the closest copy is longer. {delta} is a length like 2:14.",
+    "args": {
+      "delta": "str"
+    }
+  },
+  "watch_party.mismatch_sentence": {
+    "value": "Your copy's length differs from the room's video. It may be another cut or version.",
+    "description": "The Watch Party page's sentence when the viewer's closest copy has another length than the room's video."
+  },
+  "watch_party.here_no_copy": {
+    "value": "No copy turned up in your libraries.",
+    "description": "Under the room's title when no copy was found."
+  },
+  "watch_party.here_nothing_host": {
+    "value": "Play a title and the room watches it with you.",
+    "description": "The Now playing line for the host while the room has nothing."
+  },
+  "watch_party.here_nothing_guest": {
+    "value": "The host hasn't chosen anything yet.",
+    "description": "The Now playing line for a guest while the room has nothing."
+  },
+  "watch_party.room_copy_host": {
+    "value": "You choose what the room watches. Everyone follows your playback.",
+    "description": "The Watch Party page's sentence for the host in a room."
+  },
+  "watch_party.room_copy_guest": {
+    "value": "The host chooses what the room watches.",
+    "description": "The Watch Party page's sentence for a guest in a room."
+  },
+  "watch_party.make_host_sentence": {
+    "value": "{name} becomes the host and controls playback for everyone. OK asks first.",
+    "description": "The page's sentence while the host's focus is on another person. {name} is that person.",
+    "args": {
+      "name": "str"
+    }
+  },
+  "watch_party.make_host_question": {
+    "value": "Change the host?",
+    "description": "Title of the question before making another person the host."
+  },
+  "watch_party.make_host_body": {
+    "value": "{name} becomes the host and controls playback for everyone.",
+    "description": "The question's text. {name} is the person who would become the host.",
+    "args": {
+      "name": "str"
+    }
+  },
+  "watch_party.make_host_confirm": {
+    "value": "Make host",
+    "description": "The question's button that makes the person the host."
+  },
+  "watch_party.leave_sentence": {
+    "value": "You leave the room. It goes on for the others.",
+    "description": "The page's sentence while focus is on Leave room."
+  },
+  "watch_party.end_sentence": {
+    "value": "The room ends for everyone in it.",
+    "description": "The page's sentence while focus is on End room."
+  },
+  "watch_party.control_sentence": {
+    "value": "When it's on, everyone in the room can play, pause and seek.",
+    "description": "The page's sentence while focus is on Let everyone control."
+  },
+  "watch_party.lock_sentence": {
+    "value": "When it's on, nobody new can join the room.",
+    "description": "The page's sentence while focus is on Lock room."
+  },
+  "watch_party.watch_sentence": {
+    "value": "Opens your copy where the room is.",
+    "description": "The page's sentence while focus is on Watch with the room."
+  },
+  "watch_party.status_you_host": {
+    "value": "You're the host",
+    "description": "Under the room's code when the viewer is the host."
+  },
+  "watch_party.status_hosted": {
+    "value": "Hosted by {name}",
+    "description": "Under the room's code. {name} is the host.",
+    "args": {
+      "name": "str"
+    }
+  },
+  "watch_party.status_connected": {
+    "value": "connected",
+    "description": "Under the room's code, after who hosts: the room's connection is up. Lower case, it follows a dot."
+  },
+  "watch_party.status_reconnecting": {
+    "value": "reconnecting…",
+    "description": "Under the room's code, after who hosts, while the connection is being restored."
   }
 }

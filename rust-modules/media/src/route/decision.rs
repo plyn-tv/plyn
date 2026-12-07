@@ -8125,6 +8125,11 @@ pub fn external_player_readout(ps: &PlaybackSession) -> ExternalPlayerReadout {
                 } else {
                     format!("/library/metadata/{rk}")
                 };
+                let same_item = (ps.cur_sid, ps.cur_rk.as_str()) == (req.sid, req.rk.as_str());
+                let adopted_matches_current = req
+                    .adopted_play_queue
+                    .filter(|&id| id > 0)
+                    .is_none_or(|id| ps.pq_id.parse::<i64>().ok() == Some(id));
                 let (pq_id, pq_item_id, pq_version, has_prev, has_next) =
                     if let Some(pq) = ps.pending_queue.as_ref() {
                         (
@@ -8134,11 +8139,7 @@ pub fn external_player_readout(ps: &PlaybackSession) -> ExternalPlayerReadout {
                             pq.has_prev,
                             pq.has_next,
                         )
-                    } else if let Some(id) = req.adopted_play_queue.filter(|&id| id > 0) {
-                        (id.to_string(), String::new(), 0, false, false)
-                    } else if (ps.cur_sid, ps.cur_rk.as_str()) == (req.sid, req.rk.as_str())
-                        && !ps.pq_id.is_empty()
-                    {
+                    } else if same_item && !ps.pq_id.is_empty() && adopted_matches_current {
                         (
                             ps.pq_id.clone(),
                             ps.pq_item_id.clone(),
@@ -8146,6 +8147,8 @@ pub fn external_player_readout(ps: &PlaybackSession) -> ExternalPlayerReadout {
                             false,
                             false,
                         )
+                    } else if let Some(id) = req.adopted_play_queue.filter(|&id| id > 0) {
+                        (id.to_string(), String::new(), 0, false, false)
                     } else {
                         (String::new(), String::new(), 0, false, false)
                     };

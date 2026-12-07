@@ -1903,9 +1903,9 @@ impl CompanionMachine {
                             if let Some(env_cmd_id) = req.proxy_cmd_id_attr {
                                 sub.command_id = sub.command_id.max(env_cmd_id);
                             }
+                            sub.next_push_ms =
+                                dispatch_now_ms.saturating_add(SUBSCRIBER_PUSH_INTERVAL_MS);
                             if should_push_proxy_timeline {
-                                sub.next_push_ms =
-                                    dispatch_now_ms.saturating_add(SUBSCRIBER_PUSH_INTERVAL_MS);
                                 emit_proxy_timeline_push(sub, &self.timeline, fx);
                             }
                         }
@@ -4306,10 +4306,12 @@ mod tests {
             } if xml.contains("commandID=\"3\"") && xml.contains("time=\"135000\"")
         )));
 
-        // SkipTo while Playing advances command_id=4 and defers stale old-episode rk=2116 push.
+        // SkipTo arriving right when sub.next_push_ms is due advances command_id=4, defers stale
+        // push, AND bumps next_push_ms so a same-tick Wake does not flush stale pre-effect state.
+        let due_ms = 205 + SUBSCRIBER_PUSH_INTERVAL_MS;
         let skip_playing = br#"<MediaContainer><Command commandID="4" path="/player/playback/skipTo" clientIdentifier="ctrl-a" queryCommandID="3" queryPlayQueueItemID="28841" queryKey="/library/metadata/2117"/></MediaContainer>"#;
         let fx_skip = m.step(CompanionEvent::ProxyEnvelope {
-            now_ms: 300,
+            now_ms: due_ms,
             origin_sid: sid,
             origin_epoch: 1,
             origin_grant: 1,
@@ -4328,6 +4330,13 @@ mod tests {
                 .any(|e| matches!(e, CompanionEffect::PostProxyTimeline { .. })),
             "SkipTo while Playing must defer stale old-episode push: {fx_skip:?}"
         );
+        let fx_same_tick_wake = m.step(CompanionEvent::Wake { now_ms: due_ms });
+        assert!(
+            !fx_same_tick_wake
+                .iter()
+                .any(|e| matches!(e, CompanionEffect::PostProxyTimeline { .. })),
+            "same-tick Wake after deferred proxy command must not flush stale pre-effect timeline: {fx_same_tick_wake:?}"
+        );
 
         let mut next_tl = TimelineState::stopped();
         next_tl.state = TimelinePlaybackState::Buffering;
@@ -4338,7 +4347,7 @@ mod tests {
         next_tl.pq_item_id = "28841".to_owned();
         next_tl.pq_version = 1;
         let fx_switched = m.step(CompanionEvent::PlayerReadout {
-            now_ms: 310,
+            now_ms: due_ms + 10,
             timeline: next_tl,
         });
         assert!(fx_switched.iter().any(|e| matches!(
@@ -4352,6 +4361,37 @@ mod tests {
                 && xml.contains("playQueueID=\"4283\"")
                 && xml.contains("playQueueItemID=\"28841\"")
                 && xml.contains("continuing=\"1\"")
+        )));
+
+        // If a deferred command turns out to be a no-op, the next 1 Hz Wake still confirms command_id.
+        let noop_due_ms = due_ms + 10 + SUBSCRIBER_PUSH_INTERVAL_MS;
+        let skip_noop = br#"<MediaContainer><Command commandID="5" path="/player/playback/skipTo" clientIdentifier="ctrl-a" queryCommandID="4" queryPlayQueueItemID="99999" queryKey="/library/metadata/99999"/></MediaContainer>"#;
+        let fx_noop = m.step(CompanionEvent::ProxyEnvelope {
+            now_ms: noop_due_ms,
+            origin_sid: sid,
+            origin_epoch: 1,
+            origin_grant: 1,
+            xml_bytes: skip_noop.to_vec(),
+        });
+        assert!(!fx_noop
+            .iter()
+            .any(|e| matches!(e, CompanionEffect::PostProxyTimeline { .. })));
+        let fx_noop_same_wake = m.step(CompanionEvent::Wake {
+            now_ms: noop_due_ms,
+        });
+        assert!(!fx_noop_same_wake
+            .iter()
+            .any(|e| matches!(e, CompanionEffect::PostProxyTimeline { .. })));
+        let fx_noop_later_wake = m.step(CompanionEvent::Wake {
+            now_ms: noop_due_ms + SUBSCRIBER_PUSH_INTERVAL_MS,
+        });
+        assert!(fx_noop_later_wake.iter().any(|e| matches!(
+            e,
+            CompanionEffect::PostProxyTimeline {
+                command_id: 5,
+                xml,
+                ..
+            } if xml.contains("commandID=\"5\"")
         )));
     }
 

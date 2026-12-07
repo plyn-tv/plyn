@@ -2498,7 +2498,9 @@ fn external_player_readout_preserves_queue_across_resolving_and_feed_reload() {
         ("", "", 0)
     );
 
-    // 3. Same-item re-resolve while Resolving preserves ps.pq_id / ps.pq_item_id / ps.pq_version.
+    // 3. Same-item re-resolve while Resolving preserves ps.pq_id / ps.pq_item_id / ps.pq_version
+    //    even when the cloned request carries a matching adopted_play_queue, while a different
+    //    adopted_play_queue supersedes the outgoing queue identity.
     ps.request.as_mut().unwrap().rk = "2116".into();
     let same_item_resolving = external_player_readout(&ps);
     assert_eq!(same_item_resolving.state, ExternalPlaybackState::Buffering);
@@ -2509,6 +2511,26 @@ fn external_player_readout_preserves_queue_across_resolving_and_feed_reload() {
             same_item_resolving.pq_version,
         ),
         ("4283", "28840", 1)
+    );
+    ps.request.as_mut().unwrap().adopted_play_queue = Some(4283);
+    let same_item_adopted = external_player_readout(&ps);
+    assert_eq!(
+        (
+            same_item_adopted.pq_id.as_str(),
+            same_item_adopted.pq_item_id.as_str(),
+            same_item_adopted.pq_version,
+        ),
+        ("4283", "28840", 1)
+    );
+    ps.request.as_mut().unwrap().adopted_play_queue = Some(4284);
+    let replaced_queue = external_player_readout(&ps);
+    assert_eq!(
+        (
+            replaced_queue.pq_id.as_str(),
+            replaced_queue.pq_item_id.as_str(),
+            replaced_queue.pq_version,
+        ),
+        ("4284", "", 0)
     );
     PLAY_BUSY.store(false, Ordering::SeqCst);
 

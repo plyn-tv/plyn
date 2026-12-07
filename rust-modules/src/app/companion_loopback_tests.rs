@@ -2198,24 +2198,15 @@ fn suite11_worker_epoch_discards_stale_proxy_and_pubsub_arrivals() {
         super::Resources::Disabled => panic!("expected live resources"),
     };
 
-    // Rotate proxy worker (sid_a -> sid_b) and pubsub worker (pubsub_epoch bumps).
+    // Rotate proxy target (sid_a -> sid_b) and PubSub URL BEFORE pumping, and inject
+    // stale-epoch arrivals into remote_rx so sync_remote_workers() must run before
+    // remote_rx draining on the same pump.
     plx_plex::plex::set_current(sid_b);
     if let super::Resources::Live(live) = &mut rig.owner.resources {
         live.cfg.pubsub_override_url = None;
     }
-    let _ = rig.pump(16, true, true, true, None);
-    let _ = srv_b.recv_poll();
 
-    let current_proxy_epoch = match &rig.owner.resources {
-        super::Resources::Live(live) => {
-            assert!(live.proxy_epoch > stale_proxy_epoch);
-            assert!(live.pubsub_epoch > stale_pubsub_epoch);
-            live.proxy_epoch
-        }
-        super::Resources::Disabled => panic!("expected live resources"),
-    };
-
-    // Queue stale-epoch proxy + pubsub envelopes alongside a current-epoch proxy Stop command.
+    // Queue stale-epoch proxy + pubsub envelopes BEFORE the rotation pump.
     remote_tx
         .try_send(super::Arrival {
             generation: gen,
@@ -2235,6 +2226,27 @@ fn suite11_worker_epoch_discards_stale_proxy_and_pubsub_arrivals() {
             },
         })
         .expect("enqueue stale pubsub");
+
+    let out1 = rig.pump(16, true, true, true, None);
+    assert!(
+        !out1.effects.iter().any(|e| matches!(
+            e,
+            CompanionEffect::Playback(PlaybackCommand::Play | PlaybackCommand::Pause)
+        )),
+        "stale-epoch arrivals must be discarded on the rotation pump: {:?}",
+        out1.effects
+    );
+    let _ = srv_b.recv_poll();
+
+    let current_proxy_epoch = match &rig.owner.resources {
+        super::Resources::Live(live) => {
+            assert!(live.proxy_epoch > stale_proxy_epoch);
+            assert!(live.pubsub_epoch > stale_pubsub_epoch);
+            live.proxy_epoch
+        }
+        super::Resources::Disabled => panic!("expected live resources"),
+    };
+
     remote_tx
         .try_send(super::Arrival {
             generation: gen,
@@ -2246,21 +2258,13 @@ fn suite11_worker_epoch_discards_stale_proxy_and_pubsub_arrivals() {
         })
         .expect("enqueue current proxy");
 
-    let out = rig.pump(16, true, true, true, None);
+    let out2 = rig.pump(16, true, true, true, None);
     assert!(
-        !out.effects.iter().any(|e| matches!(
-            e,
-            CompanionEffect::Playback(PlaybackCommand::Play | PlaybackCommand::Pause)
-        )),
-        "stale-epoch arrivals must be discarded: {:?}",
-        out.effects
-    );
-    assert!(
-        out.effects
+        out2.effects
             .iter()
             .any(|e| matches!(e, CompanionEffect::Playback(PlaybackCommand::Stop))),
         "current-epoch arrival must dispatch: {:?}",
-        out.effects
+        out2.effects
     );
     srv_a.assert_no_response(Duration::from_millis(80));
     let r113 = srv_b.recv_response();
@@ -2457,7 +2461,7 @@ fn suite13_proxy_reply_queue_retains_disconnect_when_inflight_saturated() {
         .expect("park wait=1");
     rig.pump_until(16, 200, |o| o.active_waiter_count() == 1);
 
-    // Saturate all 8 proxy_reply_inflight slots.
+    // Saturate all 8 proxy_reply_inflight slots AND all 8 disconnect_reply_inflight slots.
     let inflight_guards: Vec<_> = (0..super::MAX_PROXY_REPLY_INFLIGHT)
         .map(|_| {
             super::InflightGuard::try_acquire(
@@ -2465,6 +2469,15 @@ fn suite13_proxy_reply_queue_retains_disconnect_when_inflight_saturated() {
                 super::MAX_PROXY_REPLY_INFLIGHT,
             )
             .expect("acquire inflight slot")
+        })
+        .collect();
+    let disconnect_guards: Vec<_> = (0..super::MAX_DISCONNECT_REPLY_INFLIGHT)
+        .map(|_| {
+            super::InflightGuard::try_acquire(
+                &rig.owner.disconnect_reply_inflight,
+                super::MAX_DISCONNECT_REPLY_INFLIGHT,
+            )
+            .expect("acquire disconnect inflight slot")
         })
         .collect();
 
@@ -2493,7 +2506,8 @@ fn suite13_proxy_reply_queue_retains_disconnect_when_inflight_saturated() {
         super::MAX_PENDING_PROXY_REPLIES
     );
 
-    // Trigger RemoteControl::Off -> StopListeners drops ordinary replies, retains disconnected="1" (999) even when queue was full.
+    // Trigger RemoteControl::Off -> StopListeners drops ordinary replies, retains disconnected="1" (999)
+    // because disconnect_reply_inflight is saturated.
     let off_out = rig.pump(16, false, true, true, None);
     assert!(!off_out.active);
     assert_eq!(rig.owner.pending_proxy_replies.len(), 1);
@@ -2503,13 +2517,16 @@ fn suite13_proxy_reply_queue_retains_disconnect_when_inflight_saturated() {
     );
     owned_srv.assert_no_response(Duration::from_millis(60));
 
-    // Free inflight slots and drain -> disconnected="1" for 999 dispatches immediately and reaches PMS.
-    drop(inflight_guards);
-    rig.owner.drain_pending_proxy_replies();
+    // Free ONLY disconnect_reply_inflight while proxy_reply_inflight stays saturated, then drive
+    // a normal pump() with Remote Control Off -> disconnected="1" for 999 drains onto the
+    // dedicated disconnect pool and reaches PMS.
+    drop(disconnect_guards);
+    let _ = rig.pump(16, false, true, true, None);
     assert!(rig.owner.pending_proxy_replies.is_empty());
     let disc = owned_srv.recv_response();
     assert!(disc.path.contains("commandID=999"), "{}", disc.path);
     assert!(disc.body.contains("disconnected=\"1\""), "{}", disc.body);
+    drop(inflight_guards);
 
     assert!(rig.owner.join_remote_for_test(Duration::from_secs(2)));
     let _ = hold_poll.send(());
@@ -2589,6 +2606,238 @@ fn suite14_remote_spawn_failure_respects_backoff_before_retrying() {
     assert!(!off_out.active);
     assert!(rig.owner.join_remote_for_test(Duration::from_secs(2)));
     let _ = hold_poll.send(());
+    drop(rig.owner);
+    plx_plex::plex::reset_servers_for_test();
+}
+
+#[test]
+fn suite15_exited_remote_worker_clears_handle_and_respawns_after_backoff() {
+    let _serial = plx_base::testlock::serial();
+    if !plx_net::net::global_init() || !plx_net::net::curl_ready() {
+        return;
+    }
+    plx_plex::plex::reset_servers_for_test();
+
+    let owned_srv = MockProxyServer::start();
+    let hold_poll1 = owned_srv.queue_poll_hold();
+    let owned_sid = plx_plex::plex::register_for_test(
+        "m-owned-15",
+        "127.0.0.1",
+        i32::from(owned_srv.port),
+        "tok-15",
+        "cid-15",
+    );
+    plx_plex::plex::describe_server(
+        owned_sid,
+        "Home 15",
+        "home-15",
+        plx_plex::plex::GrantEvidence::ours(),
+    );
+    plx_plex::plex::client_for(owned_sid)
+        .unwrap()
+        .set_link(plx_plex::plex::probe::Location::Local);
+    plx_plex::plex::set_current(owned_sid);
+
+    let closed_ws_port = TcpListener::bind("127.0.0.1:0")
+        .expect("bind ephemeral ws port")
+        .local_addr()
+        .expect("ws local_addr")
+        .port();
+    let ws_url = format!("ws://127.0.0.1:{closed_ws_port}/pubsub");
+
+    let (mut rig, _) = LoopbackRig::start_with_remote("tv-exit-15", "Exit TV", Some(ws_url));
+    let _ = owned_srv.recv_poll();
+    assert_eq!(rig.owner.has_remote_workers_for_test(), (true, true));
+    let attempts_before = rig.owner.remote_spawn_attempts_for_test();
+
+    // Stop the underlying worker threads cleanly without going through cancel_proxy_worker /
+    // cancel_pubsub_worker so both LiveNet handles remain populated with exited_flag == true.
+    if let super::Resources::Live(live) = &rig.owner.resources {
+        live.proxy.as_ref().expect("live proxy").cancel();
+        live.pubsub.as_ref().expect("live pubsub").cancel();
+    }
+    let _ = hold_poll1.send(());
+    assert!(rig.owner.join_remote_for_test(Duration::from_secs(2)));
+    assert_eq!(rig.owner.has_remote_workers_for_test(), (true, true));
+
+    let hold_poll2 = owned_srv.queue_poll_hold();
+    // Next pump detects exited_flag == true, clears dead handles, and arms 1s backoff.
+    let _ = rig.pump(16, true, true, true, None);
+    assert_eq!(rig.owner.has_remote_workers_for_test(), (false, false));
+    assert_eq!(rig.owner.remote_spawn_attempts_for_test(), attempts_before);
+
+    // Before 1000 ms expires, dead targets do not respawn on every frame.
+    for _ in 0..10 {
+        let _ = rig.pump(80, true, true, true, None);
+    }
+    assert_eq!(rig.owner.has_remote_workers_for_test(), (false, false));
+    assert_eq!(rig.owner.remote_spawn_attempts_for_test(), attempts_before);
+
+    // After 1000 ms backoff elapses, both workers respawn and proxy polls again.
+    let _ = rig.pump(250, true, true, true, None);
+    assert_eq!(rig.owner.has_remote_workers_for_test(), (true, true));
+    assert_eq!(
+        rig.owner.remote_spawn_attempts_for_test(),
+        attempts_before + 2
+    );
+    let _ = owned_srv.recv_poll();
+
+    let off_out = rig.pump(16, false, true, true, None);
+    assert!(!off_out.active);
+    let _ = hold_poll2.send(());
+    assert!(rig.owner.join_remote_for_test(Duration::from_secs(2)));
+    drop(rig.owner);
+    plx_plex::plex::reset_servers_for_test();
+}
+
+#[test]
+fn suite16_try_spawn_proxy_reply_refusal_preserves_pending_and_releases_slot() {
+    let _serial = plx_base::testlock::serial();
+    plx_plex::plex::reset_servers_for_test();
+
+    let sid = plx_plex::plex::register_for_test("m-refuse-16", "127.0.0.1", 32400, "tok-16", "cid-16");
+    let client = plx_plex::plex::client_for(sid).expect("client");
+    let inflight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let pending = super::PendingProxyReply {
+        is_disconnect: true,
+        client,
+        proxy_cmd_id: "cmd-refuse-16".to_owned(),
+        target_client_id: Some("ctrl-16".to_owned()),
+        reply: super::HttpResponse {
+            status: 200,
+            reason: "OK",
+            content_type: "application/xml; charset=utf-8",
+            client_identifier: "tv-refuse-16".to_owned(),
+            cors_origin: None,
+            cors_preflight: false,
+            body: b"<MediaContainer commandID=\"1\"/>".to_vec(),
+        },
+        cancel: Arc::new(AtomicBool::new(false)),
+    };
+
+    let res = super::try_spawn_proxy_reply_with(
+        Arc::clone(&inflight),
+        super::MAX_DISCONNECT_REPLY_INFLIGHT,
+        pending,
+        |_| false,
+    );
+    let returned = match res {
+        Ok(()) => panic!("expected spawn refusal to return PendingProxyReply"),
+        Err(returned) => returned,
+    };
+    assert_eq!(returned.proxy_cmd_id, "cmd-refuse-16");
+    assert!(returned.is_disconnect);
+    assert_eq!(inflight.load(Ordering::Acquire), 0);
+    plx_plex::plex::reset_servers_for_test();
+}
+
+#[test]
+fn suite17_remote_backpressure_reserves_batch_capacity_without_dropping_envelope() {
+    let _serial = plx_base::testlock::serial();
+    plx_plex::plex::reset_servers_for_test();
+
+    let owned_srv = MockProxyServer::start();
+    let hold_poll = owned_srv.queue_poll_hold();
+    let owned_sid = plx_plex::plex::register_for_test(
+        "m-bp-17",
+        "127.0.0.1",
+        i32::from(owned_srv.port),
+        "tok-17",
+        "cid-17",
+    );
+    plx_plex::plex::describe_server(
+        owned_sid,
+        "Home 17",
+        "home-17",
+        plx_plex::plex::GrantEvidence::ours(),
+    );
+    plx_plex::plex::client_for(owned_sid)
+        .unwrap()
+        .set_link(plx_plex::plex::probe::Location::Local);
+    plx_plex::plex::set_current(owned_sid);
+
+    let (mut rig, _) = LoopbackRig::start_with_remote("tv-bp-17", "Backpressure TV", None);
+    let _ = owned_srv.recv_poll();
+
+    let (origin_epoch, remote_tx, gen) = match &rig.owner.resources {
+        super::Resources::Live(live) => (live.proxy_epoch, live.remote_tx.clone(), live.generation),
+        super::Resources::Disabled => panic!("expected live resources"),
+    };
+
+    // Saturate proxy_reply_inflight and queue 49 pending replies so
+    // 49 + MAX_PROXY_COMMANDS (16) = 65 > MAX_PENDING_PROXY_REPLIES (64).
+    let inflight_guards: Vec<_> = (0..super::MAX_PROXY_REPLY_INFLIGHT)
+        .map(|_| {
+            super::InflightGuard::try_acquire(
+                &rig.owner.proxy_reply_inflight,
+                super::MAX_PROXY_REPLY_INFLIGHT,
+            )
+            .expect("acquire inflight slot")
+        })
+        .collect();
+    let over_threshold = super::MAX_PENDING_PROXY_REPLIES - super::MAX_PROXY_COMMANDS + 1;
+    let mut fill_fx: Vec<CompanionEffect> = (0..over_threshold)
+        .map(|i| CompanionEffect::ProxyReply {
+            origin_sid: owned_sid,
+            origin_epoch,
+            is_disconnect: false,
+            proxy_cmd_id: Some(format!("bp-{i}")),
+            client_id: Some("ctrl-17".to_owned()),
+            reply: super::HttpResponse {
+                status: 200,
+                reason: "OK",
+                content_type: "application/xml; charset=utf-8",
+                client_identifier: "tv-bp-17".to_owned(),
+                cors_origin: None,
+                cors_preflight: false,
+                body: b"<MediaContainer commandID=\"1\"/>".to_vec(),
+            },
+        })
+        .collect();
+    let _ = rig.owner.execute_io_effects(&mut fill_fx);
+    assert_eq!(rig.owner.pending_proxy_replies.len(), over_threshold);
+
+    remote_tx
+        .try_send(super::Arrival {
+            generation: gen,
+            kind: super::ArrivalKind::ProxyEnvelope {
+                source_sid: owned_sid,
+                worker_epoch: origin_epoch,
+                xml_bytes: br#"<MediaContainer><Command commandID="171" path="/player/playback/play" query="commandID=1" clientIdentifier="ctrl-17"/></MediaContainer>"#.to_vec(),
+            },
+        })
+        .expect("enqueue backpressured envelope");
+
+    // Pump leaves the envelope queued in remote_rx while headroom is below MAX_PROXY_COMMANDS.
+    let paused = rig.pump(16, true, true, true, None);
+    assert!(
+        !paused
+            .effects
+            .iter()
+            .any(|e| matches!(e, CompanionEffect::Playback(PlaybackCommand::Play))),
+        "backpressured pump must not drain remote_rx: {:?}",
+        paused.effects
+    );
+
+    // Clear queued replies & guards -> next pump admits and dispatches commandID=171 without loss.
+    rig.owner.pending_proxy_replies.clear();
+    drop(inflight_guards);
+    let resumed = rig.pump(16, true, true, true, None);
+    assert!(
+        resumed
+            .effects
+            .iter()
+            .any(|e| matches!(e, CompanionEffect::Playback(PlaybackCommand::Play))),
+        "expected queued remote envelope to drain once capacity returned: {:?}",
+        resumed.effects
+    );
+    let r171 = owned_srv.recv_response();
+    assert!(r171.path.contains("commandID=171"), "{}", r171.path);
+
+    let off_out = rig.pump(16, false, true, true, None);
+    assert!(!off_out.active);
+    let _ = hold_poll.send(());
+    assert!(rig.owner.join_remote_for_test(Duration::from_secs(2)));
     drop(rig.owner);
     plx_plex::plex::reset_servers_for_test();
 }

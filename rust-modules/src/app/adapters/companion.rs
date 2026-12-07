@@ -9,7 +9,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use super::super::companion::machine::MAX_COMPANION_SUBSCRIBERS;
-use super::super::companion::wire::parse_http_head;
+use super::super::companion::wire::{parse_http_head, MAX_PROXY_COMMANDS};
 use super::super::companion::{
     extract_pubsub_envelope, find_http_head_end, is_allowed_origin, parse_content_length,
     preferred_http_port, CompanionEffect, CompanionEvent, CompanionIdentity, CompanionMachine,
@@ -20,11 +20,11 @@ pub(crate) const MAX_COMPANION_HTTP_CONNS: usize = 32;
 pub(crate) const MAX_COMPANION_HTTP_ACCEPTS_PER_PASS: usize = 16;
 pub(crate) const MAX_SUBSCRIBER_INFLIGHT: usize = 8;
 pub(crate) const MAX_PROXY_REPLY_INFLIGHT: usize = 8;
+pub(crate) const MAX_DISCONNECT_REPLY_INFLIGHT: usize = 8;
 pub(crate) const MAX_PUBSUB_FRAME_BYTES: usize = 512 * 1024;
 pub(crate) const MAX_COMPANION_REMOTE_ARRIVALS: usize = 64;
 pub(crate) const MAX_COMPANION_REMOTE_DRAIN_PER_PUMP: usize = 16;
 pub(crate) const MAX_PENDING_PROXY_REPLIES: usize = 64;
-pub(crate) const MAX_PROXY_REPLY_BACKPRESSURE: usize = 48;
 pub(crate) const MAX_GDM_PACKETS_PER_DRAIN: usize = 32;
 pub(crate) const MAX_GDM_ARRIVALS: usize = 64;
 
@@ -198,6 +198,7 @@ pub(crate) struct CompanionOwner {
     pending_pq_refresh: Option<PendingPlayQueueRefresh>,
     subscriber_inflight: Arc<AtomicUsize>,
     proxy_reply_inflight: Arc<AtomicUsize>,
+    disconnect_reply_inflight: Arc<AtomicUsize>,
     pending_sub_timelines: Vec<PendingSubTimeline>,
     pending_proxy_replies: VecDeque<PendingProxyReply>,
     last_server_roster_gen: Option<u32>,
@@ -245,6 +246,7 @@ impl CompanionOwner {
             pending_pq_refresh: None,
             subscriber_inflight: Arc::new(AtomicUsize::new(0)),
             proxy_reply_inflight: Arc::new(AtomicUsize::new(0)),
+            disconnect_reply_inflight: Arc::new(AtomicUsize::new(0)),
             pending_sub_timelines: Vec::new(),
             pending_proxy_replies: VecDeque::new(),
             last_server_roster_gen: None,
@@ -311,74 +313,43 @@ impl CompanionOwner {
                 .step_into(CompanionEvent::PlayerReadout { now_ms, timeline }, &mut fx);
         }
 
-        self.drain_pending_proxy_replies();
-        let allow_remote = self.pending_proxy_replies.len() < MAX_PROXY_REPLY_BACKPRESSURE;
-        let arrivals = match &mut self.resources {
+        // Reconcile proxy/pubsub workers before draining remote_rx so any server/session
+        // rotation increments worker epochs before queued envelopes are admitted.
+        self.sync_remote_workers();
+
+        let http_gdm = match &mut self.resources {
             Resources::Disabled => Vec::new(),
-            Resources::Live(live) => live.drain_arrivals(allow_remote),
+            Resources::Live(live) => live.drain_http_and_gdm_arrivals(),
         };
-        for kind in arrivals {
-            match kind {
-                ArrivalKind::HttpBound { port } => {
-                    if let Resources::Live(live) = &mut self.resources {
-                        live.bound_http_port = port;
-                    }
-                    self.machine
-                        .step_into(CompanionEvent::HttpBound { now_ms, port }, &mut fx);
-                    if port > 0 && self.machine.is_enabled() {
-                        plx_base::eventlog::log(&format!("companion: listening port={port}"));
-                    }
-                }
-                ArrivalKind::GdmDatagram { peer_ip, peer_port, bytes } => {
-                    self.machine.step_into(
-                        CompanionEvent::GdmDatagram { now_ms, peer_ip, peer_port, bytes },
-                        &mut fx,
-                    );
-                }
-                ArrivalKind::HttpRequest { conn_id, peer_ip, raw_head, body } => {
-                    let unsub_client_id = parse_http_head(&raw_head)
-                        .ok()
-                        .filter(|h| h.path == "/player/timeline/unsubscribe")
-                        .and_then(|h| h.client_id);
-                    self.machine.step_into(
-                        CompanionEvent::HttpRequest { now_ms, conn_id, peer_ip, raw_head, body },
-                        &mut fx,
-                    );
-                    if self.machine.subscriber_count() == 0 {
-                        self.pending_sub_timelines.clear();
-                    } else if let Some(cid) = unsub_client_id {
-                        self.pending_sub_timelines.retain(|entry| entry.client_id != cid);
-                    }
-                }
-                ArrivalKind::HttpWaiterClosed { conn_id } => {
-                    self.machine
-                        .step_into(CompanionEvent::HttpWaiterClosed { conn_id }, &mut fx);
-                }
-                ArrivalKind::ProxyEnvelope {
-                    source_sid,
-                    worker_epoch,
-                    xml_bytes,
-                } => {
-                    self.machine.step_into(
-                        CompanionEvent::ProxyEnvelope {
-                            now_ms,
-                            origin_sid: source_sid,
-                            origin_epoch: worker_epoch,
-                            xml_bytes,
-                        },
-                        &mut fx,
-                    );
-                }
-                ArrivalKind::PubsubEnvelope {
-                    worker_epoch: _,
-                    xml_bytes,
-                } => {
-                    self.machine.step_into(
-                        CompanionEvent::PubsubEnvelope { now_ms, xml_bytes },
-                        &mut fx,
-                    );
-                }
+        for kind in http_gdm {
+            self.handle_arrival(now_ms, kind, &mut fx);
+        }
+        app_effects.extend(self.execute_io_effects(&mut fx));
+        self.drain_pending_proxy_replies();
+
+        let mut remote_drained = 0usize;
+        while remote_drained < MAX_COMPANION_REMOTE_DRAIN_PER_PUMP {
+            let reserved = self
+                .pending_proxy_replies
+                .len()
+                .saturating_add(MAX_PROXY_COMMANDS)
+                .saturating_add(self.machine.active_waiter_count());
+            if reserved > MAX_PENDING_PROXY_REPLIES {
+                break;
             }
+            let next_remote = match &mut self.resources {
+                Resources::Disabled => None,
+                Resources::Live(live) => live.try_recv_remote(),
+            };
+            let Some(kind) = next_remote else {
+                break;
+            };
+            remote_drained += 1;
+            self.handle_arrival(now_ms, kind, &mut fx);
+            app_effects.extend(self.execute_io_effects(&mut fx));
+        }
+        if remote_drained == MAX_COMPANION_REMOTE_DRAIN_PER_PUMP {
+            plx_machine::present::wake_from_worker();
         }
 
         for _ in 0..8 {
@@ -393,7 +364,6 @@ impl CompanionOwner {
         app_effects.extend(self.execute_io_effects(&mut fx));
         self.drain_pending_sub_timelines();
         self.drain_pending_proxy_replies();
-        self.sync_remote_workers();
 
         let pq_update = self.drain_pq_update();
 
@@ -401,6 +371,70 @@ impl CompanionOwner {
             effects: app_effects,
             pq_update,
             active: self.machine.is_enabled(),
+        }
+    }
+
+    fn handle_arrival(&mut self, now_ms: u64, kind: ArrivalKind, fx: &mut Vec<CompanionEffect>) {
+        match kind {
+            ArrivalKind::HttpBound { port } => {
+                if let Resources::Live(live) = &mut self.resources {
+                    live.bound_http_port = port;
+                }
+                self.machine
+                    .step_into(CompanionEvent::HttpBound { now_ms, port }, fx);
+                if port > 0 && self.machine.is_enabled() {
+                    plx_base::eventlog::log(&format!("companion: listening port={port}"));
+                }
+            }
+            ArrivalKind::GdmDatagram { peer_ip, peer_port, bytes } => {
+                self.machine.step_into(
+                    CompanionEvent::GdmDatagram { now_ms, peer_ip, peer_port, bytes },
+                    fx,
+                );
+            }
+            ArrivalKind::HttpRequest { conn_id, peer_ip, raw_head, body } => {
+                let unsub_client_id = parse_http_head(&raw_head)
+                    .ok()
+                    .filter(|h| h.path == "/player/timeline/unsubscribe")
+                    .and_then(|h| h.client_id);
+                self.machine.step_into(
+                    CompanionEvent::HttpRequest { now_ms, conn_id, peer_ip, raw_head, body },
+                    fx,
+                );
+                if self.machine.subscriber_count() == 0 {
+                    self.pending_sub_timelines.clear();
+                } else if let Some(cid) = unsub_client_id {
+                    self.pending_sub_timelines.retain(|entry| entry.client_id != cid);
+                }
+            }
+            ArrivalKind::HttpWaiterClosed { conn_id } => {
+                self.machine
+                    .step_into(CompanionEvent::HttpWaiterClosed { conn_id }, fx);
+            }
+            ArrivalKind::ProxyEnvelope {
+                source_sid,
+                worker_epoch,
+                xml_bytes,
+            } => {
+                self.machine.step_into(
+                    CompanionEvent::ProxyEnvelope {
+                        now_ms,
+                        origin_sid: source_sid,
+                        origin_epoch: worker_epoch,
+                        xml_bytes,
+                    },
+                    fx,
+                );
+            }
+            ArrivalKind::PubsubEnvelope {
+                worker_epoch: _,
+                xml_bytes,
+            } => {
+                self.machine.step_into(
+                    CompanionEvent::PubsubEnvelope { now_ms, xml_bytes },
+                    fx,
+                );
+            }
         }
     }
 
@@ -611,6 +645,31 @@ impl CompanionOwner {
         }
 
         let now_ms = self.clock.current();
+        let proxy_exited = live
+            .proxy
+            .as_ref()
+            .is_some_and(|w| w.exited_flag.load(Ordering::Acquire));
+        if proxy_exited {
+            if let Some(exited_sid) = live.active_proxy_sid {
+                self.failed_proxy_target = Some(exited_sid);
+                self.proxy_spawn_retry_at_ms =
+                    Some(now_ms.saturating_add(PROXY_BACKOFF_BASE_MS));
+            }
+            live.cancel_proxy_worker();
+        }
+        let pubsub_exited = live
+            .pubsub
+            .as_ref()
+            .is_some_and(|w| w.exited_flag.load(Ordering::Acquire));
+        if pubsub_exited {
+            if let Some(exited_url) = live.active_pubsub_url.clone() {
+                self.failed_pubsub_target = Some(exited_url);
+                self.pubsub_spawn_retry_at_ms =
+                    Some(now_ms.saturating_add(PUBSUB_BACKOFF_BASE_MS));
+            }
+            live.cancel_pubsub_worker();
+        }
+
         let roster_gen = plx_plex::plex::server_roster_gen();
         let facts_gen = plx_plex::plex::server_facts_gen();
         let current_sid = plx_plex::plex::current_server();
@@ -789,12 +848,34 @@ impl CompanionOwner {
         if matches!(self.resources, Resources::Disabled) {
             return;
         }
-        while let Some(front) = self.pending_proxy_replies.pop_front() {
-            if let Err(returned) =
-                try_spawn_proxy_reply(Arc::clone(&self.proxy_reply_inflight), front)
-            {
-                self.pending_proxy_replies.push_front(returned);
+        let mut ordinary_full = false;
+        let mut disconnect_full = false;
+        let mut idx = 0usize;
+        while idx < self.pending_proxy_replies.len() {
+            let is_disconnect = self.pending_proxy_replies[idx].is_disconnect;
+            if (is_disconnect && disconnect_full) || (!is_disconnect && ordinary_full) {
+                idx += 1;
+                continue;
+            }
+            let Some(item) = self.pending_proxy_replies.remove(idx) else {
                 break;
+            };
+            let (pool, cap) = if is_disconnect {
+                (&self.disconnect_reply_inflight, MAX_DISCONNECT_REPLY_INFLIGHT)
+            } else {
+                (&self.proxy_reply_inflight, MAX_PROXY_REPLY_INFLIGHT)
+            };
+            if let Err(returned) = try_spawn_proxy_reply(Arc::clone(pool), cap, item) {
+                self.pending_proxy_replies.insert(idx, returned);
+                if is_disconnect {
+                    disconnect_full = true;
+                } else {
+                    ordinary_full = true;
+                }
+                if ordinary_full && disconnect_full {
+                    break;
+                }
+                idx += 1;
             }
         }
     }
@@ -887,11 +968,19 @@ impl CompanionOwner {
                             None
                         };
                         if let Some(pending) = maybe_pending {
-                            if self.pending_proxy_replies.is_empty() {
-                                if let Err(returned) = try_spawn_proxy_reply(
-                                    Arc::clone(&self.proxy_reply_inflight),
-                                    pending,
-                                ) {
+                            let has_same_kind_pending = self
+                                .pending_proxy_replies
+                                .iter()
+                                .any(|r| r.is_disconnect == pending.is_disconnect);
+                            if !has_same_kind_pending {
+                                let (pool, cap) = if pending.is_disconnect {
+                                    (&self.disconnect_reply_inflight, MAX_DISCONNECT_REPLY_INFLIGHT)
+                                } else {
+                                    (&self.proxy_reply_inflight, MAX_PROXY_REPLY_INFLIGHT)
+                                };
+                                if let Err(returned) =
+                                    try_spawn_proxy_reply(Arc::clone(pool), cap, pending)
+                                {
                                     self.enqueue_pending_proxy_reply(returned);
                                 }
                             } else {
@@ -955,6 +1044,7 @@ struct RemoteWorkerHandle {
     cancel: Arc<AtomicBool>,
     wake_gate: Arc<(Mutex<bool>, Condvar)>,
     outbox: Option<Arc<Mutex<Option<plx_net::ws::Outbox>>>>,
+    exited_flag: Arc<AtomicBool>,
     #[cfg(test)]
     exited: Arc<(Mutex<bool>, Condvar)>,
 }
@@ -975,16 +1065,22 @@ impl RemoteWorkerHandle {
     }
 }
 
-#[cfg(test)]
-struct ExitSignal(Arc<(Mutex<bool>, Condvar)>);
+struct ExitSignal {
+    flag: Arc<AtomicBool>,
+    #[cfg(test)]
+    cond: Arc<(Mutex<bool>, Condvar)>,
+}
 
-#[cfg(test)]
 impl Drop for ExitSignal {
     fn drop(&mut self) {
-        let (lock, cvar) = &*self.0;
-        if let Ok(mut exited) = lock.lock() {
-            *exited = true;
-            cvar.notify_all();
+        self.flag.store(true, Ordering::Release);
+        #[cfg(test)]
+        {
+            let (lock, cvar) = &*self.cond;
+            if let Ok(mut exited) = lock.lock() {
+                *exited = true;
+                cvar.notify_all();
+            }
         }
     }
 }
@@ -1186,7 +1282,12 @@ impl LiveNet {
     }
 
     fn sync_proxy_worker(&mut self, target_sid: Option<plx_plex::plex::ServerId>) {
-        if target_sid == self.active_proxy_sid && self.proxy.is_some() {
+        if target_sid == self.active_proxy_sid
+            && self
+                .proxy
+                .as_ref()
+                .is_some_and(|w| !w.exited_flag.load(Ordering::Acquire))
+        {
             return;
         }
         self.cancel_proxy_worker();
@@ -1205,11 +1306,13 @@ impl LiveNet {
         }
         let cancel = Arc::new(AtomicBool::new(false));
         let wake_gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let exited_flag = Arc::new(AtomicBool::new(false));
         #[cfg(test)]
         let exited = Arc::new((Mutex::new(false), Condvar::new()));
 
         let cancel_w = Arc::clone(&cancel);
         let wake_w = Arc::clone(&wake_gate);
+        let exited_flag_w = Arc::clone(&exited_flag);
         #[cfg(test)]
         let exited_w = Arc::clone(&exited);
         let remote_tx = self.remote_tx.clone();
@@ -1217,8 +1320,11 @@ impl LiveNet {
         let worker_epoch = self.proxy_epoch;
 
         let spawned = plx_base::task::spawn_small("comp-proxy", move || {
-            #[cfg(test)]
-            let _exit = ExitSignal(exited_w);
+            let _exit = ExitSignal {
+                flag: exited_flag_w,
+                #[cfg(test)]
+                cond: exited_w,
+            };
             run_proxy_worker(generation, worker_epoch, sid, cancel_w, wake_w, remote_tx);
         });
         if spawned {
@@ -1227,6 +1333,7 @@ impl LiveNet {
                 cancel,
                 wake_gate,
                 outbox: None,
+                exited_flag,
                 #[cfg(test)]
                 exited,
             });
@@ -1234,7 +1341,12 @@ impl LiveNet {
     }
 
     fn sync_pubsub_worker(&mut self, target_url: Option<String>) {
-        if target_url == self.active_pubsub_url && self.pubsub.is_some() {
+        if target_url == self.active_pubsub_url
+            && self
+                .pubsub
+                .as_ref()
+                .is_some_and(|w| !w.exited_flag.load(Ordering::Acquire))
+        {
             return;
         }
         self.cancel_pubsub_worker();
@@ -1251,12 +1363,14 @@ impl LiveNet {
         let cancel = Arc::new(AtomicBool::new(false));
         let wake_gate = Arc::new((Mutex::new(false), Condvar::new()));
         let outbox_slot = Arc::new(Mutex::new(None));
+        let exited_flag = Arc::new(AtomicBool::new(false));
         #[cfg(test)]
         let exited = Arc::new((Mutex::new(false), Condvar::new()));
 
         let cancel_w = Arc::clone(&cancel);
         let wake_w = Arc::clone(&wake_gate);
         let outbox_w = Arc::clone(&outbox_slot);
+        let exited_flag_w = Arc::clone(&exited_flag);
         #[cfg(test)]
         let exited_w = Arc::clone(&exited);
         let remote_tx = self.remote_tx.clone();
@@ -1265,8 +1379,11 @@ impl LiveNet {
         let url_for_store = url.clone();
 
         let spawned = plx_base::task::spawn_off_frame("comp-pubsub", move |off| {
-            #[cfg(test)]
-            let _exit = ExitSignal(exited_w);
+            let _exit = ExitSignal {
+                flag: exited_flag_w,
+                #[cfg(test)]
+                cond: exited_w,
+            };
             run_pubsub_worker(
                 off,
                 generation,
@@ -1284,6 +1401,7 @@ impl LiveNet {
                 cancel,
                 wake_gate,
                 outbox: Some(outbox_slot),
+                exited_flag,
                 #[cfg(test)]
                 exited,
             });
@@ -1327,7 +1445,7 @@ impl LiveNet {
         }
     }
 
-    fn drain_arrivals(&mut self, allow_remote: bool) -> Vec<ArrivalKind> {
+    fn drain_http_and_gdm_arrivals(&mut self) -> Vec<ArrivalKind> {
         let mut out = Vec::new();
         while let Ok(arrival) = self.arrival_rx.try_recv() {
             if arrival.generation == self.generation {
@@ -1349,36 +1467,32 @@ impl LiveNet {
         if gdm_drained == MAX_GDM_PACKETS_PER_DRAIN {
             plx_machine::present::wake_from_worker();
         }
-        if allow_remote {
-            let mut remote_drained = 0usize;
-            while remote_drained < MAX_COMPANION_REMOTE_DRAIN_PER_PUMP {
-                match self.remote_rx.try_recv() {
-                    Ok(arrival) => {
-                        if arrival.generation != self.generation {
-                            continue;
-                        }
-                        let epoch_ok = match &arrival.kind {
-                            ArrivalKind::ProxyEnvelope { worker_epoch, .. } => {
-                                *worker_epoch == self.proxy_epoch
-                            }
-                            ArrivalKind::PubsubEnvelope { worker_epoch, .. } => {
-                                *worker_epoch == self.pubsub_epoch
-                            }
-                            _ => true,
-                        };
-                        if epoch_ok {
-                            out.push(arrival.kind);
-                            remote_drained += 1;
-                        }
+        out
+    }
+
+    fn try_recv_remote(&mut self) -> Option<ArrivalKind> {
+        loop {
+            match self.remote_rx.try_recv() {
+                Ok(arrival) => {
+                    if arrival.generation != self.generation {
+                        continue;
                     }
-                    Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+                    let epoch_ok = match &arrival.kind {
+                        ArrivalKind::ProxyEnvelope { worker_epoch, .. } => {
+                            *worker_epoch == self.proxy_epoch
+                        }
+                        ArrivalKind::PubsubEnvelope { worker_epoch, .. } => {
+                            *worker_epoch == self.pubsub_epoch
+                        }
+                        _ => true,
+                    };
+                    if epoch_ok {
+                        return Some(arrival.kind);
+                    }
                 }
-            }
-            if remote_drained == MAX_COMPANION_REMOTE_DRAIN_PER_PUMP {
-                plx_machine::present::wake_from_worker();
+                Err(TryRecvError::Empty | TryRecvError::Disconnected) => return None,
             }
         }
-        out
     }
 }
 
@@ -2671,14 +2785,11 @@ fn jittered_backoff_duration(backoff_ms: u64, ceil_ms: u64) -> Duration {
     Duration::from_millis(jittered)
 }
 
-fn wait_cancellable_backoff(
+fn wait_cancellable_duration(
     cancel: &AtomicBool,
     wake_gate: &(Mutex<bool>, Condvar),
-    backoff_ms: &mut u64,
-    ceil_ms: u64,
+    dur: Duration,
 ) {
-    let dur = jittered_backoff_duration(*backoff_ms, ceil_ms);
-    *backoff_ms = (*backoff_ms).saturating_mul(2).min(ceil_ms);
     let (lock, cvar) = wake_gate;
     let Ok(mut notified) = lock.lock() else {
         return;
@@ -2695,6 +2806,17 @@ fn wait_cancellable_backoff(
     *guard = false;
 }
 
+fn wait_cancellable_backoff(
+    cancel: &AtomicBool,
+    wake_gate: &(Mutex<bool>, Condvar),
+    backoff_ms: &mut u64,
+    ceil_ms: u64,
+) {
+    let dur = jittered_backoff_duration(*backoff_ms, ceil_ms);
+    *backoff_ms = (*backoff_ms).saturating_mul(2).min(ceil_ms);
+    wait_cancellable_duration(cancel, wake_gate, dur);
+}
+
 fn run_proxy_worker(
     generation: u64,
     worker_epoch: u64,
@@ -2707,8 +2829,40 @@ fn run_proxy_worker(
     let mut poll_cmd_id: u64 = 0;
     let mut backoff_ms: u64 = PROXY_BACKOFF_BASE_MS;
     let mut overflow_logged = false;
+    let mut pending_envelope: Option<Vec<u8>> = None;
 
     while !cancel.load(Ordering::Acquire) {
+        if let Some(xml_bytes) = pending_envelope.take() {
+            match remote_tx.try_send(Arrival {
+                generation,
+                kind: ArrivalKind::ProxyEnvelope {
+                    source_sid: sid,
+                    worker_epoch,
+                    xml_bytes,
+                },
+            }) {
+                Ok(()) => {
+                    overflow_logged = false;
+                    plx_machine::present::wake_from_worker();
+                }
+                Err(mpsc::TrySendError::Full(Arrival {
+                    kind: ArrivalKind::ProxyEnvelope { xml_bytes, .. },
+                    ..
+                })) => {
+                    pending_envelope = Some(xml_bytes);
+                    if !overflow_logged {
+                        overflow_logged = true;
+                        plx_base::eventlog::log(
+                            "companion: remote arrival queue full; retaining proxy envelope",
+                        );
+                    }
+                    wait_cancellable_duration(&cancel, &wake_gate, Duration::from_millis(50));
+                    continue;
+                }
+                Err(mpsc::TrySendError::Full(_)) => {}
+                Err(mpsc::TrySendError::Disconnected(_)) => break,
+            }
+        }
         let Some(client) = plx_plex::plex::client_for(sid) else {
             break;
         };
@@ -2729,14 +2883,24 @@ fn run_proxy_worker(
                             overflow_logged = false;
                             plx_machine::present::wake_from_worker();
                         }
-                        Err(mpsc::TrySendError::Full(_)) => {
+                        Err(mpsc::TrySendError::Full(Arrival {
+                            kind: ArrivalKind::ProxyEnvelope { xml_bytes, .. },
+                            ..
+                        })) => {
+                            pending_envelope = Some(xml_bytes);
                             if !overflow_logged {
                                 overflow_logged = true;
                                 plx_base::eventlog::log(
-                                    "companion: remote arrival queue full; dropping proxy envelope",
+                                    "companion: remote arrival queue full; retaining proxy envelope",
                                 );
                             }
+                            wait_cancellable_duration(
+                                &cancel,
+                                &wake_gate,
+                                Duration::from_millis(50),
+                            );
                         }
+                        Err(mpsc::TrySendError::Full(_)) => {}
                         Err(mpsc::TrySendError::Disconnected(_)) => break,
                     }
                 }
@@ -2772,13 +2936,31 @@ fn run_proxy_worker(
 
 fn try_spawn_proxy_reply(
     inflight: Arc<AtomicUsize>,
+    cap: usize,
     pending: PendingProxyReply,
 ) -> Result<(), PendingProxyReply> {
-    let Some(guard) = InflightGuard::try_acquire(&inflight, MAX_PROXY_REPLY_INFLIGHT) else {
+    try_spawn_proxy_reply_with(inflight, cap, pending, |f| {
+        plx_base::task::spawn_off_frame("comp-proxy-resp", move |_off| f())
+    })
+}
+
+fn try_spawn_proxy_reply_with(
+    inflight: Arc<AtomicUsize>,
+    cap: usize,
+    pending: PendingProxyReply,
+    spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> bool,
+) -> Result<(), PendingProxyReply> {
+    let Some(guard) = InflightGuard::try_acquire(&inflight, cap) else {
         return Err(pending);
     };
-    let _spawned = plx_base::task::spawn_off_frame("comp-proxy-resp", move |_off| {
-        {
+    let slot = Arc::new(Mutex::new(Some(pending)));
+    let slot_for_worker = Arc::clone(&slot);
+    let spawned = spawn(Box::new(move || {
+        let pending = slot_for_worker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(pending) = pending {
             let _guard = guard;
             let _ = plx_plex::plex::companion_proxy::send_proxy_response(
                 pending.client,
@@ -2791,8 +2973,15 @@ fn try_spawn_proxy_reply(
             );
         }
         plx_machine::present::wake_from_worker();
-    });
-    Ok(())
+    }));
+    if spawned {
+        Ok(())
+    } else {
+        match slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            Some(returned) => Err(returned),
+            None => Ok(()),
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

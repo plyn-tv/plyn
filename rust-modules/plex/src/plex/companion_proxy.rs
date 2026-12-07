@@ -390,29 +390,73 @@ mod tests {
 
     #[test]
     fn send_proxy_response_cancelled_skips_dialling() {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-        listener.set_nonblocking(true).unwrap();
-        let port = listener.local_addr().unwrap().port();
+        let _serial = plx_base::testlock::serial();
+        if !plx_net::net::global_init() {
+            return;
+        }
+        let cert = std::sync::Arc::new(plx_net::net::mint_ca_issued_cert(
+            &["127-0-0-1.test.plex.direct"],
+            plx_net::net::ymd_from_now(-1),
+            plx_net::net::ymd_from_now(30),
+        ));
+        let _roots =
+            plx_net::net::keypin::test_roots::Guard::install(&cert.pem, "companion-proxy-cancel");
+        let _ca = plx_net::net::TestCaGuard::install(&cert.pem, "companion-proxy-cancel-ca");
+        let obs = plx_net::net::spawn_scripted(
+            cert,
+            [("/player/proxy/response", plx_net::net::Reply::status(200))],
+        );
+        let key = format!("127-0-0-1.test.plex.direct:{}", obs.port);
+        let _scoped = plx_net::net::keypin::Scoped::watch(&key);
+        let pin = super::super::origin::ResolvePin::for_test(
+            "127-0-0-1.test.plex.direct",
+            obs.port as i32,
+            "127.0.0.1".parse().unwrap(),
+        );
         let client = Client::new(
             ServerId::from_raw(3),
             "m-cancel",
-            Origin::http("127.0.0.1", port as i32),
+            Origin::parse(&format!("https://127-0-0-1.test.plex.direct:{}", obs.port)).unwrap(),
             "tok-cancel",
             "cid-cancel",
+        )
+        .with_resolve_pin(Some(pin));
+
+        let cancel = AtomicBool::new(false);
+        assert!(
+            send_proxy_response(
+                &client,
+                "44",
+                None,
+                200,
+                "text/xml; charset=utf-8",
+                b"<Response code=\"200\"/>",
+                &cancel,
+            ),
+            "control HTTPS request must be admitted and accepted when not cancelled"
         );
-        let cancel = AtomicBool::new(true);
+        assert_eq!(obs.accepted(), 1);
+        assert!(
+            String::from_utf8_lossy(&obs.requests.lock().unwrap()[0]).contains("commandID=44"),
+            "server must observe control commandID=44"
+        );
+
+        cancel.store(true, std::sync::atomic::Ordering::Release);
         assert!(!send_proxy_response(
             &client,
-            "44",
+            "45",
             None,
             200,
             "text/xml; charset=utf-8",
             b"<Response code=\"200\"/>",
             &cancel,
         ));
-        assert!(
-            matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
-            "cancelled send_proxy_response must not dial"
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(
+            obs.accepted(),
+            1,
+            "cancelled send_proxy_response must not dial a second connection"
         );
+        assert_eq!(obs.requests.lock().unwrap().len(), 1);
     }
 }

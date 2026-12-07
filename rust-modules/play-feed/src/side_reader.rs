@@ -28,7 +28,7 @@
 //! by the same gate as an embedded one (`route::side_reader_target`): off it there is no reader
 //! and a sidecar is drawn on the remux's clock, as before.
 //!
-//! Logs: `subside: open|anchor|reopen|failed|clock-only failed|stop …` — labels and numbers, never
+//! Logs: `subside: open|anchor|read|reopen|failed|clock-only failed|stop …` — labels and numbers, never
 //! the URL, host, token or session identifier.
 
 use crate::shared::FEED_SHARED;
@@ -453,16 +453,20 @@ fn run(spec: Spec, stop: Arc<SideStop>, job: &dyn SideReaderJobPort) {
         };
         let resume = |d: i64| {
             let longest = cue_span().longest_ns;
-            if !first {
-                return playpos().saturating_add(d).saturating_sub(reopen_lead_ns(longest));
-            }
+            let lead = reopen_lead_ns(longest);
             let scan_start = cfg.offset_ns - SCAN_NS;
-            if longest == 0 {
-                return scan_start;
-            }
-            // The anchor's playhead: its demuxed pts on the display clock (`playhead_of` of its fed pts).
-            let began = playpos().min(anchor.pts_ns.saturating_add(clock().1));
-            began.saturating_add(d).saturating_sub(reopen_lead_ns(longest)).max(scan_start)
+            let from = if !first {
+                playpos().saturating_add(d).saturating_sub(lead)
+            } else if longest == 0 {
+                scan_start
+            } else {
+                // The anchor's playhead: its demuxed pts on the display clock (`playhead_of` of its fed pts).
+                let began = playpos().min(anchor.pts_ns.saturating_add(clock().1));
+                began.saturating_add(d).saturating_sub(lead).max(scan_start)
+            };
+            let behind_ms = playpos().saturating_add(d).saturating_sub(from) / 1_000_000;
+            plx_base::eventlog::log(&format!("subside: read first={first} span_ms={} behind_ms={behind_ms}", longest / 1_000_000));
+            from
         };
         let retention = || {
             let seeking = FEED_SHARED.seeking.load(Ordering::Acquire);
@@ -709,6 +713,9 @@ mod tests {
             assert_eq!(read_from(None, 6 * s), 89 * s, "the keyframe at 97 s - (6 s + 2 s)");
             assert_eq!(read_from(None, 40 * s), 85 * s, "never further back than the scan");
             assert_eq!(read_from(Some(0), 6 * s), 92 * s, "a reopen: the playhead - (6 s + 2 s)");
+            let log = std::fs::read_to_string(plx_base::eventlog::events_log()).unwrap_or_default();
+            assert!(log.contains("subside: read first=true span_ms=6000 behind_ms=11000"), "the seek's first read: {log}");
+            assert!(log.contains("subside: read first=false span_ms=6000 behind_ms=8000"), "the reopen: {log}");
             *FEED_SHARED.side_anchor.lock().unwrap() = None;
             FEED_SHARED.playpos_ns.store(0, Ordering::Relaxed);
             cue_span().start("", -1);

@@ -1165,6 +1165,55 @@ pub fn http_open_with_body(
     ))
 }
 
+struct CancelCheckpoint<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Checkpoint for CancelCheckpoint<'_> {
+    fn check(&mut self) -> Flow {
+        if self.0.load(Ordering::Acquire) {
+            Flow::Stop
+        } else {
+            Flow::Continue {
+                next_check: Some(Instant::now() + STREAM_CHECK_SLICE),
+            }
+        }
+    }
+}
+
+/// [`http_open_with_body`] that aborts promptly when `cancel` becomes true.
+pub fn http_open_with_body_cancellable(
+    hs: *mut HttpStream,
+    host: *const c_char,
+    port: c_int,
+    path: *const c_char,
+    extra: *const c_char,
+    method: &str,
+    cancel: &std::sync::atomic::AtomicBool,
+    body: &[u8],
+) -> c_int {
+    if cancel.load(Ordering::Acquire) {
+        if !hs.is_null() {
+            unsafe { close_owned(&*hs) };
+        }
+        return -1;
+    }
+    let mut gate = CancelCheckpoint(cancel);
+    legacy_open_result(http_open_with_timeouts_and_body(
+        hs,
+        host,
+        port,
+        path,
+        extra,
+        method,
+        CONNECT_TIMEOUT_MS,
+        MEDIA_RECV_TIMEOUT_MS,
+        MEDIA_SEND_TIMEOUT_MS,
+        None,
+        false,
+        &mut gate,
+        Some(body),
+    ))
+}
+
 /// [`http_open`] with the whole-chain connect and stalled-I/O ceiling selected by the caller.
 /// Candidate discovery is the one caller that knows whether a connection is local or remote; the
 /// ordinary request path keeps [`CONNECT_TIMEOUT_MS`] and never infers a tier from an address.

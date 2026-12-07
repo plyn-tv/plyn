@@ -191,7 +191,7 @@ pub fn request(
     headers: &[&str],
     pin: Option<&ResolvePin>,
 ) -> Option<Reply> {
-    request_with(origin, path, method, headers, BodyPolicy::Api, None, pin).response()
+    request_with(origin, path, method, headers, BodyPolicy::Api, None, None, pin).response()
 }
 
 /// POST with an explicit request body (`Content-Length` is written from `body.len()`; caller
@@ -204,7 +204,31 @@ pub fn post_body(
     body: &[u8],
     pin: Option<&ResolvePin>,
 ) -> Option<Reply> {
-    request_with(origin, path, Method::Post, headers, BodyPolicy::Api, Some(body), pin).response()
+    request_with(origin, path, Method::Post, headers, BodyPolicy::Api, Some(body), None, pin)
+        .response()
+}
+
+/// [`post_body`] that aborts promptly over both plaintext and TLS when `cancel` is set.
+#[track_caller]
+pub fn post_body_cancellable(
+    origin: &Origin,
+    path: &str,
+    headers: &[&str],
+    body: &[u8],
+    pin: Option<&ResolvePin>,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Option<Reply> {
+    request_with(
+        origin,
+        path,
+        Method::Post,
+        headers,
+        BodyPolicy::Api,
+        Some(body),
+        Some(cancel),
+        pin,
+    )
+    .response()
 }
 
 /// A PMS request whose response size is content-dependent. Only the TLS arm differs from
@@ -217,7 +241,7 @@ pub fn request_bulk(
     headers: &[&str],
     pin: Option<&ResolvePin>,
 ) -> Option<Reply> {
-    request_with(origin, path, method, headers, BodyPolicy::Bulk, None, pin).response()
+    request_with(origin, path, method, headers, BodyPolicy::Bulk, None, None, pin).response()
 }
 
 /// A small control-plane request inside an already-running transaction reserve. Plaintext composes
@@ -241,6 +265,7 @@ pub fn request_until_outcome(
         method,
         headers,
         BodyPolicy::Deadline { at: deadline },
+        None,
         None,
         pin,
     )
@@ -316,6 +341,7 @@ fn probe(
             learn_pin,
         },
         None,
+        None,
         pin,
     ) {
         RequestOutcome::Response(reply) => Ok(reply),
@@ -334,6 +360,7 @@ fn request_with(
     headers: &[&str],
     body_policy: BodyPolicy,
     req_body: Option<&[u8]>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
     pin: Option<&ResolvePin>,
 ) -> RequestOutcome {
     // This is the single dispatch chokepoint for every PMS/plex.tv REST call, plaintext or TLS
@@ -352,13 +379,16 @@ fn request_with(
     // line, and the per-(label, site) dedupe keeps one report per caller.
     let _guard =
         plx_base::task::assert_may_block(const { &plx_base::task::BlockingLabel::new("PMS HTTP") });
+    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+        return RequestOutcome::Transport(None);
+    }
     if !credential_transport_allowed(origin, path, headers) {
         return RequestOutcome::Transport(None);
     }
     match origin.scheme() {
         // The plaintext arm dials the literal it is given; a pin belongs to a TLS NAME only.
-        Scheme::Http => plaintext(origin, path, method, headers, body_policy, req_body),
-        Scheme::Https => tls(origin, path, method, headers, body_policy, req_body, pin),
+        Scheme::Http => plaintext(origin, path, method, headers, body_policy, req_body, cancel),
+        Scheme::Https => tls(origin, path, method, headers, body_policy, req_body, cancel, pin),
     }
 }
 
@@ -508,6 +538,20 @@ fn plaintext_credential_report(
 /// resolved chain and dials either address family, so a plaintext hostname and a plaintext v6
 /// literal are both ordinary here — which is why `auth::dial_target` has no shape restriction left
 /// in it at all.
+struct CancelGate<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl plx_base::checkpoint::Checkpoint for CancelGate<'_> {
+    fn check(&mut self) -> plx_base::checkpoint::Flow {
+        if self.0.load(std::sync::atomic::Ordering::Acquire) {
+            plx_base::checkpoint::Flow::Stop
+        } else {
+            plx_base::checkpoint::Flow::Continue {
+                next_check: Some(std::time::Instant::now() + std::time::Duration::from_millis(250)),
+            }
+        }
+    }
+}
+
 fn plaintext(
     origin: &Origin,
     path: &str,
@@ -515,6 +559,7 @@ fn plaintext(
     headers: &[&str],
     body_policy: BodyPolicy,
     req_body: Option<&[u8]>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> RequestOutcome {
     // The raw socket takes ONE `extra` blob, CRLF-terminated per line and CRLF-terminated at the
     // end — it is spliced straight into the request head, after `net::headers` has checked it. Control-plane is one-shot: send
@@ -601,8 +646,18 @@ fn plaintext(
                 }
             }
         }
-        _ => match req_body {
-            Some(payload) => plx_net::stream::http_open_with_body(
+        _ => match (req_body, cancel) {
+            (Some(payload), Some(cancel_flag)) => plx_net::stream::http_open_with_body_cancellable(
+                &mut *hs,
+                host_c.as_ptr(),
+                origin.port(),
+                path_c.as_ptr(),
+                extra_ptr,
+                method.as_str(),
+                cancel_flag,
+                payload,
+            ),
+            (Some(payload), None) => plx_net::stream::http_open_with_body(
                 &mut *hs,
                 host_c.as_ptr(),
                 origin.port(),
@@ -611,7 +666,7 @@ fn plaintext(
                 method.as_str(),
                 payload,
             ),
-            None => plx_net::stream::http_open(
+            (None, _) => plx_net::stream::http_open(
                 &mut *hs,
                 host_c.as_ptr(),
                 origin.port(),
@@ -674,14 +729,33 @@ fn plaintext(
                         Some(owner),
                     )
                 }
-                _ => (
-                    plx_net::stream::http_read(&mut *hs, chunk.as_mut_ptr(), want as i32),
-                    None,
-                ),
+                _ => match cancel {
+                    Some(cancel_flag) => {
+                        let mut gate = CancelGate(cancel_flag);
+                        (
+                            plx_net::stream::http_read_until(
+                                &mut *hs,
+                                chunk.as_mut_ptr(),
+                                want as i32,
+                                None,
+                                &mut gate,
+                            ),
+                            None,
+                        )
+                    }
+                    None => (
+                        plx_net::stream::http_read(&mut *hs, chunk.as_mut_ptr(), want as i32),
+                        None,
+                    ),
+                },
             };
             if n < 0 {
                 recv_err = true;
-                if matches!(body_policy, BodyPolicy::Deadline { .. }) {
+                if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
+                    || n == plx_net::stream::HTTP_READ_STOPPED
+                {
+                    deadline_failure = Some(RequestOutcome::Transport(None));
+                } else if matches!(body_policy, BodyPolicy::Deadline { .. }) {
                     deadline_failure = Some(if n == plx_net::stream::HTTP_READ_DEADLINE {
                         match read_deadline_owner.unwrap_or(DeadlineOwner::Caller) {
                             DeadlineOwner::Caller => RequestOutcome::Deadline,
@@ -764,6 +838,7 @@ fn tls(
     headers: &[&str],
     body_policy: BodyPolicy,
     req_body: Option<&[u8]>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
     pin: Option<&ResolvePin>,
 ) -> RequestOutcome {
     let (url, resolve) = url_and_resolve(origin, path, pin);
@@ -826,6 +901,26 @@ fn tls(
     // PMS redirects are responses, never instructions: the path already carries a token. Keeping
     // `FOLLOWLOCATION` off also makes the TLS arm's 3xx semantics match the plaintext arm.
     let learn_pin = matches!(body_policy, BodyPolicy::Probe { learn_pin: true, .. });
+    if let Some(cancel_flag) = cancel {
+        return match plx_net::net::request_cancellable(
+            &url,
+            &owned,
+            method.as_str(),
+            body,
+            timeouts,
+            false,
+            max_body,
+            resolve.as_deref(),
+            cancel_flag,
+        ) {
+            Some(r) => RequestOutcome::Response(Reply {
+                status: r.status as i32,
+                body: r.body,
+                peer_pin: r.peer_pin,
+            }),
+            None => RequestOutcome::Transport(None),
+        };
+    }
     match plx_net::net::request_result_evidence(
         &url,
         &owned,

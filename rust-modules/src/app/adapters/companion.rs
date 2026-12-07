@@ -220,6 +220,8 @@ pub(crate) struct CompanionOwner {
     pubsub_spawn_retry_at_ms: Option<u64>,
     #[cfg(test)]
     fail_reply_spawns: bool,
+    #[cfg(test)]
+    reply_worker_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 enum Resources {
@@ -271,6 +273,8 @@ impl CompanionOwner {
             pubsub_spawn_retry_at_ms: None,
             #[cfg(test)]
             fail_reply_spawns: false,
+            #[cfg(test)]
+            reply_worker_hook: None,
         }
     }
 
@@ -432,17 +436,23 @@ impl CompanionOwner {
             ArrivalKind::ProxyEnvelope {
                 source_sid,
                 worker_epoch,
+                poll_grant_epoch,
                 xml_bytes,
             } => {
-                self.machine.step_into(
-                    CompanionEvent::ProxyEnvelope {
-                        now_ms,
-                        origin_sid: source_sid,
-                        origin_epoch: worker_epoch,
-                        xml_bytes,
-                    },
-                    fx,
-                );
+                let grant_ok = is_owned_proxy_origin(source_sid)
+                    && plx_plex::plex::client_for(source_sid)
+                        .is_some_and(|c| c.has_token() && c.grant_epoch() == poll_grant_epoch);
+                if grant_ok {
+                    self.machine.step_into(
+                        CompanionEvent::ProxyEnvelope {
+                            now_ms,
+                            origin_sid: source_sid,
+                            origin_epoch: worker_epoch,
+                            xml_bytes,
+                        },
+                        fx,
+                    );
+                }
             }
             ArrivalKind::PubsubEnvelope {
                 worker_epoch: _,
@@ -673,6 +683,14 @@ impl CompanionOwner {
     #[cfg(test)]
     pub(crate) fn set_fail_reply_spawns_for_test(&mut self, fail: bool) {
         self.fail_reply_spawns = fail;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_reply_worker_hook_for_test(
+        &mut self,
+        hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) {
+        self.reply_worker_hook = hook;
     }
 
     fn reset_remote_tracking(&mut self) {
@@ -933,9 +951,22 @@ impl CompanionOwner {
             };
             #[cfg(test)]
             let res = if self.fail_reply_spawns {
-                try_spawn_proxy_reply_with(Arc::clone(pool), cap, slot_signal, item, |_| false)
+                try_spawn_proxy_reply_with(
+                    Arc::clone(pool),
+                    cap,
+                    slot_signal,
+                    self.reply_worker_hook.clone(),
+                    item,
+                    |_| false,
+                )
             } else {
-                try_spawn_proxy_reply(Arc::clone(pool), cap, slot_signal, item)
+                try_spawn_proxy_reply(
+                    Arc::clone(pool),
+                    cap,
+                    slot_signal,
+                    self.reply_worker_hook.clone(),
+                    item,
+                )
             };
             #[cfg(not(test))]
             let res = try_spawn_proxy_reply(Arc::clone(pool), cap, slot_signal, item);
@@ -1069,6 +1100,7 @@ impl CompanionOwner {
                                         Arc::clone(pool),
                                         cap,
                                         slot_signal,
+                                        self.reply_worker_hook.clone(),
                                         pending,
                                         |_| false,
                                     )
@@ -1077,6 +1109,7 @@ impl CompanionOwner {
                                         Arc::clone(pool),
                                         cap,
                                         slot_signal,
+                                        self.reply_worker_hook.clone(),
                                         pending,
                                     )
                                 };
@@ -1119,7 +1152,12 @@ enum ArrivalKind {
     GdmDatagram { peer_ip: String, peer_port: u16, bytes: Vec<u8> },
     HttpRequest { conn_id: u64, peer_ip: Option<LanIp>, raw_head: Vec<u8>, body: Vec<u8> },
     HttpWaiterClosed { conn_id: u64 },
-    ProxyEnvelope { source_sid: plx_plex::plex::ServerId, worker_epoch: u64, xml_bytes: Vec<u8> },
+    ProxyEnvelope {
+        source_sid: plx_plex::plex::ServerId,
+        worker_epoch: u64,
+        poll_grant_epoch: u32,
+        xml_bytes: Vec<u8>,
+    },
     PubsubEnvelope { worker_epoch: u64, xml_bytes: Vec<u8> },
 }
 
@@ -1192,6 +1230,12 @@ impl Drop for ExitSignal {
     }
 }
 
+#[derive(Default)]
+struct ArrivalOrderState {
+    next_seq: u64,
+    retained_proxy: Option<(u64, u64)>,
+}
+
 struct LiveNet {
     cfg: CompanionNetConfig,
     generation: u64,
@@ -1204,7 +1248,7 @@ struct LiveNet {
     proxy_rx: Receiver<(u64, Arrival)>,
     pubsub_tx: SyncSender<(u64, Arrival)>,
     pubsub_rx: Receiver<(u64, Arrival)>,
-    arrival_order: Arc<Mutex<u64>>,
+    arrival_order: Arc<Mutex<ArrivalOrderState>>,
     peeked_proxy: Option<(u64, ArrivalKind)>,
     peeked_pubsub: Option<(u64, ArrivalKind)>,
     sub_cancel: Arc<AtomicBool>,
@@ -1244,7 +1288,7 @@ impl LiveNet {
             proxy_rx,
             pubsub_tx,
             pubsub_rx,
-            arrival_order: Arc::new(Mutex::new(0)),
+            arrival_order: Arc::new(Mutex::new(ArrivalOrderState::default())),
             peeked_proxy: None,
             peeked_pubsub: None,
             sub_cancel: Arc::new(AtomicBool::new(false)),
@@ -1325,6 +1369,9 @@ impl LiveNet {
         }
         self.peeked_proxy = None;
         self.peeked_pubsub = None;
+        if let Ok(mut order) = self.arrival_order.lock() {
+            order.retained_proxy = None;
+        }
         while self.arrival_rx.try_recv().is_ok() {}
         while self.gdm_rx.try_recv().is_ok() {}
         while self.proxy_rx.try_recv().is_ok() {}
@@ -1337,6 +1384,9 @@ impl LiveNet {
         self.active_proxy_sid = None;
         self.proxy_epoch = self.proxy_epoch.wrapping_add(1);
         self.peeked_proxy = None;
+        if let Ok(mut order) = self.arrival_order.lock() {
+            order.retained_proxy = None;
+        }
         if let Some(handle) = self.proxy.take() {
             handle.cancel();
             #[cfg(test)]
@@ -1662,7 +1712,7 @@ impl LiveNet {
         proxy_admissible: bool,
     ) -> Option<ArrivalKind> {
         let arrival_order = Arc::clone(&self.arrival_order);
-        let _order_guard = arrival_order.lock().unwrap_or_else(|e| e.into_inner());
+        let order = arrival_order.lock().unwrap_or_else(|e| e.into_inner());
         let pubsub_seq = if pubsub_admissible {
             self.peek_pubsub_seq()
         } else {
@@ -1681,7 +1731,17 @@ impl LiveNet {
                     self.take_peeked_proxy()
                 }
             }
-            (Some(_), None) => self.take_peeked_pubsub(),
+            (Some(ps), None) => {
+                if proxy_admissible
+                    && order
+                        .retained_proxy
+                        .is_some_and(|(ep, ret_seq)| ep == self.proxy_epoch && ret_seq < ps)
+                {
+                    None
+                } else {
+                    self.take_peeked_pubsub()
+                }
+            }
             (None, Some(_)) => self.take_peeked_proxy(),
             (None, None) => None,
         }
@@ -1702,13 +1762,16 @@ impl LiveNet {
         worker_epoch: u64,
         xml_bytes: Vec<u8>,
     ) {
+        let poll_grant_epoch = plx_plex::plex::client_for(source_sid).map_or(0, |c| c.grant_epoch());
         reserve_seq_and_try_send(
             &self.arrival_order,
             &self.proxy_tx,
+            None,
             self.generation,
             ArrivalKind::ProxyEnvelope {
                 source_sid,
                 worker_epoch,
+                poll_grant_epoch,
                 xml_bytes,
             },
         )
@@ -1716,10 +1779,45 @@ impl LiveNet {
     }
 
     #[cfg(test)]
+    fn reserve_retained_proxy_for_test(&self, worker_epoch: u64) -> u64 {
+        let mut order = self.arrival_order.lock().unwrap_or_else(|e| e.into_inner());
+        let seq = order.next_seq;
+        order.next_seq = seq.wrapping_add(1);
+        order.retained_proxy = Some((worker_epoch, seq));
+        seq
+    }
+
+    #[cfg(test)]
+    fn flush_retained_proxy_for_test(
+        &self,
+        seq: u64,
+        source_sid: plx_plex::plex::ServerId,
+        worker_epoch: u64,
+        xml_bytes: Vec<u8>,
+    ) {
+        let poll_grant_epoch = plx_plex::plex::client_for(source_sid).map_or(0, |c| c.grant_epoch());
+        try_send_with_reserved_seq(
+            &self.arrival_order,
+            &self.proxy_tx,
+            seq,
+            worker_epoch,
+            self.generation,
+            ArrivalKind::ProxyEnvelope {
+                source_sid,
+                worker_epoch,
+                poll_grant_epoch,
+                xml_bytes,
+            },
+        )
+        .expect("flush test retained proxy arrival");
+    }
+
+    #[cfg(test)]
     fn push_pubsub_for_test(&self, worker_epoch: u64, xml_bytes: Vec<u8>) {
         reserve_seq_and_try_send(
             &self.arrival_order,
             &self.pubsub_tx,
+            None,
             self.generation,
             ArrivalKind::PubsubEnvelope {
                 worker_epoch,
@@ -3063,27 +3161,57 @@ fn wait_cancellable_backoff(
     wait_cancellable_duration(cancel, wake_gate, dur);
 }
 
+struct RetainedProxyGuard {
+    worker_epoch: u64,
+    arrival_order: Arc<Mutex<ArrivalOrderState>>,
+}
+
+impl Drop for RetainedProxyGuard {
+    fn drop(&mut self) {
+        if let Ok(mut order) = self.arrival_order.lock() {
+            if order
+                .retained_proxy
+                .is_some_and(|(ep, _)| ep == self.worker_epoch)
+            {
+                order.retained_proxy = None;
+            }
+        }
+    }
+}
+
 fn reserve_seq_and_try_send(
-    arrival_order: &Mutex<u64>,
+    arrival_order: &Mutex<ArrivalOrderState>,
     tx: &SyncSender<(u64, Arrival)>,
+    retained_proxy_epoch: Option<u64>,
     generation: u64,
     kind: ArrivalKind,
 ) -> Result<(), mpsc::TrySendError<(u64, Arrival)>> {
-    let mut seq_guard = arrival_order.lock().unwrap_or_else(|e| e.into_inner());
-    let seq = *seq_guard;
-    *seq_guard = seq.wrapping_add(1);
-    tx.try_send((seq, Arrival { generation, kind }))
+    let mut order = arrival_order.lock().unwrap_or_else(|e| e.into_inner());
+    let seq = order.next_seq;
+    order.next_seq = seq.wrapping_add(1);
+    let res = tx.try_send((seq, Arrival { generation, kind }));
+    if matches!(res, Err(mpsc::TrySendError::Full(_))) {
+        if let Some(ep) = retained_proxy_epoch {
+            order.retained_proxy = Some((ep, seq));
+        }
+    }
+    res
 }
 
 fn try_send_with_reserved_seq(
-    arrival_order: &Mutex<u64>,
+    arrival_order: &Mutex<ArrivalOrderState>,
     tx: &SyncSender<(u64, Arrival)>,
     seq: u64,
+    worker_epoch: u64,
     generation: u64,
     kind: ArrivalKind,
 ) -> Result<(), mpsc::TrySendError<(u64, Arrival)>> {
-    let _seq_guard = arrival_order.lock().unwrap_or_else(|e| e.into_inner());
-    tx.try_send((seq, Arrival { generation, kind }))
+    let mut order = arrival_order.lock().unwrap_or_else(|e| e.into_inner());
+    let res = tx.try_send((seq, Arrival { generation, kind }));
+    if res.is_ok() && order.retained_proxy == Some((worker_epoch, seq)) {
+        order.retained_proxy = None;
+    }
+    res
 }
 
 fn run_proxy_worker(
@@ -3093,24 +3221,30 @@ fn run_proxy_worker(
     cancel: Arc<AtomicBool>,
     wake_gate: Arc<(Mutex<bool>, Condvar)>,
     proxy_tx: SyncSender<(u64, Arrival)>,
-    arrival_order: Arc<Mutex<u64>>,
+    arrival_order: Arc<Mutex<ArrivalOrderState>>,
 ) {
     plx_base::eventlog::log("companion: proxy poll start");
+    let _retained_guard = RetainedProxyGuard {
+        worker_epoch,
+        arrival_order: Arc::clone(&arrival_order),
+    };
     let mut poll_cmd_id: u64 = 0;
     let mut backoff_ms: u64 = PROXY_BACKOFF_BASE_MS;
     let mut overflow_logged = false;
-    let mut pending_envelope: Option<(u64, Vec<u8>)> = None;
+    let mut pending_envelope: Option<(u64, u32, Vec<u8>)> = None;
 
     while !cancel.load(Ordering::Acquire) {
-        if let Some((seq, xml_bytes)) = pending_envelope.take() {
+        if let Some((seq, poll_grant_epoch, xml_bytes)) = pending_envelope.take() {
             match try_send_with_reserved_seq(
                 &arrival_order,
                 &proxy_tx,
                 seq,
+                worker_epoch,
                 generation,
                 ArrivalKind::ProxyEnvelope {
                     source_sid: sid,
                     worker_epoch,
+                    poll_grant_epoch,
                     xml_bytes,
                 },
             ) {
@@ -3121,11 +3255,16 @@ fn run_proxy_worker(
                 Err(mpsc::TrySendError::Full((
                     seq,
                     Arrival {
-                        kind: ArrivalKind::ProxyEnvelope { xml_bytes, .. },
+                        kind:
+                            ArrivalKind::ProxyEnvelope {
+                                poll_grant_epoch,
+                                xml_bytes,
+                                ..
+                            },
                         ..
                     },
                 ))) => {
-                    pending_envelope = Some((seq, xml_bytes));
+                    pending_envelope = Some((seq, poll_grant_epoch, xml_bytes));
                     if !overflow_logged {
                         overflow_logged = true;
                         plx_base::eventlog::log(
@@ -3142,6 +3281,7 @@ fn run_proxy_worker(
         let Some(client) = plx_plex::plex::client_for(sid) else {
             break;
         };
+        let poll_grant_epoch = client.grant_epoch();
         match plx_plex::plex::companion_proxy::poll_once(&client, poll_cmd_id, &cancel) {
             plx_plex::plex::companion_proxy::ProxyPollOutcome::Ok { xml_bytes } => {
                 backoff_ms = PROXY_BACKOFF_BASE_MS;
@@ -3150,10 +3290,12 @@ fn run_proxy_worker(
                     match reserve_seq_and_try_send(
                         &arrival_order,
                         &proxy_tx,
+                        Some(worker_epoch),
                         generation,
                         ArrivalKind::ProxyEnvelope {
                             source_sid: sid,
                             worker_epoch,
+                            poll_grant_epoch,
                             xml_bytes,
                         },
                     ) {
@@ -3164,11 +3306,16 @@ fn run_proxy_worker(
                         Err(mpsc::TrySendError::Full((
                             seq,
                             Arrival {
-                                kind: ArrivalKind::ProxyEnvelope { xml_bytes, .. },
+                                kind:
+                                    ArrivalKind::ProxyEnvelope {
+                                        poll_grant_epoch,
+                                        xml_bytes,
+                                        ..
+                                    },
                                 ..
                             },
                         ))) => {
-                            pending_envelope = Some((seq, xml_bytes));
+                            pending_envelope = Some((seq, poll_grant_epoch, xml_bytes));
                             if !overflow_logged {
                                 overflow_logged = true;
                                 plx_base::eventlog::log(
@@ -3219,17 +3366,25 @@ fn try_spawn_proxy_reply(
     inflight: Arc<AtomicUsize>,
     cap: usize,
     slot_signal: Option<Arc<(Mutex<()>, Condvar)>>,
+    #[cfg(test)] worker_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     pending: PendingProxyReply,
 ) -> Result<(), PendingProxyReply> {
-    try_spawn_proxy_reply_with(inflight, cap, slot_signal, pending, |f| {
-        plx_base::task::spawn_off_frame("comp-proxy-resp", move |_off| f())
-    })
+    try_spawn_proxy_reply_with(
+        inflight,
+        cap,
+        slot_signal,
+        #[cfg(test)]
+        worker_hook,
+        pending,
+        |f| plx_base::task::spawn_off_frame("comp-proxy-resp", move |_off| f()),
+    )
 }
 
 fn try_spawn_proxy_reply_with(
     inflight: Arc<AtomicUsize>,
     cap: usize,
     slot_signal: Option<Arc<(Mutex<()>, Condvar)>>,
+    #[cfg(test)] worker_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     pending: PendingProxyReply,
     spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> bool,
 ) -> Result<(), PendingProxyReply> {
@@ -3245,6 +3400,10 @@ fn try_spawn_proxy_reply_with(
             .take();
         if let Some(pending) = pending {
             let _guard = guard;
+            #[cfg(test)]
+            if let Some(ref hook) = worker_hook {
+                hook();
+            }
             if is_owned_proxy_origin(pending.origin_sid) {
                 if let Some(client) = plx_plex::plex::client_for(pending.origin_sid).filter(|c| {
                     c.has_token() && c.grant_epoch() == pending.origin_grant_epoch
@@ -3256,6 +3415,7 @@ fn try_spawn_proxy_reply_with(
                         pending.reply.status,
                         pending.reply.content_type,
                         &pending.reply.body,
+                        Some(pending.origin_grant_epoch),
                         &pending.cancel,
                     );
                 }
@@ -3283,7 +3443,7 @@ fn run_pubsub_worker(
     wake_gate: Arc<(Mutex<bool>, Condvar)>,
     outbox_slot: Arc<Mutex<Option<plx_net::ws::Outbox>>>,
     pubsub_tx: SyncSender<(u64, Arrival)>,
-    arrival_order: Arc<Mutex<u64>>,
+    arrival_order: Arc<Mutex<ArrivalOrderState>>,
 ) {
     let mut backoff_ms: u64 = PUBSUB_BACKOFF_BASE_MS;
     let mut overflow_logged = false;
@@ -3339,6 +3499,7 @@ fn run_pubsub_worker(
                         match reserve_seq_and_try_send(
                             &arrival_order,
                             &pubsub_tx,
+                            None,
                             generation,
                             ArrivalKind::PubsubEnvelope {
                                 worker_epoch,

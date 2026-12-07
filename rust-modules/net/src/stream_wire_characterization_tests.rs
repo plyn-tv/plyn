@@ -307,3 +307,66 @@ fn http_stream_plain_completes_connection_close_unframed_eof_and_rejects_keepali
     server2.join().unwrap();
     assert!(matches!(end2, crate::net::StreamEnd::Transport(_)), "{end2:?}");
 }
+
+#[test]
+fn http_open_with_body_cancellable_aborts_before_dial_and_during_stalled_headers() {
+    use std::io::Read;
+    let srv = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    srv.set_nonblocking(true).unwrap();
+    let port = srv.local_addr().unwrap().port();
+    let host = std::ffi::CString::new("127.0.0.1").unwrap();
+    let path = std::ffi::CString::new("/player/proxy/response?commandID=55").unwrap();
+    let extra = std::ffi::CString::new("Connection: close\r\n").unwrap();
+
+    // 1. Pre-cancelled never dials.
+    let cancel_pre = std::sync::atomic::AtomicBool::new(true);
+    let mut hs = http_stream_boxed();
+    let rv = http_open_with_body_cancellable(
+        &mut *hs,
+        host.as_ptr(),
+        port as c_int,
+        path.as_ptr(),
+        extra.as_ptr(),
+        "POST",
+        &cancel_pre,
+        b"<Response/>",
+    );
+    http_close(&mut *hs);
+    assert_eq!(rv, -1);
+    assert!(matches!(srv.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+
+    // 2. Mid-header stall aborts promptly once cancel flips.
+    srv.set_nonblocking(false).unwrap();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let (mut sock, _) = srv.accept().expect("accept");
+        let mut req = [0u8; 1024];
+        let _ = sock.read(&mut req);
+        let _ = done_rx.recv_timeout(std::time::Duration::from_secs(5));
+    });
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancel_w = std::sync::Arc::clone(&cancel);
+    let killer = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        cancel_w.store(true, Ordering::Release);
+    });
+    let mut hs2 = http_stream_boxed();
+    let started = std::time::Instant::now();
+    let rv2 = http_open_with_body_cancellable(
+        &mut *hs2,
+        host.as_ptr(),
+        port as c_int,
+        path.as_ptr(),
+        extra.as_ptr(),
+        "POST",
+        &cancel,
+        b"<Response/>",
+    );
+    let elapsed = started.elapsed();
+    http_close(&mut *hs2);
+    killer.join().unwrap();
+    let _ = done_tx.send(());
+    server.join().unwrap();
+    assert_eq!(rv2, -1);
+    assert!(elapsed < std::time::Duration::from_secs(2), "cancel took {elapsed:?}");
+}

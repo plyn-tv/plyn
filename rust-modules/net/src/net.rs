@@ -979,6 +979,34 @@ pub fn request_result(
         .map_err(|failure| failure.cause)
 }
 
+#[allow(clippy::too_many_arguments)]
+#[track_caller]
+pub fn request_cancellable(
+    url: &str,
+    headers: &[String],
+    verb: &str,
+    body: Option<&[u8]>,
+    t: Timeouts,
+    follow_redirects: bool,
+    max_body: Option<usize>,
+    resolve: Option<&str>,
+    cancel: &AtomicBool,
+) -> Option<Resp> {
+    request_result_evidence_with_cancel(
+        url,
+        headers,
+        verb,
+        body,
+        t,
+        follow_redirects,
+        max_body,
+        resolve,
+        false,
+        Some(cancel),
+    )
+    .ok()
+}
+
 /// [`request_result`] keeping the whole [`RequestFailure`] — the `CURLcode` a discovery probe's
 /// evidence names (`plex::probe::RouteOutcome`). The same one entry every such request passes.
 ///
@@ -998,6 +1026,34 @@ pub fn request_result_evidence(
     resolve: Option<&str>,
     learn_pin: bool,
 ) -> Result<Resp, RequestFailure> {
+    request_result_evidence_with_cancel(
+        url,
+        headers,
+        verb,
+        body,
+        t,
+        follow_redirects,
+        max_body,
+        resolve,
+        learn_pin,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[track_caller]
+fn request_result_evidence_with_cancel(
+    url: &str,
+    headers: &[String],
+    verb: &str,
+    body: Option<&[u8]>,
+    t: Timeouts,
+    follow_redirects: bool,
+    max_body: Option<usize>,
+    resolve: Option<&str>,
+    learn_pin: bool,
+    cancel: Option<&AtomicBool>,
+) -> Result<Resp, RequestFailure> {
     // A host test that needs to drive the REAL discovery-probe path (`auth::get_identity`, and
     // through it `http::request_probe` or `http::request_probe_learning_key`) against a loopback
     // HTTPS server cannot make libcurl trust
@@ -1009,7 +1065,7 @@ pub fn request_result_evidence(
     // exists for the lab receiver.
     #[cfg(any(test, feature = "test-support"))]
     if let Some(bundle) = test_ca_bundle::get() {
-        return request_tls_evidence(
+        return request_tls_evidence_with_cancel(
             url,
             headers,
             verb,
@@ -1020,9 +1076,10 @@ pub fn request_result_evidence(
             Tls::CaBundle(&bundle),
             resolve,
             learn_pin,
+            cancel,
         );
     }
-    request_tls_evidence(
+    request_tls_evidence_with_cancel(
         url,
         headers,
         verb,
@@ -1033,6 +1090,7 @@ pub fn request_result_evidence(
         Tls::Ca,
         resolve,
         learn_pin,
+        cancel,
     )
 }
 
@@ -2045,6 +2103,61 @@ fn stream_poll(clientp: *mut c_void) -> c_int {
     c_int::from(sink.poll_abort())
 }
 
+extern "C" fn cancel_xferinfo_cb(
+    clientp: *mut c_void,
+    _dltotal: i64,
+    _dlnow: i64,
+    _ultotal: i64,
+    _ulnow: i64,
+) -> c_int {
+    cancel_poll(clientp)
+}
+
+extern "C" fn cancel_progress_cb(
+    clientp: *mut c_void,
+    _dltotal: f64,
+    _dlnow: f64,
+    _ultotal: f64,
+    _ulnow: f64,
+) -> c_int {
+    cancel_poll(clientp)
+}
+
+fn cancel_poll(clientp: *mut c_void) -> c_int {
+    if clientp.is_null() {
+        return 1;
+    }
+    let cancel = unsafe { &*(clientp as *const AtomicBool) };
+    c_int::from(cancel.load(Ordering::Acquire))
+}
+
+unsafe fn install_cancel_poll(easy: *mut CURL, cancel: &AtomicBool) -> bool {
+    let data = (cancel as *const AtomicBool) as *const c_void;
+    let version = curl_version_num();
+    let mut installed = false;
+    if curl_easy_setopt_long(easy, CURLOPT_NOPROGRESS, 0 as c_long) == 0 {
+        if (version == 0 || version >= CURL_XFERINFO_MIN_VERSION)
+            && curl_easy_setopt_ptr(
+                easy,
+                CURLOPT_XFERINFOFUNCTION,
+                cancel_xferinfo_cb as *const c_void,
+            ) == 0
+        {
+            installed = curl_easy_setopt_ptr(easy, CURLOPT_XFERINFODATA, data) == 0;
+        }
+        if !installed
+            && curl_easy_setopt_ptr(
+                easy,
+                CURLOPT_PROGRESSFUNCTION,
+                cancel_progress_cb as *const c_void,
+            ) == 0
+        {
+            installed = curl_easy_setopt_ptr(easy, CURLOPT_XFERINFODATA, data) == 0;
+        }
+    }
+    installed
+}
+
 /// A streaming HTTPS `GET`: every body byte goes to `on_bytes` while the response is still open
 /// (a server-sent-event feed), until the server closes, `cancel` is set, nothing arrives for `idle`,
 /// or `on_bytes` returns `false`. It runs through [`request_tls_sink`], the one request function, so
@@ -2079,7 +2192,7 @@ pub fn stream_tls(
         return StreamEnd::Cancelled;
     }
     let sink = StreamSink::new(on_bytes, cancel, idle);
-    let result = request_tls_sink(url, headers, "GET", None, STREAM, false, None, tls, resolve, false, &SinkMode::Stream(&sink));
+    let result = request_tls_sink(url, headers, "GET", None, STREAM, false, None, tls, resolve, false, None, &SinkMode::Stream(&sink));
     if let Some(end) = sink.ended() {
         return end;
     }
@@ -2128,7 +2241,17 @@ fn request_tls_evidence(
     follow_redirects: bool, max_body: Option<usize>, tls: Tls<'_>, resolve: Option<&str>,
     learn_pin: bool,
 ) -> Result<Resp, RequestFailure> {
-    request_tls_sink(url, headers, verb, body, t, follow_redirects, max_body, tls, resolve, learn_pin, &SinkMode::Buffer)
+    request_tls_sink(url, headers, verb, body, t, follow_redirects, max_body, tls, resolve, learn_pin, None, &SinkMode::Buffer)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[track_caller]
+fn request_tls_evidence_with_cancel(
+    url: &str, headers: &[String], verb: &str, body: Option<&[u8]>, t: Timeouts,
+    follow_redirects: bool, max_body: Option<usize>, tls: Tls<'_>, resolve: Option<&str>,
+    learn_pin: bool, cancel: Option<&AtomicBool>,
+) -> Result<Resp, RequestFailure> {
+    request_tls_sink(url, headers, verb, body, t, follow_redirects, max_body, tls, resolve, learn_pin, cancel, &SinkMode::Buffer)
 }
 
 /// Where a request's body goes: into the bounded in-memory [`BodySink`] a caller gets back as
@@ -2146,8 +2269,11 @@ enum SinkMode<'s, 'a> {
 fn request_tls_sink(
     url: &str, headers: &[String], verb: &str, body: Option<&[u8]>, t: Timeouts,
     follow_redirects: bool, max_body: Option<usize>, tls: Tls<'_>, resolve: Option<&str>,
-    learn_pin: bool, sink_mode: &SinkMode<'_, '_>,
+    learn_pin: bool, cancel: Option<&AtomicBool>, sink_mode: &SinkMode<'_, '_>,
 ) -> Result<Resp, RequestFailure> {
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err(RequestError::Transport.into());
+    }
     let stream = match sink_mode {
         SinkMode::Buffer => None,
         SinkMode::Stream(s) => Some(*s),
@@ -2286,6 +2412,9 @@ fn request_tls_sink(
                             CURLOPT_HEADERDATA,
                             (&mut sink as *mut BodySink) as *mut c_void,
                         );
+                    }
+                    if let Some(cancel_flag) = cancel {
+                        let _ = install_cancel_poll(easy.0, cancel_flag);
                     }
                 }
                 Some(stream) => {
@@ -2489,6 +2618,9 @@ fn request_tls_sink(
                 );
             }
 
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Err(RequestError::Transport.into());
+            }
             let mut rc = curl_easy_perform(easy.0);
             let mut code: c_long = 0;
             let info_rc = curl_easy_getinfo_long(easy.0, CURLINFO_RESPONSE_CODE, &mut code as *mut c_long);
@@ -2525,7 +2657,8 @@ fn request_tls_sink(
             // clock fails them too.
             // A stream this layer ended itself (cancel, idle, consumer, a refusal status) is not a
             // transport failure worth a line.
-            let ended_here = stream.is_some_and(|s| s.ended().is_some());
+            let cancelled = cancel.is_some_and(|c| c.load(Ordering::Acquire));
+            let ended_here = stream.is_some_and(|s| s.ended().is_some()) || cancelled;
             let why = (rc != 0 && !sink.overflowed && !ended_here).then(|| {
                 tls_failure_reason(easy.0, rc).unwrap_or_else(|| match rc {
                     35 => "TLS handshake failed (protocol too new for this firmware?)",
@@ -2551,7 +2684,10 @@ fn request_tls_sink(
             // libcurl would not be put in key or roots mode. Never relax anything: the request
             // fails as it would have (the failure that led here held), or, when the mode was the
             // latched START, goes strict after all.
-            if let Some(key) = &key {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(RequestError::Transport.into());
+        }
+        if let Some(key) = &key {
                 keypin::unlatch(key);
             }
             match held.take() {
@@ -2562,6 +2698,9 @@ fn request_tls_sink(
                 }
             }
         };
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(RequestError::Transport.into());
+        }
         if let Some(key) = &key {
             // The bundle did not answer for this host: end its latch, whatever follows.
             if matches!(mode, keypin::Mode::Roots { .. }) && keypin::is_roots_refusal(done.rc) {
@@ -4582,6 +4721,86 @@ mod request_tests {
             "plaintext may upgrade, but the inverse is forbidden"
         );
         assert_eq!(PUBLIC_MAX_REDIRECTS, 5);
+    }
+
+    #[test]
+    fn request_cancellable_aborts_before_dial_and_during_stalled_https_response() {
+        use std::io::Read;
+        use std::sync::Arc;
+        let _serial = plx_base::testlock::serial();
+        if !global_init() {
+            return;
+        }
+        let srv = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = srv.local_addr().unwrap().port();
+        srv.set_nonblocking(true).unwrap();
+
+        let pre_cancel = AtomicBool::new(true);
+        assert!(request_cancellable(
+            &format!("https://127.0.0.1:{port}/player/proxy/response"),
+            &[],
+            "POST",
+            Some(b"<Response/>"),
+            API,
+            false,
+            None,
+            None,
+            &pre_cancel,
+        )
+        .is_none());
+        assert!(
+            matches!(srv.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "pre-cancelled request_cancellable must not dial"
+        );
+
+        let cert = Arc::new(mint_cert(&["127.0.0.1"]));
+        let _ca = TestCaGuard::install(&cert.pem, "net-req-cancellable");
+        let tls_cfg = cert.server_config();
+        srv.set_nonblocking(false).unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (sock, _) = plx_base::testnet::accept_client(&srv, plx_base::testnet::CLIENT_WAIT);
+            let mut tls = rustls::StreamOwned::new(
+                rustls::ServerConnection::new(tls_cfg).unwrap(),
+                sock,
+            );
+            let mut req = [0u8; 1024];
+            let _ = tls.read(&mut req);
+            // Stall response until test releases us.
+            let _ = done_rx.recv_timeout(std::time::Duration::from_secs(10));
+        });
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_w = Arc::clone(&cancel);
+        let killer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            cancel_w.store(true, Ordering::Release);
+        });
+        let started = std::time::Instant::now();
+        let resp = request_cancellable(
+            &format!("https://127.0.0.1:{port}/player/proxy/response"),
+            &[],
+            "POST",
+            Some(b"<Response/>"),
+            Timeouts {
+                connect_s: 5,
+                total_s: 15,
+                ..API
+            },
+            false,
+            None,
+            None,
+            &cancel,
+        );
+        let elapsed = started.elapsed();
+        killer.join().unwrap();
+        let _ = done_tx.send(());
+        server.join().unwrap();
+        assert!(resp.is_none(), "cancelled transfer must return None");
+        assert!(
+            elapsed < std::time::Duration::from_secs(4),
+            "cancellable HTTPS transfer should abort far faster than 15s total_s ({elapsed:?})"
+        );
     }
 }
 

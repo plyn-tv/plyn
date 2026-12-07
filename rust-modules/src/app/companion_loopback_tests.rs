@@ -2696,6 +2696,7 @@ fn suite16_try_spawn_proxy_reply_refusal_preserves_pending_and_releases_slot() {
         Arc::clone(&inflight),
         super::MAX_DISCONNECT_REPLY_INFLIGHT,
         None,
+        None,
         pending,
         |_| false,
     );
@@ -3385,6 +3386,113 @@ fn suite21_proxy_reply_resolves_live_client_and_drops_on_grant_epoch_change() {
     assert!(rig.owner.pending_proxy_replies.is_empty());
     srv_new.assert_no_response(Duration::from_millis(80));
 
+    // 3. Accepted reply worker pauses right before client lookup / send_proxy_response while
+    //    revoke_for_profile_switch + re-grant moves grant_epoch: resumed worker must NOT POST,
+    //    whereas a same-grant live-repointed control DOES POST.
+    let g1 = plx_plex::plex::client_for(sid).unwrap().grant_epoch();
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+    rig.owner.set_reply_worker_hook_for_test(Some(Arc::new(move || {
+        let _ = entered_tx.send(());
+        let _ = release_rx
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(3));
+    })));
+
+    let mut fx3 = vec![CompanionEffect::ProxyReply {
+        origin_sid: sid,
+        origin_epoch,
+        is_disconnect: false,
+        proxy_cmd_id: Some("212".to_owned()),
+        client_id: Some("ctrl-21".to_owned()),
+        reply: super::HttpResponse {
+            status: 200,
+            reason: "OK",
+            content_type: "application/xml; charset=utf-8",
+            client_identifier: "tv-grant-21".to_owned(),
+            cors_origin: None,
+            cors_preflight: false,
+            body: b"<MediaContainer commandID=\"3\"/>".to_vec(),
+        },
+    }];
+    let _ = rig.owner.execute_io_effects(&mut fx3);
+    entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("worker entered pause hook for 212");
+
+    plx_plex::plex::revoke_for_profile_switch();
+    let _ = plx_plex::plex::register_for_test(
+        "m-grant-21",
+        "127.0.0.1",
+        i32::from(srv_new.port),
+        "tok-prof3-21",
+        "cid-21",
+    );
+    plx_plex::plex::describe_server(
+        sid,
+        "Grant 21 Profile 3",
+        "grant-21",
+        plx_plex::plex::GrantEvidence::ours(),
+    );
+    let g2 = plx_plex::plex::client_for(sid).unwrap().grant_epoch();
+    assert_ne!(g2, g1);
+
+    let _ = release_tx.send(());
+    let deadline3 = std::time::Instant::now() + Duration::from_secs(2);
+    while rig.owner.proxy_reply_inflight.load(Ordering::Acquire) != 0 {
+        assert!(std::time::Instant::now() < deadline3);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    srv_new.assert_no_response(Duration::from_millis(80));
+
+    // Control at g2: worker pauses, same-grant live repoint preserves g2, resumed worker sends POST.
+    let (ctrl_entered_tx, ctrl_entered_rx) = mpsc::channel();
+    let (ctrl_release_tx, ctrl_release_rx) = mpsc::channel();
+    let ctrl_release_rx = Arc::new(std::sync::Mutex::new(ctrl_release_rx));
+    rig.owner.set_reply_worker_hook_for_test(Some(Arc::new(move || {
+        let _ = ctrl_entered_tx.send(());
+        let _ = ctrl_release_rx
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(3));
+    })));
+    let mut fx4 = vec![CompanionEffect::ProxyReply {
+        origin_sid: sid,
+        origin_epoch,
+        is_disconnect: false,
+        proxy_cmd_id: Some("213".to_owned()),
+        client_id: Some("ctrl-21".to_owned()),
+        reply: super::HttpResponse {
+            status: 200,
+            reason: "OK",
+            content_type: "application/xml; charset=utf-8",
+            client_identifier: "tv-grant-21".to_owned(),
+            cors_origin: None,
+            cors_preflight: false,
+            body: b"<MediaContainer commandID=\"4\"/>".to_vec(),
+        },
+    }];
+    let _ = rig.owner.execute_io_effects(&mut fx4);
+    ctrl_entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("worker entered pause hook for 213");
+
+    let _ = plx_plex::plex::register_for_test(
+        "m-grant-21",
+        "127.0.0.1",
+        i32::from(srv_new.port),
+        "tok-prof3-repoint-21",
+        "cid-21",
+    );
+    assert_eq!(plx_plex::plex::client_for(sid).unwrap().grant_epoch(), g2);
+
+    let _ = ctrl_release_tx.send(());
+    let r213 = srv_new.recv_response();
+    assert!(r213.path.contains("commandID=213"), "{}", r213.path);
+    rig.owner.set_reply_worker_hook_for_test(None);
+
     let off_out = rig.pump(16, false, true, true, None);
     assert!(!off_out.active);
     let _ = hold_old.send(());
@@ -3449,6 +3557,191 @@ fn suite22_shutdown_bounds_refused_disconnect_spawn_retries() {
     assert_eq!(rig.owner.pending_proxy_replies[0].proxy_cmd_id, "220");
 
     rig.owner.pending_proxy_replies.clear();
+    let _ = hold_poll.send(());
+    assert!(rig.owner.join_remote_for_test(Duration::from_secs(2)));
+    drop(rig.owner);
+    plx_plex::plex::reset_servers_for_test();
+}
+
+#[test]
+fn suite23_poll_grant_epoch_drops_revoked_envelope_and_retained_proxy_orders_ahead_of_pubsub() {
+    let _serial = plx_base::testlock::serial();
+    plx_plex::plex::reset_servers_for_test();
+
+    let owned_srv = MockProxyServer::start();
+    let hold_poll = owned_srv.queue_poll_hold();
+    let owned_sid = plx_plex::plex::register_for_test(
+        "m-ret-23",
+        "127.0.0.1",
+        i32::from(owned_srv.port),
+        "tok-23",
+        "cid-23",
+    );
+    plx_plex::plex::describe_server(
+        owned_sid,
+        "Home 23",
+        "home-23",
+        plx_plex::plex::GrantEvidence::ours(),
+    );
+    plx_plex::plex::client_for(owned_sid)
+        .unwrap()
+        .set_link(plx_plex::plex::probe::Location::Local);
+    plx_plex::plex::set_current(owned_sid);
+
+    let (mut rig, _) = LoopbackRig::start_with_remote("tv-ret-23", "Retained TV", None);
+    let _ = owned_srv.recv_poll();
+
+    let (origin_epoch, pubsub_epoch) = match &rig.owner.resources {
+        super::Resources::Live(live) => (live.proxy_epoch, live.pubsub_epoch),
+        super::Resources::Disabled => panic!("expected live resources"),
+    };
+
+    // 1. Stale poll_grant_epoch: enqueue ProxyEnvelope at old grant, revoke+regrant before pump ->
+    //    handle_arrival drops the stale-grant envelope without dispatching Play or posting a reply.
+    if let super::Resources::Live(live) = &rig.owner.resources {
+        live.push_proxy_for_test(
+            owned_sid,
+            origin_epoch,
+            br#"<MediaContainer><Command commandID="230" path="/player/playback/play" query="commandID=1" clientIdentifier="ctrl-23"/></MediaContainer>"#.to_vec(),
+        );
+    }
+    plx_plex::plex::revoke_for_profile_switch();
+    let _ = plx_plex::plex::register_for_test(
+        "m-ret-23",
+        "127.0.0.1",
+        i32::from(owned_srv.port),
+        "tok-23-new",
+        "cid-23",
+    );
+    plx_plex::plex::describe_server(
+        owned_sid,
+        "Home 23",
+        "home-23",
+        plx_plex::plex::GrantEvidence::ours(),
+    );
+    plx_plex::plex::client_for(owned_sid)
+        .unwrap()
+        .set_link(plx_plex::plex::probe::Location::Local);
+
+    let drop_out = rig.pump(16, true, true, true, None);
+    assert!(
+        !drop_out
+            .effects
+            .iter()
+            .any(|e| matches!(e, CompanionEffect::Playback(PlaybackCommand::Play))),
+        "stale poll_grant_epoch envelope must be dropped: {:?}",
+        drop_out.effects
+    );
+    owned_srv.assert_no_response(Duration::from_millis(60));
+
+    // 2. Retained proxy seq ahead of newer PubSub seq: while proxy_admissible is true and the
+    //    retained proxy envelope has not yet entered proxy_rx, PubSub defers; once flushed,
+    //    both dispatch in [Play, Pause] receipt order.
+    let origin_epoch2 = match &rig.owner.resources {
+        super::Resources::Live(live) => live.proxy_epoch,
+        super::Resources::Disabled => panic!("expected live resources"),
+    };
+    let ret_seq = if let super::Resources::Live(live) = &rig.owner.resources {
+        let s = live.reserve_retained_proxy_for_test(origin_epoch2);
+        live.push_pubsub_for_test(
+            pubsub_epoch,
+            br#"<MediaContainer><Command commandID="232" path="/player/playback/pause" query="commandID=3" clientIdentifier="ctrl-ws-23"/></MediaContainer>"#.to_vec(),
+        );
+        s
+    } else {
+        panic!("expected live resources");
+    };
+
+    let deferred = rig.pump(16, true, true, true, None);
+    assert!(
+        !deferred
+            .effects
+            .iter()
+            .any(|e| matches!(e, CompanionEffect::Playback(_))),
+        "newer PubSub arrival must defer behind earlier retained proxy seq when proxy_admissible: {:?}",
+        deferred.effects
+    );
+
+    if let super::Resources::Live(live) = &rig.owner.resources {
+        live.flush_retained_proxy_for_test(
+            ret_seq,
+            owned_sid,
+            origin_epoch2,
+            br#"<MediaContainer><Command commandID="231" path="/player/playback/play" query="commandID=2" clientIdentifier="ctrl-23"/></MediaContainer>"#.to_vec(),
+        );
+    }
+    let ordered = rig.pump(16, true, true, true, None);
+    let cmds: Vec<_> = ordered
+        .effects
+        .iter()
+        .filter_map(|e| match e {
+            CompanionEffect::Playback(cmd) => Some(cmd.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(cmds, vec![PlaybackCommand::Play, PlaybackCommand::Pause]);
+    let r231 = owned_srv.recv_response();
+    assert!(r231.path.contains("commandID=231"), "{}", r231.path);
+
+    // 3. When !proxy_admissible (PMS reply queue tight), retained_proxy must NOT block PubSub bypass.
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while rig.owner.proxy_reply_inflight.load(Ordering::Acquire) != 0 {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let inflight_guards: Vec<_> = (0..super::MAX_PROXY_REPLY_INFLIGHT)
+        .map(|_| {
+            super::InflightGuard::try_acquire(
+                &rig.owner.proxy_reply_inflight,
+                super::MAX_PROXY_REPLY_INFLIGHT,
+                None,
+            )
+            .expect("acquire inflight slot")
+        })
+        .collect();
+    let over_threshold = super::MAX_PENDING_PROXY_REPLIES - super::MAX_PROXY_COMMANDS + 1;
+    let mut fill_fx: Vec<CompanionEffect> = (0..over_threshold)
+        .map(|i| CompanionEffect::ProxyReply {
+            origin_sid: owned_sid,
+            origin_epoch: origin_epoch2,
+            is_disconnect: false,
+            proxy_cmd_id: Some(format!("ret23-{i}")),
+            client_id: Some("ctrl-23".to_owned()),
+            reply: super::HttpResponse {
+                status: 200,
+                reason: "OK",
+                content_type: "application/xml; charset=utf-8",
+                client_identifier: "tv-ret-23".to_owned(),
+                cors_origin: None,
+                cors_preflight: false,
+                body: b"<MediaContainer commandID=\"1\"/>".to_vec(),
+            },
+        })
+        .collect();
+    let _ = rig.owner.execute_io_effects(&mut fill_fx);
+
+    if let super::Resources::Live(live) = &rig.owner.resources {
+        let _ = live.reserve_retained_proxy_for_test(origin_epoch2);
+        live.push_pubsub_for_test(
+            pubsub_epoch,
+            br#"<MediaContainer><Command commandID="233" path="/player/playback/stop" query="commandID=4" clientIdentifier="ctrl-ws-23"/></MediaContainer>"#.to_vec(),
+        );
+    }
+    let bypass = rig.pump(16, true, true, true, None);
+    let bypass_cmds: Vec<_> = bypass
+        .effects
+        .iter()
+        .filter_map(|e| match e {
+            CompanionEffect::Playback(cmd) => Some(cmd.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(bypass_cmds, vec![PlaybackCommand::Stop]);
+
+    rig.owner.pending_proxy_replies.clear();
+    drop(inflight_guards);
+    let off_out = rig.pump(16, false, true, true, None);
+    assert!(!off_out.active);
     let _ = hold_poll.send(());
     assert!(rig.owner.join_remote_for_test(Duration::from_secs(2)));
     drop(rig.owner);

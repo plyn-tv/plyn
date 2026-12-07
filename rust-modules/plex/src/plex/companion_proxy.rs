@@ -108,12 +108,10 @@ pub fn send_proxy_response(
     reply_status: u16,
     content_type: &str,
     body: &[u8],
+    expected_grant: Option<u32>,
     cancel: &AtomicBool,
 ) -> bool {
-    if cancel.load(std::sync::atomic::Ordering::Acquire)
-        || proxy_cmd_id.is_empty()
-        || !client.has_token()
-    {
+    if cancel.load(std::sync::atomic::Ordering::Acquire) || proxy_cmd_id.is_empty() {
         return false;
     }
     let path = super::client::QueryBuilder::new("/player/proxy/response")
@@ -136,7 +134,7 @@ pub fn send_proxy_response(
     };
     let payload = if reply_status == 204 { &[][..] } else { body };
     client
-        .post_body(&path, hdrs, payload)
+        .post_body_cancellable_for_grant(&path, hdrs, payload, expected_grant, cancel)
         .is_some_and(|status| (200..300).contains(&status))
 }
 
@@ -349,6 +347,7 @@ mod tests {
         );
 
         let reply_xml = b"<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<Response code=\"200\" status=\"OK\"/>";
+        let grant = client.grant_epoch();
         assert!(send_proxy_response(
             &client,
             "42",
@@ -356,6 +355,7 @@ mod tests {
             200,
             "text/xml; charset=utf-8",
             reply_xml,
+            Some(grant),
             &cancel,
         ));
         assert!(send_proxy_response(
@@ -365,6 +365,7 @@ mod tests {
             204,
             "text/xml; charset=utf-8",
             b"ignored",
+            Some(grant),
             &cancel,
         ));
 
@@ -423,6 +424,7 @@ mod tests {
         .with_resolve_pin(Some(pin));
 
         let cancel = AtomicBool::new(false);
+        let grant = client.grant_epoch();
         assert!(
             send_proxy_response(
                 &client,
@@ -431,6 +433,7 @@ mod tests {
                 200,
                 "text/xml; charset=utf-8",
                 b"<Response code=\"200\"/>",
+                Some(grant),
                 &cancel,
             ),
             "control HTTPS request must be admitted and accepted when not cancelled"
@@ -449,6 +452,7 @@ mod tests {
             200,
             "text/xml; charset=utf-8",
             b"<Response code=\"200\"/>",
+            Some(grant),
             &cancel,
         ));
         std::thread::sleep(Duration::from_millis(50));
@@ -457,6 +461,28 @@ mod tests {
             1,
             "cancelled send_proxy_response must not dial a second connection"
         );
+        assert_eq!(obs.requests.lock().unwrap().len(), 1);
+
+        // Stale expected_grant across a revocation + re-tokenization must fail closed without dialing.
+        cancel.store(false, std::sync::atomic::Ordering::Release);
+        client.set_token("");
+        client.set_token("tok-new-session");
+        assert_ne!(client.grant_epoch(), grant);
+        assert!(
+            !send_proxy_response(
+                &client,
+                "46",
+                None,
+                200,
+                "text/xml; charset=utf-8",
+                b"<Response code=\"200\"/>",
+                Some(grant),
+                &cancel,
+            ),
+            "stale expected_grant must not dial even after re-tokenization"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(obs.accepted(), 1);
         assert_eq!(obs.requests.lock().unwrap().len(), 1);
     }
 }

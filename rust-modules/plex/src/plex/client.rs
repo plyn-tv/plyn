@@ -436,7 +436,8 @@ impl Client {
     fn write_token_locked(&self, token: &str) {
         if let Ok(mut g) = self.token.write() {
             if g.is_empty() != token.is_empty() {
-                self.grant_epoch.store(next_gen(), Relaxed);
+                self.grant_epoch
+                    .store(next_gen(), std::sync::atomic::Ordering::Release);
             }
             *g = token.to_owned();
             self.token_gen.store(next_gen(), Relaxed);
@@ -458,7 +459,8 @@ impl Client {
         let revoked = match self.token.write() {
             Ok(mut g) if !g.is_empty() && g.as_str() != token => {
                 g.clear();
-                self.grant_epoch.store(next_gen(), Relaxed);
+                self.grant_epoch
+                    .store(next_gen(), std::sync::atomic::Ordering::Release);
                 self.token_gen.store(next_gen(), Relaxed);
                 true
             }
@@ -469,7 +471,7 @@ impl Client {
     /// The identity epoch of this server's credential — see the field. Unchanged by a live-to-live
     /// retoken; moved by every revocation and by the admission that follows one.
     pub fn grant_epoch(&self) -> u32 {
-        self.grant_epoch.load(Relaxed)
+        self.grant_epoch.load(std::sync::atomic::Ordering::Acquire)
     }
     /// Token generation for THIS server — moved by [`Client::set_token`]; caches keyed on paths
     /// that embed the token compare this to know when to flush. Signature unchanged from the
@@ -951,6 +953,37 @@ impl Client {
         .map(|reply| reply.status)
     }
 
+    /// Cancellable `POST` with an explicit body that atomically snapshots a non-empty token (and
+    /// verifies `expected_grant` when `Some`) under the token read lock before dialing.
+    #[track_caller]
+    pub(super) fn post_body_cancellable_for_grant(
+        &self,
+        path_no_token: &str,
+        headers: &[&str],
+        body: &[u8],
+        expected_grant: Option<u32>,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Option<i32> {
+        if !self.may_send() || cancel.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        let path = match expected_grant {
+            Some(expected) => self.with_token_for_grant(path_no_token, expected)?,
+            None => self.with_nonempty_token(path_no_token)?,
+        };
+        let owned = self.pms_headers(headers);
+        let headers: Vec<&str> = owned.iter().map(String::as_str).collect();
+        http::post_body_cancellable(
+            &self.origin,
+            &path,
+            &headers,
+            body,
+            self.resolve_pin.as_ref(),
+            cancel,
+        )
+        .map(|reply| reply.status)
+    }
+
     pub(super) fn post_accepting_json(&self, path_no_token: &str) -> Option<Vec<u8>> {
         self.body_2xx(path_no_token, Method::Post, &[ACCEPT_JSON])
     }
@@ -977,6 +1010,27 @@ impl Client {
             let sep = if path.contains('?') { '&' } else { '?' };
             format!("{path}{sep}X-Plex-Token=")
         })
+    }
+
+    /// Atomically snapshot a non-empty token only if `grant_epoch` still equals `expected_grant`.
+    pub(super) fn with_token_for_grant(&self, path_no_token: &str, expected_grant: u32) -> Option<String> {
+        let sep = if path_no_token.contains('?') { '&' } else { '?' };
+        let tok = self.token.read().ok()?;
+        if tok.is_empty()
+            || self.grant_epoch.load(std::sync::atomic::Ordering::Acquire) != expected_grant
+        {
+            return None;
+        }
+        Some(format!("{path_no_token}{sep}X-Plex-Token={tok}"))
+    }
+
+    fn with_nonempty_token(&self, path_no_token: &str) -> Option<String> {
+        let sep = if path_no_token.contains('?') { '&' } else { '?' };
+        let tok = self.token.read().ok()?;
+        if tok.is_empty() {
+            return None;
+        }
+        Some(format!("{path_no_token}{sep}X-Plex-Token={tok}"))
     }
 
     fn with_token_at(&self, path: &str, expected: Option<super::ClientKey>) -> Option<String> {

@@ -3902,7 +3902,11 @@ impl Bridge<'_> {
     }
 
     pub(crate) fn seated_profile_title(&self) -> Option<&str> {
-        self.retained.screen_inputs.profile.user.as_ref().map(|user| user.title.as_str())
+        let inputs = &self.retained.screen_inputs;
+        match inputs.profile.user.as_ref() {
+            Some(user) => Some(user.title.as_str()),
+            None => inputs.settled.then_some(inputs.session.user.title.as_str()),
+        }
     }
 
     pub(crate) fn watch_party_notice_accepted(&self) -> bool {

@@ -1,0 +1,101 @@
+{
+  "watch_party.title": {
+    "value": "Watch Party",
+    "description": "Title of the Watch Party page, opened from the account menu: people in different places watch the same title together. Watch Party is the feature's name."
+  },
+  "watch_party.copy": {
+    "value": "Start a room for what you watch next. Anyone on an Open Watch Party app joins it with its code.",
+    "description": "The Watch Party page's sentence under its title, outside a room. Open Watch Party is the name of the protocol other apps use."
+  },
+  "watch_party.privacy_relays": {
+    "value": "Rooms use the public Open Watch Party relays.",
+    "description": "A line under the Watch Party page's sentence, followed by watch_party.seen_as when the profile has a name."
+  },
+  "watch_party.room_section": {
+    "value": "Room",
+    "description": "Heading of the Watch Party page's rows (Create room, Join room, Leave room)."
+  },
+  "watch_party.create": {
+    "value": "Create room",
+    "description": "A row on the Watch Party page: start a new room and get its code."
+  },
+  "watch_party.join": {
+    "value": "Join room",
+    "description": "A row on the Watch Party page: enter a room's code to join it."
+  },
+  "watch_party.leave": {
+    "value": "Leave room",
+    "description": "A row on the Watch Party page while in a room: leave it; the room goes on for the others."
+  },
+  "watch_party.connecting": {
+    "value": "Connecting to the room…",
+    "description": "The Watch Party page's sentence while a room is being created or joined."
+  },
+  "watch_party.refused_relay_full": {
+    "value": "Every relay is full right now. Try again later.",
+    "description": "The Watch Party page's sentence after Create room failed because every relay holds its maximum of rooms. A relay is a server that keeps the people in a room in step."
+  },
+  "watch_party.refused_unreachable": {
+    "value": "The relays can't be reached. Check the connection, then try again.",
+    "description": "Shown when no Watch Party relay could be reached to create or join a room."
+  },
+  "watch_party.refused_create": {
+    "value": "The room couldn't be created. Try again.",
+    "description": "The Watch Party page's sentence after Create room failed for another reason."
+  },
+  "watch_party.notice_title": {
+    "value": "Before your first room",
+    "description": "Title of the one-time privacy notice shown before the first Watch Party room of a profile."
+  },
+  "watch_party.notice_body": {
+    "value": "Watch Party runs on the public Open Watch Party relays. The relay sees your IP address, kept in memory only, your name, your state in the room and what the room is watching.",
+    "description": "The privacy notice's first paragraph. Keep its meaning exactly: a privacy disclosure."
+  },
+  "watch_party.seen_as": {
+    "value": "People in the room see you as {name}.",
+    "description": "The privacy notice's second paragraph. {name} is the name of the profile in use.",
+    "args": {
+      "name": "str"
+    }
+  },
+  "watch_party.notice_link": {
+    "value": "Privacy notice: openwatch.party/privacy",
+    "description": "The privacy notice's last line: where to read the relays' own privacy notice. Keep openwatch.party/privacy unchanged."
+  },
+  "watch_party.join_title": {
+    "value": "Join room",
+    "description": "Title of the page where a room's code is typed."
+  },
+  "watch_party.join_copy": {
+    "value": "Type the 6-character code from the host. Number keys on the remote type digits, and the sixth character joins.",
+    "description": "The Join room page's sentence under its title. The TV's keyboard is up; the room is joined as soon as the sixth character is typed."
+  },
+  "watch_party.code_section": {
+    "value": "Room code",
+    "description": "Heading over the six boxes of a room's code on the Join room page, and the boxes' name for accessibility."
+  },
+  "watch_party.joining": {
+    "value": "Joining…",
+    "description": "Under the code boxes while the room is being joined."
+  },
+  "watch_party.refused_not_found": {
+    "value": "No room has that code. It may have ended.",
+    "description": "Under the code boxes when no room has the code typed."
+  },
+  "watch_party.refused_full": {
+    "value": "That room is full.",
+    "description": "Under the code boxes when the room holds its maximum of people."
+  },
+  "watch_party.refused_locked": {
+    "value": "The host has locked that room.",
+    "description": "Under the code boxes when the room's host has locked it to new people."
+  },
+  "watch_party.refused_invalid": {
+    "value": "That isn't a room code. Check it and type it again.",
+    "description": "Under the code boxes when the six characters typed are not a valid room code."
+  },
+  "watch_party.refused_join": {
+    "value": "The room couldn't be joined. Try again.",
+    "description": "Under the code boxes when joining failed for another reason."
+  }
+}

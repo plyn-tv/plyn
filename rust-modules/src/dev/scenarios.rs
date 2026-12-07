@@ -1365,6 +1365,8 @@ pub(crate) fn settings_boot_page(target: &str) -> Option<plx_screens::family::Se
         // root → Under posters → the details picker of one kind (`SettingsPage::boot_trail`)
         "under-posters-movie" => SettingsPage::UnderPostersDetails(PosterKind::Movie),
         "under-posters-show" => SettingsPage::UnderPostersDetails(PosterKind::Show),
+        "watch-party" => SettingsPage::WatchParty,
+        "watch-party-join" => SettingsPage::WatchPartyJoin,
         _ => return None,
     })
 }

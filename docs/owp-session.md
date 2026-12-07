@@ -267,6 +267,18 @@ view carries `notice_due` and `name`, the name the others will see, for the noti
 answer is account-bound like the rest of `profile_prefs`: a profile switch keeps it, a sign-out drops it. The
 policy's section is `settings.legal.privacy.watch_party(_body)` and PRIVACY.md's "Watch Party".
 
+The page is a root of the Settings family, `SettingsPage::WatchParty` (`screens/src/watch_party.rs`), so
+`LoopReq::OpenSettings(SettingsPage::WatchParty)` presents it with the family's ground, stack and crumbs, and
+`settings=watch-party` boots it. Outside a room it offers Create room and Join room, both inert while a party
+connects, its sentence follows the view (connecting, a create refusal), and the picture slot holds the privacy line
+with the profile's name. Create or Join with `notice_due` first opens the notice (`DecisionPrompt`, Not now seated):
+Continue sends `AcceptNotice`, then the act. Join room pushes `SettingsPage::WatchPartyJoin`: the TV keyboard goes
+up once, every edit goes through `code_from` (a prediction replaces the word typed so far, as
+`TextBuffer::commit` does), the remote's number keys type digits, and the sixth letter sends `Join` once while
+the keyboard stays up. A failed join flashes the six boxes like a wrong PIN and says why under them; the next key
+starts over. The keyboard put down (Back, or webOS by itself) pops the page, since webOS 7.4 does not raise it a
+second time. A joined room pops it too.
+
 The pieces the pages share with the rest of the app sit in `plx_ui`: `error_flash`, the wrong-PIN blink the
 profile pad already had (1.4 s, four lit halves, `DANGER` dimmed to 0.16 between them), now read by the pad and
 the room code alike; `code_boxes`, the six boxes of a room code in two threes around a dash, the caret's box

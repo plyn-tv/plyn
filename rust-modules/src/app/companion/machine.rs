@@ -1673,11 +1673,12 @@ impl CompanionMachine {
                             origin_grant,
                             ..
                         } => {
+                            let sub_cmd_id = incoming_cmd_id.unwrap_or(cmd_id);
                             let sub = ProxySubscription {
                                 origin_sid,
                                 origin_epoch,
                                 origin_grant,
-                                command_id: cmd_id,
+                                command_id: sub_cmd_id,
                                 next_push_ms: dispatch_now_ms
                                     .saturating_add(SUBSCRIBER_PUSH_INTERVAL_MS),
                             };
@@ -1691,7 +1692,7 @@ impl CompanionMachine {
                                 req.cors_origin,
                                 false,
                                 false,
-                                format_ack_xml(cmd_id).into_bytes(),
+                                format_ack_xml(sub_cmd_id).into_bytes(),
                                 fx,
                             );
                             emit_proxy_timeline_push(&sub, &self.timeline, fx);
@@ -3999,6 +4000,54 @@ mod tests {
                 command_id: 50,
                 xml,
             } if *origin_sid == sid && xml.contains("disconnected=\"1\"")
+        )));
+    }
+
+    #[test]
+    fn proxy_subscription_uses_incoming_command_id_across_server_switch() {
+        let mut m = boot_active_machine();
+        let sid_a = ServerId::from_raw(3);
+        let sid_b = ServerId::from_raw(4);
+
+        let sub_a = br#"<MediaContainer><Command path="/player/timeline/subscribe" commandID="50" clientIdentifier="ServerProxy" queryProtocol="ServerProxy"/></MediaContainer>"#;
+        let fx_a = m.step(CompanionEvent::ProxyEnvelope {
+            now_ms: 100,
+            origin_sid: sid_a,
+            origin_epoch: 1,
+            origin_grant: 1,
+            xml_bytes: sub_a.to_vec(),
+        });
+        assert!(fx_a.iter().any(|e| matches!(
+            e,
+            CompanionEffect::PostProxyTimeline {
+                origin_sid,
+                command_id: 50,
+                ..
+            } if *origin_sid == sid_a
+        )));
+
+        m.step(CompanionEvent::ProxyOriginClosed {
+            origin_sid: sid_a,
+            origin_epoch: 1,
+        });
+
+        let sub_b = br#"<MediaContainer><Command path="/player/timeline/subscribe" commandID="5" clientIdentifier="ServerProxy" queryProtocol="ServerProxy"/></MediaContainer>"#;
+        let fx_b = m.step(CompanionEvent::ProxyEnvelope {
+            now_ms: 200,
+            origin_sid: sid_b,
+            origin_epoch: 2,
+            origin_grant: 1,
+            xml_bytes: sub_b.to_vec(),
+        });
+        assert!(fx_b.iter().any(|e| matches!(
+            e,
+            CompanionEffect::PostProxyTimeline {
+                origin_sid,
+                origin_epoch: 2,
+                command_id: 5,
+                xml,
+                ..
+            } if *origin_sid == sid_b && xml.contains("commandID=\"5\"")
         )));
     }
 }

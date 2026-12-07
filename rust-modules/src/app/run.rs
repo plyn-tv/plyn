@@ -2974,6 +2974,10 @@ unsafe fn execute_companion_effects(
                         pin,
                     },
                 );
+                let is_transient = preflight.is_some();
+                plx_base::eventlog::log(&format!(
+                    "companion: playMedia rk={rk} pq={play_queue_id:?} transient={is_transient}"
+                ));
                 if let Some(link) = super::deeplink::Link::for_companion_play(
                     machine_id,
                     rk,

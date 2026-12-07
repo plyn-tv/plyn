@@ -2949,19 +2949,17 @@ mod tests {
         let decoded = decode_endpoint(Method::Get, &cmds[0].path, &cmds[0].params)
             .unwrap()
             .unwrap();
-        match decoded {
-            CompanionEndpoint::Playback(PlaybackWireCmd::PlayMedia(pm)) => {
-                assert_eq!(pm.rk, "99");
-                assert_eq!(pm.offset_ns, Some(15_000 * 1_000_000));
-                assert_eq!(pm.play_queue_id, Some(7));
-                assert_eq!(pm.machine_id.as_deref(), Some("m-1"));
-                let tr = pm.transient.expect("transient server spec");
-                assert_eq!(tr.machine_id, "m-1");
-                assert_eq!(tr.token, "transient-tok");
-                assert_eq!(tr.origin.authority(), "127-0-0-1.abc.plex.direct:32400");
-            }
-            other => panic!("unexpected endpoint: {other:?}"),
-        }
+        let CompanionEndpoint::Playback(PlaybackWireCmd::PlayMedia(pm)) = decoded else {
+            panic!("unexpected endpoint: {decoded:?}");
+        };
+        assert_eq!(pm.rk, "99");
+        assert_eq!(pm.offset_ns, Some(15_000 * 1_000_000));
+        assert_eq!(pm.play_queue_id, Some(7));
+        assert_eq!(pm.machine_id.as_deref(), Some("m-1"));
+        let tr = pm.transient.expect("transient server spec");
+        assert_eq!(tr.machine_id, "m-1");
+        assert_eq!(tr.token, "transient-tok");
+        assert_eq!(tr.origin.authority(), "127-0-0-1.abc.plex.direct:32400");
         assert_eq!(parse_command_id(&cmds[0].params), Some(9));
 
         let pms_sub_xml = br#"<MediaContainer><Command path="/player/timeline/subscribe" commandID="5" clientIdentifier="ServerProxy" deviceName="Home" queryProtocol="ServerProxy"/></MediaContainer>"#;

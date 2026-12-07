@@ -220,6 +220,7 @@ struct PendingProxyReply {
 
 struct PendingProxyTimeline {
     origin_sid: plx_plex::plex::ServerId,
+    origin_epoch: u64,
     origin_grant_epoch: u32,
     is_disconnect: bool,
     command_id: i64,
@@ -513,6 +514,10 @@ impl CompanionOwner {
                     && plx_plex::plex::client_for(source_sid)
                         .is_some_and(|c| c.has_token() && c.grant_epoch() == poll_grant_epoch);
                 if grant_ok {
+                    plx_base::eventlog::log(&format!(
+                        "companion: proxy envelope bytes={}",
+                        xml_bytes.len()
+                    ));
                     self.machine.step_into(
                         CompanionEvent::ProxyEnvelope {
                             now_ms,
@@ -962,7 +967,7 @@ impl CompanionOwner {
                 (
                     live.cfg.enable_remote_transports,
                     closed,
-                    desired_pubsub.is_some(),
+                    live.pubsub.is_some(),
                     healthy,
                     live.active_proxy_sid,
                 )
@@ -1096,6 +1101,11 @@ impl CompanionOwner {
             }
             return;
         };
+        if let Some((_, pending_client, _, _, None)) = &self.pending_device_reg {
+            if *pending_client != client_id {
+                return;
+            }
+        }
         let target_key = (
             client_id.clone(),
             token_fingerprint(&token),
@@ -1163,6 +1173,11 @@ impl CompanionOwner {
         if !is_owned_proxy_origin(item.origin_sid)
             || plx_plex::plex::client_for(item.origin_sid)
                 .is_none_or(|c| !c.has_token() || c.grant_epoch() != item.origin_grant_epoch)
+        {
+            return;
+        }
+        if !item.is_disconnect
+            && !matches!(&self.resources, Resources::Live(live) if live.proxy_epoch == item.origin_epoch)
         {
             return;
         }
@@ -1362,6 +1377,12 @@ impl CompanionOwner {
                     }
                 }
                 CompanionEffect::HttpReply { conn_id, reply } => {
+                    if reply.status >= 400 {
+                        plx_base::eventlog::log(&format!(
+                            "companion: http reply status={}",
+                            reply.status
+                        ));
+                    }
                     if let Resources::Live(live) = &mut self.resources {
                         live.send_http_reply(conn_id, &reply);
                     }
@@ -1410,6 +1431,12 @@ impl CompanionOwner {
                     reply,
                 } => {
                     if let Some(cmd_id) = proxy_cmd_id {
+                        if reply.status >= 400 {
+                            plx_base::eventlog::log(&format!(
+                                "companion: proxy reply status={}",
+                                reply.status
+                            ));
+                        }
                         let maybe_pending = if let Resources::Live(live) = &self.resources {
                             if is_owned_proxy_origin(origin_sid) {
                                 plx_plex::plex::client_for(origin_sid)
@@ -1490,14 +1517,16 @@ impl CompanionOwner {
                 }
                 CompanionEffect::PostProxyTimeline {
                     origin_sid,
-                    origin_epoch: _,
+                    origin_epoch,
                     origin_grant,
                     is_disconnect,
                     command_id,
                     xml,
                 } => {
                     let maybe_pending = if let Resources::Live(live) = &self.resources {
-                        if is_owned_proxy_origin(origin_sid) {
+                        if is_owned_proxy_origin(origin_sid)
+                            && (is_disconnect || live.proxy_epoch == origin_epoch)
+                        {
                             plx_plex::plex::client_for(origin_sid)
                                 .filter(|c| c.has_token() && c.grant_epoch() == origin_grant)
                                 .map(|_client| {
@@ -1508,6 +1537,7 @@ impl CompanionOwner {
                                     };
                                     PendingProxyTimeline {
                                         origin_sid,
+                                        origin_epoch,
                                         origin_grant_epoch: origin_grant,
                                         is_disconnect,
                                         command_id,
@@ -1522,27 +1552,18 @@ impl CompanionOwner {
                         None
                     };
                     if let Some(pending) = maybe_pending {
-                        let res = if pending.is_disconnect {
-                            try_spawn_proxy_timeline_disconnect(
+                        if pending.is_disconnect {
+                            if let Err(returned) = try_spawn_proxy_timeline_disconnect(
                                 Arc::clone(&self.disconnect_reply_inflight),
                                 MAX_DISCONNECT_REPLY_INFLIGHT,
                                 Some(Arc::clone(&self.disconnect_slot_signal)),
                                 pending,
-                            )
-                        } else if self
-                            .pending_proxy_timeline
-                            .as_ref()
-                            .is_some_and(|cur| cur.is_disconnect)
-                        {
-                            Ok(())
+                            ) {
+                                self.enqueue_pending_proxy_timeline(returned);
+                            }
                         } else {
-                            try_spawn_proxy_timeline(
-                                Arc::clone(&self.proxy_timeline_inflight),
-                                pending,
-                            )
-                        };
-                        if let Err(returned) = res {
-                            self.enqueue_pending_proxy_timeline(returned);
+                            self.enqueue_pending_proxy_timeline(pending);
+                            self.drain_pending_proxy_timeline();
                         }
                     }
                 }
@@ -4069,8 +4090,10 @@ fn try_spawn_device_reg(
         let ok = acct.update_companion_device(&provides, proxied_by.as_deref());
         if ok {
             let next = if is_unregister {
+                plx_base::eventlog::log("companion: plex.tv device unregistered");
                 REG_OK_CLEARED
             } else {
+                plx_base::eventlog::log("companion: plex.tv device registered");
                 REG_OK_ACTIVE
             };
             outcome.store(pack_reg_outcome(reg_gen, next), Ordering::Release);

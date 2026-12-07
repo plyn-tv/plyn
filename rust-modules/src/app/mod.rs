@@ -84,6 +84,7 @@ pub(crate) mod watch_party_feed;
 pub(crate) mod watch_party_media;
 pub(crate) mod watch_party_player;
 pub(crate) mod watch_party_tracker;
+pub(crate) mod watch_party_view;
 pub(crate) mod run;
 use self::boot::*;
 use self::events::*;

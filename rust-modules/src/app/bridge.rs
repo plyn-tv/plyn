@@ -1819,6 +1819,16 @@ impl Bridge<'_> {
         true
     }
 
+    pub(crate) fn publish_watch_party(&mut self, now: u32) -> bool {
+        if !self.retained.live_screen_inputs { return false; }
+        let mut next = self.watch_party.view(now);
+        next.carry_from(&self.retained.screen_inputs.watch_party);
+        if *self.retained.screen_inputs.watch_party == next { return false; }
+        self.retained.screen_inputs.watch_party = std::sync::Arc::new(next);
+        self.retained.screen_inputs.revision = self.retained.screen_inputs.revision.wrapping_add(1);
+        true
+    }
+
     fn capture_screen_inputs(&mut self) -> bool {
         self.capture_screen_inputs_with(plx_plex::plex::session::screen_input_revision)
     }
@@ -3859,6 +3869,7 @@ impl Bridge<'_> {
         crate::dev::watch_party_trigger(self.watch_party, now);
         self.watch_party.pump_with(now, &mut super::watch_party_player::LivePlayer { session, adapter, in_player });
         self.watch_party.drain_feed();
+        self.publish_watch_party(now);
     }
 
     pub(crate) fn watch_party_background(&mut self, now: u32) {
@@ -6762,6 +6773,27 @@ mod screen_input_publication_tests {
         ps.install_backends(BackendSet::BOTH);
         assert!(!bridge.publish_player_presentation(&ps), "a controlled host publishes nothing");
         assert_eq!(bridge.retained.screen_inputs.backends, BackendSet::NONE);
+    }
+
+    #[test]
+    fn the_party_view_reaches_the_screen_inputs_only_when_it_changes() {
+        let _serial = plx_base::testlock::serial();
+        let mut owner = crate::app::runtime_owners::Harness::new(|| 0);
+        let mut bridge = owner.bridge();
+        assert!(!bridge.publish_watch_party(1000), "no party is the default view");
+        *bridge.watch_party = crate::app::watch_party::WatchParty::in_room_for_test();
+        let revision = bridge.retained.screen_inputs.revision;
+        assert!(bridge.publish_watch_party(1000));
+        assert_eq!(bridge.retained.screen_inputs.watch_party.code, "K7M-Q2X");
+        assert_ne!(bridge.retained.screen_inputs.revision, revision);
+        let revision = bridge.retained.screen_inputs.revision;
+        assert!(!bridge.publish_watch_party(1500), "the same room later on is the same view");
+        assert_eq!(bridge.retained.screen_inputs.revision, revision);
+        bridge.watch_party.leave(2000);
+        bridge.watch_party.pump(2000);
+        bridge.retained.live_screen_inputs = false;
+        assert!(!bridge.publish_watch_party(2000), "a controlled host publishes nothing");
+        assert_eq!(bridge.retained.screen_inputs.watch_party.code, "K7M-Q2X");
     }
 
     #[test]

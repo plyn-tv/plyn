@@ -238,6 +238,19 @@ when a player was attached, `ForegroundLifecycle` gets `Rejoin` with the room po
 offset: the parked session resumes there, paused, with no five-second rewind and no second reload. A profile
 switch, a sign-out, a sign-in and the erasure of local data leave the room; a server switch does not.
 
+## The interface
+
+The screens never read a `PartyState`. `app/watch_party_view.rs` turns it into the typed view of
+`plx_appkit::watch_party`, the only code that reads the room JSON: the phase, the code as `K7M-Q2X`, the
+viewer's seat and the room's rules, the people in join order with a status each, the room's media, where the
+viewer stands with it (`Here`) and the room's clock. A status follows a participant's connection, match and
+player: not connected is Joining, no report yet or a search is Choosing, a match with an idle player is Not
+watching, any other match is Playing, and without media only Joining shows. The bridge publishes the view as
+`ScreenInputs::watch_party` after each pump, and moves the inputs' revision only when the view differs. The clock
+is stored with the tick it was read at, and a later reading on the same course (same running and rate, within
+`CLOCK_SLACK_MS`) keeps the stored one, so a playing room does not republish every frame. An ended room keeps
+the code it had, for the message that names it.
+
 ## What the log says
 
 The resolver's, the probe's and the descriptor's `watchparty:` lines carry the request ID, counts, the route

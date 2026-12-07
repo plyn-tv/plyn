@@ -1,0 +1,127 @@
+#![deny(clippy::wildcard_enum_match_arm)]
+
+pub const CLOCK_SLACK_MS: i64 = 250;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Phase {
+    #[default]
+    Outside,
+    Connecting,
+    Room,
+    Reconnecting,
+    Ended(Ending),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ending {
+    Ended,
+    Kicked,
+    Expired,
+    Replaced,
+    Lost,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    Joining,
+    Playing,
+    Choosing,
+    NotWatching,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Person {
+    pub peer: String,
+    pub name: String,
+    pub you: bool,
+    pub host: bool,
+    pub status: Option<Status>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Episode {
+    pub show: String,
+    pub season: Option<i64>,
+    pub episode: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoomMedia {
+    pub title: String,
+    pub year: Option<i64>,
+    pub episode: Option<Episode>,
+    pub duration_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Here {
+    #[default]
+    NoMedia,
+    Looking,
+    Watching,
+    Away,
+    Mismatch { delta_ms: i64 },
+    NoCopy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RoomClock {
+    pub position_ms: i64,
+    pub running: bool,
+    pub rate: f64,
+    pub at_tick: u32,
+}
+
+impl RoomClock {
+    pub fn at(&self, tick: u32) -> i64 {
+        if !self.running {
+            return self.position_ms;
+        }
+        let elapsed = i64::from(tick.wrapping_sub(self.at_tick));
+        self.position_ms.saturating_add((elapsed as f64 * self.rate).round() as i64)
+    }
+
+    pub fn same_course(&self, other: &RoomClock) -> bool {
+        self.running == other.running && self.rate == other.rate && (self.at(other.at_tick) - other.position_ms).abs() <= CLOCK_SLACK_MS
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PartyView {
+    pub phase: Phase,
+    pub code: String,
+    pub host: bool,
+    pub everyone_controls: bool,
+    pub locked: bool,
+    pub can_control: bool,
+    pub people: Vec<Person>,
+    pub media: Option<RoomMedia>,
+    pub here: Here,
+    pub clock: Option<RoomClock>,
+    pub waiting_on: Vec<String>,
+}
+
+impl PartyView {
+    pub fn in_room(&self) -> bool {
+        matches!(self.phase, Phase::Room | Phase::Reconnecting)
+    }
+
+    pub fn host_name(&self) -> Option<&str> {
+        self.people.iter().find(|person| person.host).map(|person| person.name.as_str())
+    }
+
+    pub fn carry_from(&mut self, before: &PartyView) {
+        if let (Some(now), Some(then)) = (self.clock, before.clock) {
+            if then.same_course(&now) {
+                self.clock = Some(then);
+            }
+        }
+        if matches!(self.phase, Phase::Ended(_)) && self.code.is_empty() {
+            self.code.clone_from(&before.code);
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "watch_party_tests.rs"]
+mod tests;

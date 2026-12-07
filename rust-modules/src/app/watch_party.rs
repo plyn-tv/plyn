@@ -224,6 +224,14 @@ impl WatchParty {
         std::mem::take(&mut self.events)
     }
 
+    pub(crate) fn view(&mut self, tick: u32) -> plx_appkit::watch_party::PartyView {
+        let now_ms = self.clock.at(tick);
+        let attached = self.attached.is_some();
+        self.state()
+            .map(|state| super::watch_party_view::view_of(state, now_ms, tick, attached))
+            .unwrap_or_default()
+    }
+
     pub(crate) fn drain_feed(&mut self) {
         let outcomes = self.take_outcomes();
         let events = self.take_events();

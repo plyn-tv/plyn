@@ -1752,8 +1752,9 @@ impl LiveNet {
     /// across `proxy_rx` and `pubsub_rx` (and any older `retained_proxy` waiting
     /// in the proxy worker) whenever `proxy_admissible` is `true`.
     ///
-    /// Intentional backpressure policy: when `proxy_admissible` is `false` (PMS
-    /// reply headroom is exhausted or pending PMS replies are queued), admissible
+    /// Intentional backpressure policy: when `proxy_admissible` is `false`
+    /// (queued pending PMS replies plus parked proxy waiters leave fewer than
+    /// `MAX_PROXY_COMMANDS` slots under `MAX_PENDING_PROXY_REPLIES`), admissible
     /// Cloud PubSub commands bypass `proxy_rx` and `retained_proxy` so a stalled
     /// PMS reply worker cannot starve one-way PubSub playback/navigation.
     fn next_admissible_remote(

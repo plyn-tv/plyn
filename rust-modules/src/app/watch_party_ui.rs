@@ -5,7 +5,7 @@ use plx_appkit::watch_party::WatchPartyReq;
 use plx_owp::message::Control;
 use plx_owp::party::Request;
 
-pub(crate) const NOTICE_ACCEPTED: bool = false;
+pub(crate) const NOTICE_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Relay {
@@ -35,6 +35,7 @@ pub(crate) fn party_name(raw: &str) -> Option<String> {
 pub(crate) enum Step {
     Open(Request),
     Room(Request),
+    Notice,
 }
 
 pub(crate) fn step_of(request: WatchPartyReq) -> Step {
@@ -51,6 +52,7 @@ pub(crate) fn step_of(request: WatchPartyReq) -> Step {
         WatchPartyReq::AcceptMismatch => Step::Room(Request::AcceptMismatch),
         WatchPartyReq::DeclineMismatch => Step::Room(Request::DeclineMismatch),
         WatchPartyReq::SearchAgain => Step::Room(Request::ResolveAgain),
+        WatchPartyReq::AcceptNotice => Step::Notice,
     }
 }
 
@@ -69,11 +71,12 @@ impl Bridge<'_> {
         let asked = request.asked();
         let request = match step_of(request) {
             Step::Room(request) => return self.watch_party.ask(now, asked, request),
+            Step::Notice => return self.accept_watch_party_notice(),
             Step::Open(request) => request,
         };
         let name = self.seated_profile_title().and_then(party_name);
         let Some(name) = name else { return self.watch_party.refuse(asked, "no_name") };
-        match relay_for(cfg!(feature = "devtriggers"), relay_trigger().as_deref(), NOTICE_ACCEPTED) {
+        match relay_for(cfg!(feature = "devtriggers"), relay_trigger().as_deref(), self.watch_party_notice_accepted()) {
             Relay::Local(base) => self.watch_party.open(now, &name, Some(&base), asked, request),
             Relay::Public => self.watch_party.open(now, &name, None, asked, request),
             Relay::Refused => self.watch_party.refuse(asked, "no_relay"),

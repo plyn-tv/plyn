@@ -50,6 +50,7 @@ fn each_request_becomes_its_party_call() {
     assert_eq!(step_of(WatchPartyReq::AcceptMismatch), Step::Room(Request::AcceptMismatch));
     assert_eq!(step_of(WatchPartyReq::DeclineMismatch), Step::Room(Request::DeclineMismatch));
     assert_eq!(step_of(WatchPartyReq::SearchAgain), Step::Room(Request::ResolveAgain));
+    assert_eq!(step_of(WatchPartyReq::AcceptNotice), Step::Notice);
 }
 
 #[test]

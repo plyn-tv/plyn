@@ -127,6 +127,8 @@ pub(crate) fn view_of(state: &PartyState, now_ms: i64, tick: u32, attached: bool
         here: here_of(state, attached),
         clock: clock_of(state, now_ms, tick),
         failure: None,
+        name: String::new(),
+        notice_due: false,
     }
 }
 

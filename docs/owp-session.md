@@ -259,6 +259,14 @@ requests go to the party there is. Each call is remembered by what it asked (`As
 one, or a refusal before the call (no name, no relay, no party, a party still closing), is the view's
 `failure`, with the relay's code read into a `Refusal`, until the next request.
 
+The privacy notice is answered per profile. `WatchPartyReq::AcceptNotice` records `NOTICE_VERSION` (1) in the
+profile's `watch_party_notice` (`ProfilePrefs`, written like the marker grants through
+`persist_profile_watch_party_notice`, off the frame), and counts for that seat at once, for the session, even if
+the write is refused. A stored version below `NOTICE_VERSION` asks again, so a new notice raises the number. The
+view carries `notice_due` and `name`, the name the others will see, for the notice and the page to say it. The
+answer is account-bound like the rest of `profile_prefs`: a profile switch keeps it, a sign-out drops it. The
+policy's section is `settings.legal.privacy.watch_party(_body)` and PRIVACY.md's "Watch Party".
+
 The pieces the pages share with the rest of the app sit in `plx_ui`: `error_flash`, the wrong-PIN blink the
 profile pad already had (1.4 s, four lit halves, `DANGER` dimmed to 0.16 between them), now read by the pad and
 the room code alike; `code_boxes`, the six boxes of a room code in two threes around a dash, the caret's box

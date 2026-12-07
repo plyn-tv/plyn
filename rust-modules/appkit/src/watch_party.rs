@@ -87,6 +87,7 @@ pub enum Asked {
     Accept,
     Decline,
     SearchAgain,
+    Notice,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,6 +121,7 @@ pub enum WatchPartyReq {
     AcceptMismatch,
     DeclineMismatch,
     SearchAgain,
+    AcceptNotice,
 }
 
 impl WatchPartyReq {
@@ -135,6 +137,7 @@ impl WatchPartyReq {
             WatchPartyReq::AcceptMismatch => Asked::Accept,
             WatchPartyReq::DeclineMismatch => Asked::Decline,
             WatchPartyReq::SearchAgain => Asked::SearchAgain,
+            WatchPartyReq::AcceptNotice => Asked::Notice,
         }
     }
 }
@@ -175,6 +178,8 @@ pub struct PartyView {
     pub clock: Option<RoomClock>,
     pub waiting_on: Vec<String>,
     pub failure: Option<Failure>,
+    pub name: String,
+    pub notice_due: bool,
 }
 
 impl PartyView {

@@ -712,6 +712,7 @@ pub(crate) struct BridgeRetained {
     /// Root's grant choices retain settled authority while readable public defaults may move.
     screen_grant_session: std::sync::Arc<plx_plex::plex::session::Session>,
     live_screen_inputs: bool,
+    watch_party_notice_seat: Option<plx_plex::plex::session::Seat>,
     pub(crate) card_motion_policy: super::card_motion_policy::Capture,
 
     /// This frame's publication of the playback session — see `AppViews::session`. Refreshed by
@@ -1136,6 +1137,7 @@ impl BridgeRetained {
             clock_facts: Default::default(),
             clock_scratch: Default::default(),
             screen_inputs: Default::default(), screen_grant_key: None, screen_cache_revision: None, screen_grant_session: Default::default(), live_screen_inputs,
+            watch_party_notice_seat: None,
             card_motion_policy: if live_screen_inputs { Default::default() } else { super::card_motion_policy::Capture::neutral() },
 
             playback: plx_media::route::PlaybackSession::IDLE,
@@ -1823,6 +1825,8 @@ impl Bridge<'_> {
         if !self.retained.live_screen_inputs { return false; }
         let mut next = self.watch_party.view(now);
         next.carry_from(&self.retained.screen_inputs.watch_party);
+        next.name = self.seated_profile_title().and_then(super::watch_party_ui::party_name).unwrap_or_default();
+        next.notice_due = !self.watch_party_notice_accepted();
         if *self.retained.screen_inputs.watch_party == next { return false; }
         self.retained.screen_inputs.watch_party = std::sync::Arc::new(next);
         self.retained.screen_inputs.revision = self.retained.screen_inputs.revision.wrapping_add(1);
@@ -3899,6 +3903,21 @@ impl Bridge<'_> {
 
     pub(crate) fn seated_profile_title(&self) -> Option<&str> {
         self.retained.screen_inputs.profile.user.as_ref().map(|user| user.title.as_str())
+    }
+
+    pub(crate) fn watch_party_notice_accepted(&self) -> bool {
+        let inputs = &self.retained.screen_inputs;
+        let seat = inputs.profile.seat();
+        let stored = plx_plex::plex::session::stored_watch_party_notice(&inputs.session, &seat);
+        stored >= Some(super::watch_party_ui::NOTICE_VERSION) || self.retained.watch_party_notice_seat.as_ref() == Some(&seat)
+    }
+
+    pub(crate) fn accept_watch_party_notice(&mut self) {
+        self.retained.watch_party_notice_seat = Some(self.retained.screen_inputs.profile.seat());
+        let version = super::watch_party_ui::NOTICE_VERSION;
+        let _ = super::preferences::keep_capability("watch party notice", move |write| {
+            plx_plex::plex::session::persist_profile_watch_party_notice(write, version)
+        });
     }
 
     pub(crate) fn watch_party_takes_presses(&self) -> bool {
@@ -6802,6 +6821,22 @@ mod screen_input_publication_tests {
         bridge.retained.live_screen_inputs = false;
         assert!(!bridge.publish_watch_party(2000), "a controlled host publishes nothing");
         assert_eq!(bridge.retained.screen_inputs.watch_party.code, "K7M-Q2X");
+    }
+
+    #[test]
+    fn an_accepted_notice_counts_for_the_seat_at_once_and_the_view_says_it_is_due_until_then() {
+        let _serial = plx_base::testlock::serial();
+        let mut owner = crate::app::runtime_owners::Harness::new(|| 0);
+        let mut bridge = owner.bridge();
+        *bridge.watch_party = crate::app::watch_party::WatchParty::in_room_for_test();
+        assert!(!bridge.watch_party_notice_accepted());
+        bridge.publish_watch_party(1000);
+        assert!(bridge.retained.screen_inputs.watch_party.notice_due);
+        bridge.execute_watch_party_request(plx_appkit::watch_party::WatchPartyReq::AcceptNotice, 1000);
+        assert!(bridge.watch_party_notice_accepted());
+        assert!(bridge.publish_watch_party(1000), "the answer is a visible change");
+        assert!(!bridge.retained.screen_inputs.watch_party.notice_due);
+        assert_eq!(bridge.retained.screen_inputs.watch_party.failure, None, "accepting is not a call");
     }
 
     #[test]

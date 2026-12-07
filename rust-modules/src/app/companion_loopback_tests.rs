@@ -2677,7 +2677,7 @@ fn suite16_try_spawn_proxy_reply_refusal_preserves_pending_and_releases_slot() {
     let pending = super::PendingProxyReply {
         is_disconnect: true,
         origin_sid: sid,
-        client,
+        origin_grant_epoch: client.grant_epoch(),
         proxy_cmd_id: "cmd-refuse-16".to_owned(),
         target_client_id: Some("ctrl-16".to_owned()),
         reply: super::HttpResponse {
@@ -3236,6 +3236,219 @@ fn suite20_shutdown_drains_more_than_eight_disconnect_replies() {
         );
     }
 
+    let _ = hold_poll.send(());
+    assert!(rig.owner.join_remote_for_test(Duration::from_secs(2)));
+    drop(rig.owner);
+    plx_plex::plex::reset_servers_for_test();
+}
+
+#[test]
+fn suite21_proxy_reply_resolves_live_client_and_drops_on_grant_epoch_change() {
+    let _serial = plx_base::testlock::serial();
+    plx_plex::plex::reset_servers_for_test();
+
+    let srv_old = MockProxyServer::start();
+    let srv_new = MockProxyServer::start();
+    let hold_old = srv_old.queue_poll_hold();
+    let hold_new = srv_new.queue_poll_hold();
+
+    let sid = plx_plex::plex::register_for_test(
+        "m-grant-21",
+        "127.0.0.1",
+        i32::from(srv_old.port),
+        "tok-old-21",
+        "cid-21",
+    );
+    plx_plex::plex::describe_server(
+        sid,
+        "Grant 21",
+        "grant-21",
+        plx_plex::plex::GrantEvidence::ours(),
+    );
+    plx_plex::plex::client_for(sid)
+        .unwrap()
+        .set_link(plx_plex::plex::probe::Location::Local);
+    plx_plex::plex::set_current(sid);
+    let g0 = plx_plex::plex::client_for(sid).unwrap().grant_epoch();
+
+    let (mut rig, _) = LoopbackRig::start_with_remote("tv-grant-21", "Grant TV", None);
+    let _ = srv_old.recv_poll();
+
+    let origin_epoch = match &rig.owner.resources {
+        super::Resources::Live(live) => live.proxy_epoch,
+        super::Resources::Disabled => panic!("expected live resources"),
+    };
+
+    // 1. Queue reply while pointing to srv_old, then live-repoint same server to srv_new
+    //    (grant_epoch stays equal to g0, Client instance changes): drain sends to srv_new.
+    let inflight_guards: Vec<_> = (0..super::MAX_PROXY_REPLY_INFLIGHT)
+        .map(|_| {
+            super::InflightGuard::try_acquire(
+                &rig.owner.proxy_reply_inflight,
+                super::MAX_PROXY_REPLY_INFLIGHT,
+                None,
+            )
+            .expect("acquire inflight slot")
+        })
+        .collect();
+    let mut fx1 = vec![CompanionEffect::ProxyReply {
+        origin_sid: sid,
+        origin_epoch,
+        is_disconnect: false,
+        proxy_cmd_id: Some("210".to_owned()),
+        client_id: Some("ctrl-21".to_owned()),
+        reply: super::HttpResponse {
+            status: 200,
+            reason: "OK",
+            content_type: "application/xml; charset=utf-8",
+            client_identifier: "tv-grant-21".to_owned(),
+            cors_origin: None,
+            cors_preflight: false,
+            body: b"<MediaContainer commandID=\"1\"/>".to_vec(),
+        },
+    }];
+    let _ = rig.owner.execute_io_effects(&mut fx1);
+    assert_eq!(rig.owner.pending_proxy_replies.len(), 1);
+
+    let sid_repoint = plx_plex::plex::register_for_test(
+        "m-grant-21",
+        "127.0.0.1",
+        i32::from(srv_new.port),
+        "tok-new-21",
+        "cid-21",
+    );
+    assert_eq!(sid_repoint, sid);
+    assert_eq!(plx_plex::plex::client_for(sid).unwrap().grant_epoch(), g0);
+
+    drop(inflight_guards);
+    let _ = rig.pump(16, true, true, true, None);
+    assert!(rig.owner.pending_proxy_replies.is_empty());
+    srv_old.assert_no_response(Duration::from_millis(60));
+    let r210 = srv_new.recv_response();
+    assert!(r210.path.contains("commandID=210"), "{}", r210.path);
+
+    // 2. Queue reply at g0, then revoke_for_profile_switch + re-grant (grant_epoch != g0):
+    //    drain drops the stale-grant reply rather than sending under the new grant.
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while rig.owner.proxy_reply_inflight.load(Ordering::Acquire) != 0 {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let inflight_guards2: Vec<_> = (0..super::MAX_PROXY_REPLY_INFLIGHT)
+        .map(|_| {
+            super::InflightGuard::try_acquire(
+                &rig.owner.proxy_reply_inflight,
+                super::MAX_PROXY_REPLY_INFLIGHT,
+                None,
+            )
+            .expect("acquire inflight slot")
+        })
+        .collect();
+    let mut fx2 = vec![CompanionEffect::ProxyReply {
+        origin_sid: sid,
+        origin_epoch,
+        is_disconnect: false,
+        proxy_cmd_id: Some("211".to_owned()),
+        client_id: Some("ctrl-21".to_owned()),
+        reply: super::HttpResponse {
+            status: 200,
+            reason: "OK",
+            content_type: "application/xml; charset=utf-8",
+            client_identifier: "tv-grant-21".to_owned(),
+            cors_origin: None,
+            cors_preflight: false,
+            body: b"<MediaContainer commandID=\"2\"/>".to_vec(),
+        },
+    }];
+    let _ = rig.owner.execute_io_effects(&mut fx2);
+    assert_eq!(rig.owner.pending_proxy_replies.len(), 1);
+
+    plx_plex::plex::revoke_for_profile_switch();
+    let sid_new_grant = plx_plex::plex::register_for_test(
+        "m-grant-21",
+        "127.0.0.1",
+        i32::from(srv_new.port),
+        "tok-prof2-21",
+        "cid-21",
+    );
+    assert_eq!(sid_new_grant, sid);
+    plx_plex::plex::describe_server(
+        sid,
+        "Grant 21 Profile 2",
+        "grant-21",
+        plx_plex::plex::GrantEvidence::ours(),
+    );
+    assert_ne!(plx_plex::plex::client_for(sid).unwrap().grant_epoch(), g0);
+
+    drop(inflight_guards2);
+    let _ = rig.pump(16, true, true, true, None);
+    assert!(rig.owner.pending_proxy_replies.is_empty());
+    srv_new.assert_no_response(Duration::from_millis(80));
+
+    let off_out = rig.pump(16, false, true, true, None);
+    assert!(!off_out.active);
+    let _ = hold_old.send(());
+    let _ = hold_new.send(());
+    assert!(rig.owner.join_remote_for_test(Duration::from_secs(2)));
+    drop(rig.owner);
+    plx_plex::plex::reset_servers_for_test();
+}
+
+#[test]
+fn suite22_shutdown_bounds_refused_disconnect_spawn_retries() {
+    let _serial = plx_base::testlock::serial();
+    plx_plex::plex::reset_servers_for_test();
+
+    let owned_srv = MockProxyServer::start();
+    let hold_poll = owned_srv.queue_poll_hold();
+    let owned_sid = plx_plex::plex::register_for_test(
+        "m-sd-refuse-22",
+        "127.0.0.1",
+        i32::from(owned_srv.port),
+        "tok-22",
+        "cid-22",
+    );
+    plx_plex::plex::describe_server(
+        owned_sid,
+        "Home 22",
+        "home-22",
+        plx_plex::plex::GrantEvidence::ours(),
+    );
+    plx_plex::plex::client_for(owned_sid)
+        .unwrap()
+        .set_link(plx_plex::plex::probe::Location::Local);
+    plx_plex::plex::set_current(owned_sid);
+
+    let (mut rig, _) = LoopbackRig::start_with_remote("tv-sd-22", "Shutdown Refuse TV", None);
+    let _ = owned_srv.recv_poll();
+
+    let origin_epoch = match &rig.owner.resources {
+        super::Resources::Live(live) => live.proxy_epoch,
+        super::Resources::Disabled => panic!("expected live resources"),
+    };
+    if let super::Resources::Live(live) = &rig.owner.resources {
+        live.push_proxy_for_test(
+            owned_sid,
+            origin_epoch,
+            br#"<MediaContainer><Command commandID="220" path="/player/timeline/poll" query="wait=1&amp;commandID=1" clientIdentifier="ctrl-sd-22"/></MediaContainer>"#.to_vec(),
+        );
+    }
+    rig.pump_until(16, 200, |o| o.active_waiter_count() == 1);
+
+    rig.owner.set_fail_reply_spawns_for_test(true);
+    let start = std::time::Instant::now();
+    rig.tick = rig.tick.wrapping_add(16);
+    rig.owner.shutdown(rig.tick);
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "shutdown under persistent spawn refusal should terminate within bounded budget, took {elapsed:?}"
+    );
+    assert_eq!(rig.owner.pending_proxy_replies.len(), 1);
+    assert!(rig.owner.pending_proxy_replies[0].is_disconnect);
+    assert_eq!(rig.owner.pending_proxy_replies[0].proxy_cmd_id, "220");
+
+    rig.owner.pending_proxy_replies.clear();
     let _ = hold_poll.send(());
     assert!(rig.owner.join_remote_for_test(Duration::from_secs(2)));
     drop(rig.owner);

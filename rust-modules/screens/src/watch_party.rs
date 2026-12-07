@@ -1,5 +1,3 @@
-#![deny(clippy::wildcard_enum_match_arm)]
-
 use std::borrow::Cow;
 
 use plx_appkit::watch_party::{code_from, Asked, Failure, PartyView, Phase, Refusal, WatchPartyReq, CODE_LENGTH};

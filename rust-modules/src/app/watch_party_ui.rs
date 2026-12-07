@@ -65,7 +65,7 @@ fn relay_trigger() -> Option<String> {
 }
 
 impl Bridge<'_> {
-    pub(crate) fn watch_party_request(&mut self, request: WatchPartyReq, now: u32) {
+    pub(crate) fn execute_watch_party_request(&mut self, request: WatchPartyReq, now: u32) {
         let asked = request.asked();
         let request = match step_of(request) {
             Step::Room(request) => return self.watch_party.ask(now, asked, request),

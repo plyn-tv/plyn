@@ -85,10 +85,10 @@ fn without_a_seated_profile_or_a_party_a_request_is_refused_on_the_view() {
     *bridge.watch_party = WatchParty::new(WatchPartyAdapter::fixture());
     plx_base::devtrig::with_private_triggers(|| {
         plx_base::devtrig::write_test_file("owprelay", "http://relay.test");
-        bridge.watch_party_request(WatchPartyReq::Create, 1000);
+        bridge.execute_watch_party_request(WatchPartyReq::Create, 1000);
     });
     assert_eq!(bridge.watch_party.view(1000).failure, Some(Failure { asked: Asked::Create, refusal: Refusal::Other }));
     assert!(!bridge.watch_party.started(), "no party starts without a name, even on a local relay");
-    bridge.watch_party_request(WatchPartyReq::Lock(true), 1000);
+    bridge.execute_watch_party_request(WatchPartyReq::Lock(true), 1000);
     assert_eq!(bridge.watch_party.view(1000).failure, Some(Failure { asked: Asked::Lock, refusal: Refusal::Other }));
 }

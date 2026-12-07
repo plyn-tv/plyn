@@ -3543,7 +3543,7 @@ impl Bridge<'_> {
                         else { AppCommandOutcome::Completed }
                     }
                     Ok(ExternalAppFx::WatchParty(request)) => {
-                        self.watch_party_request(request, now);
+                        self.execute_watch_party_request(request, now);
                         AppCommandOutcome::Completed
                     }
                     Ok(ExternalAppFx::Catalog(request)) => {

@@ -11,8 +11,9 @@
 //! loads one when there is none), asks the Direct Play *Forced* question before persisting it,
 //! submits through the same `AppFx::Preferences` paths, and pops on a DURABLE receipt. Choosing the
 //! checked option pops without a write (compared against the canonical current value, so a stored
-//! deprecated code is never rewritten by a pick that changed nothing) — except an optimistic field
-//! (HDR overlay brightness), which publishes its live value before the write lands: there the checked row must also match the
+//! deprecated code is never rewritten by a pick that changed nothing) — except an optimistic field (any
+//! `SettingsWrite::Optimistic` one: HDR overlay brightness and the subtitle style settings), which publishes its live
+//! value before the write lands: there the checked row must also match the
 //! STORED value of the seated profile (`session::stored_effective`: its own value, else the legacy
 //! install-wide key), so OK on it after a failed write retries instead of popping over an unsaved pick. A failed write keeps the
 //! page, shows the status and — for the account fields — a Retry row. BACK is held while an account
@@ -97,9 +98,9 @@ impl PickerPage {
     fn current(&self) -> Value {
         resolve_with_marker(self.state.field, self.state.quality, self.state.direct_play, self.txn.prefs(), self.marker_prefs, self.inputs.session.ui_resolution(), &self.inputs)
     }
-    /// Whether the STORED setting already is `value`, for the profile seated now. Only an optimistic
-    /// field (HDR overlay brightness) can differ from [`Self::current`]: it publishes the live value before the write
-    /// lands, so after a failed write the checked row is live but not on disk, and OK on it must
+    /// Whether the STORED setting already is `value`, for the profile seated now. Only an optimistic field (any
+    /// `SettingsWrite::Optimistic` one: HDR overlay brightness and the subtitle style settings) can differ from
+    /// [`Self::current`]: it publishes the live value before the write lands, so after a failed write the checked row is live but not on disk, and OK on it must
     /// retry rather than pop. The stored value is the profile's own, else the frozen legacy key it
     /// falls back to; reading the legacy key alone would call a profile's own pick "not saved" and
     /// write it again on every OK.
@@ -289,7 +290,7 @@ impl Machine<InnerHost> for PickerPage {
                         } else if !had_rows && cx.focus.current.is_none() { self.focus(fx, GroupId(0)); }
                         fx.invalidate(plx_machine::present::Provenance::Landing(MachineId::Session));
                     }
-                    // an optimistic pick (HDR overlay) published its value: move the checkmark now
+                    // an optimistic pick published its value: move the checkmark now
                     Landed::Nothing if !started && self.checked_position() != self.state.checked => {
                         self.rebuild(false);
                         fx.invalidate(plx_machine::present::Provenance::Landing(MachineId::Session));

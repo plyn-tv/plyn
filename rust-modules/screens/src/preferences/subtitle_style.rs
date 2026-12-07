@@ -223,6 +223,9 @@ pub struct SubtitleStylePage {
     queue: Vec<Value>,
     /// A saved setting changed since the last write was asked for.
     dirty: bool,
+    /// The write in flight, if any: a step back to the stored value made while it is in flight matches what is
+    /// live and stored, yet this write would still land over it ([`Self::changes`]).
+    in_flight: Option<Value>,
     /// The panel: the shared menu standing in this page, one root page ([`style_page`]).
     menu: Menu<Infallible, Field, Field>,
 }
@@ -254,6 +257,7 @@ impl SubtitleStylePage {
             txn: Txn::new(true, &inputs.profile),
             queue: Vec::new(),
             dirty: false,
+            in_flight: None,
             menu: Menu::new(Host::Page, Class::Picker, BAND),
         };
         let readouts = page.readouts();
@@ -319,26 +323,36 @@ impl SubtitleStylePage {
         Steps { back: can(-1), fwd: can(1) }
     }
 
-    /// The working settings not already in force AND stored for the profile seated now.
+    /// The working settings not already in force AND stored for the profile seated now, and the one the write in
+    /// flight would land over.
     fn changes(&self) -> Vec<Value> {
         let (inputs, seat) = (&self.inputs, self.inputs.profile.seat());
         let session = &inputs.session;
+        let overwritten = |value: &Value| {
+            self.in_flight.as_ref().is_some_and(|f| std::mem::discriminant(f) == std::mem::discriminant(value) && f != value)
+        };
         let mut out = Vec::new();
-        if !(inputs.preference::<SubtitlePositionPref>() == self.position
-            && stored_effective::<SubtitlePositionPref>(session, &seat) == self.position)
-        {
-            out.push(Value::SubtitlePosition(self.position));
-        }
-        if !(inputs.preference::<SubtitleSizePref>() == self.size && stored_effective::<SubtitleSizePref>(session, &seat) == self.size) {
-            out.push(Value::SubtitleSize(self.size));
-        }
-        if !(inputs.preference::<SubtitleFontPref>() == self.font && stored_effective::<SubtitleFontPref>(session, &seat) == self.font) {
-            out.push(Value::SubtitleFont(self.font));
-        }
-        if !(inputs.preference::<SubtitleTonePref>() == self.tone && stored_effective::<SubtitleTonePref>(session, &seat) == self.tone) {
-            out.push(Value::SubtitleTone(self.tone));
+        for (settled, value) in [
+            (inputs.preference::<SubtitlePositionPref>() == self.position
+                && stored_effective::<SubtitlePositionPref>(session, &seat) == self.position, Value::SubtitlePosition(self.position)),
+            (inputs.preference::<SubtitleSizePref>() == self.size
+                && stored_effective::<SubtitleSizePref>(session, &seat) == self.size, Value::SubtitleSize(self.size)),
+            (inputs.preference::<SubtitleFontPref>() == self.font
+                && stored_effective::<SubtitleFontPref>(session, &seat) == self.font, Value::SubtitleFont(self.font)),
+            (inputs.preference::<SubtitleTonePref>() == self.tone
+                && stored_effective::<SubtitleTonePref>(session, &seat) == self.tone, Value::SubtitleTone(self.tone)),
+        ] {
+            if !settled || overwritten(&value) {
+                out.push(value);
+            }
         }
         out
+    }
+
+    /// Ask for `value` to be written, the write in flight from now on.
+    fn save(&mut self, value: Value, fx: &mut Effects<'_, InnerHost>) {
+        self.in_flight = Some(value.clone());
+        self.txn.save_local(&mut self.state.io, value, fx);
     }
 
     /// `field` was stepped: the rows say its new value, and a saved setting is written.
@@ -369,7 +383,7 @@ impl SubtitleStylePage {
         }
         if !self.queue.is_empty() {
             let value = self.queue.remove(0);
-            self.txn.save_local(&mut self.state.io, value, fx);
+            self.save(value, fx);
         }
     }
 
@@ -383,7 +397,7 @@ impl SubtitleStylePage {
         self.dirty = false;
         self.queue.clear();
         for value in self.changes() {
-            self.txn.save_local(&mut self.state.io, value, fx);
+            self.save(value, fx);
         }
     }
 
@@ -480,6 +494,10 @@ impl Machine<InnerHost> for SubtitleStylePage {
                 return Handled::Yes;
             }
             let landed = self.txn.poll(&mut self.state.io, fx, &self.inputs.profile);
+            if landed != Landed::Nothing {
+                // its receipt is read: what it wrote is stored, or it failed and nothing landed
+                self.in_flight = None;
+            }
             if landed == Landed::Changed {
                 // a failed write: the rest are not attempted, and the rows say what is in force
                 self.queue.clear();
@@ -786,6 +804,48 @@ pub(super) mod tests {
             out.iter().any(|e| matches!(&e.fx, Fx::App(AppFx::Preferences(PreferenceCmd::Choose(Choice::SubtitlePosition(p), _))) if *p == position)),
             "the last position is written"
         );
+    }
+
+    /// **A step back to the stored value while the step away is in flight is still written when the page leaves**:
+    /// the working value then matches what is live and stored (the step away's optimistic publish has not reached
+    /// the page's inputs yet), but the write in flight would land over it.
+    #[test]
+    fn leaving_after_a_step_back_during_a_write_still_writes_the_step_back() {
+        use plx_media::route::Choice;
+        let mut page = page();
+        let stored = page.size;
+        let mut out = Vec::new();
+        let mut present = plx_machine::present::Present::new();
+        let mut fx = Effects::new(&mut out, MachineId::Instance(InstanceId(0)), &mut present);
+        page.run(Out::Stepped(Field::Size, 1), &mut fx);
+        assert!(page.state.io.busy, "the step away's write is in flight");
+        page.run(Out::Stepped(Field::Size, -1), &mut fx);
+        assert_eq!(page.size, stored, "stepped back to the stored size");
+        page.run(Out::Dismiss, &mut fx);
+        drop(fx);
+        let written: Vec<_> = out.iter().filter_map(|e| match &e.fx {
+            Fx::App(AppFx::Preferences(PreferenceCmd::Choose(Choice::SubtitleSize(s), _))) => Some(*s),
+            _ => None,
+        }).collect();
+        assert_eq!(written.len(), 2, "BACK writes the step back behind the step away: {written:?}");
+        assert_eq!(written.last(), Some(&stored), "the stored size is the last one written");
+
+        // the Settings surface closed over the page instead: the teardown writes it the same way
+        let mut page = self::page();
+        let stored = page.position;
+        let mut out = Vec::new();
+        let mut fx = Effects::new(&mut out, MachineId::Instance(InstanceId(0)), &mut present);
+        page.run(Out::Stepped(Field::Position, 1), &mut fx);
+        page.run(Out::Stepped(Field::Position, -1), &mut fx);
+        let leave = ScreenEvent::WillLeave(plx_machine::machine::Leave::ForGood);
+        Machine::<InnerHost>::step(&mut page, &leave, &context(1), &mut fx);
+        drop(fx);
+        let positions: Vec<_> = out.iter().filter_map(|e| match &e.fx {
+            Fx::App(AppFx::Preferences(PreferenceCmd::Choose(Choice::SubtitlePosition(p), _))) => Some(*p),
+            _ => None,
+        }).collect();
+        assert_eq!(positions.last(), Some(&stored), "the stored position is the last one written: {positions:?}");
+        assert_eq!(positions.len(), 2);
     }
 
     /// **A write that fails says so** in a note under the saved settings (the rows read what is in force), and the

@@ -67,7 +67,7 @@ const VIGNETTE_CENTER_X: f32 = 0.667;
 const VIGNETTE_RADIUS: f32 = 0.85;
 const VIGNETTE_TOP_RISE: [f32; 2] = [0.0, 0.6];
 const VIGNETTE_TOP_MIX: [f32; 2] = [0.5, 1.0];
-const VIGNETTE_RADIAL_RANGE: [f32; 2] = [0.0, 0.62];
+const VIGNETTE_RADIAL_RANGE: [f32; 2] = [0.30, 0.95];
 
 /// Pixels [`ShadeBlock::reaches`] errs on the reaching side of a block's support. The shader reads
 /// `feather` as the reciprocal it was handed (one rounding) and computes the distance in `f32` at

@@ -7690,9 +7690,9 @@ fn a_settled_backdrop_is_named_by_everything_it_draws() {
         let shade = plx_ui::landing_hero::detail_shade(1.0, 1.0, 1.0, logo_progress);
         b.ground_key(&env, None, Some(shade), true)
     };
-    let field = joined(0.0);
+    let field = joined(0.5);
     differs("a joined shade", field);
-    assert_eq!(joined(0.0), field, "the same field, the same name");
+    assert_eq!(joined(0.5), field, "the same field, the same name");
     differs("a joined shade whose ramp and side have moved", joined(1.0));
 }
 

@@ -142,13 +142,25 @@ pub fn home_shade(shelf: WashRamp, hero_a: f32) -> crate::widgets::WashScrim {
     crate::widgets::WashScrim { ink: shelf.ink, field }
 }
 
-/// Detail's continuous edge shade. During the logo's move the left fade gives way to a shallow
-/// full-width top fade, and the bottom ramp moves down to the remaining copy.
+/// Detail's continuous edge shade. At rest (`logo_progress == 0`) it shares Home's screen-space
+/// vignette (`SideShade::Vignette`) so bright artwork stays luminous; during a trailer preview the
+/// rest shade gives way smoothly to a shallow full-width top fade behind the compact logo and a
+/// lower ramp behind the remaining copy.
 pub fn detail_shade(visible: f32, preview_field: f32, preview_base: f32, logo_progress: f32) -> crate::widgets::WashScrim {
+    use plx_gfx::gfx::scrim::{EdgeShade, GroundShade};
+    let t = logo_progress.clamp(0.0, 1.0);
+    if t <= 0.0 {
+        let k = (visible * preview_base.max(preview_field)).clamp(0.0, 1.0);
+        let field = if k > 0.0 {
+            GroundShade::from_edge(EdgeShade::vignette([crate::consts::SCR_W, SCR_H], k))
+        } else {
+            GroundShade::NONE
+        };
+        return crate::widgets::WashScrim { ink: theme::scrim(1.0), field };
+    }
     let base = (visible * preview_base).clamp(0.0, 1.0);
     let field = (visible * preview_field).clamp(0.0, PREVIEW_FIELD);
     let [top, knee, mid, foot] = base_scrim_ramp(base);
-    let t = logo_progress.clamp(0.0, 1.0);
     let lerp = |from, to| from + (to - from) * t;
     let [preview_top, preview_knee] = theme::shade::DETAIL_PREVIEW_FOOT_Y;
     let (top, knee) = (lerp(top, preview_top), lerp(knee, preview_knee));
@@ -158,8 +170,9 @@ pub fn detail_shade(visible: f32, preview_field: f32, preview_base: f32, logo_pr
     let top_fade = (top_peak > 0.0).then_some((theme::shade::DETAIL_PREVIEW_TOP_Y, top_peak));
     let [reach_x, reach_y] = theme::shade::DETAIL_SIDE_REACH;
     let side = SideShade::ellipse([0.0, SCR_H], [reach_x, reach_y + rise], theme::shade::DETAIL_SIDE_FEATHER);
-    edge_wash(ramp, side, top_fade,
-        theme::shade::DETAIL_SIDE_A * field * (1.0 - t), base.max(field.min(1.0)))
+    // Hand off from the rest vignette's ~0.35 alpha at the title band without a mid-transition jump.
+    let rest_handoff = 0.34 * visible.clamp(0.0, 1.0) * (1.0 - t);
+    edge_wash(ramp, side, top_fade, rest_handoff, base.max(field.min(1.0)))
 }
 
 /// Both heroes' field: the `side` shade at `peak` joined with `ramp` (`gfx::scrim::EdgeShade`).

@@ -92,3 +92,9 @@ fn without_a_seated_profile_or_a_party_a_request_is_refused_on_the_view() {
     bridge.execute_watch_party_request(WatchPartyReq::Lock(true), 1000);
     assert_eq!(bridge.watch_party.view(1000).failure, Some(Failure { asked: Asked::Lock, refusal: Refusal::Other }));
 }
+
+#[test]
+fn the_screens_code_letters_are_the_protocols() {
+    assert_eq!(plx_appkit::watch_party::CODE_LETTERS, plx_owp::code::CODE_ALPHABET);
+    assert_eq!(plx_appkit::watch_party::CODE_LENGTH, plx_owp::code::CODE_LENGTH);
+}

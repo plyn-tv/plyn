@@ -74,3 +74,13 @@ fn each_request_names_what_it_asked() {
         assert_eq!(request.asked(), asked, "{request:?}");
     }
 }
+
+#[test]
+fn a_typed_code_keeps_the_31_letters_upper_cased_up_to_six() {
+    assert_eq!(code_from("k7m-q2x"), "K7MQ2X");
+    assert_eq!(code_from("K7M Q2X9"), "K7MQ2X");
+    assert_eq!(code_from("0O1IL"), "", "the letters a code never holds are dropped, not mapped");
+    assert_eq!(code_from("ab\u{e9}\u{ff23}cd"), "ABCD");
+    assert_eq!(code_from(""), "");
+    assert_eq!(CODE_LETTERS.len(), 31);
+}

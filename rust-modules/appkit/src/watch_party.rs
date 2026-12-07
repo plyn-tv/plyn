@@ -1,6 +1,17 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 
 pub const CLOCK_SLACK_MS: i64 = 250;
+pub const CODE_LETTERS: &str = "23456789ABCDEFGHJKMNPQRSTUVWXYZ";
+pub const CODE_LENGTH: usize = 6;
+
+pub fn code_from(typed: &str) -> String {
+    typed
+        .chars()
+        .map(|c| c.to_ascii_uppercase())
+        .filter(|c| CODE_LETTERS.contains(*c))
+        .take(CODE_LENGTH)
+        .collect()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Phase {

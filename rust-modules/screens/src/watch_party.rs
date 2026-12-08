@@ -297,12 +297,16 @@ impl PartyPage {
         TableScreen::new(header, &self.form.table, GroupId(0), self.entry).keyed(&self.form)
     }
 
-    fn refresh(&mut self, view: &PartyView, room_time: String) {
+    fn refresh(&mut self, view: &PartyView, room_time: String) -> bool {
         if *view == self.view && room_time == self.room_time {
-            return;
+            return false;
         }
         let entering = view.in_room() && !self.view.in_room();
-        let keep = if entering { Some(room::opening_row(view)) } else { self.form.selected_id().copied() };
+        let given = self.view.in_room().then(|| room::opening_row(&self.view));
+        let opening = view.in_room().then(|| room::opening_row(view));
+        let resting = given.is_some() && self.form.selected_id() == given.as_ref();
+        let moves = entering || (resting && opening != given);
+        let keep = if moves { opening } else { self.form.selected_id().copied() };
         self.form.set(party_form(view, &room_time), keep.as_ref());
         self.privacy = PrivacyLine(privacy_line(&view.name));
         self.code = Self::code_block(view);
@@ -310,6 +314,7 @@ impl PartyPage {
         self.view = view.clone();
         self.room_time = room_time;
         self.follow_row();
+        moves && !entering
     }
 
     fn follow_row(&mut self) {
@@ -402,7 +407,12 @@ impl Machine<InnerHost> for PartyPage {
             ScreenEvent::Tick(t) => {
                 let view = cx.views.inputs.watch_party.clone();
                 let time = room_time(&view, cx.tick.ms);
-                self.refresh(&view, time);
+                if self.refresh(&view, time) && self.asking.is_none() {
+                    if let Some(key) = self.form.selected_key() {
+                        self.state.sel = key;
+                    }
+                    self.focus(fx, GroupId(0));
+                }
                 self.form.table.update(t.dt(), RouteLayout::screen().sectioned_table().h);
                 self.follow.update(t.dt());
                 self.notice.update(t.dt());

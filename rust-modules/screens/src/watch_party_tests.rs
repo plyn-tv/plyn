@@ -241,6 +241,60 @@ mod join_page {
         out.iter().filter(|stamped| matches!(stamped.fx, Fx::Nav(NavOp::Pop))).count()
     }
 
+    fn ticked(page: &mut PartyPage, view: PartyView) -> Vec<u32> {
+        static MEASURE: FixtureMeasure = FixtureMeasure;
+        let mut inputs = crate::registry::publication_fixture().clone();
+        inputs.watch_party = std::sync::Arc::new(view);
+        let inputs: &'static crate::registry::ScreenInputs = Box::leak(Box::new(inputs));
+        let cx = Cx {
+            views: crate::registry::InnerViews::new(plx_data::stores::browse::DirectoryView::empty_for_test(), inputs),
+            tick: Tick::default(),
+            measure: &MEASURE,
+            press: PressRead::default(),
+            modal: Default::default(),
+            page_image: Default::default(),
+            hold_hint: Default::default(),
+            focus: FocusRead::default(),
+            owner: plx_machine::machine::InputOwner::Entry(EntryId(0)),
+        };
+        let mut out = Vec::new();
+        let mut present = Present::new();
+        let mut fx = Effects::new(&mut out, MachineId::Instance(InstanceId(0)), &mut present);
+        page.step(&ScreenEvent::Tick(Tick { ms: 16, dt_us: 16_000 }), &cx, &mut fx);
+        out.into_iter()
+            .filter_map(|stamped| match stamped.fx {
+                Fx::Deliver(_, Delivery::Screen(ScreenEvent::Enter(Enter::Fresh { focus: FocusTarget::Elem(key) }))) => Some(key.elem),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn row_key(page: &PartyPage, id: RowId) -> u32 {
+        page.form.index_of(&id).and_then(|index| page.form.key_at(index)).expect("the row is on the page").0
+    }
+
+    #[test]
+    fn a_copy_found_after_the_room_opened_takes_the_focus_the_page_gave() {
+        let inputs = crate::registry::publication_fixture();
+        let mut page = PartyPage::new(EntryId(0), inputs);
+        assert!(ticked(&mut page, super::room_page::room(false, Here::Looking)).len() <= 1);
+        assert_eq!(page.form.selected_id(), Some(&RowId::Leave));
+        let moved = ticked(&mut page, super::room_page::room(false, Here::Away));
+        assert_eq!(moved, vec![row_key(&page, RowId::Watch)], "the way back once the copy is there");
+        assert_eq!(page.form.selected_id(), Some(&RowId::Watch));
+
+        let mut moved_away = PartyPage::new(EntryId(0), inputs);
+        ticked(&mut moved_away, super::room_page::room(false, Here::Looking));
+        let person = moved_away.form.index_of(&RowId::Person(0)).expect("a person row");
+        moved_away.form.table.sel = person as i32;
+        assert!(ticked(&mut moved_away, super::room_page::room(false, Here::Away)).is_empty(), "a row the viewer chose stays");
+
+        let mut asked = PartyPage::new(EntryId(0), inputs);
+        ticked(&mut asked, super::room_page::room(true, Here::Looking));
+        asked.asking = Some(Ask::MakeHost("anna".to_owned()));
+        assert!(ticked(&mut asked, super::room_page::room(true, Here::Away)).is_empty(), "never from under a question");
+    }
+
     #[test]
     fn landing_in_the_room_leaves_the_join_page_once_while_it_is_still_on_screen() {
         assert_eq!(pops_over(super::room_page::room(false, Here::Away), 3), 1);

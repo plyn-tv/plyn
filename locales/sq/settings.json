@@ -408,6 +408,7 @@
   "settings.subtitle_style.aspect": "Formati",
   "settings.subtitle_style.preview": "Parapamje",
   "settings.subtitle_style.scene": "Skena",
+  "settings.subtitle_style.scene.auto": "Automatik",
   "settings.subtitle_style.scene.day": "Ditë",
   "settings.subtitle_style.scene.night": "Natë",
   "settings.subtitle_style.scene.dusk": "Muzg",

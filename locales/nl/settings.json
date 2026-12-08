@@ -408,6 +408,7 @@
   "settings.subtitle_style.aspect": "Formaat",
   "settings.subtitle_style.preview": "Voorbeeld",
   "settings.subtitle_style.scene": "Scène",
+  "settings.subtitle_style.scene.auto": "Automatisch",
   "settings.subtitle_style.scene.day": "Dag",
   "settings.subtitle_style.scene.night": "Nacht",
   "settings.subtitle_style.scene.dusk": "Schemering",

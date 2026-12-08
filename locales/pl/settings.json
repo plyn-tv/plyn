@@ -414,6 +414,7 @@
   "settings.subtitle_style.aspect": "Format",
   "settings.subtitle_style.preview": "Podgląd",
   "settings.subtitle_style.scene": "Scena",
+  "settings.subtitle_style.scene.auto": "Automatyczna",
   "settings.subtitle_style.scene.day": "Dzień",
   "settings.subtitle_style.scene.night": "Noc",
   "settings.subtitle_style.scene.dusk": "Zmierzch",

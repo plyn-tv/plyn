@@ -408,6 +408,7 @@
   "settings.subtitle_style.aspect": "Képarány",
   "settings.subtitle_style.preview": "Előnézet",
   "settings.subtitle_style.scene": "Jelenet",
+  "settings.subtitle_style.scene.auto": "Automatikus",
   "settings.subtitle_style.scene.day": "Nappal",
   "settings.subtitle_style.scene.night": "Éjszaka",
   "settings.subtitle_style.scene.dusk": "Alkonyat",

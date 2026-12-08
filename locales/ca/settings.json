@@ -411,6 +411,7 @@
   "settings.subtitle_style.aspect": "Format",
   "settings.subtitle_style.preview": "Previsualització",
   "settings.subtitle_style.scene": "Escena",
+  "settings.subtitle_style.scene.auto": "Automàtica",
   "settings.subtitle_style.scene.day": "Dia",
   "settings.subtitle_style.scene.night": "Nit",
   "settings.subtitle_style.scene.dusk": "Capvespre",

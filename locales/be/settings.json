@@ -414,6 +414,7 @@
   "settings.subtitle_style.aspect": "Фармат",
   "settings.subtitle_style.preview": "Прагляд",
   "settings.subtitle_style.scene": "Сцэна",
+  "settings.subtitle_style.scene.auto": "Аўтаматычна",
   "settings.subtitle_style.scene.day": "Дзень",
   "settings.subtitle_style.scene.night": "Ноч",
   "settings.subtitle_style.scene.dusk": "Змярканне",

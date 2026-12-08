@@ -411,6 +411,7 @@
   "settings.subtitle_style.aspect": "Format",
   "settings.subtitle_style.preview": "Pregled",
   "settings.subtitle_style.scene": "Scena",
+  "settings.subtitle_style.scene.auto": "Automatski",
   "settings.subtitle_style.scene.day": "Dan",
   "settings.subtitle_style.scene.night": "Noć",
   "settings.subtitle_style.scene.dusk": "Sumrak",

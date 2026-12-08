@@ -749,19 +749,23 @@
   },
   "settings.subtitle_style.scene": {
     "value": "Scene",
-    "description": "Subtitle style page: row name for the sample picture shown behind the sample subtitle (Day, Night, Dusk, Neutral). Left and Right show the next one."
+    "description": "Subtitle style page: row name for the sample picture shown behind the sample subtitle (Auto, Day, Night, Dusk, Neutral). Left and Right show the next one."
+  },
+  "settings.subtitle_style.scene.auto": {
+    "value": "Auto",
+    "description": "Subtitle style page, Scene row, the default: the sample pictures shown in turn, each held a few seconds and then faded into the next (agrees with 'scene' where the language has gender)."
   },
   "settings.subtitle_style.scene.day": {
     "value": "Day",
-    "description": "Subtitle style page, Scene row: a sample picture of a bright daytime landscape."
+    "description": "Subtitle style page, Scene row: a sample picture of a mountain lake on a bright sunny day."
   },
   "settings.subtitle_style.scene.night": {
     "value": "Night",
-    "description": "Subtitle style page, Scene row: a sample picture of a city at night."
+    "description": "Subtitle style page, Scene row: a sample picture of the same mountain lake at night, under a full moon."
   },
   "settings.subtitle_style.scene.dusk": {
     "value": "Dusk",
-    "description": "Subtitle style page, Scene row: a sample picture of a sunset over water."
+    "description": "Subtitle style page, Scene row: a sample picture of a sunset over a lake."
   },
   "settings.subtitle_style.scene.neutral": {
     "value": "Neutral",

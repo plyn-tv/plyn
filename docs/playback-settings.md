@@ -12,8 +12,9 @@ sample picture and draws a two-line sample subtitle over it exactly as the playe
 the top right stands a list panel, the shared menu (`ui::menu::Host::Page`): frosted live glass over the
 page's own picture, under the header `‹ SUBTITLE STYLE` (its back mark, like BACK, leaves the page). Its
 rows are steppers (`RowKind::Stepper`): **Position**, **Size**, **Font** and **Color**, then a **Preview**
-section with **Scene** (Day, Night and Dusk, three bundled 1920x1080 pictures, or Neutral, a plain ground
-drawn in code, `theme::SUBTITLE_SAMPLE_GROUND`) and **Aspect** (16:9, 1.85:1, 2.00:1, 2.39:1, 4:3, the
+section with **Scene** (Auto, the default, shows the three bundled 1920x1080 pictures, Day, Night and Dusk,
+in turn through the shared `widgets::ArtCycle`, each held and then crossfaded into the next as the HUD preview
+cycles; or one of them held; or Neutral, a plain ground drawn in code, `theme::SUBTITLE_SAMPLE_GROUND`) and **Aspect** (16:9, 1.85:1, 2.00:1, 2.39:1, 4:3, the
 picture letterboxed or pillarboxed to it), which only change the picture and are never saved. Up and Down
 move between the rows; Left and Right step the focused row's value (a held key walks it), and OK steps a
 list (Font, Color, Scene, Aspect) forward; the sample follows at once. The focused row wears a `‹` and a `›`

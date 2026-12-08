@@ -16,8 +16,10 @@
 //! so the page has no save button: BACK leaves. A write that fails says so in a note under the saved settings
 //! until the next one lands; a font that lacks the subtitle language's letters says so in a note under Font.
 //!
-//! **The picture.** A bundled 1920x1080 scene ([`SCENES`]; "Neutral" is the plain ground drawn in code),
-//! letterboxed or pillarboxed to the aspect ratio chosen ([`RATIOS`], [`picture_rect`]): position is measured
+//! **The picture.** Auto, the default, shows the bundled 1920x1080 pictures in turn through the shared
+//! [`plx_ui::widgets::ArtCycle`] (each held, then crossfaded into the next, as the HUD preview cycles), so the
+//! sample is seen over a bright, a dark and a mixed scene without a key; the Scene row can hold one of them
+//! instead ([`SCENES`]; "Neutral" is the plain ground drawn in code). The picture is letterboxed or pillarboxed to the aspect ratio chosen ([`RATIOS`], [`picture_rect`]): position is measured
 //! from the bottom of the SCREEN, so the bars show where a line lands against a scope film's picture.
 use super::*;
 use plx_plex::plex::session::{stored_effective, SubtitleFontPref, SubtitlePositionPref, SubtitleSizePref, SubtitleTonePref};
@@ -98,7 +100,8 @@ fn cycle(index: usize, len: usize, steps: i32) -> usize {
     (index as i64 + steps as i64).rem_euclid(len as i64) as usize
 }
 
-/// One sample picture: its bundled image key (`None`: the neutral ground drawn in code) and its name.
+/// One sample picture the Scene row can hold: its bundled image key (`None`: the neutral ground drawn in code)
+/// and its name.
 struct Scene {
     key: Option<&'static str>,
     label: fn() -> &'static str,
@@ -110,6 +113,9 @@ const SCENES: [Scene; 4] = [
     Scene { key: Some("/plx/bundled/subscene-dusk.jpg"), label: plx_os::i18n::msg::settings_subtitle_style_scene_dusk },
     Scene { key: None, label: plx_os::i18n::msg::settings_subtitle_style_scene_neutral },
 ];
+
+/// The Scene row's choices: Auto (index 0, the default: every picture of [`SCENES`] in turn), then each scene.
+const SCENE_CHOICES: usize = SCENES.len() + 1;
 
 /// One aspect ratio the sample picture is shown at: its read-out and its width over its height.
 struct Ratio {
@@ -189,7 +195,7 @@ struct StyleState {
     size: u16,
     font: u8,
     tone: u8,
-    /// The sample picture, its index in [`SCENES`] (never saved).
+    /// The Scene row's choice (never saved): 0 is Auto, `n` is `SCENES[n - 1]` ([`SCENE_CHOICES`]).
     scene: u8,
     /// The aspect ratio shown, its index in [`RATIOS`] (never saved).
     ratio: u8,
@@ -228,6 +234,11 @@ pub struct SubtitleStylePage {
     in_flight: Option<Value>,
     /// The panel: the shared menu standing in this page, one root page ([`style_page`]).
     menu: Menu<Infallible, Field, Field>,
+    /// Auto's pictures in turn; empty while the Scene row holds one ([`Self::frames`]).
+    cycle: plx_ui::widgets::ArtCycle,
+    /// The page is on screen (not covered, not left) and the app is in the foreground: Auto turns only then.
+    shown: bool,
+    suspended: bool,
 }
 
 impl SubtitleStylePage {
@@ -259,14 +270,26 @@ impl SubtitleStylePage {
             dirty: false,
             in_flight: None,
             menu: Menu::new(Host::Page, Class::Picker, BAND),
+            cycle: plx_ui::widgets::ArtCycle::default(),
+            shown: true,
+            suspended: false,
         };
         let readouts = page.readouts();
         page.menu.step(Event::ReplaceRoot { slide: None }, &mut |p: Option<Infallible>| p.is_none().then(|| style_page(&readouts)));
         page
     }
 
-    fn scene(&self) -> &'static Scene {
-        &SCENES[(self.state.scene as usize).min(SCENES.len() - 1)]
+    /// The scene the Scene row holds; `None` is Auto.
+    fn scene(&self) -> Option<&'static Scene> {
+        (self.state.scene as usize).checked_sub(1).map(|i| &SCENES[i.min(SCENES.len() - 1)])
+    }
+
+    /// The pictures Auto turns through, and none while the Scene row holds one.
+    fn frames(&self) -> Vec<&'static str> {
+        if self.scene().is_some() {
+            return Vec::new();
+        }
+        SCENES.iter().filter_map(|s| s.key).collect()
     }
 
     fn ratio(&self) -> &'static Ratio {
@@ -303,7 +326,7 @@ impl SubtitleStylePage {
                 true
             }
             Field::Scene => {
-                self.state.scene = cycle(self.state.scene as usize, SCENES.len(), steps) as u8;
+                self.state.scene = cycle(self.state.scene as usize, SCENE_CHOICES, steps) as u8;
                 true
             }
             Field::Aspect => {
@@ -427,7 +450,7 @@ impl SubtitleStylePage {
             Field::Size => plx_appkit::track_menu::subtitle_size_px_label(self.size),
             Field::Font => font_readout(self.font).into(),
             Field::Color => plx_appkit::track_menu::subtitle_tone_label(self.tone).into(),
-            Field::Scene => (self.scene().label)().into(),
+            Field::Scene => self.scene().map_or_else(plx_os::i18n::msg::settings_subtitle_style_scene_auto, |s| (s.label)()).into(),
             Field::Aspect => self.ratio().label.into(),
         }
     }
@@ -477,12 +500,30 @@ impl Machine<InnerHost> for SubtitleStylePage {
     type Ev = ScreenEvent<InnerHost>;
     fn step(&mut self, ev: &Self::Ev, cx: &Cx<'_, InnerHost>, fx: &mut Effects<'_, InnerHost>) -> Handled {
         self.inputs = cx.views.inputs.clone();
+        match ev {
+            ScreenEvent::Enter(_) | ScreenEvent::Uncover => self.shown = true,
+            ScreenEvent::Cover | ScreenEvent::WillLeave(_) | ScreenEvent::Unmount => {
+                self.shown = false;
+                self.cycle.pause(cx.tick);
+            }
+            ScreenEvent::Suspend => {
+                self.suspended = true;
+                self.cycle.pause(cx.tick);
+            }
+            ScreenEvent::Resume => self.suspended = false,
+            _ => {}
+        }
         if let ScreenEvent::WillLeave(plx_machine::machine::Leave::ForGood) = ev {
             // the Settings surface closed over the page (HOME, EXIT): what BACK would have written still is
             self.send_rest(fx);
             return Handled::Yes;
         }
-        if let ScreenEvent::Tick(_) = ev {
+        if let ScreenEvent::Tick(t) = ev {
+            let frames = self.frames();
+            if self.cycle.set_frames(&frames) {
+                fx.invalidate(plx_machine::present::Provenance::Resource(plx_machine::present::ResourceKind::Texture));
+            }
+            self.cycle.tick(*t, self.shown && !self.suspended, &mut fx.present());
             if self.txn.stale(&self.inputs.profile) {
                 // The profile changed under the page: nothing here can be saved any more.
                 self.txn.snapshot = None;
@@ -591,9 +632,13 @@ impl Screen<InnerHost> for SubtitleStylePage {
         let black = theme::scrim_black(1.0);
         p.rect(Rect::FULL, 0.0, black, black, 0.0);
         let picture = picture_rect(self.ratio().aspect);
-        match self.scene().key {
-            Some(key) => plx_ui::widgets::card(p, picture, Art::bundled(key), 0.0, false, 1.0, 0.0),
-            None => p.ambient(picture, 1.0, theme::SUBTITLE_SAMPLE_GROUND.map(|c| [c[0], c[1], c[2]]), false),
+        match self.scene() {
+            // Auto: the cycle, or its first picture until the first Tick hands the cycle its frames
+            None if !self.cycle.is_empty() => self.cycle.draw(p, picture, 0.0),
+            scene => match scene.unwrap_or(&SCENES[0]).key {
+                Some(key) => plx_ui::widgets::card(p, picture, Art::bundled(key), 0.0, false, 1.0, 0.0),
+                None => p.ambient(picture, 1.0, theme::SUBTITLE_SAMPLE_GROUND.map(|c| [c[0], c[1], c[2]]), false),
+            },
         }
         plx_appkit::player_hud::draw_caption_sample(
             p,
@@ -734,9 +779,9 @@ pub(super) mod tests {
         page.state.ratio = 0;
         page.step_field(Field::Aspect, 1);
         assert_eq!(page.ratio().label, "1.85:1");
-        page.state.scene = (SCENES.len() - 1) as u8;
+        page.state.scene = (SCENE_CHOICES - 1) as u8;
         page.step_field(Field::Scene, 1);
-        assert_eq!(page.state.scene, 0, "the scenes wrap");
+        assert_eq!(page.state.scene, 0, "the scenes wrap, back to Auto");
         assert_eq!(page.size, SubtitleSize::from_px(SubtitleSize::MAX_PX), "the picture is not a setting");
     }
 
@@ -848,6 +893,38 @@ pub(super) mod tests {
         assert_eq!(positions.len(), 2);
     }
 
+    /// **The page opens on Auto, the pictures in turn**: its Tick hands the shared cycle every bundled picture, a
+    /// scene the row holds empties it (the neutral ground has no picture to cycle), and Auto again refills it. The
+    /// cycle turns only while the page is on screen and the app in the foreground.
+    #[test]
+    fn auto_cycles_the_pictures_and_a_held_scene_stops_it() {
+        let mut page = page();
+        assert!(page.scene().is_none(), "Auto is the default");
+        assert_eq!(page.value(Field::Scene), plx_os::i18n::msg::settings_subtitle_style_scene_auto());
+        assert_eq!(page.frames(), ["/plx/bundled/subscene-day.jpg", "/plx/bundled/subscene-night.jpg", "/plx/bundled/subscene-dusk.jpg"]);
+        let mut out = Vec::new();
+        let mut present = plx_machine::present::Present::new();
+        let mut fx = Effects::new(&mut out, MachineId::Instance(InstanceId(0)), &mut present);
+        let tick = ScreenEvent::Tick(plx_machine::machine::Tick { ms: 16, dt_us: 16_000 });
+        Machine::<InnerHost>::step(&mut page, &tick, &context(1), &mut fx);
+        assert!(!page.cycle.is_empty(), "the first Tick hands the cycle its pictures");
+        for (choice, frames) in [(1, false), (SCENES.len(), false), (0, true)] {
+            page.state.scene = choice as u8;
+            Machine::<InnerHost>::step(&mut page, &tick, &context(1), &mut fx);
+            assert_eq!(!page.cycle.is_empty(), frames, "choice {choice}: a held scene stops the cycle, Auto restarts it");
+        }
+        assert_eq!(page.value(Field::Scene), plx_os::i18n::msg::settings_subtitle_style_scene_auto());
+        for (ev, shown, suspended) in [
+            (ScreenEvent::Cover, false, false),
+            (ScreenEvent::Uncover, true, false),
+            (ScreenEvent::Suspend, true, true),
+            (ScreenEvent::Resume, true, false),
+        ] {
+            Machine::<InnerHost>::step(&mut page, &ev, &context(1), &mut fx);
+            assert_eq!((page.shown, page.suspended), (shown, suspended));
+        }
+    }
+
     /// **A write that fails says so** in a note under the saved settings (the rows read what is in force), and the
     /// next write that lands takes the note away.
     #[test]
@@ -948,7 +1025,7 @@ pub(super) mod tests {
             for size in [SubtitleSize::from_px(SubtitleSize::MIN_PX), SubtitleSize::from_px(SubtitleSize::MAX_PX)] {
                 for position in [SubtitlePosition::LOW, SubtitlePosition::HIGH] {
                     for (i, font) in SubtitleFont::LADDER.iter().enumerate() {
-                        let (scene, tone, ratio) = (i % SCENES.len(), i % SubtitleTone::LADDER.len(), i % RATIOS.len());
+                        let (scene, tone, ratio) = (i % SCENE_CHOICES, i % SubtitleTone::LADDER.len(), i % RATIOS.len());
                         (page.size, page.position, page.font) = (size, position, *font);
                         page.tone = SubtitleTone::LADDER[tone];
                         (page.state.scene, page.state.ratio) = (scene as u8, ratio as u8);
@@ -968,7 +1045,7 @@ pub(super) mod tests {
                 }
             }
             // every scene and colour name, not only the ones the sweep above paired with a font
-            for scene in 0..SCENES.len() {
+            for scene in 0..SCENE_CHOICES {
                 for tone in SubtitleTone::LADDER {
                     page.state.scene = scene as u8;
                     page.tone = tone;

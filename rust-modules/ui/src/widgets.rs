@@ -461,8 +461,8 @@ impl Art<'_> {
     }
 }
 
-/// A display-only cycle of equivalent, content-addressed PNGs. The owner supplies the frames
-/// and Tick time; image requests still use the shared card source. Holds are quiet, hidden
+/// A display-only cycle of equivalent pictures: content-addressed PNGs, or pictures shipped in the app (an
+/// [`Art::bundled`] key names the same art). The owner supplies the frames and Tick time; image requests still use the shared card source. Holds are quiet, hidden
 /// owners pause, and a slow next image never replaces the current picture with a skeleton.
 #[derive(Default)]
 pub struct ArtCycle {

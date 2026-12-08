@@ -411,6 +411,7 @@
   "settings.subtitle_style.aspect": "Formato",
   "settings.subtitle_style.preview": "Pré-visualização",
   "settings.subtitle_style.scene": "Cena",
+  "settings.subtitle_style.scene.auto": "Automática",
   "settings.subtitle_style.scene.day": "Dia",
   "settings.subtitle_style.scene.night": "Noite",
   "settings.subtitle_style.scene.dusk": "Entardecer",

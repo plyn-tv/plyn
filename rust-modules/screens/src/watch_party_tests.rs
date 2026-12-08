@@ -256,12 +256,12 @@ mod join_page {
         out.iter().filter(|stamped| matches!(stamped.fx, Fx::Nav(NavOp::Pop))).count()
     }
 
-    fn ticked(page: &mut PartyPage, view: PartyView) -> Vec<u32> {
+    fn cx_of(view: PartyView) -> Cx<'static, InnerHost> {
         static MEASURE: FixtureMeasure = FixtureMeasure;
         let mut inputs = crate::registry::publication_fixture().clone();
         inputs.watch_party = std::sync::Arc::new(view);
         let inputs: &'static crate::registry::ScreenInputs = Box::leak(Box::new(inputs));
-        let cx = Cx {
+        Cx {
             views: crate::registry::InnerViews::new(plx_data::stores::browse::DirectoryView::empty_for_test(), inputs),
             tick: Tick::default(),
             measure: &MEASURE,
@@ -271,17 +271,77 @@ mod join_page {
             hold_hint: Default::default(),
             focus: FocusRead::default(),
             owner: plx_machine::machine::InputOwner::Entry(EntryId(0)),
-        };
+        }
+    }
+
+    fn tick_once<M>(page: &mut M, view: PartyView) -> (Vec<plx_machine::machine::Stamped<InnerHost>>, bool)
+    where
+        M: Machine<InnerHost, Ev = ScreenEvent<InnerHost>>,
+    {
+        let cx = cx_of(view);
         let mut out = Vec::new();
         let mut present = Present::new();
-        let mut fx = Effects::new(&mut out, MachineId::Instance(InstanceId(0)), &mut present);
-        page.step(&ScreenEvent::Tick(Tick { ms: 16, dt_us: 16_000 }), &cx, &mut fx);
-        out.into_iter()
+        let before = present.damage_epoch();
+        {
+            let mut fx = Effects::new(&mut out, MachineId::Instance(InstanceId(0)), &mut present);
+            page.step(&ScreenEvent::Tick(Tick { ms: 16, dt_us: 16_000 }), &cx, &mut fx);
+        }
+        let damaged = present.damage_epoch() != before;
+        (out, damaged)
+    }
+
+    fn ticked(page: &mut PartyPage, view: PartyView) -> Vec<u32> {
+        tick_once(page, view)
+            .0
+            .into_iter()
             .filter_map(|stamped| match stamped.fx {
                 Fx::Deliver(_, Delivery::Screen(ScreenEvent::Enter(Enter::Fresh { focus: FocusTarget::Elem(key) }))) => Some(key.elem),
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn the_page_repaints_when_the_room_changes_and_only_then() {
+        let mut page = PartyPage::new(EntryId(0), crate::registry::publication_fixture());
+        let view = super::room_page::room(false, Here::Watching);
+        assert!(tick_once(&mut page, view.clone()).1, "the room arriving");
+        assert!(!tick_once(&mut page, view.clone()).1, "nothing new");
+        let mut later = view;
+        later.people.pop();
+        assert!(tick_once(&mut page, later).1, "someone left");
+    }
+
+    #[test]
+    fn the_room_s_clock_does_not_scroll_the_page_back_to_the_top() {
+        use plx_appkit::watch_party::{Person, Status};
+        let mut page = PartyPage::new(EntryId(0), crate::registry::publication_fixture());
+        let mut crowd = super::room_page::room(false, Here::Watching);
+        for n in 0..14 {
+            crowd.people.push(Person { peer: format!("p{n}"), name: format!("Guest {n}"), you: false, host: false, status: Some(Status::Playing) });
+        }
+        tick_once(&mut page, crowd.clone());
+        page.form.table.sel = page.form.index_of(&RowId::Person(16)).expect("the last person") as i32;
+        for _ in 0..120 {
+            tick_once(&mut page, crowd.clone());
+        }
+        let scrolled = page.form.table.scroll_pos();
+        assert!(scrolled > 0.0, "the list scrolled down to the last person");
+        if let Some(clock) = crowd.clock.as_mut() {
+            clock.position_ms += 1_000;
+        }
+        tick_once(&mut page, crowd);
+        assert!((page.form.table.scroll_pos() - scrolled).abs() < 1.0, "{scrolled} then {}", page.form.table.scroll_pos());
+    }
+
+    #[test]
+    fn joining_is_painted_when_the_room_starts_to_connect() {
+        let mut page = JoinPage::new(EntryId(0));
+        page.sent = Some("K7MQ2X".to_owned());
+        tick_once(&mut page, outside());
+        let connecting = PartyView { phase: Phase::Connecting, ..outside() };
+        assert!(tick_once(&mut page, connecting.clone()).1, "Joining… shows");
+        assert!(!tick_once(&mut page, connecting).1);
     }
 
     fn row_key(page: &PartyPage, id: RowId) -> u32 {

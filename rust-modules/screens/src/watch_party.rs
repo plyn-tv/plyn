@@ -297,9 +297,9 @@ impl PartyPage {
         TableScreen::new(header, &self.form.table, GroupId(0), self.entry).keyed(&self.form)
     }
 
-    fn refresh(&mut self, view: &PartyView, room_time: String) -> bool {
+    fn refresh(&mut self, view: &PartyView, room_time: String) -> Option<bool> {
         if *view == self.view && room_time == self.room_time {
-            return false;
+            return None;
         }
         let entering = view.in_room() && !self.view.in_room();
         let given = self.view.in_room().then(|| room::opening_row(&self.view));
@@ -310,14 +310,19 @@ impl PartyPage {
         let kept = if view.in_room() { held.and_then(|id| room::survivor(id, view)) } else { held };
         let keep = if moves { opening } else { kept.or(opening) };
         let vanished = !moves && view.in_room() && keep != held;
-        self.form.set(party_form(view, &room_time), keep.as_ref());
+        let form = party_form(view, &room_time);
+        if entering {
+            self.form.set(form, keep.as_ref());
+        } else {
+            self.form.set_sliding(form, keep.as_ref());
+        }
         self.privacy = PrivacyLine(privacy_line(&view.name));
         self.code = Self::code_block(view);
         self.state.in_room = view.in_room();
         self.view = view.clone();
         self.room_time = room_time;
         self.follow_row();
-        (moves && !entering) || vanished
+        Some((moves && !entering) || vanished)
     }
 
     fn follow_row(&mut self) {
@@ -410,11 +415,14 @@ impl Machine<InnerHost> for PartyPage {
             ScreenEvent::Tick(t) => {
                 let view = cx.views.inputs.watch_party.clone();
                 let time = room_time(&view, cx.tick.ms);
-                if self.refresh(&view, time) && self.asking.is_none() {
-                    if let Some(key) = self.form.selected_key() {
-                        self.state.sel = key;
+                if let Some(focus) = self.refresh(&view, time) {
+                    fx.invalidate(plx_machine::present::Provenance::Input);
+                    if focus && self.asking.is_none() {
+                        if let Some(key) = self.form.selected_key() {
+                            self.state.sel = key;
+                        }
+                        self.focus(fx, GroupId(0));
                     }
-                    self.focus(fx, GroupId(0));
                 }
                 self.form.table.update(t.dt(), RouteLayout::screen().sectioned_table().h);
                 self.follow.update(t.dt());
@@ -590,6 +598,7 @@ pub struct JoinPage {
     form: FormTable<CodeRow, (), SettingsPage>,
     raised: bool,
     left: bool,
+    said: Option<&'static str>,
     sent: Option<String>,
     shown: Option<Failure>,
     stale: bool,
@@ -607,6 +616,7 @@ impl JoinPage {
             form,
             raised: false,
             left: false,
+            said: None,
             sent: None,
             shown: None,
             stale: false,
@@ -682,6 +692,11 @@ impl Machine<InnerHost> for JoinPage {
             ScreenEvent::Tick(t) => {
                 let view = cx.views.inputs.watch_party.clone();
                 self.landed(&view, fx);
+                let said = self.message(&view);
+                if said != self.said {
+                    self.said = said;
+                    fx.invalidate(plx_machine::present::Provenance::Input);
+                }
                 if error_flash::step(&mut self.flash_s, t.dt()) {
                     self.state.flashing = self.flash_s > 0.0;
                     fx.invalidate(plx_machine::present::Provenance::Input);

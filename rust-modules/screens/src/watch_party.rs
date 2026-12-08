@@ -496,7 +496,12 @@ impl Focusable<InnerHost> for PartyPage {
         if self.prompt().is_open() {
             return self.answers().a11y(*key);
         }
-        Focusable::<InnerHost>::a11y(&self.view(), key, cx).map(A11y::into_owned)
+        let item = Focusable::<InnerHost>::a11y(&self.view(), key, cx).map(A11y::into_owned)?;
+        let watch = self.form.index_of(&RowId::Watch).and_then(|index| self.form.key_at(index));
+        Some(match (watch == Some(RowKey(*key)), self.view.chosen_key.clone()) {
+            (true, Some(rating_key)) => item.with_subject(rating_key),
+            _ => item,
+        })
     }
     fn a11y_elems(&self, g: GroupId, cx: &Cx<'_, InnerHost>, out: &mut Vec<u32>) {
         if self.prompt().is_open() {

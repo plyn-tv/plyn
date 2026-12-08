@@ -590,8 +590,10 @@ mod room_player {
         let launch = Launch { machine: "m1".to_owned(), rating_key: "11".to_owned(), version: 101, resume_ns: None };
         assert_eq!(party.launch(1100), Some(launch.clone()), "the room clock is not known yet");
         assert_eq!(party.launch(1200), Some(launch), "asked again, the same copy");
+        assert_eq!(party.view(1200).chosen_key.as_deref(), Some("11"), "the view names the copy a press would play");
         let mut alone = rig(Some(BASE));
         assert_eq!(alone.launch(1100), None, "no room, no choice");
+        assert_eq!(alone.view(1100).chosen_key, None);
     }
 
     #[test]

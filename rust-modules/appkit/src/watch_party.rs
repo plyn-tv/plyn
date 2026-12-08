@@ -196,6 +196,7 @@ pub struct PartyView {
     pub people: Vec<Person>,
     pub media: Option<RoomMedia>,
     pub here: Here,
+    pub chosen_key: Option<String>,
     pub clock: Option<RoomClock>,
     pub waiting_on: Vec<String>,
     pub failure: Option<Failure>,

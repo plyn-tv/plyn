@@ -125,6 +125,7 @@ pub(crate) fn view_of(state: &PartyState, now_ms: i64, tick: u32, attached: bool
         people,
         media: state.media.as_ref().map(media_of),
         here: here_of(state, attached),
+        chosen_key: None,
         clock: clock_of(state, now_ms, tick),
         failure: None,
         name: String::new(),

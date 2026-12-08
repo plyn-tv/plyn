@@ -243,6 +243,11 @@ impl WatchParty {
         view.failure = self.feed.failure();
         view.line = self.feed.line().cloned();
         view.gone = self.gone;
+        view.chosen_key = self
+            .state()
+            .and_then(|state| state.choice.as_ref())
+            .and_then(|choice| copies::parse_reference(&choice.reference))
+            .map(|(_, rating_key, _)| rating_key.to_owned());
         view
     }
 

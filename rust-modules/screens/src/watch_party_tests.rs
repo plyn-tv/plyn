@@ -302,6 +302,18 @@ mod join_page {
     }
 
     #[test]
+    fn watch_with_the_room_names_the_copy_it_plays() {
+        let mut page = PartyPage::new(EntryId(0), crate::registry::publication_fixture());
+        let view = PartyView { chosen_key: Some("11571".to_owned()), ..super::room_page::room(false, Here::Away) };
+        tick_once(&mut page, view.clone());
+        let cx = cx_of(view);
+        let watch = row_key(&page, RowId::Watch);
+        let leave = row_key(&page, RowId::Leave);
+        assert_eq!(Focusable::<InnerHost>::a11y(&page, &watch, &cx).and_then(|a| a.subject).as_deref(), Some("11571"));
+        assert_eq!(Focusable::<InnerHost>::a11y(&page, &leave, &cx).and_then(|a| a.subject), None, "leaving plays nothing");
+    }
+
+    #[test]
     fn the_page_repaints_when_the_room_changes_and_only_then() {
         let mut page = PartyPage::new(EntryId(0), crate::registry::publication_fixture());
         let view = super::room_page::room(false, Here::Watching);

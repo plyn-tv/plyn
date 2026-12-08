@@ -3026,7 +3026,12 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Focusable<H> for PlayerScree
         use player_hud::{ELEM_CHAPTER_BASE, ELEM_FAILURE_BASE, ELEM_FAILURE_END, ELEM_SCRUB, ELEM_SECTION_BASE, ELEM_SECTION_END, ELEM_TAB_BASE};
         let key = *key;
         if self.repair_alert.visible() {
-            return self.repair_answers().a11y(key);
+            let answer = self.repair_answers().a11y(key)?;
+            let plays = key == REPAIR_CONFIRM && matches!(self.room_ask, Some(plx_appkit::watch_party::RoomAsk::Mismatch { .. }));
+            return Some(match self.room_view.chosen_key.clone().filter(|_| plays) {
+                Some(rating_key) => answer.with_subject(rating_key),
+                None => answer,
+            });
         }
         let chapters = plx_appkit::chapters_panel::has_chapters(H::metadata(cx));
         if key == ELEM_SCRUB {
@@ -6630,6 +6635,25 @@ mod repair_confirmation_tests {
         page.repair_alert.close();
         assert_eq!(deliver(&mut page, &ps, None, tick(48)), vec![PlayerReq::Transport(Some(false))]);
         assert_eq!(page.room_ask, Some(plx_appkit::watch_party::RoomAsk::Ended { by: "Anna".to_owned() }), "then the room's end is told");
+    }
+
+    #[test]
+    fn play_anyway_names_the_copy_it_plays() {
+        let _g = plx_base::testlock::serial();
+        let ps = plx_media::route::PlaybackSession::IDLE;
+        plx_media::route::reset_player_control_for_test(&ps);
+        let mut view = room(false);
+        super::overlay_tests::publish_party_fixture(view.clone());
+        let mut page = PlayerScreen::new(EntryId(1), plx_appkit::player_hud::loaded::classic_for_test());
+        deliver(&mut page, &ps, None, tick(16));
+        view.here = plx_appkit::watch_party::Here::Mismatch { delta_ms: 20_000 };
+        view.chosen_key = Some("11571".to_owned());
+        super::overlay_tests::publish_party_fixture(view);
+        deliver(&mut page, &ps, None, tick(32));
+        assert!(matches!(page.room_ask, Some(plx_appkit::watch_party::RoomAsk::Mismatch { .. })));
+        let cx = context(&ps, None);
+        assert_eq!(Focusable::<TestHost>::a11y(&page, &REPAIR_CONFIRM, &cx).and_then(|a| a.subject).as_deref(), Some("11571"));
+        assert_eq!(Focusable::<TestHost>::a11y(&page, &REPAIR_CANCEL, &cx).and_then(|a| a.subject), None, "Don't play plays nothing");
     }
 
     #[test]

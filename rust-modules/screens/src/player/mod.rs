@@ -200,6 +200,7 @@ pub struct PlayerScreen {
     repair_scroll: u32,
     room_ask: Option<plx_appkit::watch_party::RoomAsk>,
     room_asks: plx_appkit::watch_party::AskWatch,
+    room_waiting: Option<plx_appkit::watch_party::RoomAsk>,
     room_view: std::sync::Arc<plx_appkit::watch_party::PartyView>,
     watch_once_accepted: bool,
     /// Which control of the failure read-out's row holds focus — an index into
@@ -245,6 +246,7 @@ impl PlayerScreen {
             room_line: Default::default(),
             room_ask: None,
             room_asks: Default::default(),
+            room_waiting: None,
             room_view: Default::default(),
             watch_once_accepted: false,
             slot: ControlSlot::Discs(player_hud::Controls::NONE),
@@ -773,6 +775,11 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Machine<H> for PlayerScreen 
         let room = std::sync::Arc::clone(&H::screen_inputs(cx).watch_party);
         if let Some(ask) = self.room_asks.follow(&room) {
             self.raise_room(ask, &room, fx);
+        }
+        if !self.repair_alert.visible() {
+            if let Some(ask) = self.room_waiting.take() {
+                self.raise_room(ask, &room, fx);
+            }
         }
         if self.watch_once_accepted && room.here == plx_appkit::watch_party::Here::Away {
             self.watch_once_accepted = false;
@@ -1422,7 +1429,10 @@ impl PlayerScreen {
     fn raise_room<H: AppLike>(
         &mut self, ask: plx_appkit::watch_party::RoomAsk, view: &plx_appkit::watch_party::PartyView, fx: &mut Effects<'_, H>,
     ) {
-        if self.repair_alert.visible() && self.room_ask.is_none() { return; }
+        if self.repair_alert.visible() && self.room_ask.is_none() {
+            self.room_waiting = Some(ask);
+            return;
+        }
         let card = room_ask::card(&ask, view, self.model.playpos_ns / 1_000_000);
         if matches!(ask, plx_appkit::watch_party::RoomAsk::Ended { .. }) {
             Self::ask(fx, PlayerReq::Transport(Some(false)));
@@ -6599,6 +6609,27 @@ mod repair_confirmation_tests {
         let ask = ScreenEvent::App(AppMsg::PlayerAskRoom(plx_appkit::watch_party::RoomAsk::Notice));
         assert!(repaints(&mut panel, &ps, ask), "a question the room panel hands over");
         assert!(panel.repair_alert.visible());
+    }
+
+    #[test]
+    fn a_room_question_waits_for_the_repair_question_to_close() {
+        let _g = plx_base::testlock::serial();
+        let ps = plx_media::route::PlaybackSession::IDLE;
+        plx_media::route::reset_player_control_for_test(&ps);
+        super::overlay_tests::publish_party_fixture(room(false));
+        let mut page = PlayerScreen::new(EntryId(1), plx_appkit::player_hud::loaded::classic_for_test());
+        page.model.playpos_ns = 446_000_000_000;
+        deliver(&mut page, &ps, None, tick(16));
+        page.repair_alert.open_with_body(plx_os::i18n::msg::widgets_repair_question_c(), plx_os::i18n::msg::widgets_repair_body());
+        super::overlay_tests::publish_party_fixture(plx_appkit::watch_party::PartyView {
+            phase: plx_appkit::watch_party::Phase::Ended(plx_appkit::watch_party::Ending::Ended),
+            ..plx_appkit::watch_party::PartyView::default()
+        });
+        assert!(deliver(&mut page, &ps, None, tick(32)).is_empty(), "the repair question keeps the screen");
+        assert_eq!(page.room_ask, None);
+        page.repair_alert.close();
+        assert_eq!(deliver(&mut page, &ps, None, tick(48)), vec![PlayerReq::Transport(Some(false))]);
+        assert_eq!(page.room_ask, Some(plx_appkit::watch_party::RoomAsk::Ended { by: "Anna".to_owned() }), "then the room's end is told");
     }
 
     #[test]

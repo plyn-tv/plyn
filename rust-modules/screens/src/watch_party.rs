@@ -26,7 +26,7 @@ use plx_ui::{code_boxes, error_flash, theme, Painter, Rect};
 use super::family::{form_focus, form_right_target, InnerHost, SettingsPage, ALERT_GROUP};
 use super::registry::{word, AppFx, ALERT, BAND};
 
-mod room;
+pub(crate) mod room;
 
 const NOTICE_ANSWERS: AlertAnswers = AlertAnswers::new(ALERT_GROUP, ALERT, ALERT + 1, "not_now", "continue");
 const HOST_ANSWERS: AlertAnswers = AlertAnswers::new(ALERT_GROUP, ALERT, ALERT + 1, "cancel", "make_host");
@@ -180,13 +180,7 @@ pub(crate) fn request_of(act: Act, view: &PartyView) -> Option<WatchPartyReq> {
     })
 }
 
-pub(crate) fn notice_paragraphs(name: &str) -> Vec<Cow<'static, str>> {
-    vec![
-        Cow::Borrowed(msg::watch_party_notice_body()),
-        Cow::Owned(msg::watch_party_seen_as(name)),
-        Cow::Borrowed(msg::watch_party_notice_link()),
-    ]
-}
+pub(crate) use plx_appkit::watch_party::notice_paragraphs;
 
 pub(crate) fn privacy_line(name: &str) -> String {
     match name {

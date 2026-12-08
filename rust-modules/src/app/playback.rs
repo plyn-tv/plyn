@@ -141,7 +141,7 @@ pub(crate) fn apply_more_action(ps: &mut plx_media::route::PlaybackSession, pa: 
         plx_appkit::more_menu::Action::SendDiagnostics => crate::lab::request_upload("menu", ps, pa),
         // A folded row is a HUD command, and the overlay asks for it as `PlayerReq::Command` (the one performer,
         // `perform_hud_command`), never as `PlayerReq::More`.
-        plx_appkit::more_menu::Action::Hud(_) | plx_appkit::more_menu::Action::None => {}
+        plx_appkit::more_menu::Action::Hud(_) | plx_appkit::more_menu::Action::None | plx_appkit::more_menu::Action::OpenWatchParty => {}
     }
 }
 
@@ -1248,6 +1248,9 @@ pub(crate) fn player_requests(
             PlayerReq::ExtendHud(ms) => {
                 super::bridge::send_player_message(pages,
                     plx_screens::registry::AppMsg::PlayerExtendHud { now, duration_ms: ms });
+            }
+            PlayerReq::AskRoom(ask) => {
+                super::bridge::send_player_message(pages, plx_screens::registry::AppMsg::PlayerAskRoom(ask));
             }
             // The fall-through a surface cannot perform (`screens::player::overlay`'s module doc):
             // the same toggle the bare transport reaches, with the panel left untouched.

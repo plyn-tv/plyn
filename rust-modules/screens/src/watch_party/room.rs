@@ -1,4 +1,4 @@
-use plx_appkit::watch_party::{Here, PartyView, Person, Phase, Status};
+use plx_appkit::watch_party::{Here, PartyView, Status};
 use plx_os::i18n::msg;
 use plx_ui::follow_copy::PictureSlot;
 use plx_ui::form::{Form, FormSection, RowKind};
@@ -9,26 +9,7 @@ use plx_ui::{theme, Painter, Rect};
 use super::super::family::SettingsPage;
 use super::{Act, RowId};
 
-pub(crate) fn status_text(status: Status) -> &'static str {
-    match status {
-        Status::Joining => msg::watch_party_status_joining(),
-        Status::Playing => msg::watch_party_status_playing(),
-        Status::Choosing => msg::watch_party_status_choosing(),
-        Status::NotWatching => msg::watch_party_status_not_watching(),
-    }
-}
-
-pub(crate) fn person_label(person: &Person) -> String {
-    if person.you {
-        msg::watch_party_you(&person.name)
-    } else {
-        person.name.clone()
-    }
-}
-
-pub(crate) fn makes_host(view: &PartyView, person: &Person) -> bool {
-    view.host && !person.you && person.status != Some(Status::Joining)
-}
+pub(crate) use plx_appkit::watch_party::{makes_host, person_label, status_line, status_text};
 
 pub(crate) fn delta_text(delta_ms: i64) -> String {
     let delta = plx_ui::fmt::clock(delta_ms.abs());
@@ -109,24 +90,6 @@ pub(crate) fn room_form(view: &PartyView, room_time: &str) -> Form<RowId, Act, S
         return form;
     };
     Form::new().section(playing).section(people).section(last)
-}
-
-pub(crate) fn status_line(view: &PartyView) -> String {
-    let who = match view.host_name() {
-        _ if view.host => msg::watch_party_status_you_host().to_owned(),
-        Some(name) => msg::watch_party_status_hosted(name),
-        None => String::new(),
-    };
-    let link = if view.phase == Phase::Reconnecting {
-        msg::watch_party_status_reconnecting()
-    } else {
-        msg::watch_party_status_connected()
-    };
-    if who.is_empty() {
-        link.to_owned()
-    } else {
-        format!("{who} · {link}")
-    }
 }
 
 pub(crate) struct CodeBlock {

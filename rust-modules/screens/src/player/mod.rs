@@ -22,6 +22,7 @@
 
 mod ass_subtitles;
 mod room_ask;
+pub mod room_panel;
 mod seek_jump;
 mod live;
 #[cfg(test)]
@@ -858,6 +859,12 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Machine<H> for PlayerScreen 
                 self.row.drop_strip();
                 self.hud.extend(*now, *hud_ms);
                 Self::repair_focus(fx, self.rest_group());
+                self.publish();
+                Handled::Yes
+            }
+            ScreenEvent::App(AppMsg::PlayerAskRoom(ask)) => {
+                let view = std::sync::Arc::clone(&self.room_view);
+                self.raise_room(ask.clone(), &view, fx);
                 self.publish();
                 Handled::Yes
             }
@@ -6501,6 +6508,23 @@ mod repair_confirmation_tests {
         armed.hud.dismissed = true;
         assert!(deliver(&mut armed, &ps, None, key_event(0, consts::WCODE_BACK)).iter().all(|req| *req != PlayerReq::Exit), "an armed Back asks too");
         assert_eq!(armed.room_ask, Some(plx_appkit::watch_party::RoomAsk::StopForEveryone));
+    }
+
+    #[test]
+    fn a_panel_s_question_rises_on_the_player_s_card() {
+        let _g = plx_base::testlock::serial();
+        use plx_appkit::watch_party::{RoomAsk, WatchPartyReq};
+        let ps = plx_media::route::PlaybackSession::IDLE;
+        plx_media::route::reset_player_control_for_test(&ps);
+        super::overlay_tests::publish_party_fixture(room(true));
+        let mut page = PlayerScreen::new(EntryId(1), plx_appkit::player_hud::loaded::classic_for_test());
+        deliver(&mut page, &ps, None, tick(16));
+        let ask = RoomAsk::MakeHost { peer: "anna".to_owned(), name: "Anna".to_owned() };
+        deliver(&mut page, &ps, None, ScreenEvent::App(AppMsg::PlayerAskRoom(ask.clone())));
+        assert_eq!(page.room_ask, Some(ask));
+        assert!(page.repair_alert.is_open());
+        let answered = deliver_app(&mut page, &ps, Some(REPAIR_CONFIRM), ScreenEvent::PressCommit(PressId(1)));
+        assert!(matches!(answered.as_slice(), [AppFx::WatchParty(WatchPartyReq::MakeHost { peer })] if peer == "anna"), "{}", answered.len());
     }
 
     #[test]

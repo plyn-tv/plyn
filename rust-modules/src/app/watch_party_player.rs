@@ -68,11 +68,7 @@ pub(crate) struct LivePlayer<'a> {
 impl PlayerPort for LivePlayer<'_> {
     fn file(&self) -> Option<PlayingFile> {
         let ps = &*self.session;
-        let watchable = self.in_player
-            && !plx_media::route::is_live(ps)
-            && !plx_media::route::is_preview(ps)
-            && matches!(plx_media::route::cur_kind(ps), "movie" | "episode" | "clip")
-            && plx_media::player::state(ps) != PlaybackState::Error;
+        let watchable = self.in_player && plx_appkit::watch_party::shareable(ps);
         if !watchable {
             return None;
         }

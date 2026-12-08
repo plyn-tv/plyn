@@ -130,9 +130,7 @@ fn request_of(act: Action) -> LoopReq {
     }
 }
 
-pub(crate) fn party_row(view: &plx_appkit::watch_party::PartyView) -> Option<Option<usize>> {
-    (view.offered || view.in_room()).then(|| view.people_in_room())
-}
+pub(crate) use plx_appkit::watch_party::party_row;
 
 impl AccountInputs {
     /// Signed out, the only truthful action is signing in; offering "Change profile" there

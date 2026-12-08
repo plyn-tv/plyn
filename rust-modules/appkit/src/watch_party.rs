@@ -232,8 +232,71 @@ pub fn line_text(line: &RoomLine, title: &str) -> String {
     }
 }
 
+pub fn status_text(status: Status) -> &'static str {
+    use plx_os::i18n::msg;
+    match status {
+        Status::Joining => msg::watch_party_status_joining(),
+        Status::Playing => msg::watch_party_status_playing(),
+        Status::Choosing => msg::watch_party_status_choosing(),
+        Status::NotWatching => msg::watch_party_status_not_watching(),
+    }
+}
+
+pub fn person_label(person: &Person) -> String {
+    if person.you {
+        plx_os::i18n::msg::watch_party_you(&person.name)
+    } else {
+        person.name.clone()
+    }
+}
+
+pub fn makes_host(view: &PartyView, person: &Person) -> bool {
+    view.host && !person.you && person.status != Some(Status::Joining)
+}
+
+pub fn status_line(view: &PartyView) -> String {
+    use plx_os::i18n::msg;
+    let who = match view.host_name() {
+        _ if view.host => msg::watch_party_status_you_host().to_owned(),
+        Some(name) => msg::watch_party_status_hosted(name),
+        None => String::new(),
+    };
+    let link = if view.phase == Phase::Reconnecting {
+        msg::watch_party_status_reconnecting()
+    } else {
+        msg::watch_party_status_connected()
+    };
+    if who.is_empty() {
+        link.to_owned()
+    } else {
+        format!("{who} · {link}")
+    }
+}
+
+pub fn notice_paragraphs(name: &str) -> Vec<std::borrow::Cow<'static, str>> {
+    use plx_os::i18n::msg;
+    vec![
+        std::borrow::Cow::Borrowed(msg::watch_party_notice_body()),
+        std::borrow::Cow::Owned(msg::watch_party_seen_as(name)),
+        std::borrow::Cow::Borrowed(msg::watch_party_notice_link()),
+    ]
+}
+
+pub fn party_row(view: &PartyView) -> Option<Option<usize>> {
+    (view.offered || view.in_room()).then(|| view.people_in_room())
+}
+
+pub fn shareable(ps: &plx_media::route::PlaybackSession) -> bool {
+    !plx_media::route::is_live(ps)
+        && !plx_media::route::is_preview(ps)
+        && matches!(plx_media::route::cur_kind(ps), "movie" | "episode" | "clip")
+        && plx_media::player::state(ps) != plx_media::player::PlaybackState::Error
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RoomAsk {
+    Notice,
+    MakeHost { peer: String, name: String },
     StopForEveryone,
     Mismatch { delta_ms: i64 },
     Ended { by: String },

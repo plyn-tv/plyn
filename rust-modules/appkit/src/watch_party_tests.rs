@@ -210,3 +210,16 @@ fn a_room_gone_while_away_asks_to_rejoin_its_code_before_anything_else() {
 fn rejoin_is_asked_as_a_join() {
     assert_eq!(WatchPartyReq::Rejoin { code: "K7MQ2X".to_owned() }.asked(), Asked::Join);
 }
+
+#[test]
+fn only_a_video_on_demand_can_be_shared() {
+    let mut ps = plx_media::route::PlaybackSession::IDLE;
+    assert!(!shareable(&ps), "nothing playing");
+    for (kind, shared) in [("movie", true), ("episode", true), ("clip", true), ("track", false), ("photo", false)] {
+        plx_media::route::seed_kind_for_test(&mut ps, kind);
+        assert_eq!(shareable(&ps), shared, "{kind}");
+    }
+    plx_media::route::seed_kind_for_test(&mut ps, "movie");
+    plx_media::route::mark_preview_for_test(&mut ps);
+    assert!(!shareable(&ps), "a preview");
+}

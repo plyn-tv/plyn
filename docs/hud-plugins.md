@@ -1024,6 +1024,8 @@ opener, through ONE shared placer.
   the old cap, which the More menu's tallest page (about 600) is not. A More root that lists folded rows is
   taller than that page from the fourth row on (the root's own height is 344 px, plus 24 and 60 a row; `more_menu::need_h(folded)` is that or 600, whichever is taller), so
   its `need_h` grows with the fold count and M2 asks the placer at every count the package can reach.
+  The Watch Party row (60) is listed only while the root still fits in `need_h(folded)`, so it never moves
+  the verdict: it gives way from the third folded row on.
 - Motion and scrim stay app-owned and unchanged. Both menus keep `OpenStyle::Appear` (switching to `Morph`
   would be a visible change, and these panels stand over the video plane, not on glass); the container's
   appear spring (`K_APPEAR`, `popover.rs:84`) and `PanelMotion`'s resize springs are untouched; the rise now

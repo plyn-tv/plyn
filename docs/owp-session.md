@@ -314,6 +314,18 @@ guest watching with the room when the host ends it is paused and told where, wit
 offers Not now or Rejoin. The decline is always on the left, and the hint under a question is its note. The kind
 of question is not in the player's canonical state, as the room's line is not: no recording has a room.
 
+The player's `…` menu lists Watch Party after Playback speed (`more_menu::Action::OpenWatchParty`), with the room's
+head count as its value, when the playback can be shared (`watch_party::shareable`: not Live TV, not a preview, a
+movie, an episode or a clip, the predicate the runtime attaches by) and the Account menu would offer the row
+(`account_menu::party_row`). The menu asks the room of its tallest shape (`need_h`), which a HUD package's M2
+verdict reads, so the row is listed only while the root still fits in it (`room_fits`): with three folded rows or
+more it gives way. OK on it closes the menu and opens the room's panel, `OverlayKind::WatchParty`
+(`player/room_panel.rs`): a `Style::PlayerPanel` card hung from the same anchor, which lets Play and Pause through
+as Tracks does. Outside a room it offers Create room. In a room it heads with the code and the status line, lists
+the people (the host's OK on another person makes them host), and gives the host Let everyone control, Lock room
+and End room, a guest Leave room. Create with the notice due, and Make host, close the panel and ask on the
+player's card (`PlayerReq::AskRoom`, delivered as `AppMsg::PlayerAskRoom`).
+
 The pieces the pages share with the rest of the app sit in `plx_ui`: `error_flash`, the wrong-PIN blink the
 profile pad already had (1.4 s, four lit halves, `DANGER` dimmed to 0.16 between them), now read by the pad and
 the room code alike; `code_boxes`, the six boxes of a room code in two threes around a dash, the caret's box

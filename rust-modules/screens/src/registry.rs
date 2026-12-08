@@ -364,6 +364,7 @@ pub enum PlayerReq {
     /// and the panel stays up. `true` = the key was PLAY, `false` = PAUSE; a PLAYPAUSE toggle is
     /// neither and is carried as `None`.
     Transport(Option<bool>),
+    AskRoom(plx_appkit::watch_party::RoomAsk),
     /// **Tune this Live TV channel** (Live TV PR4): the live player's zap, asked once the debounce has closed on
     /// the channel the presses landed on (`player::zap`). The app retires the playing stream and starts the
     /// channel's, so one run of presses opens one Plex session. Named by identity (server, DVR, key), never by a
@@ -1928,6 +1929,7 @@ pub enum AppMsg {
     PlayerToggleHud { now: u32, duration_ms: u32 },
     PlayerStart { now: u32, hud_ms: u32 },
     PlayerPinHud { now: u32, duration_ms: u32, tab: Option<i32> },
+    PlayerAskRoom(plx_appkit::watch_party::RoomAsk),
     PlayerSlot { slot: plx_appkit::player_hud::ControlSlot, primary: bool },
     /// **Seat the Live TV page on the channel the player left** (Live TV PR4), delivered to the page the player was
     /// launched from, which is covered while the player is up. The page keeps it and seats the channel's card when it
@@ -2635,7 +2637,7 @@ impl AppArg {
 }
 
 pub const ARG_SHAPE: &str = "AppArg{Login,Profiles,Onboard,Home,Library,LibraryCollections{section:u32},LibraryRecommended{section:u32},Search,Watchlist,LiveTv,Player,Content:{Detail{sid:u32,rk:str},Person{sid:u32,key:str,guid:str,name:str,thumb:str},Filmography{sid:u32,key:str},Collection{sid:u32,rk:str,sec:i64,tag:i64,name:str},Catalog{hex:str}},Settings:SettingsPage{Root,Playback,AudioSubtitles,Favourites,LibraryFavourites,Privacy,Legal,About,Document(u8),Preview(u8),ConsentStage(u8),Language,Contribute},FirstRunConsent(u8),LibraryMenu{host:u32,target:{epoch:u32,sid:u32,section:u64},kind:u32,anchor:[u32;4]},\
-     PlayerOverlay{Tracks(tab:i32),Info,Chapters,More(page:u8)},\
+     PlayerOverlay{Tracks(tab:i32),Info,Chapters,More(page:u8),WatchParty},\
      AltSources{host:u32,sid:u32,rk:str,anchor:[u32;4]},\
      VersionsPanel{host:u32,sid:u32,rk:str,anchor:[u32;4],opener:Option<{entry:u32,elem:u32}>},\
      PreplayPanel{host:u32,sid:u32,rk:str,anchor:[u32;4],opener:Option<{entry:u32,elem:u32}>,source:{Page,Failed{part_id:u64}}},\
@@ -3518,7 +3520,7 @@ pub const SCREEN_SHAPES: &[&str] = &[
 // canon tag 16), and the hero overflow's argument carries the page's item for its Delete row
 // (`HeroOverflow{rows:len,delete:Option<…>}`). Previous pin: 0x0c73_d7b2_0b49_1548.
 // Re-record incompatible replay anchors.
-const SCREEN_SHAPES_PIN: u64 = 0x22dd_4185_44a1_1e06;
+const SCREEN_SHAPES_PIN: u64 = 0x4987_1f2b_9eb5_3126;
 
 #[cfg(test)]
 mod arg_tests {

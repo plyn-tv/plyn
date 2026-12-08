@@ -592,7 +592,7 @@ class SubjectBearing(unittest.TestCase):
         r"PlayerReq::(?:Command|StandIn|Recover|More|CommitTrack)\b|SubSearchCmd::Download\b|"
         r"Write::(?:Watched|Unwatched|RemoveFromDeck)\b|"
         r"ItemMenuAction::" + ITEM_MENU_ACTIONS + r"\b|"
-        r"WatchlistAdd\b|WatchlistRemove\b|AppFx::Catalog\b|PlayIntent::\w+)")
+        r"WatchlistAdd\b|WatchlistRemove\b|AppFx::Catalog\b|PlayIntent::\w+|LoopReq::WatchWithRoom\b)")
 
     @classmethod
     def acting_hits(cls, source):
@@ -621,7 +621,8 @@ class SubjectBearing(unittest.TestCase):
         "screens/src/registry.rs": ("itemmenu.*",),   # Filmography's add-only menu opens from a captured catalog ID.
         "screens/src/library/recommended.rs": ("*.card.*",),
         "screens/src/livetv.rs": ("*.card.*",),
-        "screens/src/player/mod.rs": PLAYER_WORDS,
+        "screens/src/player/mod.rs": PLAYER_WORDS + ("player.room.play_anyway",),
+        "screens/src/watch_party.rs": ("watch-party.watch",),
         "screens/src/player/overlay.rs": ("more.fold.previous", "more.fold.next", "more.fold.from_beginning",
                                           "more.rung.*", "menu.audio.*", "menu.sub.*", "menu.off", "menu.forced",
                                           "menu.hit.*"),

@@ -192,6 +192,21 @@ mod room_page {
         assert_eq!(room::opening_row(&room(false, Here::Mismatch { delta_ms: 1 })), RowId::PlayAnyway);
         assert_eq!(room::opening_row(&room(false, Here::NoCopy)), RowId::SearchAgain);
         assert_eq!(room::opening_row(&room(false, Here::Watching)), RowId::Leave);
+        assert_eq!(room::opening_row(&room(true, Here::Watching)), RowId::Control, "a host never opens one Down from End room");
+        assert_eq!(room::opening_row(&room(true, Here::Looking)), RowId::Control);
+        assert_eq!(room::opening_row(&room(true, Here::Away)), RowId::Watch);
+    }
+
+    #[test]
+    fn someone_leaving_keeps_the_focus_among_the_people() {
+        let mut view = room(false, Here::Watching);
+        assert_eq!(room::survivor(RowId::Person(2), &view), Some(RowId::Person(2)));
+        view.people.pop();
+        assert_eq!(room::survivor(RowId::Person(2), &view), Some(RowId::Person(1)), "the last person left, not Leave room");
+        view.people.clear();
+        assert_eq!(room::survivor(RowId::Person(0), &view), None);
+        assert_eq!(room::survivor(RowId::Leave, &view), Some(RowId::Leave));
+        assert_eq!(room::survivor(RowId::Watch, &view), None, "a way back that went away");
     }
 
     #[test]
@@ -288,6 +303,15 @@ mod join_page {
         let person = moved_away.form.index_of(&RowId::Person(0)).expect("a person row");
         moved_away.form.table.sel = person as i32;
         assert!(ticked(&mut moved_away, super::room_page::room(false, Here::Away)).is_empty(), "a row the viewer chose stays");
+
+        let mut on_anna = PartyPage::new(EntryId(0), inputs);
+        let mut three = super::room_page::room(false, Here::Watching);
+        three.people[2].status = Some(plx_appkit::watch_party::Status::Playing);
+        ticked(&mut on_anna, three.clone());
+        on_anna.form.table.sel = on_anna.form.index_of(&RowId::Person(2)).expect("Ben's row") as i32;
+        three.people.pop();
+        let moved = ticked(&mut on_anna, three);
+        assert_eq!(moved, vec![row_key(&on_anna, RowId::Person(1))], "Ben left: the focus stays among the people");
 
         let mut asked = PartyPage::new(EntryId(0), inputs);
         ticked(&mut asked, super::room_page::room(true, Here::Looking));

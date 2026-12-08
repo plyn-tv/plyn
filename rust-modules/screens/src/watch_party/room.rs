@@ -46,7 +46,21 @@ pub(crate) fn opening_row(view: &PartyView) -> RowId {
         Here::Away => RowId::Watch,
         Here::Mismatch { .. } => RowId::PlayAnyway,
         Here::NoCopy => RowId::SearchAgain,
+        Here::NoMedia | Here::Looking | Here::Watching if view.host => RowId::Control,
         Here::NoMedia | Here::Looking | Here::Watching => RowId::Leave,
+    }
+}
+
+pub(crate) fn survivor(id: RowId, view: &PartyView) -> Option<RowId> {
+    if room_form(view, "").contains(&id) {
+        return Some(id);
+    }
+    match id {
+        RowId::Person(index) if !view.people.is_empty() => {
+            let last = u8::try_from(view.people.len() - 1).unwrap_or(u8::MAX);
+            Some(RowId::Person(index.min(last)))
+        }
+        _ => None,
     }
 }
 

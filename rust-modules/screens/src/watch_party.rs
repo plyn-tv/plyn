@@ -304,9 +304,12 @@ impl PartyPage {
         let entering = view.in_room() && !self.view.in_room();
         let given = self.view.in_room().then(|| room::opening_row(&self.view));
         let opening = view.in_room().then(|| room::opening_row(view));
-        let resting = given.is_some() && self.form.selected_id() == given.as_ref();
+        let held = self.form.selected_id().copied();
+        let resting = given.is_some() && held == given;
         let moves = entering || (resting && opening != given);
-        let keep = if moves { opening } else { self.form.selected_id().copied() };
+        let kept = if view.in_room() { held.and_then(|id| room::survivor(id, view)) } else { held };
+        let keep = if moves { opening } else { kept.or(opening) };
+        let vanished = !moves && view.in_room() && keep != held;
         self.form.set(party_form(view, &room_time), keep.as_ref());
         self.privacy = PrivacyLine(privacy_line(&view.name));
         self.code = Self::code_block(view);
@@ -314,7 +317,7 @@ impl PartyPage {
         self.view = view.clone();
         self.room_time = room_time;
         self.follow_row();
-        moves && !entering
+        (moves && !entering) || vanished
     }
 
     fn follow_row(&mut self) {

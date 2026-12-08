@@ -291,8 +291,10 @@ and Don't play, or Search again; a copy of another length says why in the page's
 cannot hold in every language. People lists everyone in join order with HOST and a status that stays put; a
 joining person takes no focus. The host's OK on another person asks first (`DecisionPrompt`, Cancel seated), then
 sends `MakeHost`. The host also has Let everyone control and Lock room, as switch rows of the table (GLinnik21's
-board 07 points them there), and End room, last and red; everyone has Leave room. A guest's page opens on its
-way back (Watch with the room, the mismatch's Play anyway, Search again) or on Leave room.
+board 07 points them there), and End room, last and red; everyone has Leave room. The page opens on the way
+back (Watch with the room, the mismatch's Play anyway, Search again) when there is one; otherwise a guest's opens
+on Leave room and a host's on Let everyone control, never one Down from End room. The focus follows the way back
+when it appears under a focus the page placed, and a person who leaves hands the focus to the last person left.
 
 In the player, the room's latest line takes the HUD's `title.kicker` slot (`Frame::room_line`) for `LINE_MS`
 (4 s), then gives it back. On an episode it stands in for the season and episode line while the show's name stays

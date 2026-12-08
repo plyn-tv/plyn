@@ -341,7 +341,7 @@ impl PartyPage {
 
     fn ask(&mut self, ask: Ask, fx: &mut Effects<'_, InnerHost>) {
         match &ask {
-            Ask::Notice(_) => self.notice.open_paragraphs(msg::watch_party_notice_title_c(), notice_paragraphs(&self.view.name)),
+            Ask::Notice(_) => self.notice.open_noted(msg::watch_party_notice_title_c(), notice_paragraphs(&self.view.name)),
             Ask::MakeHost(peer) => {
                 let name = self.view.people.iter().find(|person| person.peer == *peer).map(|person| person.name.clone()).unwrap_or_default();
                 self.host.open_paragraphs(msg::watch_party_make_host_question_c(), vec![Cow::Owned(msg::watch_party_make_host_body(&name))]);

@@ -306,7 +306,9 @@ The pieces the pages share with the rest of the app sit in `plx_ui`: `error_flas
 profile pad already had (1.4 s, four lit halves, `DANGER` dimmed to 0.16 between them), now read by the pad and
 the room code alike; `code_boxes`, the six boxes of a room code in two threes around a dash, the caret's box
 rimmed white and every box red while the flash runs; `consts::KEYBOARD_H`, the band webOS's keyboard covers,
-which Search reads too; and `theme::PRESENCE_ON`, the green of a connected room. A typed code goes through
+which Search reads too; `theme::PRESENCE_ON`, the green of a connected room; and the note of a
+`DecisionAlert`, its last paragraph in `TEXT_SECONDARY` at the body's size (`DecisionPrompt::open_noted`),
+which the privacy notice's link takes. A typed code goes through
 `plx_appkit::watch_party::code_from` after every edit: upper-cased, kept to the 31 letters of a code, cut to
 six. A test holds its letters to `plx_owp::code::CODE_ALPHABET`.
 

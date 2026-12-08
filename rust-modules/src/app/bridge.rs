@@ -712,7 +712,7 @@ pub(crate) struct BridgeRetained {
     /// Root's grant choices retain settled authority while readable public defaults may move.
     screen_grant_session: std::sync::Arc<plx_plex::plex::session::Session>,
     live_screen_inputs: bool,
-    watch_party_notice_seat: Option<plx_plex::plex::session::Seat>,
+    watch_party_notice_seat: Option<(plx_plex::plex::session::Seat, u32)>,
     pub(crate) card_motion_policy: super::card_motion_policy::Capture,
 
     /// This frame's publication of the playback session — see `AppViews::session`. Refreshed by
@@ -3913,11 +3913,13 @@ impl Bridge<'_> {
         let inputs = &self.retained.screen_inputs;
         let seat = inputs.profile.seat();
         let stored = plx_plex::plex::session::stored_watch_party_notice(&inputs.session, &seat);
-        stored >= Some(super::watch_party_ui::NOTICE_VERSION) || self.retained.watch_party_notice_seat.as_ref() == Some(&seat)
+        stored >= Some(super::watch_party_ui::NOTICE_VERSION)
+            || self.retained.watch_party_notice_seat == Some((seat, inputs.profile.generation))
     }
 
     pub(crate) fn accept_watch_party_notice(&mut self) {
-        self.retained.watch_party_notice_seat = Some(self.retained.screen_inputs.profile.seat());
+        let profile = &self.retained.screen_inputs.profile;
+        self.retained.watch_party_notice_seat = Some((profile.seat(), profile.generation));
         let version = super::watch_party_ui::NOTICE_VERSION;
         let _ = super::preferences::keep_capability("watch party notice", move |write| {
             plx_plex::plex::session::persist_profile_watch_party_notice(write, version)
@@ -6826,6 +6828,30 @@ mod screen_input_publication_tests {
         bridge.retained.live_screen_inputs = false;
         assert!(!bridge.publish_watch_party(2000), "a controlled host publishes nothing");
         assert_eq!(bridge.retained.screen_inputs.watch_party.code, "K7M-Q2X");
+    }
+
+    #[test]
+    fn the_notice_answered_in_memory_belongs_to_that_sign_in_only() {
+        use plx_plex::plex::session::{CurrentProfile, UserRef};
+        let _serial = plx_base::testlock::serial();
+        let mut owner = crate::app::runtime_owners::Harness::new(|| 0);
+        let mut bridge = owner.bridge();
+        let sam = |generation: u32| {
+            std::sync::Arc::new(CurrentProfile {
+                generation,
+                user: Some(UserRef { uuid: "sam".to_owned(), title: "Sam".to_owned(), ..UserRef::default() }),
+                stamp: "account".to_owned(),
+            })
+        };
+        bridge.retained.screen_inputs.profile = sam(1);
+        assert!(!bridge.watch_party_notice_accepted());
+        bridge.accept_watch_party_notice();
+        assert!(bridge.watch_party_notice_accepted());
+        bridge.retained.screen_inputs.profile = sam(2);
+        assert!(!bridge.watch_party_notice_accepted(), "signing out and in again asks again");
+        bridge.accept_watch_party_notice();
+        bridge.retained.screen_inputs.profile = std::sync::Arc::new(CurrentProfile { generation: 3, user: None, stamp: String::new() });
+        assert!(!bridge.watch_party_notice_accepted(), "signed out, nobody inherits it");
     }
 
     #[test]

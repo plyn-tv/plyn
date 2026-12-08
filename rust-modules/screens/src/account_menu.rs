@@ -12,7 +12,7 @@
 //! Two things stay here that a reader may expect to find elsewhere, and both are deliberate:
 //!
 //! **The rows are a function of the account state, and that state is the persisted session** —
-//! `Session::account`, read at mount and refreshed when the visible session changes. It used to be
+//! `Session::account`, read at mount and refreshed when the visible session or the room's count changes. It used to be
 //! `session::current().is_some()`, which is a *sentinel*, not a fact: the single-user (no Plex
 //! Home) path leaves the active profile an empty `UserRef`, so every surface deciding on its
 //! emptiness told a signed-in owner they were signed out. `peek`, not `load`: a menu opening must

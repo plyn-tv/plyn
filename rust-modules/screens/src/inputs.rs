@@ -40,7 +40,7 @@ pub struct ScreenInputs {
     pub session: Arc<Session>,
     pub settled: bool,
     pub visible_generation: u64,
-    /// Advances only when the host publishes different screen-visible facts.
+    /// Advances only when the host publishes different screen-visible facts, except `watch_party`, which pages read each tick.
     pub revision: u64,
     pub profile: Arc<CurrentProfile>,
     pub current_server: ServerId,

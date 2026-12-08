@@ -267,8 +267,9 @@ one, or a refusal before the call (no name, no relay, no party, a party still cl
 
 The privacy notice is answered per profile. `WatchPartyReq::AcceptNotice` records `NOTICE_VERSION` (1) in the
 profile's `watch_party_notice` (`ProfilePrefs`, written like the marker grants through
-`persist_profile_watch_party_notice`, off the frame), and counts for that seat at once, for the session, even if
-the write is refused. A stored version below `NOTICE_VERSION` asks again, so a new notice raises the number. The
+`persist_profile_watch_party_notice`, off the frame), and counts at once for that seat in that sign-in (the
+profile's generation), even if the write is refused; a new sign-in asks again until a write has landed. A stored
+version below `NOTICE_VERSION` asks again, so a new notice raises the number. The
 view carries `notice_due` and `name`, the name the others will see, for the notice and the page to say it. The
 answer is account-bound like the rest of `profile_prefs`: a profile switch keeps it, a sign-out drops it. The
 policy's section is `settings.legal.privacy.watch_party(_body)` and PRIVACY.md's "Watch Party".

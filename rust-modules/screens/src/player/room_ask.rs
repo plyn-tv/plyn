@@ -17,6 +17,7 @@ pub(super) enum Reply {
     Exit,
     Room(WatchPartyReq),
     WatchOnceAccepted,
+    Panel,
 }
 
 pub(super) fn card(ask: &RoomAsk, view: &PartyView, position_ms: i64) -> Card {
@@ -109,7 +110,7 @@ pub(super) fn answers(ask: &RoomAsk, group: GroupId, cancel: u32, affirm: u32) -
 
 pub(super) fn replies(ask: RoomAsk, affirm: bool) -> Vec<Reply> {
     match (ask, affirm) {
-        (RoomAsk::Notice, true) => vec![Reply::Room(WatchPartyReq::AcceptNotice), Reply::Room(WatchPartyReq::Create)],
+        (RoomAsk::Notice, true) => vec![Reply::Room(WatchPartyReq::AcceptNotice), Reply::Room(WatchPartyReq::Create), Reply::Panel],
         (RoomAsk::MakeHost { peer, .. }, true) => vec![Reply::Room(WatchPartyReq::MakeHost { peer })],
         (RoomAsk::Notice | RoomAsk::MakeHost { .. }, false) => Vec::new(),
         (RoomAsk::StopForEveryone, true) => vec![Reply::Exit],
@@ -165,7 +166,11 @@ mod tests {
         assert_eq!(labels(&RoomAsk::Notice).0, c"Not now");
         let make = RoomAsk::MakeHost { peer: "ben".to_owned(), name: "Ben".to_owned() };
         assert!(texts(&card(&make, &sam, 0))[0].contains("Ben"));
-        assert_eq!(replies(RoomAsk::Notice, true), [Reply::Room(WatchPartyReq::AcceptNotice), Reply::Room(WatchPartyReq::Create)]);
+        assert_eq!(
+            replies(RoomAsk::Notice, true),
+            [Reply::Room(WatchPartyReq::AcceptNotice), Reply::Room(WatchPartyReq::Create), Reply::Panel],
+            "the room's panel comes back to show the new room's code"
+        );
         assert_eq!(replies(RoomAsk::Notice, false), []);
         assert_eq!(replies(make.clone(), true), [Reply::Room(WatchPartyReq::MakeHost { peer: "ben".to_owned() })]);
         assert_eq!(replies(make, false), []);

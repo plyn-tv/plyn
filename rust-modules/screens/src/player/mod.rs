@@ -1410,6 +1410,7 @@ impl PlayerScreen {
                     room_ask::Reply::Exit => Self::ask(fx, PlayerReq::Exit),
                     room_ask::Reply::Room(request) => fx.push(Fx::App(AppFx::WatchParty(request))),
                     room_ask::Reply::WatchOnceAccepted => self.watch_once_accepted = true,
+                    room_ask::Reply::Panel => Self::ask(fx, PlayerReq::OpenOverlay(overlay::OverlayKind::WatchParty)),
                 }
             }
             Self::repair_focus(fx, self.rest_group());
@@ -6598,6 +6599,19 @@ mod repair_confirmation_tests {
         let ask = ScreenEvent::App(AppMsg::PlayerAskRoom(plx_appkit::watch_party::RoomAsk::Notice));
         assert!(repaints(&mut panel, &ps, ask), "a question the room panel hands over");
         assert!(panel.repair_alert.visible());
+    }
+
+    #[test]
+    fn the_notice_s_continue_brings_the_room_panel_back() {
+        let _g = plx_base::testlock::serial();
+        let ps = plx_media::route::PlaybackSession::IDLE;
+        plx_media::route::reset_player_control_for_test(&ps);
+        super::overlay_tests::publish_party_fixture(plx_appkit::watch_party::PartyView::default());
+        let mut page = PlayerScreen::new(EntryId(1), plx_appkit::player_hud::loaded::classic_for_test());
+        deliver(&mut page, &ps, None, tick(16));
+        deliver(&mut page, &ps, None, ScreenEvent::App(AppMsg::PlayerAskRoom(plx_appkit::watch_party::RoomAsk::Notice)));
+        let answered = deliver(&mut page, &ps, Some(REPAIR_CONFIRM), ScreenEvent::PressCommit(PressId(1)));
+        assert_eq!(answered, vec![PlayerReq::OpenOverlay(overlay::OverlayKind::WatchParty)]);
     }
 
     #[test]

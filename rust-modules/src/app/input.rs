@@ -412,7 +412,7 @@ enum MenuPlayPhase {
 impl MenuPlayAwait {
     /// The wait armed by a press at frame `now`: it starts on the detail request `activate_card`
     /// has just issued, and carries the same 12s ceiling for its whole life.
-    fn new(sid: plx_plex::plex::ServerId, expect: String, season_index: Option<i64>, hud_ms: u32, now: u32) -> Self {
+    pub(crate) fn new(sid: plx_plex::plex::ServerId, expect: String, season_index: Option<i64>, hud_ms: u32, now: u32) -> Self {
         Self {
             sid, expect, season_index, hud_ms, deadline: now.wrapping_add(12_000), phase: MenuPlayPhase::Detail,
             open: false, stay_on_miss: false, offset_ns: None, play_queue_id: None,
@@ -458,6 +458,11 @@ impl MenuPlayAwait {
 
     pub(crate) fn is_companion(&self) -> bool {
         self.from_companion
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sid(&self) -> plx_plex::plex::ServerId {
+        self.sid
     }
 
     #[cfg(feature = "devtriggers")]
@@ -537,11 +542,14 @@ pub(crate) unsafe fn activate_card(
                 if !super::run::admit_door_play(pages, false, now, || {
                     Some(super::PendingExtensionPlay::ShowSeasonHero {
                         sid,
+                        transient: None,
                         expect: expect.clone(),
+                        season_index: (mm.kind == 2).then_some(mm.season_index as i64),
                         hud_ms,
                         offset_ns: None,
                         play_queue_id: None,
                         is_companion: false,
+                        stay_on_miss: false,
                     })
                 }) {
                     return;
@@ -719,11 +727,14 @@ pub(crate) unsafe fn menu_play_tick_with(
         if !super::run::admit_door_play(pages, false, now, || {
             Some(super::PendingExtensionPlay::ShowSeasonHero {
                 sid,
+                transient: None,
                 expect: expect.clone(),
+                season_index,
                 hud_ms,
                 offset_ns,
                 play_queue_id,
                 is_companion,
+                stay_on_miss,
             })
         }) {
             *menu_play_await = None;
@@ -798,11 +809,14 @@ pub(crate) unsafe fn menu_play_tick_with(
     if !super::run::admit_door_play(pages, false, now, || {
         Some(super::PendingExtensionPlay::ShowSeasonHero {
             sid,
+            transient: None,
             expect: expect.clone(),
+            season_index,
             hud_ms,
             offset_ns,
             play_queue_id,
             is_companion,
+            stay_on_miss,
         })
     }) {
         *menu_play_await = None;

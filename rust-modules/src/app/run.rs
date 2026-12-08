@@ -3907,26 +3907,32 @@ impl App {
             }
             super::PendingExtensionPlay::ShowSeasonHero {
                 sid,
+                transient,
                 expect,
+                season_index,
                 hud_ms,
                 offset_ns,
                 play_queue_id,
-                is_companion: _,
+                is_companion,
+                stay_on_miss,
             } => {
-                if let Some(resume_ns) = super::playback::request_loaded_hero_with(
+                return drain_show_season_hero(
                     &mut self.player.session,
-                    bridge.metadata_mut(),
-                    play_queue_id,
+                    &mut self.adapters.player,
+                    &mut self.pages,
+                    &mut bridge,
+                    &mut self.menu_play_await,
+                    sid,
+                    transient,
+                    expect,
+                    season_index,
+                    hud_ms,
                     offset_ns,
-                ) {
-                    start_playback(&mut self.player.session, &mut self.adapters.player,
-                        resume_ns, Origin::Here, hud_ms, None, &mut self.pages, &mut bridge);
-                    return true;
-                } else if plx_plex::plex::is_ephemeral_server(sid) {
-                    super::playback::retire_ephemeral_if_live(sid);
-                } else {
-                    super::bridge::open_detail(&mut self.pages, &mut bridge, sid, &expect, None, None);
-                }
+                    play_queue_id,
+                    is_companion,
+                    stay_on_miss,
+                    now_ms,
+                );
             }
             super::PendingExtensionPlay::QueueRow { row, hud_ms, set_finished } => {
                 if set_finished {
@@ -3976,6 +3982,99 @@ impl App {
         }
         false
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn drain_show_season_hero(
+    ps: &mut plx_media::route::PlaybackSession,
+    pa: &mut plx_media::player::adapter::PlayerAdapter,
+    pages: &mut plx_ui::dispatch::Dispatcher<super::bridge::AppHost>,
+    bridge: &mut super::bridge::Bridge,
+    menu_play_await: &mut Option<super::input::MenuPlayAwait>,
+    sid: plx_plex::plex::ServerId,
+    transient: Option<super::deeplink::TransientPreflight>,
+    expect: String,
+    season_index: Option<i64>,
+    hud_ms: u32,
+    offset_ns: Option<i64>,
+    play_queue_id: Option<i64>,
+    is_companion: bool,
+    stay_on_miss: bool,
+    now_ms: u32,
+) -> bool {
+    let sid = if let Some(target) = transient {
+        let resolved = plx_plex::plex::id_of_machine(&target.machine_id).unwrap_or_else(|| {
+            plx_plex::plex::register_ephemeral_companion(
+                &target.machine_id,
+                &target.origin,
+                &target.token,
+                target.pin.as_ref(),
+            )
+        });
+        if !resolved.is_set() {
+            plx_base::eventlog::log("deeplink: not opened (ephemeral slot budget exhausted)");
+            return false;
+        }
+        resolved
+    } else {
+        sid
+    };
+    if !sid.is_set() {
+        return false;
+    }
+    let cur_matches = bridge.metadata_view().current().is_some_and(|d| {
+        plx_plex::plex::same_item((d.sid, &d.rk), (sid, &expect))
+    });
+    let needs_season_load = season_index.is_some_and(|i| {
+        bridge.metadata_view().current().is_some_and(|d| {
+            d.seasons.iter().position(|s| s.index == i).is_some_and(|idx| idx != d.cur_season)
+        })
+    });
+    if cur_matches && !needs_season_load {
+        if let Some(resume_ns) = super::playback::request_loaded_hero_with(
+            ps,
+            bridge.metadata_mut(),
+            play_queue_id,
+            offset_ns,
+        ) {
+            start_playback(ps, pa, resume_ns, Origin::Here, hud_ms, None, pages, bridge);
+            return true;
+        } else if stay_on_miss || is_companion || plx_plex::plex::is_ephemeral_server(sid) {
+            super::playback::retire_ephemeral_if_live(sid);
+        } else {
+            super::bridge::open_detail(pages, bridge, sid, &expect, None, None);
+        }
+        return false;
+    }
+    super::input::retire_menu_play_await(menu_play_await);
+    if !cur_matches {
+        bridge.metadata_run(plx_data::stores::metadata::MetadataCmd::RequestDetail {
+            sid,
+            rk: expect.clone(),
+        });
+    }
+    let await_wait = if stay_on_miss {
+        super::input::MenuPlayAwait::for_external_launch(
+            sid,
+            expect,
+            false,
+            offset_ns,
+            play_queue_id,
+            is_companion,
+            now_ms,
+        )
+        .with_companion(is_companion)
+    } else {
+        super::input::MenuPlayAwait::new(
+            sid,
+            expect,
+            season_index,
+            hud_ms,
+            now_ms,
+        )
+    };
+    *menu_play_await = Some(await_wait);
+    true
 }
 
 /// Focus follows the control row's OCCUPANT, on both edges. Driven by slot identity

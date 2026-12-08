@@ -835,18 +835,24 @@ pub(crate) fn perform_with_driver(
     if let Some(arm) = out.arm {
         if !arm.open
             && !super::run::admit_door_play(pages, false, now, || {
-                let sid = match &arm.target {
-                    ArmTarget::Server(sid) => *sid,
-                    ArmTarget::Transient(t) => plx_plex::plex::id_of_machine(&t.machine_id)
-                        .unwrap_or(plx_plex::plex::ServerId::UNSET),
+                let (sid, transient) = match &arm.target {
+                    ArmTarget::Server(sid) => (*sid, None),
+                    ArmTarget::Transient(t) => (
+                        plx_plex::plex::id_of_machine(&t.machine_id)
+                            .unwrap_or(plx_plex::plex::ServerId::UNSET),
+                        Some(t.clone()),
+                    ),
                 };
                 Some(super::PendingExtensionPlay::ShowSeasonHero {
                     sid,
+                    transient,
                     expect: arm.rk.clone(),
+                    season_index: None,
                     hud_ms: plx_screens::player::input::HUD_LINGER_MS,
                     offset_ns: arm.offset_ns,
                     play_queue_id: arm.play_queue_id,
                     is_companion: arm.from_companion,
+                    stay_on_miss: true,
                 })
             })
         {

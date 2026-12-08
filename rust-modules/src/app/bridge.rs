@@ -3720,11 +3720,6 @@ impl Machine<AppHost> for ExtensionScreenAdapter {
                     cx.measure,
                     &mut out,
                 ),
-                InputKind::Click { hit: Some(elem), .. } => self.inner.step(
-                    ExtensionInput::PointerClick { elem: *elem, now_ms: cx.tick.ms },
-                    cx.measure,
-                    &mut out,
-                ),
                 InputKind::Text(TextEdit::Commit(text)) => {
                     self.inner.step(ExtensionInput::Text(text), cx.measure, &mut out)
                 }
@@ -3919,18 +3914,21 @@ impl Rig<AppHost> for ExtensionRig<'_, '_, '_, '_> {
         report: &mut FrameReport,
         tap: &mut dyn plx_ui::dispatch::Tap<AppHost>,
     ) -> Option<u32> {
-        let _gate = super::run::ExtensionGateGuard::enter_with_actions(
-            self.mounter.ext,
-            self.pending_play,
-            self.actions,
-        );
-        std::mem::swap(&mut self.mounter.inner, self.command_rig.bridge.mounter);
-        let completed = self.command_rig.bridge.execute_yielded_command(
-            d,
-            Some(self.command_rig.resources),
-            self.command_rig.now,
-        );
-        std::mem::swap(&mut self.mounter.inner, self.command_rig.bridge.mounter);
+        let completed = {
+            let _gate = super::run::ExtensionGateGuard::enter_with_actions(
+                self.mounter.ext,
+                self.pending_play,
+                self.actions,
+            );
+            std::mem::swap(&mut self.mounter.inner, self.command_rig.bridge.mounter);
+            let completed = self.command_rig.bridge.execute_yielded_command(
+                d,
+                Some(self.command_rig.resources),
+                self.command_rig.now,
+            );
+            std::mem::swap(&mut self.mounter.inner, self.command_rig.bridge.mounter);
+            completed
+        };
         let (id, outcome, emitted) = completed?;
         Some(
             d.resume_app_command(self, id, outcome, emitted, report, tap)

@@ -152,10 +152,12 @@ struct SharedProbe {
     actions_on_tick: Vec<plx_screens::registry::ExtensionAction>,
     actions_on_back: Vec<plx_screens::registry::ExtensionAction>,
     actions_on_ok: Vec<plx_screens::registry::ExtensionAction>,
+    direct_activate: bool,
 }
 
 struct FakeExtScreen {
     kind: u32,
+    entry: EntryId,
     probe: std::sync::Arc<std::sync::Mutex<SharedProbe>>,
 }
 
@@ -232,17 +234,22 @@ impl crate::app::ExtensionScreen for FakeExtScreen {
         (elem == 1).then_some(Placed { rect: r, rest_rect: r, clip: r, index: Some(0) })
     }
     fn reconcile(&self, want: FocusKey<u32>) -> FocusKey<u32> { want }
-    fn seat(&self, _: GroupId, _: Placed) -> FocusKey<u32> { FocusKey { entry: EntryId(0), elem: 1 } }
+    fn seat(&self, _: GroupId, _: Placed) -> FocusKey<u32> { FocusKey { entry: self.entry, elem: 1 } }
     fn draw(&mut self, args: crate::app::ExtensionDrawArgs<'_>) {
         self.probe.lock().unwrap().draws += 1;
         let r = plx_ui::Rect::new(100.0, 100.0, 200.0, 60.0);
+        let activate = if self.probe.lock().unwrap().direct_activate {
+            plx_ui::screen::Activate::Direct
+        } else {
+            plx_ui::screen::Activate::Press
+        };
         args.out_stops.push(plx_ui::screen::Stop {
-            key: FocusKey { entry: EntryId(0), elem: 1 },
+            key: FocusKey { entry: self.entry, elem: 1 },
             rect: r,
             rest_rect: r,
             clip: r,
             hover: plx_ui::screen::Hover::Focus,
-            activate: plx_ui::screen::Activate::Press,
+            activate,
         });
     }
 }
@@ -265,7 +272,7 @@ impl crate::app::ProductExtension for FakeExtension {
     fn menu_row(&self) -> Option<plx_screens::registry::ExtensionMenuRow> { self.probe.lock().unwrap().menu_row.clone() }
     fn mount_screen(&mut self, kind: u32, entry: EntryId) -> Option<Box<dyn crate::app::ExtensionScreen>> {
         self.probe.lock().unwrap().mounted.push((kind, entry));
-        Some(Box::new(FakeExtScreen { kind, probe: std::sync::Arc::clone(&self.probe) }))
+        Some(Box::new(FakeExtScreen { kind, entry, probe: std::sync::Arc::clone(&self.probe) }))
     }
     fn before_wipe(&mut self) {
         self.probe.lock().unwrap().before_wipe_calls += 1;
@@ -546,4 +553,308 @@ fn admit_door_play_replaces_player_and_pushes_over_home() {
         "Player must be replaced by Extension(1)",
     );
     assert!(matches!(d.top_arg(), Some(AppArg::Extension(1))));
+}
+
+#[test]
+fn pointer_click_on_direct_extension_stop_activates_once() {
+    let _serial = plx_base::testlock::serial();
+    let probe = std::sync::Arc::new(std::sync::Mutex::new(SharedProbe {
+        direct_activate: true,
+        actions_on_ok: vec![plx_screens::registry::ExtensionAction::RefreshInputs],
+        ..Default::default()
+    }));
+    let mut owner = crate::app::runtime_owners::Harness::new(|| 0);
+    let mut bridge = owner.bridge();
+    let mut d = Dispatcher::<AppHost>::new();
+    let mut resources = super::test_support::TestCommandResources::new();
+    let mut ext = FakeExtension { probe: std::sync::Arc::clone(&probe) };
+    let mut actions = Vec::new();
+    let mut pending_play = None;
+
+    nav_root(&mut d, AppArg::Extension(1));
+    super::frame_with_commands_ext(
+        &mut d,
+        &mut bridge,
+        &mut resources.borrow(),
+        super::test_support::tick(0),
+        vec![],
+        &mut plx_ui::dispatch::NoTap,
+        &mut ext,
+        &mut actions,
+        &mut pending_play,
+    );
+    d.draw(&mut bridge, true);
+    assert!(probe.lock().unwrap().draws >= 1);
+    actions.clear();
+    probe.lock().unwrap().inputs.clear();
+
+    let click = plx_machine::machine::InputEvent {
+        at: super::test_support::tick(1),
+        source: plx_machine::machine::Source::Sdl,
+        kind: plx_machine::machine::InputKind::Click {
+            x: 150.0,
+            y: 130.0,
+            hit: None,
+        },
+    };
+    super::frame_with_commands_ext(
+        &mut d,
+        &mut bridge,
+        &mut resources.borrow(),
+        super::test_support::tick(1),
+        vec![click],
+        &mut plx_ui::dispatch::NoTap,
+        &mut ext,
+        &mut actions,
+        &mut pending_play,
+    );
+    let click_count = probe
+        .lock()
+        .unwrap()
+        .inputs
+        .iter()
+        .filter(|ev| ev.as_str() == "click:1")
+        .count();
+    assert_eq!(click_count, 1, "Activate::Direct pointer click must fire PointerClick once, not twice");
+    assert_eq!(actions, vec![plx_screens::registry::ExtensionAction::RefreshInputs]);
+}
+
+#[test]
+fn show_season_hero_drain_fetches_detail_instead_of_playing_wrong_loaded_item() {
+    let _serial = plx_base::testlock::serial();
+    let _session = plx_plex::plex::session::TempSession::new("show-season-hero-drain");
+    plx_plex::plex::reset_servers_for_test();
+    let sid = plx_plex::plex::register_for_test("ssh-srv", "127.0.0.1", 1, "t", "cid-ssh");
+    plx_plex::plex::client_for(sid)
+        .unwrap()
+        .set_link(plx_plex::plex::probe::Location::Local);
+
+    let mut owner = crate::app::runtime_owners::Harness::new(|| 0);
+    let mut bridge = owner.bridge();
+    let mut d = Dispatcher::<AppHost>::new();
+    nav_root(&mut d, AppArg::Home);
+    super::frame(&mut d, &mut bridge, super::test_support::tick(0), vec![]);
+
+    let mut ps = plx_media::route::PlaybackSession::default();
+    let mt = unsafe { plx_base::task::MainThread::assume() };
+    let mut pa = plx_media::player::adapter::PlayerAdapter::new(mt);
+    plx_media::route::cancel_play(&mut ps);
+    let _ = plx_media::route::wait_resolve_workers_for_test(std::time::Duration::from_secs(5));
+    plx_media::route::reset_player_control_for_test(&ps);
+
+    // 1. Different item is currently loaded with a playable episode — must NOT play it!
+    let mut episodes = plx_data::metadata::EpisodeList::with_total(1);
+    episodes.set_page(0, vec![plx_data::metadata::Episode {
+        rk: "ep-wrong".into(),
+        title: "Wrong Pilot".into(),
+        part: "/library/parts/99/file.mkv".into(),
+        vcodec: "h264".into(),
+        acodec: "aac".into(),
+        ..Default::default()
+    }]);
+    let wrong_detail = plx_data::metadata::Detail {
+        sid,
+        rk: "other-show".into(),
+        title: "Wrong Show".into(),
+        kind: "show".into(),
+        episodes,
+        ..Default::default()
+    };
+    plx_data::metadata::set_current_for_test(bridge.metadata_mut().state_mut(), Some(wrong_detail));
+
+    let mut await_slot = None;
+    let started = crate::app::run::drain_show_season_hero(
+        &mut ps,
+        &mut pa,
+        &mut d,
+        &mut bridge,
+        &mut await_slot,
+        sid,
+        None,
+        "target-show".into(),
+        Some(2),
+        1_000,
+        None,
+        None,
+        false,
+        false,
+        50,
+    );
+    assert!(started);
+    assert!(!plx_media::route::play_pending(), "must not resolve wrong loaded item");
+    assert!(super::player(&d).is_none());
+    assert!(await_slot.is_some(), "must arm MenuPlayAwait for target-show");
+    assert_eq!(
+        bridge.metadata_view().detail_request_status(sid, "target-show"),
+        Some(true),
+        "must fetch RequestDetail for target-show",
+    );
+
+    // 2. Empty metadata_view().current() also fetches RequestDetail and arms MenuPlayAwait.
+    crate::app::input::retire_menu_play_await(&mut await_slot);
+    plx_data::metadata::set_current_for_test(bridge.metadata_mut().state_mut(), None);
+    let started = crate::app::run::drain_show_season_hero(
+        &mut ps,
+        &mut pa,
+        &mut d,
+        &mut bridge,
+        &mut await_slot,
+        sid,
+        None,
+        "target-show-2".into(),
+        None,
+        1_000,
+        None,
+        None,
+        false,
+        false,
+        60,
+    );
+    assert!(started);
+    assert!(!plx_media::route::play_pending());
+    assert!(await_slot.is_some());
+    assert_eq!(
+        bridge.metadata_view().detail_request_status(sid, "target-show-2"),
+        Some(true),
+    );
+    assert!(matches!(d.top_arg(), Some(AppArg::Home)));
+
+    crate::app::input::retire_menu_play_await(&mut await_slot);
+    plx_media::route::cancel_play(&mut ps);
+    let _ = plx_media::route::wait_resolve_workers_for_test(std::time::Duration::from_secs(5));
+    plx_media::route::reset_player_control_for_test(&ps);
+    plx_plex::plex::reset_servers_for_test();
+}
+
+#[test]
+fn transient_deeplink_gates_before_registration_and_drains_by_registering_and_fetching() {
+    use crate::app::deeplink::{perform_with_driver, ArmTarget, LinkArm, LinkOut, TransientPreflight};
+
+    let _serial = plx_base::testlock::serial();
+    let _session = plx_plex::plex::session::TempSession::new("transient-deeplink-drain");
+    plx_plex::plex::reset_servers_for_test();
+
+    let mut owner = crate::app::runtime_owners::Harness::new(|| 0);
+    let mut bridge = owner.bridge();
+    let mut d = Dispatcher::<AppHost>::new();
+    nav_root(&mut d, AppArg::Home);
+    super::frame(&mut d, &mut bridge, super::test_support::tick(0), vec![]);
+
+    let probe = std::sync::Arc::new(std::sync::Mutex::new(SharedProbe {
+        admit: Some(crate::app::ExtensionGateOutcome::BlockOpenScreen(1)),
+        ..Default::default()
+    }));
+    let mut ext = FakeExtension { probe: std::sync::Arc::clone(&probe) };
+    let mut pending_play = None;
+    let mut await_slot = None;
+
+    let tls = plx_plex::plex::Origin::parse("https://127.0.0.1:32443").unwrap();
+    let out = LinkOut {
+        arm: Some(LinkArm {
+            target: ArmTarget::Transient(TransientPreflight {
+                machine_id: "dl-transient-drain".into(),
+                origin: tls,
+                token: "transient-tok".into(),
+                pin: None,
+            }),
+            rk: "55".into(),
+            open: false,
+            offset_ns: Some(12_000),
+            play_queue_id: Some(777),
+            from_companion: true,
+        }),
+        ..Default::default()
+    };
+    {
+        let _gate = crate::app::run::ExtensionGateGuard::enter(&mut ext, &mut pending_play);
+        perform_with_driver(out, &mut d, &mut await_slot, None, 10);
+    }
+    assert!(await_slot.is_none());
+    assert!(plx_plex::plex::id_of_machine("dl-transient-drain").is_none());
+
+    let mut resources = super::test_support::TestCommandResources::new();
+    let mut actions = Vec::new();
+    for t in 1..25 {
+        super::frame_with_commands_ext(
+            &mut d, &mut bridge, &mut resources.borrow(), super::test_support::tick(t), vec![],
+            &mut plx_ui::dispatch::NoTap, &mut ext, &mut actions, &mut pending_play,
+        );
+        if matches!(d.top_arg(), Some(AppArg::Extension(1))) && !d.nav.tabs.stack.transition.in_flight() {
+            break;
+        }
+    }
+    assert!(matches!(d.top_arg(), Some(AppArg::Extension(1))));
+
+    // Pop Paywall back to Home, then drain the parked ShowSeasonHero.
+    super::nav_pop(&mut d);
+    for t in 25..50 {
+        super::frame_with_commands_ext(
+            &mut d, &mut bridge, &mut resources.borrow(), super::test_support::tick(t), vec![],
+            &mut plx_ui::dispatch::NoTap, &mut ext, &mut actions, &mut pending_play,
+        );
+        if matches!(d.top_arg(), Some(AppArg::Home)) && !d.nav.tabs.stack.transition.in_flight() {
+            break;
+        }
+    }
+    assert!(matches!(d.top_arg(), Some(AppArg::Home)));
+
+    let Some(crate::app::PendingExtensionPlay::ShowSeasonHero {
+        sid,
+        transient,
+        expect,
+        season_index,
+        hud_ms,
+        offset_ns,
+        play_queue_id,
+        is_companion,
+        stay_on_miss,
+    }) = pending_play.take()
+    else {
+        panic!("expected parked ShowSeasonHero");
+    };
+    assert!(!sid.is_set(), "blocked transient deeplink must park ServerId::UNSET");
+    assert!(transient.is_some(), "blocked transient deeplink must preserve TransientPreflight");
+
+    let mut ps = plx_media::route::PlaybackSession::default();
+    let mt = unsafe { plx_base::task::MainThread::assume() };
+    let mut pa = plx_media::player::adapter::PlayerAdapter::new(mt);
+    let drained = crate::app::run::drain_show_season_hero(
+        &mut ps,
+        &mut pa,
+        &mut d,
+        &mut bridge,
+        &mut await_slot,
+        sid,
+        transient,
+        expect,
+        season_index,
+        hud_ms,
+        offset_ns,
+        play_queue_id,
+        is_companion,
+        stay_on_miss,
+        50,
+    );
+    assert!(drained);
+    let resolved_sid = await_slot
+        .as_ref()
+        .expect("must arm MenuPlayAwait for resolved transient server")
+        .sid();
+    assert!(resolved_sid.is_set());
+    assert!(
+        plx_plex::plex::is_ephemeral_server(resolved_sid),
+        "draining transient ShowSeasonHero must register an ephemeral server",
+    );
+    assert_eq!(
+        bridge.metadata_view().detail_request_status(resolved_sid, "55"),
+        Some(true),
+        "must dispatch RequestDetail for resolved transient server",
+    );
+    assert!(matches!(d.top_arg(), Some(AppArg::Home)), "must never open Detail(ServerId::UNSET)");
+
+    crate::app::input::retire_menu_play_await(&mut await_slot);
+    plx_media::route::cancel_play(&mut ps);
+    let _ = plx_media::route::wait_resolve_workers_for_test(std::time::Duration::from_secs(5));
+    plx_media::route::reset_player_control_for_test(&ps);
+    plx_plex::plex::reset_servers_for_test();
 }

@@ -1,4 +1,5 @@
-//! Device-backed protection for the persisted Plex session, as the storage layer sees it: seal a
+//! Device-backed key-name-parameterized protection for persisted secrets (Plex sessions and Store
+//! entitlements), as the storage layer sees it: seal a
 //! secret, open it again, drop its key. The platform's key manager is behind the port; the
 //! envelope types live here so the on-disk shape does not depend on which platform sealed it.
 //! Beside them, [`StoreMode`] says whether this platform keeps a credential across launches at

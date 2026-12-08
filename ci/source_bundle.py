@@ -9,6 +9,7 @@ import posixpath
 import re
 import subprocess
 import tarfile
+import tomllib
 import zipfile
 import zlib
 from pathlib import Path, PurePosixPath
@@ -174,7 +175,7 @@ PUBLIC_SAMPLE_FILES = {
         (PRIVATE_KEY_PATTERN, 'be6a429443a8687241f20f9bd2511614b9b8a150e52ed89e445960fbd2ae1906'),
     'cargo-vendor/rcgen/src/certificate.rs':
         (PRIVATE_KEY_PATTERN, '04d367a1ffb3a4c6f74154b68721690fef8e319fe591118211eb039a672963a1'),
-    # The unit-test PEM keys in `ed25519-compact` 2.6.0's `ed25519_tests` module: the verify-only
+    # The unit-test PEM keys in `ed25519-compact` 2.6.1's `ed25519_tests` module: the verify-only
     # dependency of the signed HUD registry index (Cargo.lock pins the crate's checksum). They sign
     # nothing the app ships or trusts; the registry's keys are public keys compiled in as bytes.
     'cargo-vendor/ed25519-compact/src/pem.rs':
@@ -312,7 +313,26 @@ def validate(path, expected_snapshot=None, private_values=()):
         fail('Cargo metadata must be GPL-3.0-or-later')
     if 'store/Cargo.toml' in contents:
         store_cargo = contents['store/Cargo.toml'].decode()
-        if not re.search(r'^license\s*=\s*"GPL-3\.0-or-later"\s*$', store_cargo, re.M):
+        store_doc = tomllib.loads(store_cargo)
+        if 'workspace' in store_doc:
+            workspace = store_doc['workspace']
+            ws_pkg = workspace.get('package')
+            if isinstance(ws_pkg, dict) and 'license' in ws_pkg and ws_pkg['license'] != 'GPL-3.0-or-later':
+                fail('Cargo metadata must be GPL-3.0-or-later')
+            members = workspace.get('members')
+            if not isinstance(members, list) or not members:
+                fail('store workspace Cargo.toml must declare members')
+            for member in members:
+                if not isinstance(member, str) or not member:
+                    fail('invalid store workspace member: ' + repr(member))
+                member_manifest = posixpath.normpath(f'store/{member}/Cargo.toml')
+                safe_name(member_manifest)
+                if member_manifest not in contents:
+                    fail('missing store workspace member manifest: ' + member_manifest)
+                member_cargo = contents[member_manifest].decode()
+                if not re.search(r'^license\s*=\s*"GPL-3\.0-or-later"\s*$', member_cargo, re.M):
+                    fail('Cargo metadata must be GPL-3.0-or-later')
+        elif not re.search(r'^license\s*=\s*"GPL-3\.0-or-later"\s*$', store_cargo, re.M):
             fail('Cargo metadata must be GPL-3.0-or-later')
     if 'pkg/appinfo.json' in contents:
         # webOS appinfo has no required license field. Control/Cargo carry the election.

@@ -170,11 +170,14 @@ pub(crate) enum PendingExtensionPlay {
     },
     ShowSeasonHero {
         sid: plx_plex::plex::ServerId,
+        transient: Option<deeplink::TransientPreflight>,
         expect: String,
+        season_index: Option<i64>,
         hud_ms: u32,
         offset_ns: Option<i64>,
         play_queue_id: Option<i64>,
         is_companion: bool,
+        stay_on_miss: bool,
     },
     QueueRow {
         row: plx_plex::plex::QueueRow,

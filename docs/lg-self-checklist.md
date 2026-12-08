@@ -8,10 +8,14 @@ submission.
 Checklist version 5.0 (updated 2022-09-27), 53 items. Status taken **2026-08-24** against the
 integrated release candidate documented by this commit.
 
-**Submission is not available.** LG Seller Lounge stated in writing on 2026-10-20 that its
+**Historical webOS 4–25 submission status (pre-Re:New).** For the legacy webOS 4–25 Developer Mode
+and Homebrew track (`com.beb.plxnative`), LG Seller Lounge stated in writing on 2026-10-20 that its
 registration and Functional QA accept Web Type applications only and that Native Type applications
-are not eligible for submission or review (`docs/distribution.md` §2). This file is kept as a
-measured quality record against LG's checklist, not as a path to the Store.
+are not eligible for submission or review (`docs/distribution.md` §2). For the active webOS 26+
+Re:New Official Store track (`STORE=1`, `tv.plyn.webos`), `#24 / #25` Store licensing/privacy
+compliance is implemented in code (§6 below) while external Seller Lounge validator and `3rd Party
+Billing` approvals remain tracked in `docs/store-launch-checkpoints.md`. This file remains a
+measured quality record against LG's checklist, never claiming unrun external Store gates as Pass.
 
 ## 1. Integrated-plan completion is not LG submission readiness
 
@@ -35,11 +39,11 @@ was type-checked and cross-built, not silently treated as the same artefact.
 
 ### #53 — factory reset, then execute the app: EXTERNAL EVIDENCE UNAVAILABLE
 
-Native Store submission is not available (§ above), and in any case this item cannot be answered with a Developer Mode or
-Homebrew sideload: a factory reset removes that installation route. It needs an actual
-Store-distributed build, followed by factory reset, install/restore through the supported
-distribution channel, and launch. That distribution evidence is not available yet, so this row is
-Open rather than N/A.
+For `com.beb.plxnative`, native Store submission is not available on webOS 4–25 (§ above), and in any case this item cannot be answered with a Developer Mode or
+Homebrew sideload: a factory reset removes that installation route. For `STORE=1` (`tv.plyn.webos`),
+it still needs an actual Store-distributed build, followed by factory reset, install/restore through
+the LG Content Store channel, and launch (`docs/store-launch-checkpoints.md`). That on-device
+distribution evidence is not available yet, so this row remains Open rather than N/A.
 
 ### Root BACK on the entry page: all four roots covered as of 2026-09-07, device evidence not taken for the fourth
 

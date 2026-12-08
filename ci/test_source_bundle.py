@@ -640,6 +640,60 @@ class BundleTests(unittest.TestCase):
         self.assertEqual(bad.returncode, 1)
         self.assertIn(b'untracked source must be committed before bundling: store/src/untracked.rs', bad.stderr)
 
+    def test_include_store_workspace_members_must_declare_gpl3(self):
+        repo, command = self.producer_fixture()
+        store_repo = repo / 'store'
+        store_repo.mkdir()
+        (store_repo / 'Cargo.toml').write_text(
+            '[workspace]\nmembers = ["plyn-store-core", "plyn-store-ui"]\nresolver = "2"\n'
+        )
+        for member in ('plyn-store-core', 'plyn-store-ui'):
+            m_dir = store_repo / member
+            (m_dir / 'src').mkdir(parents=True)
+            (m_dir / 'Cargo.toml').write_text(
+                f'[package]\nname = "{member.replace("-", "_")}"\nversion = "0.1.0"\n'
+                'edition = "2021"\nlicense = "GPL-3.0-or-later"\n'
+            )
+            (m_dir / 'src/lib.rs').write_text('pub fn ok() {}\n')
+        for cmd in [['init', '-q'], ['add', '.'],
+                    ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                     '-c', 'commit.gpgsign=false', 'commit', '-qm', 'store workspace']]:
+            subprocess.run(['git', '-C', str(store_repo)] + cmd, check=True, capture_output=True)
+        store_head = subprocess.check_output(['git', '-C', str(store_repo), 'rev-parse', 'HEAD'], text=True).strip()
+        (repo / '.gitmodules').write_text('[submodule "store"]\n\tpath = store\n\turl = git@github.com:plyn-tv/plyn-store.git\n\tupdate = none\n')
+        subprocess.run(['git', '-C', str(repo), 'add', '.gitmodules'], check=True)
+        subprocess.run(['git', '-C', str(repo), 'update-index', '--add', '--cacheinfo',
+                        f'160000,{store_head},store'], check=True)
+        subprocess.run(['git', '-C', str(repo), '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                        '-c', 'commit.gpgsign=false', 'commit', '-qm', 'wire workspace store'], check=True)
+        store_tar = self.root / 'plyn-store-ws-source.tar.gz'
+        out_idx = command.index('--output') + 1
+        store_cmd = list(command)
+        store_cmd[out_idx] = str(store_tar)
+        store_cmd.append('--include-store')
+        ok = subprocess.run(store_cmd, capture_output=True)
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        files = validate(store_tar)['files']
+        self.assertIn('store/plyn-store-core/Cargo.toml', files)
+        self.assertIn('store/plyn-store-ui/Cargo.toml', files)
+
+        # A workspace member without GPL-3.0-or-later must fail validation.
+        (store_repo / 'plyn-store-ui/Cargo.toml').write_text(
+            '[package]\nname = "plyn_store_ui"\nversion = "0.1.0"\nedition = "2021"\nlicense = "MIT"\n'
+        )
+        for cmd in [['add', 'plyn-store-ui/Cargo.toml'],
+                    ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                     '-c', 'commit.gpgsign=false', 'commit', '-qm', 'bad member license']]:
+            subprocess.run(['git', '-C', str(store_repo)] + cmd, check=True, capture_output=True)
+        bad_head = subprocess.check_output(['git', '-C', str(store_repo), 'rev-parse', 'HEAD'], text=True).strip()
+        subprocess.run(['git', '-C', str(repo), 'update-index', '--add', '--cacheinfo',
+                        f'160000,{bad_head},store'], check=True)
+        subprocess.run(['git', '-C', str(repo), '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                        '-c', 'commit.gpgsign=false', 'commit', '-qm', 'bump bad store'], check=True)
+        bad = subprocess.run(store_cmd, capture_output=True)
+        self.assertEqual(bad.returncode, 1)
+        self.assertIn(b'Cargo metadata must be GPL-3.0-or-later', bad.stderr)
+
 
 class RepositoryTreeScan(unittest.TestCase):
     """Run the bundle's credential scan over the REAL tree, before any ARM build.

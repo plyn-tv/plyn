@@ -5,7 +5,9 @@
 //! name `app::Platform` or implement a crate-private `Shell`. This is the one narrow public face: re-exports
 //! of the types a platform builds or implements, an [`EventSink`] through which it reports input, the two SDL
 //! helpers an SDL platform's `Shell` is built from ([`sdl_init`], [`sdl_open`], with [`InitHooks`]), the hosted contract's exit types, [`run`], the
-//! entry for a host with a fixed server, [`run_signed_out`] for a host without one, and the ready media values
+//! entry for a host with a fixed server, [`run_signed_out`] for a host without one, [`run_with_extension`] and the
+//! [`ProductExtension`] seam ([`NoProductExtension`], [`ExtensionScreen`], [`ExtensionMenuRow`], [`ExtensionAction`],
+//! [`ExtensionGateOutcome`], [`ExtensionInput`], [`ExtensionDrawArgs`], [`set_store_privacy_provider`]), and the ready media values
 //! described below. No other module of the
 //! application is public to a television build. A `sim` build also keeps the simulator binary's own doors,
 //! each behind `feature = "sim"` in `lib.rs` (`grep -n 'feature = "sim"' rust-modules/src/lib.rs`):
@@ -13,7 +15,9 @@
 //! `synthetic_home_initial`, the one `app` item re-exported at the crate root. `HostEvent`, the loop's own event type, stays
 //! private: a platform reports input through [`EventSink`] and the application converts it. The owner's ruling (2026-11-21, Decision 3
 //! amended): the eight application-crate items `Platform`, `Shell`, `Surface`, `FrameProbe`, `MediaBoot`,
-//! `Composition`, `Exit` and `Release`, and the four of the hosted contract's exit half (below), are reachable only
+//! `Composition`, `Exit` and `Release`, the four of the hosted contract's exit half (below), and the extension seam exports
+//! (`ProductExtension`, `NoProductExtension`, `ExtensionScreen`, `ExtensionMenuRow`, `ExtensionAction`, `ExtensionGateOutcome`,
+//! `ExtensionInput`, `ExtensionDrawArgs`, `run_with_extension`, `set_store_privacy_provider`), are reachable only
 //! through this module. `Services` is not one of the eight:
 //! it is `plx_os::tv::Services`, already a `pub` type of a lower crate, which this module re-exports beside them.
 //! A platform crate names the application crate's types through `host` alone; the hook tables a `Services` is
@@ -64,6 +68,7 @@ pub use crate::app::{
     Completion, Exit, ExtensionDrawArgs, ExtensionGateOutcome, ExtensionInput, ExtensionScreen, HostGate, InFlight,
     NoProductExtension, ProductExtension, Release, Stopped,
 };
+pub use plx_screens::legal::set_store_privacy_provider;
 pub use plx_screens::registry::{ExtensionAction, ExtensionMenuRow};
 pub use plx_base::task::MainThread;
 pub use plx_machine::machine::Edge;
@@ -400,7 +405,7 @@ mod surface_pin_tests {
     /// removed; empty for none). The first groups are the interface of a platform's own types and entry; the media values
     /// and the simulator's sink are there because the application keeps the playback composition until W11a, which retires
     /// each of them (`docs/platform-ports.md`, Target shape 8 and W7).
-    const HOST_ITEMS: [(&str, &str); 48] = [
+    const HOST_ITEMS: [(&str, &str); 49] = [
         // What a platform builds, implements and reports input through, and the entry that boots it.
         ("Platform", ""),
         ("Shell", ""),
@@ -418,7 +423,7 @@ mod surface_pin_tests {
         ("Services", ""),
         ("run", ""),
         ("run_signed_out", ""),
-        // Product extension seam: neutral extension trait, screen/menu/gate vocabulary, and extension entry (stays; no-op in OSS).
+        // Product extension seam: neutral extension trait, screen/menu/gate/privacy vocabulary, and extension entry (stays; no-op in OSS).
         ("ProductExtension", ""),
         ("NoProductExtension", ""),
         ("ExtensionScreen", ""),
@@ -428,6 +433,7 @@ mod surface_pin_tests {
         ("ExtensionInput", ""),
         ("ExtensionDrawArgs", ""),
         ("run_with_extension", ""),
+        ("set_store_privacy_provider", ""),
         // The hosted contract's exit half: a hosted platform's callbacks, its stop and its watchdog go through these. They
         // are the application's own types and stay (they do not retire); the C ABI that drives them is the platform's.
         ("HostGate", ""),

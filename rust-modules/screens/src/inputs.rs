@@ -107,7 +107,6 @@ impl ScreenInputs {
             && self.resolution_offered == other.resolution_offered
             && self.backends == other.backends
             && self.grant_generation == other.grant_generation
-            && self.watch_party == other.watch_party
             && self.profile.generation == other.profile.generation
             && self.profile.stamp == other.profile.stamp
             && match (&self.profile.user, &other.profile.user) {
@@ -175,4 +174,18 @@ pub(crate) fn no_driver_fixture() -> &'static ScreenInputs {
 #[cfg(test)]
 pub(crate) fn publication_fixture() -> &'static ScreenInputs {
     Box::leak(Box::new(capture_fixture()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_room_event_is_not_a_fact_the_settings_pages_rebuild_on() {
+        let quiet = ScreenInputs::default();
+        let party = plx_appkit::watch_party::PartyView { code: "K7M-Q2X".to_owned(), ..Default::default() };
+        let room = ScreenInputs { watch_party: Arc::new(party), ..ScreenInputs::default() };
+        assert_eq!(quiet.session_key(), room.session_key());
+        assert!(quiet.same_facts(&room), "Preferences and the pickers rebuild, and snap their scroll, on same_facts");
+    }
 }

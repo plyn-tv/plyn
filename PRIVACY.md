@@ -1,6 +1,6 @@
 # Płyń Privacy Policy
 
-Applies to Płyń (formerly PlxNative) 0.6.0. Last updated 9 November 2026.
+Applies to Płyń (formerly PlxNative) 0.6.0. Last updated 7 December 2026.
 
 ## Who is responsible for Płyń data
 

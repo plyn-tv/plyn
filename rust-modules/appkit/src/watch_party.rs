@@ -347,6 +347,7 @@ impl AskWatch {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LineShown {
+    primed: bool,
     last: Option<RoomLine>,
     text: String,
     until: u32,
@@ -356,18 +357,19 @@ pub struct LineShown {
 impl LineShown {
     pub fn follow(&mut self, view: &PartyView, now: u32) -> bool {
         self.waiting = view.waiting_text();
+        let primed = std::mem::replace(&mut self.primed, true);
+        let last = std::mem::replace(&mut self.last, view.line.clone());
         let Some(line) = view.line.as_ref() else { return false };
-        let Some(last) = self.last.replace(line.clone()) else { return false };
-        if last == *line {
+        if !primed || last.as_ref() == Some(line) {
             return false;
         }
         let title = view.media.as_ref().map_or("", |media| media.title.as_str());
         self.text = line_text(line, title);
-        let raised = last.serial != line.serial || now < self.until;
-        if raised {
+        let new = last.is_none_or(|last| last.serial != line.serial);
+        if new || now < self.until {
             self.until = now.wrapping_add(LINE_MS as u32).max(1);
         }
-        last.serial != line.serial
+        new
     }
 
     pub fn shown(&self, now: u32) -> Option<&str> {

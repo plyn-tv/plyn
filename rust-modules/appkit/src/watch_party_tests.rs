@@ -141,6 +141,17 @@ fn a_new_line_rises_once_for_its_time_and_the_wait_stays_under_it() {
     assert_eq!(shown.busy(crate::player_hud::Busy::None), crate::player_hud::Busy::None);
 }
 
+#[test]
+fn the_first_line_after_the_player_opened_without_one_rises() {
+    let _guard = plx_os::i18n::language_on_this_thread_for_test(plx_os::i18n::Preference::En);
+    let mut shown = LineShown::default();
+    let mut view = PartyView { phase: Phase::Room, ..PartyView::default() };
+    assert!(!shown.follow(&view, 1_000));
+    view.line = Some(RoomLine { serial: 1, kind: LineKind::Pause, by: Some("Anna".to_owned()) });
+    assert!(shown.follow(&view, 2_000), "the room's first action is news");
+    assert_eq!(shown.shown(2_000), Some("Anna paused"));
+}
+
 fn person(name: &str, host: bool) -> Person {
     Person { peer: name.to_lowercase(), name: name.to_owned(), you: false, host, status: None }
 }

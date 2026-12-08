@@ -64,6 +64,8 @@ pub enum Action {
     /// (`docs/lab-diagnostics.md` §7). Never offered in any other build —
     /// [`plx_os::labcfg::menu_row_enabled`] is `false` at compile time.
     SendDiagnostics,
+    /// Host-provided product extension row.
+    Extension(u32),
 }
 
 /// A row's identity IS its action. Its focus key is hand-assigned, never the enum's discriminant,
@@ -76,6 +78,7 @@ impl FormId for Action {
             Action::SignOut => 3,
             Action::Settings => 4,
             Action::SendDiagnostics => 5,
+            Action::Extension(_) => 6,
         })
     }
     fn a11y(&self) -> Option<&'static str> {
@@ -85,6 +88,7 @@ impl FormId for Action {
             Action::SignOut => "sign_out",
             Action::Settings => "settings",
             Action::SendDiagnostics => "send_diagnostics",
+            Action::Extension(_) => "extension",
         })
     }
 }
@@ -113,6 +117,8 @@ struct AccountInputs {
     /// The lab-only *Send diagnostics* row ([`plx_os::labcfg::menu_row_enabled`], compile-time `false`
     /// outside lab builds).
     lab: bool,
+    /// Optional host-provided product extension menu row.
+    extension_row: Option<crate::registry::ExtensionMenuRow>,
 }
 
 impl AccountInputs {
@@ -131,7 +137,13 @@ impl AccountInputs {
             signed_in: acc.signed_in,
             can_switch: acc.can_switch && !switch_refused,
             lab: plx_os::labcfg::menu_row_enabled(),
+            extension_row: None,
         }
+    }
+
+    fn with_extension_row(mut self, extension_row: Option<crate::registry::ExtensionMenuRow>) -> Self {
+        self.extension_row = extension_row;
+        self
     }
 }
 
@@ -172,6 +184,7 @@ fn label(a: Action) -> &'static str {
         Action::SignOut => plx_os::i18n::msg::settings_account_sign_out(),
         Action::Settings => plx_os::i18n::msg::settings_account_settings(),
         Action::SendDiagnostics => plx_os::i18n::msg::settings_account_diagnostics(),
+        Action::Extension(_) => "",
     }
 }
 
@@ -206,6 +219,14 @@ fn account_form(inputs: &AccountInputs) -> (String, Form<Action, Action, Infalli
     for (action, offered) in rows {
         sec = sec.item_if(offered, action, RowKind::Button, action, action_row(action));
     }
+    if let Some(ref ext) = inputs.extension_row {
+        let mut row = Row::new(&ext.label).chevron(true);
+        if !ext.detail.is_empty() {
+            row = row.value(&ext.detail);
+        }
+        let act = Action::Extension(ext.screen_kind);
+        sec = sec.item(act, RowKind::Button, act, row);
+    }
     if signed_in {
         sec = sec.separator().item(Action::SignOut, RowKind::Button, Action::SignOut, action_row(Action::SignOut));
     }
@@ -219,7 +240,7 @@ fn account_form(inputs: &AccountInputs) -> (String, Form<Action, Action, Infalli
 /// anyone out.
 fn action_row(a: Action) -> Row {
     Row::new(label(a))
-        .chevron(matches!(a, Action::ChangeProfile | Action::SignIn | Action::Settings))
+        .chevron(matches!(a, Action::ChangeProfile | Action::SignIn | Action::Settings | Action::Extension(_)))
         .destructive(matches!(a, Action::SignOut))
 }
 
@@ -265,6 +286,7 @@ pub struct AccountMenuScreen {
     /// The Session's published switch verdict the rows were built on
     /// ([`plx_session::auth::owner::SessionSnapshot::switch_refused`]) — a change rebuilds them.
     switch_refused: bool,
+    extension_watch: Option<crate::registry::ExtensionMenuRow>,
     built: bool,
 }
 
@@ -277,6 +299,7 @@ impl AccountMenuScreen {
             built: false,
             session_watch: Default::default(),
             switch_refused: false,
+            extension_watch: None,
         }
     }
 
@@ -289,7 +312,8 @@ impl AccountMenuScreen {
         self.built = true;
         let acc = sess.account(inputs.profile.user.as_ref());
         self.switch_refused = switch_refused;
-        let (header, form) = account_form(&AccountInputs::of(&acc, switch_refused));
+        self.extension_watch = inputs.extension_menu_row.clone();
+        let (header, form) = account_form(&AccountInputs::of(&acc, switch_refused).with_extension_row(self.extension_watch.clone()));
         self.header = header;
         // the first build installs the root, as the Watchlist's options do
         let mut form = Some(form);
@@ -317,6 +341,7 @@ impl AccountMenuScreen {
                     Action::SignOut => LoopReq::AccountSignOut,
                     Action::Settings => LoopReq::OpenSettings(crate::registry::SettingsPage::Root),
                     Action::SendDiagnostics => LoopReq::AccountSendDiagnostics,
+                    Action::Extension(kind) => LoopReq::OpenExtension(kind),
                 };
                 fx.push(Fx::App(AppFx::Loop(req)));
                 fx.push(Fx::Nav(NavOp::Dismiss(self.entry)));
@@ -356,7 +381,10 @@ impl<H: AuthLike> Machine<H> for AccountMenuScreen {
         let inputs = H::screen_inputs(cx);
         if matches!(ev, ScreenEvent::Tick(_)) {
             // a visible session landing, or a switch verdict, rebuilds the rows under the open menu
-            if self.session_watch != Some(inputs.session_key()) || switch_refused != self.switch_refused {
+            if self.session_watch != Some(inputs.session_key())
+                || switch_refused != self.switch_refused
+                || self.extension_watch != inputs.extension_menu_row
+            {
                 self.session_watch = Some(inputs.session_key());
                 self.built = false;
             }
@@ -1131,20 +1159,29 @@ impl AuthLike for MenuHost {
             {
                 // the two account states between them offer every row the menu can (the lab-only
                 // diagnostics row included), so every label is judged
-                let (_, form) = account_form(&AccountInputs {
-                    name: name.map(str::to_string), signed_in, can_switch: true, lab: true,
-                });
-                let mut form_table = FormTable::<Action, Action, Infallible>::with_class(crate::registry::BAND, Class::Action);
-                form_table.set(form, None);
-                let table = &form_table.table;
-                let what = format!("{} name={name:?} signed_in={signed_in}", language.tag());
-                // Only the nameless menu is app text end to end; a real profile name is server
-                // text that may push the hug to the cap, where it ellipsizes.
-                if name.is_none() {
-                    out.extend(table.menu_cap_failure(&plx_base::fontcov::advances::ShippedMeasure, &what));
+                for extension_row in [
+                    None,
+                    Some(crate::registry::ExtensionMenuRow {
+                        screen_kind: 1,
+                        label: "Plyn Store".into(),
+                        detail: "Active".into(),
+                    }),
+                ] {
+                    let (_, form) = account_form(&AccountInputs {
+                        name: name.map(str::to_string), signed_in, can_switch: true, lab: true, extension_row,
+                    });
+                    let mut form_table = FormTable::<Action, Action, Infallible>::with_class(crate::registry::BAND, Class::Action);
+                    form_table.set(form, None);
+                    let table = &form_table.table;
+                    let what = format!("{} name={name:?} signed_in={signed_in}", language.tag());
+                    // Only the nameless menu is app text end to end; a real profile name is server
+                    // text that may push the hug to the cap, where it ellipsizes.
+                    if name.is_none() {
+                        out.extend(table.menu_cap_failure(&plx_base::fontcov::advances::ShippedMeasure, &what));
+                    }
+                    out.extend(table.app_fit_failures(plx_ui::table::MENU_MAX_W, &what));
+                    out.extend(table.app_fit_failures_hugged(&what));
                 }
-                out.extend(table.app_fit_failures(plx_ui::table::MENU_MAX_W, &what));
-                out.extend(table.app_fit_failures_hugged(&what));
             }
         }
         plx_ui::table::assert_no_fit_failures(&out);

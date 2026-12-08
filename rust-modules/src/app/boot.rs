@@ -1528,6 +1528,7 @@ pub(crate) unsafe fn construct(
     let hud = super::run::boot_hud(&mut bridge, controlled);
     // End the bootstrap capability before moving its physical owners into App.
     drop(bridge);
+    let extension = super::take_pending_extension();
     let mut app = App {
         home_one_poster,
         platform,
@@ -1555,6 +1556,10 @@ pub(crate) unsafe fn construct(
         repause_at,
         decoder_parked: false,
         foreground_retry: None,
+        extension,
+        pending_ext_actions: Vec::new(),
+        pending_extension_play: None,
+        extension_resume_pending: false,
 
         last_route_reported,
         ptr,
@@ -1709,6 +1714,9 @@ pub(crate) unsafe fn construct(
     // the event log says whether this boot's person and Watchlist reads reach a stand-in, the real
     // provider, or nothing, before any request is made.
     plx_plex::plex::account::announce_discover();
+    if !controlled {
+        app.extension.on_boot(app.platform.services());
+    }
     if controlled {
         let initial = app.snapshot_init().expect("controlled constructor retains initial inputs");
         initial.validate().map_err(|reason| { log(&format!("rec: REFUSED — {reason}")); Exit::refused(1) })?;

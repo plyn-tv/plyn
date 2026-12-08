@@ -60,7 +60,11 @@ pub use crate::app::platform::{
     sdl_init, sdl_open, Composition, EventSink, FrameProbe, FrameSeam, MediaBoot, Pacer, Platform, Present, Shell, Surface,
     WindowPlan,
 };
-pub use crate::app::{Completion, Exit, HostGate, InFlight, Release, Stopped};
+pub use crate::app::{
+    Completion, Exit, ExtensionDrawArgs, ExtensionGateOutcome, ExtensionInput, ExtensionScreen, HostGate, InFlight,
+    NoProductExtension, ProductExtension, Release, Stopped,
+};
+pub use plx_screens::registry::{ExtensionAction, ExtensionMenuRow};
 pub use plx_base::task::MainThread;
 pub use plx_machine::machine::Edge;
 pub use plx_os::tv::Services;
@@ -119,6 +123,16 @@ pub fn run(platform: &'static Platform, pms_host: &CStr, pms_port: u16) -> Exit 
 /// fixed server. Without an injected token or a saved session, boot opens ordinary Plex sign-in.
 pub fn run_signed_out(platform: &'static Platform) -> Exit {
     run(platform, c"", 0)
+}
+
+/// Boot the application with an external [`ProductExtension`] mounted into the frame loop.
+pub fn run_with_extension(
+    platform: &'static Platform,
+    pms_host: &CStr,
+    pms_port: u16,
+    ext: Box<dyn ProductExtension>,
+) -> Exit {
+    crate::app::run_application_with_extension(platform, pms_host.as_ptr(), c_int::from(pms_port), ext)
 }
 
 /// **The owner's ruling, held in the source.** `tests/host_interface.rs` is a separate crate and reads only its own
@@ -386,7 +400,7 @@ mod surface_pin_tests {
     /// removed; empty for none). The first groups are the interface of a platform's own types and entry; the media values
     /// and the simulator's sink are there because the application keeps the playback composition until W11a, which retires
     /// each of them (`docs/platform-ports.md`, Target shape 8 and W7).
-    const HOST_ITEMS: [(&str, &str); 39] = [
+    const HOST_ITEMS: [(&str, &str); 48] = [
         // What a platform builds, implements and reports input through, and the entry that boots it.
         ("Platform", ""),
         ("Shell", ""),
@@ -404,6 +418,16 @@ mod surface_pin_tests {
         ("Services", ""),
         ("run", ""),
         ("run_signed_out", ""),
+        // Product extension seam: neutral extension trait, screen/menu/gate vocabulary, and extension entry (stays; no-op in OSS).
+        ("ProductExtension", ""),
+        ("NoProductExtension", ""),
+        ("ExtensionScreen", ""),
+        ("ExtensionMenuRow", ""),
+        ("ExtensionAction", ""),
+        ("ExtensionGateOutcome", ""),
+        ("ExtensionInput", ""),
+        ("ExtensionDrawArgs", ""),
+        ("run_with_extension", ""),
         // The hosted contract's exit half: a hosted platform's callbacks, its stop and its watchdog go through these. They
         // are the application's own types and stay (they do not retire); the C ABI that drives them is the platform's.
         ("HostGate", ""),

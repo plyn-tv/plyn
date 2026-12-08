@@ -56,6 +56,10 @@ pub struct ScreenInputs {
     /// that never publishes the set (a cold or controlled one) keeps today's `FEED`, so nothing a
     /// screen draws changes unless a live host says no driver is composed.
     pub backends: plx_media::route::BackendSet,
+    /// Whether ambient hero preview autoplay on Detail is permitted (defaults `true`).
+    pub allow_preview: bool,
+    /// Optional host-extension row to display in Account menu and Settings root.
+    pub extension_menu_row: Option<crate::registry::ExtensionMenuRow>,
 }
 impl Default for ScreenInputs {
     fn default() -> Self {
@@ -63,7 +67,8 @@ impl Default for ScreenInputs {
             profile: Arc::new(CurrentProfile { user: None, generation: 0, stamp: String::new() }),
             current_server: ServerId::UNSET, servers: Default::default(), deletable: Default::default(), grants: Arc::new(GrantInputs::default()),
             grant_generation: 0, resolution_offered: false, backends: plx_media::route::BackendSet::FEED, runtime_policy: RuntimePolicy::default(), preferences: None,
-            install_language: Default::default(), running_language: Default::default(), player_presentation: Default::default() }
+            install_language: Default::default(), running_language: Default::default(), player_presentation: Default::default(),
+            allow_preview: true, extension_menu_row: None }
     }
 }
 /// **Did a setting a page draws from move since the page last held it?** Settings changes a
@@ -104,6 +109,8 @@ impl ScreenInputs {
             && self.deletable == other.deletable
             && self.resolution_offered == other.resolution_offered
             && self.backends == other.backends
+            && self.allow_preview == other.allow_preview
+            && self.extension_menu_row == other.extension_menu_row
             && self.grant_generation == other.grant_generation
             && self.profile.generation == other.profile.generation
             && self.profile.stamp == other.profile.stamp
@@ -146,6 +153,8 @@ pub(crate) fn capture_fixture() -> ScreenInputs {
         resolution_offered: plx_os::tv::device::ui_resolution_offered(), runtime_policy: RuntimePolicy::default(),
         install_language: plx_os::i18n::saved_preference(), running_language: plx_os::i18n::current().preference(), player_presentation: Default::default(),
         backends: plx_media::route::BackendSet::FEED,
+        allow_preview: true,
+        extension_menu_row: None,
         preferences: crate::registry::captions::TEST_UNDER_POSTERS.with(|cell| cell.get()).map(|setting|
             session::ProfilePrefs { under_posters: Some(setting), ..Default::default() }) }
 }

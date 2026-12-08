@@ -600,6 +600,55 @@ pub fn system_locale() -> plx_os::tv::LocaleReply {
 /// failed by the pump's `NATIVE_LOAD_BUDGET` if the wait outlasts it. A hub that answers the
 /// registration and then stays silent costs the call's 300 ms and keeps the 400 ms default.
 #[cfg(not(test))]
+pub(crate) fn device_id() -> Option<String> {
+    let client = match ls2::register() {
+        Ok(client) => client,
+        Err(e) => {
+            plx_base::eventlog::log(&format!("webos: deviceid/getIDs register failed ({e})"));
+            return None;
+        }
+    };
+    let raw = match client.call(
+        "luna://com.webos.service.sm/deviceid/getIDs",
+        r#"{"idType":["LGUDID"]}"#,
+        std::time::Duration::from_secs(2),
+    ) {
+        Ok(raw) => raw,
+        Err(ls2::Fail::Timeout) => {
+            plx_base::eventlog::log("webos: deviceid/getIDs timed out");
+            return None;
+        }
+        Err(ls2::Fail::Setup { stage, detail, .. }) => {
+            plx_base::eventlog::log(&format!(
+                "webos: deviceid/getIDs failed stage={stage} ({detail})"
+            ));
+            return None;
+        }
+    };
+    parse_device_id(&raw)
+}
+
+#[cfg(test)]
+pub(crate) fn device_id() -> Option<String> {
+    None
+}
+
+/// Parse the `LGUDID` value from a `com.webos.service.sm/deviceid/getIDs` reply.
+fn parse_device_id(raw: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(raw).ok()?;
+    if value.get("returnValue").and_then(serde_json::Value::as_bool) != Some(true) {
+        return None;
+    }
+    let list = value.get("idList").and_then(serde_json::Value::as_array)?;
+    list.iter()
+        .find(|item| item.get("idType").and_then(serde_json::Value::as_str) == Some("LGUDID"))
+        .and_then(|item| item.get("idValue").and_then(serde_json::Value::as_str))
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+}
+
+#[cfg(not(test))]
 pub fn sound_output() -> plx_os::tv::sound::Reply {
     use plx_os::tv::sound::Reply;
     match settings_reply(r#"{"category":"sound","keys":["soundOutput"]}"#, std::time::Duration::from_millis(300)) {
@@ -1539,5 +1588,36 @@ mod tests {
             Verdict::NotApplicable
         );
         assert_eq!(jail_verdict("", || panic!("an unreadable machine name is never probed")), Verdict::NotApplicable);
+    }
+
+    #[test]
+    fn device_id_parses_lgudid_from_id_list() {
+        assert_eq!(
+            parse_device_id(r#"{"returnValue":true,"idList":[{"idType":"LGUDID","idValue":"1234-ABCD-5678"}]}"#),
+            Some("1234-ABCD-5678".to_string())
+        );
+        assert_eq!(
+            parse_device_id(r#"{"returnValue":true,"idList":[{"idType":"OTHER","idValue":"skip"},{"idType":"LGUDID","idValue":" lgudid-val "}]}"#),
+            Some("lgudid-val".to_string())
+        );
+    }
+
+    #[test]
+    fn device_id_rejects_empty_error_and_malformed_replies() {
+        for reply in [
+            r#"{"returnValue":true,"idList":[]}"#,
+            r#"{"returnValue":true,"idList":[{"idType":"LGUDID","idValue":""}]}"#,
+            r#"{"returnValue":true,"idList":[{"idType":"LGUDID","idValue":"   "}]}"#,
+            r#"{"returnValue":true,"idList":[{"idType":"OTHER","idValue":"xyz"}]}"#,
+            r#"{"returnValue":false,"errorCode":-1,"errorText":"denied","idList":[{"idType":"LGUDID","idValue":"ignore"}]}"#,
+            r#"{"idList":[{"idType":"LGUDID","idValue":"ignore"}]}"#,
+            r#"{"returnValue":true,"idList":{}}"#,
+            r#"{"returnValue":true,"idList":[{"idType":"LGUDID","idValue":123}]}"#,
+            "",
+            "{",
+            "not json",
+        ] {
+            assert_eq!(parse_device_id(reply), None, "reply={reply:?}");
+        }
     }
 }

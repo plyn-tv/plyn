@@ -131,6 +131,8 @@ pub(crate) fn view_of(state: &PartyState, now_ms: i64, tick: u32, attached: bool
         notice_due: false,
         offered: false,
         line: None,
+        attached,
+        gone: false,
     }
 }
 

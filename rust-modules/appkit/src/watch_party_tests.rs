@@ -140,3 +140,73 @@ fn a_new_line_rises_once_for_its_time_and_the_wait_stays_under_it() {
     shown.follow(&view, 21_000);
     assert_eq!(shown.busy(crate::player_hud::Busy::None), crate::player_hud::Busy::None);
 }
+
+fn person(name: &str, host: bool) -> Person {
+    Person { peer: name.to_lowercase(), name: name.to_owned(), you: false, host, status: None }
+}
+
+fn watching_guest() -> PartyView {
+    PartyView {
+        phase: Phase::Room,
+        code: "K7M-Q2X".to_owned(),
+        people: vec![person("Anna", true), person("Sam", false)],
+        here: Here::Watching,
+        attached: true,
+        ..PartyView::default()
+    }
+}
+
+#[test]
+fn only_a_host_watching_with_others_stops_everyone_by_leaving() {
+    let host = PartyView { host: true, ..watching_guest() };
+    assert!(host.leaving_stops_others());
+    assert!(!watching_guest().leaving_stops_others(), "a guest leaves alone");
+    assert!(!PartyView { attached: false, ..host.clone() }.leaving_stops_others(), "a player on another file is not the room's");
+    assert!(!PartyView { people: vec![person("Anna", true)], ..host.clone() }.leaving_stops_others(), "nobody else is watching");
+    assert!(!PartyView { phase: Phase::Ended(Ending::Ended), ..host }.leaving_stops_others());
+}
+
+#[test]
+fn the_first_view_asks_nothing_and_a_new_mismatch_asks_once() {
+    let mut watch = AskWatch::default();
+    let mismatched = PartyView { here: Here::Mismatch { delta_ms: -134_000 }, attached: false, ..watching_guest() };
+    assert_eq!(watch.follow(&mismatched), None, "a mismatch already there when the player opens is the page's");
+    assert_eq!(watch.follow(&watching_guest()), None);
+    assert_eq!(watch.follow(&mismatched), Some(RoomAsk::Mismatch { delta_ms: -134_000 }));
+    assert_eq!(watch.follow(&mismatched), None, "asked once");
+    let outside = PartyView { phase: Phase::Outside, ..mismatched };
+    let mut fresh = AskWatch::default();
+    fresh.follow(&watching_guest());
+    assert_eq!(fresh.follow(&outside), None, "no room, no question");
+}
+
+#[test]
+fn a_watching_guest_hears_that_the_host_ended_the_room_and_the_host_does_not() {
+    let ended = PartyView { phase: Phase::Ended(Ending::Ended), attached: false, ..PartyView::default() };
+    let mut guest = AskWatch::default();
+    guest.follow(&watching_guest());
+    assert_eq!(guest.follow(&ended), Some(RoomAsk::Ended { by: "Anna".to_owned() }));
+    let mut host = AskWatch::default();
+    host.follow(&PartyView { host: true, ..watching_guest() });
+    assert_eq!(host.follow(&ended), None, "the host ended it");
+    let mut away = AskWatch::default();
+    away.follow(&PartyView { attached: false, ..watching_guest() });
+    assert_eq!(away.follow(&ended), None, "a player on another file has nothing paused");
+    let mut kicked = AskWatch::default();
+    kicked.follow(&watching_guest());
+    assert_eq!(kicked.follow(&PartyView { phase: Phase::Ended(Ending::Kicked), ..ended.clone() }), None);
+}
+
+#[test]
+fn a_room_gone_while_away_asks_to_rejoin_its_code_before_anything_else() {
+    let mut watch = AskWatch::default();
+    watch.follow(&watching_guest());
+    let gone = PartyView { phase: Phase::Ended(Ending::Ended), gone: true, code: "K7M-Q2X".to_owned(), ..PartyView::default() };
+    assert_eq!(watch.follow(&gone), Some(RoomAsk::Gone { code: "K7M-Q2X".to_owned() }));
+    assert_eq!(watch.follow(&gone), None);
+}
+
+#[test]
+fn rejoin_is_asked_as_a_join() {
+    assert_eq!(WatchPartyReq::Rejoin { code: "K7MQ2X".to_owned() }.asked(), Asked::Join);
+}

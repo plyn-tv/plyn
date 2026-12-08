@@ -37,6 +37,11 @@ fn each_request_becomes_its_party_call() {
         step_of(WatchPartyReq::Join { code: "K7MQ2X".to_owned() }),
         Step::Open(Request::Join { code: "K7MQ2X".to_owned(), create: false })
     );
+    assert_eq!(
+        step_of(WatchPartyReq::Rejoin { code: "K7M-Q2X".to_owned() }),
+        Step::Open(Request::Join { code: "K7MQ2X".to_owned(), create: true }),
+        "a rejoin opens the shown code again, made if it is gone"
+    );
     assert_eq!(step_of(WatchPartyReq::Leave), Step::Room(Request::Leave));
     assert_eq!(step_of(WatchPartyReq::End), Step::Room(Request::End));
     assert_eq!(step_of(WatchPartyReq::EveryoneControls(true)), Step::Room(Request::SetControl { mode: Control::Everyone }));

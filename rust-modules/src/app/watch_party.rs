@@ -110,6 +110,8 @@ pub(crate) struct WatchParty {
     position_ms: Option<i64>,
     suspended: bool,
     rejoin: bool,
+    away_in_room: bool,
+    gone: bool,
     landing_ms: i64,
     seek_started: Option<(u64, i64)>,
     room_rate_set: Option<f64>,
@@ -156,6 +158,8 @@ impl WatchParty {
             position_ms: None,
             suspended: false,
             rejoin: false,
+            away_in_room: false,
+            gone: false,
             landing_ms: 0,
             seek_started: None,
             room_rate_set: None,
@@ -236,6 +240,7 @@ impl WatchParty {
             .unwrap_or_default();
         view.failure = self.feed.failure();
         view.line = self.feed.line().cloned();
+        view.gone = self.gone;
         view
     }
 
@@ -248,6 +253,7 @@ impl WatchParty {
     }
 
     pub(crate) fn ask(&mut self, tick: u32, asked: Asked, request: Request) {
+        self.gone = false;
         match self.call(tick, request) {
             Some(call) => self.feed.ask(call, asked),
             None => self.feed.refuse(asked, "no_room"),
@@ -262,6 +268,11 @@ impl WatchParty {
         let outcomes = self.take_outcomes();
         let events = self.take_events();
         let state = self.party.as_ref().map(Party::state);
+        let ended = state.map(super::watch_party_view::phase_of).is_some_and(|phase| matches!(phase, plx_appkit::watch_party::Phase::Ended(_)));
+        if self.away_in_room && (ended || (!self.suspended && self.attached.is_some())) {
+            self.away_in_room = false;
+            self.gone = ended;
+        }
         self.feed.absorb_lines(&outcomes, &events, state, self.now_ms);
         self.feed.absorb(&outcomes);
         for line in super::watch_party_feed::lines(&outcomes, &events, self.state()) {
@@ -341,6 +352,7 @@ impl WatchParty {
     pub(crate) fn background(&mut self, tick: u32) {
         self.suspended = true;
         self.rejoin |= self.attached.is_some();
+        self.away_in_room |= self.attached.is_some();
         self.detach(tick);
     }
 

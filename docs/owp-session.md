@@ -236,7 +236,10 @@ when the guest may control it, and are off otherwise.
 
 Going to the background detaches the player, and nothing attaches again while the app is away. On the return,
 when a player was attached, `ForegroundLifecycle` gets `Rejoin` with the room position plus the viewer's
-offset: the parked session resumes there, paused, with no five-second rewind and no second reload. A profile
+offset: the parked session resumes there, paused, with no five-second rewind and no second reload. A room that
+ends while the app is away, or before the parked session attaches again, sets the view's `gone` until the next
+request. `WatchPartyReq::Rejoin` then joins the room's own code with `create`, so a room made again carries the
+code the others know. The view's `attached` says the room's playback is this player. A profile
 switch, a sign-out, a sign-in and the erasure of local data leave the room; a server switch does not.
 
 ## The interface

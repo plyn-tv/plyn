@@ -451,6 +451,50 @@ mod room_player {
         assert_eq!(fixture(&mut elsewhere).describes.len(), 1, "the next file it opens is");
     }
 
+    fn closed(party: &mut WatchParty, reason: &str) {
+        let (key, _) = fixture(party).opened.last().expect("joined").clone();
+        let closed = format!(r#"{{"type":"closed","reason":"{reason}"}}"#);
+        fixture(party).arrive(Arrival::Net { key, event: NetEvent::Text(closed) });
+    }
+
+    #[test]
+    fn a_room_that_ends_while_away_is_gone_until_the_next_request() {
+        let mut party = rig(Some(BASE));
+        guest_with_choice(&mut party, 1000);
+        let mut player = FakePlayer::on("m1", "11");
+        party.pump_with(1100, &mut player);
+        assert!(party.attached.is_some());
+        assert!(party.view(1100).attached);
+        party.background(1200);
+        closed(&mut party, "ended");
+        party.pump_with(1300, &mut player);
+        party.drain_feed();
+        party.foreground(1400);
+        party.pump_with(1400, &mut player);
+        party.drain_feed();
+        let view = party.view(1400);
+        assert!(view.gone && !view.attached, "{view:?}");
+        party.ask(1500, plx_appkit::watch_party::Asked::Leave, Request::Leave);
+        assert!(!party.view(1500).gone, "a request answers it");
+    }
+
+    #[test]
+    fn a_room_that_ends_after_the_return_is_not_gone() {
+        let mut party = rig(Some(BASE));
+        guest_with_choice(&mut party, 1000);
+        let mut player = FakePlayer::on("m1", "11");
+        party.pump_with(1100, &mut player);
+        party.background(1200);
+        party.foreground(1300);
+        party.pump_with(1400, &mut player);
+        party.drain_feed();
+        assert!(party.attached.is_some(), "the parked session attaches again");
+        closed(&mut party, "ended");
+        party.pump_with(1500, &mut player);
+        party.drain_feed();
+        assert!(!party.view(1500).gone);
+    }
+
     #[test]
     fn a_new_host_is_a_line_and_the_first_one_is_not() {
         use plx_appkit::watch_party::LineKind;

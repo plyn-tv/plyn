@@ -124,13 +124,14 @@ pub enum WatchPartyReq {
     DeclineMismatch,
     SearchAgain,
     AcceptNotice,
+    Rejoin { code: String },
 }
 
 impl WatchPartyReq {
     pub fn asked(&self) -> Asked {
         match self {
             WatchPartyReq::Create => Asked::Create,
-            WatchPartyReq::Join { .. } => Asked::Join,
+            WatchPartyReq::Join { .. } | WatchPartyReq::Rejoin { .. } => Asked::Join,
             WatchPartyReq::Leave => Asked::Leave,
             WatchPartyReq::End => Asked::End,
             WatchPartyReq::EveryoneControls(_) => Asked::Control,
@@ -202,6 +203,8 @@ pub struct PartyView {
     pub notice_due: bool,
     pub offered: bool,
     pub line: Option<RoomLine>,
+    pub attached: bool,
+    pub gone: bool,
 }
 
 pub fn speed_text(permille: i64) -> String {
@@ -226,6 +229,56 @@ pub fn line_text(line: &RoomLine, title: &str) -> String {
         (LineKind::Host { you: false }, Some(name)) => msg::watch_party_line_host(name),
         (LineKind::Host { you: false }, None) => String::new(),
         (LineKind::Forbidden, _) => msg::watch_party_line_forbidden().to_owned(),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RoomAsk {
+    StopForEveryone,
+    Mismatch { delta_ms: i64 },
+    Ended { by: String },
+    Gone { code: String },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Seen {
+    watching: bool,
+    host: bool,
+    host_name: String,
+    mismatch: bool,
+    gone: bool,
+}
+
+impl Seen {
+    fn of(view: &PartyView) -> Seen {
+        Seen {
+            watching: view.in_room() && view.attached,
+            host: view.host,
+            host_name: view.people.iter().find(|person| person.host).map(|person| person.name.clone()).unwrap_or_default(),
+            mismatch: matches!(view.here, Here::Mismatch { .. }),
+            gone: view.gone,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AskWatch {
+    seen: Option<Seen>,
+}
+
+impl AskWatch {
+    pub fn follow(&mut self, view: &PartyView) -> Option<RoomAsk> {
+        let before = self.seen.replace(Seen::of(view))?;
+        if view.gone && !before.gone {
+            return Some(RoomAsk::Gone { code: view.code.clone() });
+        }
+        if before.watching && !before.host && view.phase == Phase::Ended(Ending::Ended) {
+            return Some(RoomAsk::Ended { by: before.host_name });
+        }
+        match view.here {
+            Here::Mismatch { delta_ms } if !before.mismatch && view.in_room() => Some(RoomAsk::Mismatch { delta_ms }),
+            Here::NoMedia | Here::Looking | Here::Watching | Here::Away | Here::NoCopy | Here::Mismatch { .. } => None,
+        }
     }
 }
 
@@ -274,6 +327,10 @@ impl PartyView {
     pub fn waiting_text(&self) -> Option<String> {
         let first = self.waiting_on.first().filter(|_| self.in_room())?;
         Some(plx_os::i18n::msg::watch_party_line_waiting(first))
+    }
+
+    pub fn leaving_stops_others(&self) -> bool {
+        self.in_room() && self.host && self.attached && self.people.len() > 1
     }
 
     pub fn in_room(&self) -> bool {

@@ -53,6 +53,9 @@ pub(crate) fn step_of(request: WatchPartyReq) -> Step {
         WatchPartyReq::DeclineMismatch => Step::Room(Request::DeclineMismatch),
         WatchPartyReq::SearchAgain => Step::Room(Request::ResolveAgain),
         WatchPartyReq::AcceptNotice => Step::Notice,
+        WatchPartyReq::Rejoin { code } => {
+            Step::Open(Request::Join { code: plx_owp::code::normalize(&code).unwrap_or(code), create: true })
+        }
     }
 }
 

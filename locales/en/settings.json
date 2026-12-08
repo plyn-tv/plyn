@@ -1714,5 +1714,13 @@
   "settings.audio.page_copy": {
     "value": "Audio and subtitle language preferences sync with your Plex account. Playback settings belong to each profile.",
     "description": "Sentence beside the Audio & subtitles page when no row has a sentence of its own: the account preferences sync with Plex, the Look group belongs to each profile. Two sentences."
+  },
+  "settings.legal.privacy.store": {
+    "value": "OFFICIAL STORE BUILDS",
+    "description": "Settings, account, onboarding or privacy UI: settings.legal.privacy.store"
+  },
+  "settings.legal.privacy.store_body": {
+    "value": "Free Developer Mode and Homebrew Channel builds carry no trial, paywall or billing code. Official LG Content Store builds (tv.plyn.webos) add a media-server-agnostic 14-day trial and license check.\n\nPlyn never reads LGUDID at launch or while browsing. Only after you accept the first-play trial notice does the television compute a one-way SHA-256 hash (tv_tag) locally; the raw LGUDID never leaves the television. The licensing service (pay.plyn.tv) stores an HMAC-SHA256 (tv_hash) strictly for 14-day trial deduplication and authenticated same-TV slot deduplication during restore, never linked to Plex accounts or viewing history. If you decline, LGUDID is never read and you can still browse or unlock using only the random device key.\n\nThis build stores an Ed25519 device keypair and signed EntitlementLease in DB8 (tv.plyn.webos.storage:1, _id \"plyn.ent\", sealed via keymanager3 \"plyn.store.v1\") and device-scoped 0600 files (entitlement.json, device-key.json). Signing out does not remove your TV license.\n\nPurchases on plyn.tv/go are processed via pay.plyn.tv and Stripe Checkout, with receipts and 6-digit restore codes sent via Resend. Using Deactivate this TV in Settings → Subscription, or Delete all local data in Settings → Privacy & data, signs POST /v1/device/deactivate to release the TV slot and wipes \"plyn.ent\", \"plyn.store.v1\", entitlement.json and device-key.json from this television.",
+    "description": "Settings, account, onboarding or privacy UI: settings.legal.privacy.store_body"
   }
 }

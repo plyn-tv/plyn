@@ -155,8 +155,15 @@ text, consent scrolling and the contribution QR. See `docs/localization.md` for 
 transport HUD rather than a focusable Play/Pause/Stop/FF/RW row. The compliance description belongs
 in `docs/ux-scenario.md`, which is what the checklist tells QA to consult for movement details.
 
-Genuinely N/A: #4 advertisement · #11 BACK UI button · #12 EXIT UI button · #18 terms · #19 sign-up
-(account creation happens on plex.tv) · #23 adult authentication · #24 / #25 payment · #32 colour
+**#24 / #25 — Official Store payment, trial consent, and open-source compliance (`STORE=1`, `tv.plyn.webos`).**
+For free Developer Mode and Homebrew Channel builds (`com.beb.plxnative`), #24 / #25 remain **N/A** (zero paywall, trial, or billing code ships in those builds). For Official Store builds (`STORE=1`, `tv.plyn.webos`), the client, storage, and backend implementation is in place and host/unit tested:
+- **Consent & privacy:** `LGUDID` is never read at launch or while browsing; only explicit acceptance of the first-play trial notice triggers `deviceid/getIDs` and hashes `tv_tag = SHA-256("plyn-tv-v1:" || LGUDID)` locally (Decline leaves `deviceid/getIDs` uncalled and permits free browsing or QR/code unlock via `device_pubkey` alone).
+- **Trial, paywall & unlock:** 14-day media-server-agnostic trial (`tv_hash` HMAC-SHA256 on `pay.plyn.tv`), all 10 playback launch doors and detail ambient previews gated on expiry, QR + pairing code flow via `plyn.tv/go` (Stripe Checkout behind swappable `BillingProvider`, plus Resend OTP / `PLYN-XXXX-XXXX` restore), `TV Unlocked -> Start Watching` unwinding `NavStack` before playback drain, and Settings -> Subscription (`Deactivate this TV`) + Settings -> Privacy & data (`Delete all local data`) synchronously signing `POST /v1/device/deactivate` before local DB8/keymanager/file wipe.
+- **Open-source compliance:** Store Paywall carries LG-QA-safe open-source wording (no `"sideload"` / `"LG Dev Mode"` references) and `.github/workflows/store-package.yml` builds the deterministic GPL-3.0-or-later archive `plyn-store-v<ver>-source.tar.gz` via `ci/prepare-source-release.py --include-store`.
+- **External validation still pending (never claimed cleared by code):** LG Seller Lounge acceptance of the `STORE=1` `requiredACG` native `.ipk` (including `11.2.0` `requiredACG`-only vs `requiredACG` + `requiredPermissions` verification), `3rd Party Billing` / Stripe-via-QR vs Paymentwall approval, and live `pay.plyn.tv` / Stripe / Seller Lounge submission checkpoints are tracked separately in `docs/store-launch-checkpoints.md`.
+
+Genuinely N/A (for `com.beb.plxnative`; #24 / #25 covered above for `STORE=1`): #4 advertisement · #11 BACK UI button · #12 EXIT UI button · #18 terms · #19 sign-up
+(account creation happens on plex.tv) · #23 adult authentication · #24 / #25 payment (`com.beb.plxnative` only) · #32 colour
 keys (unused) · #35 MMRC-only restriction · #42 in-app UI sound control (there is no UI audio) · #44
 full/original screen toggle · #47 live/real-time TV streaming · #48 subtitle appearance settings ·
 #52 DRM.

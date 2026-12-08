@@ -112,6 +112,8 @@ static PRIVACY: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| [
     plx_os::i18n::msg::settings_legal_privacy_processing_body(),
     plx_os::i18n::msg::settings_legal_privacy_uninstall(),
     plx_os::i18n::msg::settings_legal_privacy_uninstall_body(),
+    plx_os::i18n::msg::settings_legal_privacy_store(),
+    plx_os::i18n::msg::settings_legal_privacy_store_body(),
     plx_os::i18n::msg::settings_legal_privacy_contact(),
     plx_os::i18n::msg::settings_legal_privacy_contact_body()
 ].join("\n\n"));
@@ -706,6 +708,10 @@ mod tests {
         // token and, for a PIN-protected profile, a one-way check of the PIN — never the PIN.
         assert!(p.contains("server access token"), "the policy never mentions per-profile offline access");
         assert!(p.contains("PIN"), "the policy never mentions the PIN check");
+        // Official Store builds disclose hashed LGUDID, DB8 `"plyn.ent"`, and `/v1/device/deactivate`.
+        for store_claim in ["OFFICIAL STORE BUILDS", "LGUDID", "\"plyn.ent\"", "/v1/device/deactivate"] {
+            assert!(p.contains(store_claim), "the policy never mentions Store claim {store_claim:?}");
+        }
     }
 
     #[test]

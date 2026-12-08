@@ -1485,11 +1485,17 @@ pub(crate) fn player_overlay_conforms() -> plx_ui::a11y::Namespaces {
         OverlayKind::More { page: None },
         OverlayKind::More { page: Some(MorePage::Quality) },
         OverlayKind::Timing,
+        OverlayKind::WatchParty,
     ] {
         let page = PlayerOverlayScreen::new(&ps, plx_data::stores::metadata::MetadataStore::default().view(), ENTRY, kind);
         let cx = cx();
         namespaces.push(conform::<TestHost, _>(&page, &cx));
     }
+    let mut inputs = crate::registry::ScreenInputs::default();
+    inputs.watch_party = std::sync::Arc::new(party(true, 2));
+    let meta = plx_data::stores::metadata::MetadataStore::default();
+    let room = PlayerOverlayScreen::new_captured(&ps, meta.view(), ENTRY, OverlayKind::WatchParty, false, None, Vec::new(), &inputs);
+    namespaces.push(conform::<TestHost, _>(&room, &cx()));
     namespaces
 }
 

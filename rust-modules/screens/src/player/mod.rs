@@ -1431,6 +1431,7 @@ impl PlayerScreen {
         self.repair_alert.open_card(card.title, card.paragraphs, card.answers);
         self.room_ask = Some(ask);
         Self::repair_focus(fx, GROUP_REPAIR);
+        fx.invalidate(plx_machine::present::Provenance::Input);
     }
     fn leave<H: AppLike>(&mut self, fx: &mut Effects<'_, H>) {
         if self.room_view.leaving_stops_others() && !self.repair_alert.visible() {
@@ -6563,6 +6564,40 @@ mod repair_confirmation_tests {
         assert_eq!(page.repair_alert.answers(), plx_ui::decision_alert::Answers::One);
         assert!(page.repair_alert.body_for_test()[0].contains("7:26"), "{:?}", page.repair_alert.body_for_test());
         assert!(deliver(&mut page, &ps, Some(REPAIR_CANCEL), ScreenEvent::PressCommit(PressId(1))).is_empty());
+    }
+
+    fn repaints(page: &mut PlayerScreen, ps: &plx_media::route::PlaybackSession, ev: ScreenEvent<TestHost>) -> bool {
+        super::overlay_tests::publish_presentation_fixture(super::overlay_tests::presentation_fixture(ps));
+        let mut out = Vec::new();
+        let mut present = plx_machine::present::Present::new();
+        let before = present.damage_epoch();
+        page.step(&ev, &context(ps, None), &mut Effects::new(&mut out, MachineId::Instance(InstanceId(1)), &mut present));
+        present.damage_epoch() != before
+    }
+
+    #[test]
+    fn a_question_the_room_raises_is_painted_the_frame_it_opens() {
+        let _g = plx_base::testlock::serial();
+        let ps = plx_media::route::PlaybackSession::IDLE;
+        plx_media::route::reset_player_control_for_test(&ps);
+        super::overlay_tests::publish_party_fixture(room(false));
+        let mut page = PlayerScreen::new(EntryId(1), plx_appkit::player_hud::loaded::classic_for_test());
+        deliver(&mut page, &ps, None, tick(16));
+        assert!(!repaints(&mut page, &ps, tick(24)), "a quiet tick paints nothing");
+        super::overlay_tests::publish_party_fixture(plx_appkit::watch_party::PartyView {
+            phase: plx_appkit::watch_party::Phase::Ended(plx_appkit::watch_party::Ending::Ended),
+            ..plx_appkit::watch_party::PartyView::default()
+        });
+        assert!(repaints(&mut page, &ps, tick(32)), "the room's end");
+        assert!(page.repair_alert.visible());
+
+        let mut panel = PlayerScreen::new(EntryId(1), plx_appkit::player_hud::loaded::classic_for_test());
+        super::overlay_tests::publish_party_fixture(room(true));
+        deliver(&mut panel, &ps, None, tick(16));
+        assert!(!repaints(&mut panel, &ps, tick(24)));
+        let ask = ScreenEvent::App(AppMsg::PlayerAskRoom(plx_appkit::watch_party::RoomAsk::Notice));
+        assert!(repaints(&mut panel, &ps, ask), "a question the room panel hands over");
+        assert!(panel.repair_alert.visible());
     }
 
     #[test]

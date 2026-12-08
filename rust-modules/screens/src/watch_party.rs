@@ -576,6 +576,7 @@ pub struct JoinPage {
     entry: EntryId,
     form: FormTable<CodeRow, (), SettingsPage>,
     raised: bool,
+    left: bool,
     sent: Option<String>,
     shown: Option<Failure>,
     stale: bool,
@@ -588,7 +589,17 @@ impl JoinPage {
         let mut form = FormTable::page(BAND);
         form.set(code_form(), None);
         form.table.list_focused = false;
-        Self { entry, form, raised: false, sent: None, shown: None, stale: false, flash_s: 0.0, state: JoinState::default() }
+        Self {
+            entry,
+            form,
+            raised: false,
+            left: false,
+            sent: None,
+            shown: None,
+            stale: false,
+            flash_s: 0.0,
+            state: JoinState::default(),
+        }
     }
 
     fn boxes_at(&self) -> (f32, f32) {
@@ -616,10 +627,14 @@ impl JoinPage {
     }
 
     fn landed(&mut self, view: &PartyView, fx: &mut Effects<'_, InnerHost>) {
+        if self.left {
+            return;
+        }
         if view.in_room() {
             if self.state.typing {
                 self.keyboard(false, fx);
             }
+            self.left = true;
             fx.push(Fx::Nav(NavOp::Pop));
             return;
         }

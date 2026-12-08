@@ -207,3 +207,43 @@ mod room_page {
         assert_eq!(room::person_label(&room(false, Here::Away).people[0]), msg::watch_party_you("Sam"));
     }
 }
+
+mod join_page {
+    use super::*;
+    use plx_appkit::watch_party::Here;
+    use plx_machine::machine::{FocusRead, PressRead, Tick};
+    use plx_machine::present::Present;
+    use plx_ui::fixture::FixtureMeasure;
+
+    fn pops_over(view: PartyView, ticks: usize) -> usize {
+        static MEASURE: FixtureMeasure = FixtureMeasure;
+        let mut inputs = crate::registry::publication_fixture().clone();
+        inputs.watch_party = std::sync::Arc::new(view);
+        let inputs: &'static crate::registry::ScreenInputs = Box::leak(Box::new(inputs));
+        let cx = Cx {
+            views: crate::registry::InnerViews::new(plx_data::stores::browse::DirectoryView::empty_for_test(), inputs),
+            tick: Tick::default(),
+            measure: &MEASURE,
+            press: PressRead::default(),
+            modal: Default::default(),
+            page_image: Default::default(),
+            hold_hint: Default::default(),
+            focus: FocusRead::default(),
+            owner: plx_machine::machine::InputOwner::Entry(EntryId(0)),
+        };
+        let mut page = JoinPage::new(EntryId(0));
+        let mut out = Vec::new();
+        let mut present = Present::new();
+        for _ in 0..ticks {
+            let mut fx = Effects::new(&mut out, MachineId::Instance(InstanceId(0)), &mut present);
+            page.step(&ScreenEvent::Tick(Tick { ms: 16, dt_us: 16_000 }), &cx, &mut fx);
+        }
+        out.iter().filter(|stamped| matches!(stamped.fx, Fx::Nav(NavOp::Pop))).count()
+    }
+
+    #[test]
+    fn landing_in_the_room_leaves_the_join_page_once_while_it_is_still_on_screen() {
+        assert_eq!(pops_over(super::room_page::room(false, Here::Away), 3), 1);
+        assert_eq!(pops_over(outside(), 3), 0);
+    }
+}

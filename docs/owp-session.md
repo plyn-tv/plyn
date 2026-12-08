@@ -305,6 +305,15 @@ for a local press (`LineShown::follow`), and a line already there when the playe
 waits on someone, the slot says "Waiting for Anna…" once no line is up, and the HUD shows the transport spinner
 (`LineShown::busy`). A refused press is the HUD's alone: it neither sets nor clears the page's failure.
 
+The player asks the room's questions on its one decision card, the repair confirmation's (`player/room_ask.rs`),
+raised by `AskWatch`, which never asks on the first view it sees, and held back while a repair question is up.
+The host's Back or Stop, while others watch the room's playback with them (`PartyView::leaving_stops_others`),
+asks "Stop for everyone?" first: Keep watching is seated, Leave exits. A new mismatch asks Don't play or Play
+anyway; Play anyway accepts the copy and opens it as Watch with the room does once the view says it is chosen. A
+guest watching with the room when the host ends it is paused and told where, with one OK. A room gone while away
+offers Not now or Rejoin. The decline is always on the left, and the hint under a question is its note. The kind
+of question is not in the player's canonical state, as the room's line is not: no recording has a room.
+
 The pieces the pages share with the rest of the app sit in `plx_ui`: `error_flash`, the wrong-PIN blink the
 profile pad already had (1.4 s, four lit halves, `DANGER` dimmed to 0.16 between them), now read by the pad and
 the room code alike; `code_boxes`, the six boxes of a room code in two threes around a dash, the caret's box

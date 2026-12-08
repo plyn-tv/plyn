@@ -167,6 +167,12 @@ pub(super) fn retained_inputs_fixture() -> &'static crate::registry::ScreenInput
     INPUTS.with(|current| current.get())
 }
 
+pub(super) fn publish_party_fixture(view: plx_appkit::watch_party::PartyView) {
+    let mut inputs = INPUTS.with(|current| current.get().clone());
+    inputs.watch_party = std::sync::Arc::new(view);
+    INPUTS.with(|current| current.set(Box::leak(Box::new(inputs))));
+}
+
 pub(super) fn publish_presentation_fixture(presentation: plx_appkit::player_hud::Presentation) {
     let mut inputs = INPUTS.with(|current| current.get().clone());
     inputs.player_presentation = presentation;

@@ -81,5 +81,22 @@
   "watch_party.line_host": "{name} теперь организатор",
   "watch_party.line_host_you": "Теперь вы — организатор",
   "watch_party.line_forbidden": "Управлять воспроизведением может только организатор",
-  "watch_party.line_waiting": "Ожидание: {name}…"
+  "watch_party.line_waiting": "Ожидание: {name}…",
+  "watch_party.stop_title": "Остановить для всех?",
+  "watch_party.stop_body": "Вы — организатор. Если выйти из воспроизведения, «{title}» остановится у всех в комнате.",
+  "watch_party.stop_body_untitled": "Вы — организатор. Если выйти из воспроизведения, оно остановится у всех в комнате.",
+  "watch_party.stop_note": "Чтобы оно продолжилось, сначала сделайте организатором другого участника.",
+  "watch_party.stop_keep": "Смотреть дальше",
+  "watch_party.stop_leave": "Выйти",
+  "watch_party.mismatch_title": "Ваша копия другой длины",
+  "watch_party.mismatch_shorter": "Ваша ближайшая копия на {delta} короче видео комнаты. Возможно, это другая версия.",
+  "watch_party.mismatch_longer": "Ваша ближайшая копия на {delta} длиннее видео комнаты. Возможно, это другая версия.",
+  "watch_party.ended_title": "Организатор завершил комнату",
+  "watch_party.ended_body": "{name} завершает Watch Party. Воспроизведение приостановлено на {position}.",
+  "watch_party.ended_body_room": "Watch Party завершена. Воспроизведение приостановлено на {position}.",
+  "watch_party.ended_ok": "ОК",
+  "watch_party.gone_title": "Комнаты больше нет",
+  "watch_party.gone_body": "Комната {code} завершилась, пока Plyn был в фоне.",
+  "watch_party.gone_note": "«Вернуться» откроет комнату с тем же кодом, чтобы остальные снова вас нашли.",
+  "watch_party.rejoin": "Вернуться"
 }

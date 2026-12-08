@@ -79,5 +79,22 @@
   "watch_party.line_host": "{name} ist jetzt der Host",
   "watch_party.line_host_you": "Du bist jetzt der Host",
   "watch_party.line_forbidden": "Nur der Host kann die Wiedergabe steuern",
-  "watch_party.line_waiting": "Warten auf {name} …"
+  "watch_party.line_waiting": "Warten auf {name} …",
+  "watch_party.stop_title": "Für alle beenden?",
+  "watch_party.stop_body": "Du bist der Host. Wenn du die Wiedergabe verlässt, endet {title} für alle im Raum.",
+  "watch_party.stop_body_untitled": "Du bist der Host. Wenn du die Wiedergabe verlässt, endet sie für alle im Raum.",
+  "watch_party.stop_note": "Damit sie weiterläuft, mache zuerst jemand anderen zum Host.",
+  "watch_party.stop_keep": "Weiter ansehen",
+  "watch_party.stop_leave": "Verlassen",
+  "watch_party.mismatch_title": "Deine Kopie hat eine andere Länge",
+  "watch_party.mismatch_shorter": "Deine passendste Kopie ist {delta} kürzer als das Video des Raums. Es kann eine andere Fassung sein.",
+  "watch_party.mismatch_longer": "Deine passendste Kopie ist {delta} länger als das Video des Raums. Es kann eine andere Fassung sein.",
+  "watch_party.ended_title": "Der Host hat den Raum beendet",
+  "watch_party.ended_body": "{name} hat die Watch Party beendet. Die Wiedergabe ist bei {position} pausiert.",
+  "watch_party.ended_body_room": "Die Watch Party ist beendet. Die Wiedergabe ist bei {position} pausiert.",
+  "watch_party.ended_ok": "OK",
+  "watch_party.gone_title": "Der Raum ist weg",
+  "watch_party.gone_body": "Der Raum {code} wurde beendet, während Plyn im Hintergrund war.",
+  "watch_party.gone_note": "Erneut beitreten öffnet einen Raum mit demselben Code, damit die anderen dich wiederfinden.",
+  "watch_party.rejoin": "Erneut beitreten"
 }

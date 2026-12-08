@@ -80,5 +80,22 @@
   "watch_party.line_host": "{name} ara és l'amfitrió",
   "watch_party.line_host_you": "Ara ets l'amfitrió",
   "watch_party.line_forbidden": "Només l'amfitrió pot controlar la reproducció",
-  "watch_party.line_waiting": "S'està esperant {name}…"
+  "watch_party.line_waiting": "S'està esperant {name}…",
+  "watch_party.stop_title": "Vols aturar-ho per a tothom?",
+  "watch_party.stop_body": "Ets l'amfitrió. Si surts de la reproducció, {title} s'atura per a tothom a la sala.",
+  "watch_party.stop_body_untitled": "Ets l'amfitrió. Si surts de la reproducció, s'atura per a tothom a la sala.",
+  "watch_party.stop_note": "Perquè continuï, primer fes amfitrió algú altre.",
+  "watch_party.stop_keep": "Continua mirant",
+  "watch_party.stop_leave": "Surt",
+  "watch_party.mismatch_title": "La teva còpia té una altra durada",
+  "watch_party.mismatch_shorter": "La teva còpia més propera dura {delta} menys que el vídeo de la sala. Pot ser un altre muntatge o versió.",
+  "watch_party.mismatch_longer": "La teva còpia més propera dura {delta} més que el vídeo de la sala. Pot ser un altre muntatge o versió.",
+  "watch_party.ended_title": "L'amfitrió ha acabat la sala",
+  "watch_party.ended_body": "{name} ha acabat la Watch Party. La reproducció està en pausa a {position}.",
+  "watch_party.ended_body_room": "La Watch Party ha acabat. La reproducció està en pausa a {position}.",
+  "watch_party.ended_ok": "D'acord",
+  "watch_party.gone_title": "La sala ja no existeix",
+  "watch_party.gone_body": "La sala {code} ha acabat mentre Plyn era en segon pla.",
+  "watch_party.gone_note": "Torna-hi obre una sala amb el mateix codi, perquè els altres et retrobin.",
+  "watch_party.rejoin": "Torna-hi"
 }

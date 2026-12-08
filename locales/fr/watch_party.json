@@ -80,5 +80,22 @@
   "watch_party.line_host": "{name} est maintenant l’hôte",
   "watch_party.line_host_you": "Vous êtes maintenant l’hôte",
   "watch_party.line_forbidden": "Seul l’hôte peut contrôler la lecture",
-  "watch_party.line_waiting": "En attente de {name}…"
+  "watch_party.line_waiting": "En attente de {name}…",
+  "watch_party.stop_title": "Arrêter pour tout le monde ?",
+  "watch_party.stop_body": "Vous êtes l’hôte. Quitter la lecture arrête {title} pour tout le salon.",
+  "watch_party.stop_body_untitled": "Vous êtes l’hôte. Quitter la lecture l’arrête pour tout le salon.",
+  "watch_party.stop_note": "Pour qu’elle continue, faites d’abord de quelqu’un d’autre l’hôte.",
+  "watch_party.stop_keep": "Continuer à regarder",
+  "watch_party.stop_leave": "Quitter",
+  "watch_party.mismatch_title": "Votre copie n’a pas la même durée",
+  "watch_party.mismatch_shorter": "Votre copie la plus proche dure {delta} de moins que la vidéo du salon. Il peut s’agir d’un autre montage ou d’une autre version.",
+  "watch_party.mismatch_longer": "Votre copie la plus proche dure {delta} de plus que la vidéo du salon. Il peut s’agir d’un autre montage ou d’une autre version.",
+  "watch_party.ended_title": "L’hôte a fermé le salon",
+  "watch_party.ended_body": "{name} a terminé la Watch Party. La lecture est en pause à {position}.",
+  "watch_party.ended_body_room": "La Watch Party est terminée. La lecture est en pause à {position}.",
+  "watch_party.ended_ok": "OK",
+  "watch_party.gone_title": "Le salon n’existe plus",
+  "watch_party.gone_body": "Le salon {code} a été fermé pendant que Plyn était en arrière-plan.",
+  "watch_party.gone_note": "Rejoindre ouvre un salon avec le même code, pour que les autres vous retrouvent.",
+  "watch_party.rejoin": "Rejoindre"
 }

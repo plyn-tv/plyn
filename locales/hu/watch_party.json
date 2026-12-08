@@ -79,5 +79,22 @@
   "watch_party.line_host": "{name} lett a házigazda",
   "watch_party.line_host_you": "Mostantól ön a házigazda",
   "watch_party.line_forbidden": "Csak a házigazda vezérelheti a lejátszást",
-  "watch_party.line_waiting": "Várakozás: {name}…"
+  "watch_party.line_waiting": "Várakozás: {name}…",
+  "watch_party.stop_title": "Leállítja mindenkinek?",
+  "watch_party.stop_body": "Ön a házigazda. Ha kilép a lejátszásból, a(z) {title} mindenkinek leáll a szobában.",
+  "watch_party.stop_body_untitled": "Ön a házigazda. Ha kilép a lejátszásból, mindenkinek leáll a szobában.",
+  "watch_party.stop_note": "Ha azt szeretné, hogy menjen tovább, előbb tegyen meg mást házigazdának.",
+  "watch_party.stop_keep": "Nézem tovább",
+  "watch_party.stop_leave": "Kilépés",
+  "watch_party.mismatch_title": "A példánya más hosszúságú",
+  "watch_party.mismatch_shorter": "A legközelebbi példánya {delta} rövidebb a szoba videójánál. Lehet, hogy másik vágás vagy változat.",
+  "watch_party.mismatch_longer": "A legközelebbi példánya {delta} hosszabb a szoba videójánál. Lehet, hogy másik vágás vagy változat.",
+  "watch_party.ended_title": "A házigazda bezárta a szobát",
+  "watch_party.ended_body": "{name} befejezte a Watch Partyt. A lejátszás szünetel ennél: {position}.",
+  "watch_party.ended_body_room": "A Watch Party véget ért. A lejátszás szünetel ennél: {position}.",
+  "watch_party.ended_ok": "OK",
+  "watch_party.gone_title": "A szoba megszűnt",
+  "watch_party.gone_body": "A(z) {code} szoba megszűnt, amíg a Plyn a háttérben volt.",
+  "watch_party.gone_note": "Az újracsatlakozás ugyanazzal a kóddal nyit szobát, így a többiek újra megtalálják.",
+  "watch_party.rejoin": "Újracsatlakozás"
 }

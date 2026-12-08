@@ -80,5 +80,22 @@
   "watch_party.line_host": "{name} je sada domaćin",
   "watch_party.line_host_you": "Sada ste vi domaćin",
   "watch_party.line_forbidden": "Samo domaćin može upravljati reprodukcijom",
-  "watch_party.line_waiting": "Čeka se {name}…"
+  "watch_party.line_waiting": "Čeka se {name}…",
+  "watch_party.stop_title": "Zaustaviti za sve?",
+  "watch_party.stop_body": "Vi ste domaćin. Ako napustite reprodukciju, {title} se zaustavlja za sve u sobi.",
+  "watch_party.stop_body_untitled": "Vi ste domaćin. Ako napustite reprodukciju, zaustavlja se za sve u sobi.",
+  "watch_party.stop_note": "Da bi se nastavila, najprije postavite nekog drugog za domaćina.",
+  "watch_party.stop_keep": "Nastavi gledati",
+  "watch_party.stop_leave": "Napusti",
+  "watch_party.mismatch_title": "Vaša kopija drukčije traje",
+  "watch_party.mismatch_shorter": "Vaša najbliža kopija {delta} je kraća od videozapisa sobe. Možda je druga verzija.",
+  "watch_party.mismatch_longer": "Vaša najbliža kopija {delta} je dulja od videozapisa sobe. Možda je druga verzija.",
+  "watch_party.ended_title": "Domaćin je završio sobu",
+  "watch_party.ended_body": "{name} je završio Watch Party. Reprodukcija je pauzirana na {position}.",
+  "watch_party.ended_body_room": "Watch Party je završen. Reprodukcija je pauzirana na {position}.",
+  "watch_party.ended_ok": "U redu",
+  "watch_party.gone_title": "Soba više ne postoji",
+  "watch_party.gone_body": "Soba {code} završila je dok je Plyn bio u pozadini.",
+  "watch_party.gone_note": "Ponovno pridruživanje otvara sobu s istim kodom, da vas ostali opet pronađu.",
+  "watch_party.rejoin": "Pridruži se ponovno"
 }

@@ -80,5 +80,22 @@
   "watch_party.line_host": "{name} é agora o anfitrião",
   "watch_party.line_host_you": "É agora o anfitrião",
   "watch_party.line_forbidden": "Só o anfitrião pode controlar a reprodução",
-  "watch_party.line_waiting": "A aguardar {name}…"
+  "watch_party.line_waiting": "A aguardar {name}…",
+  "watch_party.stop_title": "Parar para todos?",
+  "watch_party.stop_body": "É o anfitrião. Sair da reprodução para {title} para todos na sala.",
+  "watch_party.stop_body_untitled": "É o anfitrião. Sair da reprodução para-a para todos na sala.",
+  "watch_party.stop_note": "Para que continue, torne primeiro outra pessoa anfitriã.",
+  "watch_party.stop_keep": "Continuar a ver",
+  "watch_party.stop_leave": "Sair",
+  "watch_party.mismatch_title": "A sua cópia tem outra duração",
+  "watch_party.mismatch_shorter": "A sua cópia mais próxima é {delta} mais curta do que o vídeo da sala. Pode ser outra montagem ou versão.",
+  "watch_party.mismatch_longer": "A sua cópia mais próxima é {delta} mais longa do que o vídeo da sala. Pode ser outra montagem ou versão.",
+  "watch_party.ended_title": "O anfitrião terminou a sala",
+  "watch_party.ended_body": "{name} terminou a Watch Party. A reprodução está em pausa em {position}.",
+  "watch_party.ended_body_room": "A Watch Party terminou. A reprodução está em pausa em {position}.",
+  "watch_party.ended_ok": "OK",
+  "watch_party.gone_title": "A sala já não existe",
+  "watch_party.gone_body": "A sala {code} terminou enquanto o Plyn estava em segundo plano.",
+  "watch_party.gone_note": "Voltar a entrar abre uma sala com o mesmo código, para que os outros o encontrem.",
+  "watch_party.rejoin": "Voltar a entrar"
 }

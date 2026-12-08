@@ -81,5 +81,22 @@
   "watch_party.line_host": "{name} цяпер арганізатар",
   "watch_party.line_host_you": "Цяпер вы — арганізатар",
   "watch_party.line_forbidden": "Кіраваць прайграваннем можа толькі арганізатар",
-  "watch_party.line_waiting": "Чаканне: {name}…"
+  "watch_party.line_waiting": "Чаканне: {name}…",
+  "watch_party.stop_title": "Спыніць для ўсіх?",
+  "watch_party.stop_body": "Вы — арганізатар. Калі выйсці з прайгравання, «{title}» спыніцца ва ўсіх у пакоі.",
+  "watch_party.stop_body_untitled": "Вы — арганізатар. Калі выйсці з прайгравання, яно спыніцца ва ўсіх у пакоі.",
+  "watch_party.stop_note": "Каб яно працягвалася, спачатку зрабіце арганізатарам іншага ўдзельніка.",
+  "watch_party.stop_keep": "Глядзець далей",
+  "watch_party.stop_leave": "Выйсці",
+  "watch_party.mismatch_title": "Ваша копія іншай даўжыні",
+  "watch_party.mismatch_shorter": "Ваша бліжэйшая копія на {delta} карацейшая за відэа пакоя. Магчыма, гэта іншая версія.",
+  "watch_party.mismatch_longer": "Ваша бліжэйшая копія на {delta} даўжэйшая за відэа пакоя. Магчыма, гэта іншая версія.",
+  "watch_party.ended_title": "Арганізатар завяршыў пакой",
+  "watch_party.ended_body": "{name} завяршае Watch Party. Прайграванне прыпынена на {position}.",
+  "watch_party.ended_body_room": "Watch Party завершана. Прайграванне прыпынена на {position}.",
+  "watch_party.ended_ok": "ОК",
+  "watch_party.gone_title": "Пакоя больш няма",
+  "watch_party.gone_body": "Пакой {code} завяршыўся, пакуль Plyn быў у фоне.",
+  "watch_party.gone_note": "«Вярнуцца» адкрые пакой з тым жа кодам, каб астатнія зноў вас знайшлі.",
+  "watch_party.rejoin": "Вярнуцца"
 }

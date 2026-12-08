@@ -79,5 +79,22 @@
   "watch_party.line_host": "{name} is nu de host",
   "watch_party.line_host_you": "Jij bent nu de host",
   "watch_party.line_forbidden": "Alleen de host kan het afspelen bedienen",
-  "watch_party.line_waiting": "Wachten op {name}…"
+  "watch_party.line_waiting": "Wachten op {name}…",
+  "watch_party.stop_title": "Voor iedereen stoppen?",
+  "watch_party.stop_body": "Jij bent de host. Als je het afspelen verlaat, stopt {title} voor iedereen in de kamer.",
+  "watch_party.stop_body_untitled": "Jij bent de host. Als je het afspelen verlaat, stopt het voor iedereen in de kamer.",
+  "watch_party.stop_note": "Maak eerst iemand anders host als het moet doorgaan.",
+  "watch_party.stop_keep": "Blijven kijken",
+  "watch_party.stop_leave": "Verlaten",
+  "watch_party.mismatch_title": "Je kopie heeft een andere lengte",
+  "watch_party.mismatch_shorter": "Je dichtstbijzijnde kopie is {delta} korter dan de video van de kamer. Het kan een andere versie zijn.",
+  "watch_party.mismatch_longer": "Je dichtstbijzijnde kopie is {delta} langer dan de video van de kamer. Het kan een andere versie zijn.",
+  "watch_party.ended_title": "De host heeft de kamer beëindigd",
+  "watch_party.ended_body": "{name} heeft de Watch Party beëindigd. Het afspelen is gepauzeerd op {position}.",
+  "watch_party.ended_body_room": "De Watch Party is beëindigd. Het afspelen is gepauzeerd op {position}.",
+  "watch_party.ended_ok": "OK",
+  "watch_party.gone_title": "De kamer bestaat niet meer",
+  "watch_party.gone_body": "Kamer {code} is beëindigd terwijl Plyn op de achtergrond stond.",
+  "watch_party.gone_note": "Opnieuw deelnemen opent een kamer met dezelfde code, zodat de anderen je terugvinden.",
+  "watch_party.rejoin": "Opnieuw deelnemen"
 }

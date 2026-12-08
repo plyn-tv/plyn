@@ -376,5 +376,92 @@
     "args": {
       "name": "str"
     }
+  },
+  "watch_party.stop_title": {
+    "value": "Stop for everyone?",
+    "description": "Title of the question when the host presses Back in the player while others watch with them."
+  },
+  "watch_party.stop_body": {
+    "value": "You're the host. Leaving playback stops {title} for everyone in the room.",
+    "description": "Body of that question. {title} is the name of what is playing.",
+    "args": {
+      "title": "str"
+    }
+  },
+  "watch_party.stop_body_untitled": {
+    "value": "You're the host. Leaving playback stops it for everyone in the room.",
+    "description": "Body of that question when the title is not known."
+  },
+  "watch_party.stop_note": {
+    "value": "To leave it playing, make someone else the host first.",
+    "description": "The question's last line, a hint in a quieter ink."
+  },
+  "watch_party.stop_keep": {
+    "value": "Keep watching",
+    "description": "The answer that stays in the player."
+  },
+  "watch_party.stop_leave": {
+    "value": "Leave",
+    "description": "The answer that leaves the player and stops playback for the room."
+  },
+  "watch_party.mismatch_title": {
+    "value": "Your copy is a different length",
+    "description": "Title of the question in the player when the viewer's closest copy of the room's title has another length."
+  },
+  "watch_party.mismatch_shorter": {
+    "value": "Your closest copy is {delta} shorter than the room's video. It may be another cut or version.",
+    "description": "Body of that question. {delta} is a length like 2:14.",
+    "args": {
+      "delta": "str"
+    }
+  },
+  "watch_party.mismatch_longer": {
+    "value": "Your closest copy is {delta} longer than the room's video. It may be another cut or version.",
+    "description": "Body of that question. {delta} is a length like 2:14.",
+    "args": {
+      "delta": "str"
+    }
+  },
+  "watch_party.ended_title": {
+    "value": "The host ended the room",
+    "description": "Title of the notice in the player when the host ended the Watch Party."
+  },
+  "watch_party.ended_body": {
+    "value": "{name} ended the Watch Party. Playback is paused at {position}.",
+    "description": "Body of that notice. {name} is the host, {position} a time like 7:26.",
+    "args": {
+      "name": "str",
+      "position": "str"
+    }
+  },
+  "watch_party.ended_body_room": {
+    "value": "The Watch Party ended. Playback is paused at {position}.",
+    "description": "Body of that notice when the host's name is not known. {position} is a time like 7:26.",
+    "args": {
+      "position": "str"
+    }
+  },
+  "watch_party.ended_ok": {
+    "value": "OK",
+    "description": "The notice's one answer."
+  },
+  "watch_party.gone_title": {
+    "value": "The room is gone",
+    "description": "Title of the question in the player when the room ended while the app was in the background."
+  },
+  "watch_party.gone_body": {
+    "value": "Room {code} ended while Plyn was in the background.",
+    "description": "Body of that question. {code} is the room code, like K7M-Q2X.",
+    "args": {
+      "code": "str"
+    }
+  },
+  "watch_party.gone_note": {
+    "value": "Rejoin opens a room with the same code, so the others can find you again.",
+    "description": "The question's last line, in a quieter ink."
+  },
+  "watch_party.rejoin": {
+    "value": "Rejoin",
+    "description": "The answer that opens a room with the same code again."
   }
 }

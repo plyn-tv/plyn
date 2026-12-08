@@ -79,5 +79,22 @@
   "watch_party.line_host": "{name} tani është organizatori",
   "watch_party.line_host_you": "Tani ti je organizatori",
   "watch_party.line_forbidden": "Vetëm organizatori mund të kontrollojë luajtjen",
-  "watch_party.line_waiting": "Në pritje të {name}…"
+  "watch_party.line_waiting": "Në pritje të {name}…",
+  "watch_party.stop_title": "Të ndalet për të gjithë?",
+  "watch_party.stop_body": "Ti je organizatori. Nëse del nga luajtja, {title} ndalet për të gjithë në dhomë.",
+  "watch_party.stop_body_untitled": "Ti je organizatori. Nëse del nga luajtja, ajo ndalet për të gjithë në dhomë.",
+  "watch_party.stop_note": "Që të vazhdojë, bëj fillimisht dikë tjetër organizator.",
+  "watch_party.stop_keep": "Vazhdo të shikosh",
+  "watch_party.stop_leave": "Dil",
+  "watch_party.mismatch_title": "Kopja jote ka kohëzgjatje tjetër",
+  "watch_party.mismatch_shorter": "Kopja jote më e afërt është {delta} më e shkurtër se videoja e dhomës. Mund të jetë një version tjetër.",
+  "watch_party.mismatch_longer": "Kopja jote më e afërt është {delta} më e gjatë se videoja e dhomës. Mund të jetë një version tjetër.",
+  "watch_party.ended_title": "Organizatori e mbylli dhomën",
+  "watch_party.ended_body": "{name} e mbylli Watch Party. Luajtja është ndalur te {position}.",
+  "watch_party.ended_body_room": "Watch Party mbaroi. Luajtja është ndalur te {position}.",
+  "watch_party.ended_ok": "OK",
+  "watch_party.gone_title": "Dhoma nuk ekziston më",
+  "watch_party.gone_body": "Dhoma {code} u mbyll ndërsa Plyn ishte në sfond.",
+  "watch_party.gone_note": "Rihyr hap një dhomë me të njëjtin kod, që të tjerët të të gjejnë sërish.",
+  "watch_party.rejoin": "Rihyr"
 }

@@ -80,5 +80,22 @@
   "watch_party.line_host": "{name} ahora es el anfitrión",
   "watch_party.line_host_you": "Ahora eres el anfitrión",
   "watch_party.line_forbidden": "Solo el anfitrión puede controlar la reproducción",
-  "watch_party.line_waiting": "Esperando a {name}…"
+  "watch_party.line_waiting": "Esperando a {name}…",
+  "watch_party.stop_title": "¿Detener para todos?",
+  "watch_party.stop_body": "Eres el anfitrión. Si sales de la reproducción, {title} se detiene para todos en la sala.",
+  "watch_party.stop_body_untitled": "Eres el anfitrión. Si sales de la reproducción, se detiene para todos en la sala.",
+  "watch_party.stop_note": "Para que siga, haz anfitrión a otra persona antes.",
+  "watch_party.stop_keep": "Seguir viendo",
+  "watch_party.stop_leave": "Salir",
+  "watch_party.mismatch_title": "Tu copia tiene otra duración",
+  "watch_party.mismatch_shorter": "Tu copia más cercana dura {delta} menos que el vídeo de la sala. Puede ser otro montaje o versión.",
+  "watch_party.mismatch_longer": "Tu copia más cercana dura {delta} más que el vídeo de la sala. Puede ser otro montaje o versión.",
+  "watch_party.ended_title": "El anfitrión cerró la sala",
+  "watch_party.ended_body": "{name} terminó la Watch Party. La reproducción está en pausa en {position}.",
+  "watch_party.ended_body_room": "La Watch Party terminó. La reproducción está en pausa en {position}.",
+  "watch_party.ended_ok": "Aceptar",
+  "watch_party.gone_title": "La sala ya no existe",
+  "watch_party.gone_body": "La sala {code} terminó mientras Plyn estaba en segundo plano.",
+  "watch_party.gone_note": "Volver a unirse abre una sala con el mismo código para que los demás te encuentren.",
+  "watch_party.rejoin": "Volver a unirse"
 }

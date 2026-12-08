@@ -285,7 +285,7 @@ mod room_player {
         )
     }
 
-    fn guest_with_choice(party: &mut WatchParty, tick: u32) {
+    fn guest_finding(party: &mut WatchParty, tick: u32, duration_ms: i64) {
         party.call(tick, Request::Join { code: "K7MQ2X".to_owned(), create: false }).expect("a started party takes calls");
         let (key, url) = fixture(party).opened.last().expect("join opens a connection").clone();
         fixture(party).arrive(Arrival::Net { key, event: NetEvent::Opened });
@@ -293,10 +293,14 @@ mod room_player {
         fixture(party).arrive(Arrival::Net { key, event: NetEvent::Text(joined_guest_text(&code_on(&url), 1_000_000)) });
         party.pump(tick);
         let (search, _) = fixture(party).resolves.last().expect("a room with media is resolved").clone();
-        let candidate = Candidate { id: CHOSEN.to_owned(), reference: CHOSEN.to_owned(), duration_ms: Some(888_000), ..Candidate::default() };
+        let candidate = Candidate { id: CHOSEN.to_owned(), reference: CHOSEN.to_owned(), duration_ms: Some(duration_ms), ..Candidate::default() };
         let resolution = Resolution { answer: Ok(vec![candidate]), via: Some(Via::Guid), unanswered: 0 };
         fixture(party).arrive(Arrival::Resolved { key: search, resolution });
         party.pump(tick);
+    }
+
+    fn guest_with_choice(party: &mut WatchParty, tick: u32) {
+        guest_finding(party, tick, 888_000);
         let choice = party.state().and_then(|state| state.choice.as_ref()).map(|choice| choice.reference.clone());
         assert_eq!(choice.as_deref(), Some(CHOSEN));
     }
@@ -594,6 +598,14 @@ mod room_player {
         let mut alone = rig(Some(BASE));
         assert_eq!(alone.launch(1100), None, "no room, no choice");
         assert_eq!(alone.view(1100).chosen_key, None);
+    }
+
+    #[test]
+    fn a_copy_of_another_length_is_named_while_it_is_offered() {
+        let mut party = rig(Some(BASE));
+        guest_finding(&mut party, 1000, 868_000);
+        assert!(party.state().is_some_and(|state| state.choice.is_none() && state.mismatch.is_some()), "offered, not chosen");
+        assert_eq!(party.view(1000).chosen_key.as_deref(), Some("11"), "Play anyway would play this copy");
     }
 
     #[test]

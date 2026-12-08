@@ -289,6 +289,7 @@ pub struct AccountMenuScreen {
     /// The Session's published switch verdict the rows were built on
     /// ([`plx_session::auth::owner::SessionSnapshot::switch_refused`]) — a change rebuilds them.
     switch_refused: bool,
+    party: Option<Option<usize>>,
     built: bool,
 }
 
@@ -301,6 +302,7 @@ impl AccountMenuScreen {
             built: false,
             session_watch: Default::default(),
             switch_refused: false,
+            party: None,
         }
     }
 
@@ -374,8 +376,10 @@ impl<H: AuthLike> Machine<H> for AccountMenuScreen {
         let inputs = H::screen_inputs(cx);
         if matches!(ev, ScreenEvent::Tick(_)) {
             // a visible session landing, or a switch verdict, rebuilds the rows under the open menu
-            if self.session_watch != Some(inputs.session_key()) || switch_refused != self.switch_refused {
+            let party = party_row(&inputs.watch_party);
+            if self.session_watch != Some(inputs.session_key()) || switch_refused != self.switch_refused || party != self.party {
                 self.session_watch = Some(inputs.session_key());
+                self.party = party;
                 self.built = false;
             }
             if !self.built {
@@ -652,6 +656,48 @@ impl AuthLike for MenuHost {
         let mut present = plx_machine::present::Present::new();
         let mut fx = Effects::new(&mut out, MachineId::Session, &mut present);
         menu.step(&ev, &cx, &mut fx);
+    }
+
+    fn tick_with(menu: &mut AccountMenuScreen, read: &plx_session::auth::owner::SessionSnapshot, inputs: &'static crate::registry::ScreenInputs) {
+        use plx_machine::machine::{InputOwner, MachineId, Tick};
+        let cx = Cx::<MenuHost> {
+            views: (read.read(), inputs),
+            tick: Tick::default(), measure: &plx_ui::fixture::FixtureMeasure,
+            press: Default::default(), focus: Default::default(),
+            modal: Default::default(), page_image: Default::default(), hold_hint: Default::default(),
+            owner: InputOwner::Entry(EntryId(0)),
+        };
+        let mut out = Vec::new();
+        let mut present = plx_machine::present::Present::new();
+        let mut fx = Effects::new(&mut out, MachineId::Session, &mut present);
+        menu.step(&ScreenEvent::Tick(Tick::default()), &cx, &mut fx);
+    }
+
+    #[test]
+    fn the_room_s_count_moves_the_open_menu_without_a_session_landing() {
+        use plx_appkit::watch_party::{PartyView, Person, Phase};
+        let _serial = plx_base::testlock::serial();
+        let _session = plx_plex::plex::session::TempSession::new("account-menu-party");
+        plx_plex::plex::session::save(&local(Session { client_id: "synthetic-client".into(),
+            account_token: "synthetic-token".into(), ..Default::default() }));
+        let person = |name: &str| Person { peer: name.to_owned(), name: name.to_owned(), you: false, host: false, status: None };
+        let in_room = |names: &[&str]| -> &'static crate::registry::ScreenInputs {
+            let mut inputs = crate::registry::publication_fixture().clone();
+            inputs.watch_party = std::sync::Arc::new(PartyView { phase: Phase::Room, people: names.iter().map(|n| person(n)).collect(), ..PartyView::default() });
+            Box::leak(Box::new(inputs))
+        };
+        let count = |menu: &AccountMenuScreen| -> Vec<String> {
+            menu.menu.form().table.sections.iter().flat_map(|sec| sec.rows.iter()).filter_map(|row| row.value.clone()).collect()
+        };
+        let read = published(false);
+        let mut menu = AccountMenuScreen::new(EntryId(0));
+        let two = in_room(&["Ann", "Ben"]);
+        let three = in_room(&["Ann", "Ben", "Cy"]);
+        assert_eq!(two.session_key(), three.session_key(), "the same session");
+        tick_with(&mut menu, &read, two);
+        assert_eq!(count(&menu), [plx_os::i18n::msg::watch_party_people(2)]);
+        tick_with(&mut menu, &read, three);
+        assert_eq!(count(&menu), [plx_os::i18n::msg::watch_party_people(3)], "Cy came in while the menu was open");
     }
 
     /// The glass this frame: the panel ground (a `rect_rimmed`, tag 8, on a host with no frozen

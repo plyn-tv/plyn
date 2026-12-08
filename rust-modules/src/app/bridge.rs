@@ -1830,7 +1830,6 @@ impl Bridge<'_> {
         next.offered = self.retained.screen_inputs.settled && plx_net::net::threaded_tls_ready();
         if *self.retained.screen_inputs.watch_party == next { return false; }
         self.retained.screen_inputs.watch_party = std::sync::Arc::new(next);
-        self.retained.screen_inputs.revision = self.retained.screen_inputs.revision.wrapping_add(1);
         true
     }
 
@@ -6819,10 +6818,9 @@ mod screen_input_publication_tests {
         let revision = bridge.retained.screen_inputs.revision;
         assert!(bridge.publish_watch_party(1000));
         assert_eq!(bridge.retained.screen_inputs.watch_party.code, "K7M-Q2X");
-        assert_ne!(bridge.retained.screen_inputs.revision, revision);
-        let revision = bridge.retained.screen_inputs.revision;
+        assert_eq!(bridge.retained.screen_inputs.revision, revision,
+            "a room is not a session landing: pages that rebuild on one would jump at every room event");
         assert!(!bridge.publish_watch_party(1500), "the same room later on is the same view");
-        assert_eq!(bridge.retained.screen_inputs.revision, revision);
         bridge.watch_party.leave(2000);
         bridge.watch_party.pump(2000);
         bridge.retained.live_screen_inputs = false;

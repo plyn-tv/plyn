@@ -250,7 +250,9 @@ viewer's seat and the room's rules, the people in join order with a status each,
 viewer stands with it (`Here`) and the room's clock. A status follows a participant's connection, match and
 player: not connected is Joining, no report yet or a search is Choosing, a match with an idle player is Not
 watching, any other match is Playing, and without media only Joining shows. The bridge publishes the view as
-`ScreenInputs::watch_party` after each pump, and moves the inputs' revision only when the view differs. The clock
+`ScreenInputs::watch_party` after each pump, only when the view differs, and never moves the inputs' revision:
+that is the session key pages rebuild on, and a room would rebuild Settings at every event. The pages that show the
+room read the view each tick and damage when it moves (the account menu by its row's count). The clock
 is stored with the tick it was read at, and a later reading on the same course (same running and rate, within
 `CLOCK_SLACK_MS`) keeps the stored one, so a playing room does not republish every frame. An ended room keeps
 the code it had, for the message that names it.

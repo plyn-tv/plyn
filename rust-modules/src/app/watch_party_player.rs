@@ -72,7 +72,8 @@ impl PlayerPort for LivePlayer<'_> {
             && !plx_media::route::is_live(ps)
             && !plx_media::route::is_preview(ps)
             && matches!(plx_media::route::cur_kind(ps), "movie" | "episode" | "clip")
-            && plx_media::player::state(ps) != PlaybackState::Error;
+            && !matches!(plx_media::player::state(ps), PlaybackState::Error | PlaybackState::Resolving)
+            && !plx_media::route::play_pending();
         if !watchable {
             return None;
         }
@@ -126,7 +127,13 @@ impl PlayerPort for LivePlayer<'_> {
                 if offer.is_empty() {
                     return Err(HostError::new("this playback offers no speed"));
                 }
-                (pa.set_play_rate(ps, permille), Expect::Rate(permille), "the player refused the speed")
+                if !pa.set_play_rate(ps, permille) {
+                    return Err(HostError::new("the player refused the speed"));
+                }
+                if plx_media::player::is_started(ps) != Some(true) {
+                    return Ok(None);
+                }
+                (true, Expect::Rate(permille), "")
             }
         };
         if accepted {

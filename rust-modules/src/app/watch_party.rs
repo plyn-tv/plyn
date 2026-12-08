@@ -117,7 +117,8 @@ pub(crate) struct WatchParty {
     room_rate_set: Option<f64>,
     rate_landing_ms: Option<i64>,
     rate_reload_started: Option<i64>,
-    pressed: VecDeque<i64>,
+    pressed: VecDeque<(u64, i64)>,
+    room_rate_refused: Option<f64>,
     feed: super::watch_party_feed::PartyFeed,
 }
 
@@ -166,6 +167,7 @@ impl WatchParty {
             rate_landing_ms: None,
             rate_reload_started: None,
             pressed: VecDeque::new(),
+            room_rate_refused: None,
             feed: super::watch_party_feed::PartyFeed::default(),
         }
     }
@@ -388,11 +390,17 @@ impl WatchParty {
             return false;
         }
         let request = request_of(press);
-        if let Request::Seek { position_ms } = &request {
-            self.pressed.push_back(*position_ms);
-        }
-        if let Some(call) = self.call(tick, request) {
+        let seek = match &request {
+            Request::Seek { position_ms } => Some(*position_ms),
+            _ => None,
+        };
+        let call = self.call(tick, request);
+        if let Some(call) = call {
             self.feed.ask(call, Asked::Press);
+        }
+        let refused = |call: u64| self.outcomes.iter().any(|(done, outcome)| *done == call && matches!(outcome, Outcome::Failed(_)));
+        if let (Some(call), Some(position_ms)) = (call.filter(|call| !refused(*call)), seek) {
+            self.pressed.push_back((call, position_ms));
         }
         true
     }
@@ -485,6 +493,9 @@ impl WatchParty {
         let file = player.file();
         self.position_ms = file.as_ref().map(|_| player.observe().reads.position_ms);
         let seat = self.seat();
+        if seat == Seat::Alone || file.as_ref() != self.unshared.as_ref() {
+            self.unshared = None;
+        }
         if seat == Seat::Alone {
             self.hosting = None;
             self.describing = None;
@@ -531,14 +542,19 @@ impl WatchParty {
         if self.room_rate_set == Some(rate) || self.tracker.running().is_some() || !player.can_set_rate() {
             return;
         }
-        self.room_rate_set = Some(rate);
         match player.run(PlayerAction::SetRate { rate }) {
             Ok(Some(_)) => {
+                self.room_rate_set = Some(rate);
                 self.rate_reload_started = Some(self.now_ms);
                 self.join_the_room(player);
             }
-            Ok(None) => {}
-            Err(_) => plx_base::eventlog::log("watchparty: this playback cannot play the room's speed"),
+            Ok(None) => self.room_rate_set = Some(rate),
+            Err(_) => {
+                self.room_rate_set = None;
+                if self.room_rate_refused.replace(rate) != Some(rate) {
+                    plx_base::eventlog::log("watchparty: this playback cannot play the room's speed");
+                }
+            }
         }
     }
 
@@ -642,7 +658,7 @@ impl WatchParty {
 
     fn was_pressed(&mut self, action: PlayerAction) -> bool {
         let PlayerAction::Seek { position_ms } = action else { return false };
-        let Some(index) = self.pressed.iter().position(|pressed| *pressed == position_ms) else { return false };
+        let Some(index) = self.pressed.iter().position(|(_, pressed)| *pressed == position_ms) else { return false };
         self.pressed.remove(index);
         true
     }
@@ -751,7 +767,12 @@ impl WatchParty {
             PartyEffect::CancelProbe { probe } => {
                 self.cancelled_probes.insert(probe);
             }
-            PartyEffect::Done { call, outcome } => self.outcomes.push((call, outcome)),
+            PartyEffect::Done { call, outcome } => {
+                if matches!(outcome, Outcome::Failed(_)) {
+                    self.pressed.retain(|(pressed, _)| *pressed != call);
+                }
+                self.outcomes.push((call, outcome));
+            }
             PartyEffect::Event(event) => self.events.push(event),
             PartyEffect::Draw => inputs.push_back(PartyInput::Drawn { at, u: self.adapter.draw() }),
         }

@@ -68,7 +68,10 @@ pub(crate) struct LivePlayer<'a> {
 impl PlayerPort for LivePlayer<'_> {
     fn file(&self) -> Option<PlayingFile> {
         let ps = &*self.session;
-        let watchable = self.in_player && plx_appkit::watch_party::shareable(ps);
+        let watchable = self.in_player
+            && plx_appkit::watch_party::shareable(ps)
+            && plx_media::player::state(ps) != PlaybackState::Resolving
+            && !plx_media::route::play_pending();
         if !watchable {
             return None;
         }
@@ -122,7 +125,13 @@ impl PlayerPort for LivePlayer<'_> {
                 if offer.is_empty() {
                     return Err(HostError::new("this playback offers no speed"));
                 }
-                (pa.set_play_rate(ps, permille), Expect::Rate(permille), "the player refused the speed")
+                if !pa.set_play_rate(ps, permille) {
+                    return Err(HostError::new("the player refused the speed"));
+                }
+                if plx_media::player::is_started(ps) != Some(true) {
+                    return Ok(None);
+                }
+                (true, Expect::Rate(permille), "")
             }
         };
         if accepted {

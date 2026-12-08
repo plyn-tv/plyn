@@ -215,3 +215,29 @@ fn a_profile_switch_from_the_account_menu_leaves_the_room() {
     );
     assert_eq!(app.runtime.watch_party.driver.take_outcomes().len(), 1, "the leave reached the room");
 }
+
+#[test]
+fn from_beginning_in_a_room_goes_to_the_room_and_never_seeks_alone() {
+    for control in ["everyone", "host"] {
+        let _serial = plx_base::testlock::serial();
+        let _paused = TransportPaused::keep();
+        let Some(mut rig) = film(true) else {
+            eprintln!("SKIPPED from_beginning_in_a_room_goes_to_the_room_and_never_seeks_alone: fixture worker refused");
+            return;
+        };
+        rig.app.runtime.watch_party.driver = WatchParty::guest_for_test(control);
+        rig.app.runtime.watch_party.driver.take_outcomes();
+        crate::app::playback::perform_hud_command(
+            plx_appkit::player_hud::command::HudCommand::FromBeginning,
+            &mut rig.app.player,
+            &mut rig.app.adapters.player,
+            &mut rig.app.repause_at,
+            0,
+            &mut rig.app.refresh_hubs,
+            &mut rig.app.pages,
+            &mut rig.app.runtime.bridge(&mut rig.app.bridge),
+        );
+        assert_eq!(presses_the_room_got(&mut rig), 1, "{control}: the room is asked");
+        assert!(plx_media::player::seek_pending(&rig.app.player.session).is_none(), "{control}: no seek of its own");
+    }
+}

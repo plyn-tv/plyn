@@ -511,6 +511,22 @@ mod room_player {
     }
 
     #[test]
+    fn a_file_left_unshared_is_shared_once_it_is_opened_again() {
+        let mut party = rig(Some(BASE));
+        guest_with_choice(&mut party, 1000);
+        let mut other = FakePlayer::on("m1", "12");
+        party.pump_with(1100, &mut other);
+        promote(&mut party, 1200, &mut other);
+        party.pump_with(1300, &mut other);
+        assert!(fixture(&mut party).describes.is_empty(), "a file on screen when made host is not shared");
+        other.file = None;
+        other.in_player = false;
+        party.pump_with(1400, &mut other);
+        party.pump_with(1500, &mut FakePlayer::on("m1", "12"));
+        assert_eq!(fixture(&mut party).describes.len(), 1, "closed and opened again, it is");
+    }
+
+    #[test]
     fn a_player_on_another_file_or_in_a_room_without_a_choice_is_never_attached() {
         let mut host = rig(Some(BASE));
         create_and_join(&mut host, 1000);
@@ -820,6 +836,27 @@ mod room_player {
     }
 
     #[test]
+    fn a_refused_room_speed_is_tried_again_and_said_once() {
+        let mut party = rig(Some(BASE));
+        guest_with_choice(&mut party, 1000);
+        let mut player = FakePlayer::on("m1", "11");
+        party.pump_with(1100, &mut player);
+        player.refuse = true;
+        room_update(&mut party, 8, "paused", "1.5", 1_000_000);
+        party.pump_with(1200, &mut player);
+        party.pump_with(1300, &mut player);
+        assert_eq!(sped(&player, 1.5), 1);
+        assert_eq!(party.room_rate_set, None, "a refusal latches nothing");
+        player.refuse = false;
+        party.pump_with(1400, &mut player);
+        party.pump_with(1500, &mut player);
+        assert_eq!(sped(&player, 1.5), 2, "and is asked again: {:?}", player.runs);
+        assert_eq!(party.room_rate_set, Some(1.5));
+        party.pump_with(1600, &mut player);
+        assert_eq!(sped(&player, 1.5), 2, "once taken it is not asked again");
+    }
+
+    #[test]
     fn the_room_speed_is_set_once_when_it_changes_and_never_under_a_running_command() {
         let mut party = rig(Some(BASE));
         guest_with_choice(&mut party, 1000);
@@ -929,6 +966,20 @@ mod room_presses {
         guest.drain_feed();
         assert_eq!(guest.view(1000).line.map(|line| line.kind), Some(LineKind::Forbidden));
         assert_eq!(guest.view(1000).failure, None, "the page keeps its own failures");
+    }
+
+    #[test]
+    fn only_a_seek_the_room_takes_is_remembered_as_the_viewer_s_own() {
+        let mut guest = WatchParty::guest_for_test("host");
+        guest.take_outcomes();
+        assert!(guest.route(1000, Press::Seek { position_ns: 61_500_000_000 }));
+        assert!(guest.pressed.is_empty(), "a guest without control is refused: {:?}", guest.pressed);
+        let mut party = WatchParty::in_room_for_test();
+        assert!(party.route(1000, Press::Seek { position_ns: 61_500_000_000 }));
+        assert_eq!(party.pressed.iter().map(|(_, position_ms)| *position_ms).collect::<Vec<_>>(), [61_500]);
+        let (call, _) = party.pressed[0];
+        party.effect(PartyEffect::Done { call, outcome: Outcome::Failed(plx_owp::party::PartyError::new("forbidden", "no")) }, &mut std::collections::VecDeque::new());
+        assert!(party.pressed.is_empty(), "a later refusal forgets it");
     }
 
     #[test]

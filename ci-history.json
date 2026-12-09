@@ -1,4 +1,4 @@
-{"updated":"2026-12-09T02:18:28Z",
+{"updated":"2026-12-09T02:46:46Z",
 "ci":[
 {"id":34538597000,"at":"2026-09-10T22:42:48Z","sha":"c68cc06dd","title":"fix: remux MDE container transcodes unless the video stream itself is transcode","pr":78,"event":"pull_request","conclusion":"success","attempt":2,"jobs":{"cross-build (armv7) + artifact assertions":173,"host checks (NOT a device gate)":240},"wall":390},
 {"id":34584043937,"at":"2026-09-11T09:24:33Z","sha":"26b6a5961","title":"fix(package): use LG-compatible maintainer email","pr":null,"conclusion":"failure","attempt":1,"jobs":{"cross-build (armv7) + artifact assertions":165},"failed":["host checks (NOT a device gate)"]},
@@ -6634,7 +6634,8 @@
 {"id":48050591511,"at":"2026-12-08T11:31:32Z","sha":"ac1c11430","title":"Watch Party: speed latched on acceptance, unshared cleared, own seeks kept only when taken","pr":1696,"event":"pull_request","conclusion":"success","attempt":1,"jobs":{"macOS simulator build + launch":319,"Windows launcher syntax":16,"macOS tests against bundled FFmpeg and ASS":282,"Linux simulator build + launch":358}},
 {"id":48099630040,"at":"2026-12-08T15:56:07Z","sha":"f61d2c12d","title":"Build budgets: ARM binary limit 21,850,000 for the Watch Party Plex side","pr":1696,"event":"pull_request","conclusion":"failure","attempt":1,"jobs":{"Linux simulator build + launch":405,"Windows launcher syntax":19,"macOS tests against bundled FFmpeg and ASS":247}},
 {"id":48124840679,"at":"2026-12-08T17:59:35Z","sha":"e6768f827","title":"Watch Party, the Plex side: the resolver and the player adapter (PR 2 of 3)","pr":1696,"conclusion":"failure","attempt":1,"jobs":{"Linux simulator build + launch":563,"Windows launcher syntax":30,"macOS simulator build + launch":305}},
-{"id":48195567248,"at":"2026-12-09T00:23:23Z","sha":"fbe4843ad","title":"Build budgets: the ARM binary measured with main merged","pr":1711,"event":"pull_request","conclusion":"success","attempt":1,"jobs":{"macOS simulator build + launch":385,"macOS tests against bundled FFmpeg and ASS":335,"Windows launcher syntax":20,"Linux simulator build + launch":429}}
+{"id":48195567248,"at":"2026-12-09T00:23:23Z","sha":"fbe4843ad","title":"Build budgets: the ARM binary measured with main merged","pr":1711,"event":"pull_request","conclusion":"success","attempt":1,"jobs":{"macOS simulator build + launch":385,"macOS tests against bundled FFmpeg and ASS":335,"Windows launcher syntax":20,"Linux simulator build + launch":429}},
+{"id":48214950504,"at":"2026-12-09T02:40:23Z","sha":"36303cf3f","title":"companion tests: wait for client WebSocket handshake before cancelling PubSub","pr":1712,"event":"pull_request","conclusion":"success","attempt":1,"jobs":{"Linux simulator build + launch":371,"macOS simulator build + launch":186,"macOS tests against bundled FFmpeg and ASS":267,"Windows launcher syntax":21}}
 ],
 "nightly":[
 {"id":35412511191,"at":"2026-09-19T01:23:39Z","sha":"6d0599e36","title":"ci: nightly runs as a dry run on the pull requests that change it","pr":140,"event":"pull_request","conclusion":"failure","attempt":1,"jobs":{"plan today's nightly":10},"failed":["ARM build + gates / build + verify"]},

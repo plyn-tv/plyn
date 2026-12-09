@@ -323,7 +323,7 @@
    "test": "plxnative_modules::app::bridge::home_retention_tests::home_worker_results_cross_the_addressed_dispatcher_ingest_once"
   }
  ],
- "generated": "2026-12-09T02:18:46Z",
+ "generated": "2026-12-09T02:47:02Z",
  "metrics": [
   {
    "change30_pct": -13.8,
@@ -356,9 +356,9 @@
    "id": "pr_wait",
    "kind": "wait",
    "label": "PR CI wait",
-   "n_now": 114,
+   "n_now": 115,
    "n_prev": 148,
-   "now": 464.0,
+   "now": 464,
    "prev7": 433.0,
    "shown": true,
    "state": "flat",

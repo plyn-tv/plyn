@@ -1,4 +1,4 @@
-{"updated":"2026-12-09T15:36:24Z",
+{"updated":"2026-12-09T15:43:19Z",
 "ci":[
 {"id":34538597000,"at":"2026-09-10T22:42:48Z","sha":"c68cc06dd","title":"fix: remux MDE container transcodes unless the video stream itself is transcode","pr":78,"event":"pull_request","conclusion":"success","attempt":2,"jobs":{"cross-build (armv7) + artifact assertions":173,"host checks (NOT a device gate)":240},"wall":390},
 {"id":34584043937,"at":"2026-09-11T09:24:33Z","sha":"26b6a5961","title":"fix(package): use LG-compatible maintainer email","pr":null,"conclusion":"failure","attempt":1,"jobs":{"cross-build (armv7) + artifact assertions":165},"failed":["host checks (NOT a device gate)"]},
@@ -6641,7 +6641,8 @@
 {"id":48195567248,"at":"2026-12-09T00:23:23Z","sha":"fbe4843ad","title":"Build budgets: the ARM binary measured with main merged","pr":1711,"event":"pull_request","conclusion":"success","attempt":1,"jobs":{"macOS simulator build + launch":385,"macOS tests against bundled FFmpeg and ASS":335,"Windows launcher syntax":20,"Linux simulator build + launch":429}},
 {"id":48214950504,"at":"2026-12-09T02:40:23Z","sha":"36303cf3f","title":"companion tests: wait for client WebSocket handshake before cancelling PubSub","pr":1712,"event":"pull_request","conclusion":"success","attempt":1,"jobs":{"Linux simulator build + launch":371,"macOS simulator build + launch":186,"macOS tests against bundled FFmpeg and ASS":267,"Windows launcher syntax":21}},
 {"id":48218033042,"at":"2026-12-09T03:04:17Z","sha":"cd41566e9","title":"companion tests: wait for client WebSocket handshake before cancelling PubSub","pr":1712,"conclusion":"success","attempt":1,"jobs":{"Windows launcher syntax":20,"Linux simulator build + launch":293,"macOS tests against bundled FFmpeg and ASS":288,"macOS simulator build + launch":344}},
-{"id":48272654169,"at":"2026-12-09T09:37:29Z","sha":"2457ca549","title":"Merge main at cd41566e9: the companion test's wait","pr":1711,"event":"pull_request","conclusion":"success","attempt":1,"jobs":{"macOS simulator build + launch":381,"Windows launcher syntax":25,"macOS tests against bundled FFmpeg and ASS":274,"Linux simulator build + launch":383}}
+{"id":48272654169,"at":"2026-12-09T09:37:29Z","sha":"2457ca549","title":"Merge main at cd41566e9: the companion test's wait","pr":1711,"event":"pull_request","conclusion":"success","attempt":1,"jobs":{"macOS simulator build + launch":381,"Windows launcher syntax":25,"macOS tests against bundled FFmpeg and ASS":274,"Linux simulator build + launch":383}},
+{"id":48336654826,"at":"2026-12-09T15:28:04Z","sha":"2d75c7ac3","title":"build-budgets: raise binary_bytes for the Subtitle style page","pr":1650,"event":"pull_request","conclusion":"failure","attempt":1,"jobs":{"macOS simulator build + launch":350,"Windows launcher syntax":23,"Linux simulator build + launch":351}}
 ],
 "nightly":[
 {"id":35412511191,"at":"2026-09-19T01:23:39Z","sha":"6d0599e36","title":"ci: nightly runs as a dry run on the pull requests that change it","pr":140,"event":"pull_request","conclusion":"failure","attempt":1,"jobs":{"plan today's nightly":10},"failed":["ARM build + gates / build + verify"]},

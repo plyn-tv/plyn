@@ -153,7 +153,7 @@ Every Settings drill-down is a family-stack push through `family::form_activate`
 `NavOp::Push`); a page never owns a private submenu or a `RoutePush` (grep-gated in
 `settings_nav_structure_tests.rs`). A picker is its own page, `SettingsPage::Picker(PickerKind)`.
 
-## The Watch Party pages (`watch_party.rs`, `watch_party/room.rs`)
+## The Watch Party pages (`watch_party.rs`, `watch_party/room.rs`, `watch_party/facts.rs`)
 
 `docs/owp-session.md`, "The interface", is the map; these are the rules that bind a screen here.
 
@@ -162,7 +162,7 @@ Every Settings drill-down is a family-stack push through `family::form_activate`
   `AppFx::WatchParty(WatchPartyReq)`, or `LoopReq::WatchWithRoom` for the copy it opens.
 - **The page is a root of the Settings family** (`SettingsPage::WatchParty`, `WatchPartyJoin`): the family's
   surface, stack, crumbs and form helpers, presented by `LoopReq::OpenSettings`.
-- **Inert rows take no focus**: a joining person's, the Now playing title's. Rows that move (people) keep
+- **Inert rows take no focus**: a joining person's, the Now playing row's while it has no action. Rows that move (people) keep
   ordinal accessibility ids; every other row names itself.
 - **A row's detail is one line in every language**: what does not fit goes to the page's sentence
   (`FollowCopy`), which the fit test in `watch_party_tests.rs` holds for all fourteen catalogs.

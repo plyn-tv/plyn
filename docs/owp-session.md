@@ -278,8 +278,9 @@ policy's section is `settings.legal.privacy.watch_party(_body)` and PRIVACY.md's
 The page is a root of the Settings family, `SettingsPage::WatchParty` (`screens/src/watch_party.rs`), so
 `LoopReq::OpenSettings(SettingsPage::WatchParty)` presents it with the family's ground, stack and crumbs, and
 `settings=watch-party` boots it. Outside a room it offers Create room and Join room, both inert while a party
-connects, its sentence follows the view (connecting, a create refusal), and the picture slot holds the privacy line
-with the profile's name. Create or Join with `notice_due` first opens the notice (`DecisionPrompt`, Not now seated):
+connects, its sentence follows the view (connecting, a create refusal), and the picture slot lists Display name
+(the profile's, the name the others see) and Relay, "Open Watch Party (public)", as label and value lines between
+hairlines (`watch_party/facts.rs`, GLinnik21's mockups on #1711). Create or Join with `notice_due` first opens the notice (`DecisionPrompt`, Not now seated):
 Continue sends `AcceptNotice`, then the act. Join room pushes `SettingsPage::WatchPartyJoin`: the TV keyboard goes
 up once, every edit goes through `code_from` (a prediction replaces the word typed so far, as
 `TextBuffer::commit` does), the remote's number keys type digits, and the sixth letter sends `Join` once while
@@ -288,15 +289,18 @@ starts over. The keyboard put down (Back, or webOS by itself) pops the page, sin
 second time. A joined room pops it too.
 
 In a room the same page shows the room (`screens/src/watch_party/room.rs`). The picture slot holds the code block:
-the code, then who hosts and the connection, behind the green presence dot (`PRESENCE_ON`) while connected. Now
-playing names the room's title, with where the viewer stands on the same row (ready with the room's position,
-playing, looking, a shorter or longer copy, no copy) and the row's own action: Watch with the room, Play anyway
-and Don't play, or Search again; a copy of another length says why in the page's sentence, which a row's detail
-cannot hold in every language. People lists everyone in join order with HOST and a status that stays put; a
-joining person takes no focus. The host's OK on another person asks first (`DecisionPrompt`, Cancel seated), then
-sends `MakeHost`. The host also has Let everyone control and Lock room, as switch rows of the table (GLinnik21's
-board 07 points them there), and End room, last and red; everyone has Leave room. The page opens on the way
-back (Watch with the room, the mismatch's Play anyway, Search again) when there is one; otherwise a guest's opens
+the code at `DISPLAY`, then Role (Host or Guest) and Status, Connected behind the green dot (`PRESENCE_ON`) or
+Reconnecting… behind the amber one (`PRESENCE_WAIT`). Now playing is one row: the room's title, and under it the
+year, where the viewer stands and the room's position ("2010 · Your copy is ready · 7:56"). The row is its own
+action, its glyph saying which: a ready copy plays with the room (`watch-party.watch`), a copy of another length
+asks first on the page's decision card, [Don't play] [Play anyway] as in the player, and no copy looks again
+("· Search again"); while the copy plays here, or is looked for, the row is inert. A copy of another length says
+why in the page's sentence, which a row's detail cannot hold in every language. People lists everyone in join
+order with HOST and a status that stays put; a joining person takes no focus. The host's OK on another person
+asks first (`DecisionPrompt`, Cancel seated), then sends `MakeHost`. The host also has Let everyone control and
+Lock room, as switch rows of the table (GLinnik21's board 07 points them there), and End room, last, red and
+behind a cross; everyone has Leave room. The page opens on the way back (the Now playing row, when it has an
+action) when there is one; otherwise a guest's opens
 on Leave room and a host's on Let everyone control, never one Down from End room. The focus follows the way back
 when it appears under a focus the page placed, and a person who leaves hands the focus to the last person left.
 
@@ -327,16 +331,19 @@ movie, an episode or a clip, the predicate the runtime attaches by) and the Acco
 verdict reads, so the row is listed only while the root still fits in it (`room_fits`): with three folded rows or
 more it gives way. OK on it closes the menu and opens the room's panel, `OverlayKind::WatchParty`
 (`player/room_panel.rs`): a `Style::PlayerPanel` card hung from the same anchor, which lets Play and Pause through
-as Tracks does. Outside a room it offers Create room. In a room it heads with the code and the status line, lists
-the people (the host's OK on another person makes them host), and gives the host Let everyone control, Lock room
-and End room, a guest Leave room. Create with the notice due, and Make host, close the panel and ask on the
+as Tracks does. Outside a room it offers Create room. In a room it heads with Watch Party and the code as the
+head's accessory, with a note under the head, Reconnecting…, only while the room reconnects (the accessory is one
+ink and capped at 320 px, where a long language would cut the code); it lists the people (the host's OK on another
+person makes them host), and gives the host Let everyone control, Lock room and, under a rule, End room behind a
+cross, a guest Leave room. Create with the notice due, and Make host, close the panel and ask on the
 player's card (`PlayerReq::AskRoom`, delivered as `AppMsg::PlayerAskRoom`).
 
 The pieces the pages share with the rest of the app sit in `plx_ui`: `error_flash`, the wrong-PIN blink the
 profile pad already had (1.4 s, four lit halves, `DANGER` dimmed to 0.16 between them), now read by the pad and
 the room code alike; `code_boxes`, the six boxes of a room code in two threes around a dash, the caret's box
 rimmed white and every box red while the flash runs; `consts::KEYBOARD_H`, the band webOS's keyboard covers,
-which Search reads too; `theme::PRESENCE_ON`, the green of a connected room; and the note of a
+which Search reads too; `theme::PRESENCE_ON`, the green of a connected room, and `theme::PRESENCE_WAIT`, the
+amber of one reconnecting; and the note of a
 `DecisionAlert`, its last paragraph in `TEXT_SECONDARY` at the body's size (`DecisionPrompt::open_noted`),
 which the privacy notice's link takes. A typed code goes through
 `plx_appkit::watch_party::code_from` after every edit: upper-cased, kept to the 31 letters of a code, cut to

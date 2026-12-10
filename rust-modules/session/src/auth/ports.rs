@@ -423,14 +423,47 @@ pub(super) fn discover_and_store_with_resources(ac: &AccountClient, client_id: &
 
 pub(super) fn server_roster_worker_with_output(sess: Session, epoch: u64, expected: SessionIdentity,
     household: Vec<i64>, ask: &PlaintextAsk, output: &dyn owner::ObservationSink) {
+    server_roster_worker_with_io(
+        sess,
+        epoch,
+        expected,
+        household,
+        ask,
+        output,
+        |client_id, token, remaining| {
+            let ac = AccountClient::new(client_id, Some(token));
+            ac.resources_with(account_timeouts(remaining))
+        },
+        resolve_roster_live_while,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn server_roster_worker_with_io(
+    sess: Session,
+    epoch: u64,
+    expected: SessionIdentity,
+    household: Vec<i64>,
+    ask: &PlaintextAsk,
+    output: &dyn owner::ObservationSink,
+    mut resources_call: impl FnMut(&str, &str, Duration) -> Result<Vec<Resource>, CallEvidence>,
+    resolve: impl FnOnce(
+        &[Resource],
+        &[i64],
+        &str,
+        &PlaintextAsk,
+        &mut dyn FnMut(&ProbePlan, &Candidate, &Origin),
+        &mut dyn FnMut(&ProbePlan, Verdict),
+        &dyn Fn() -> bool,
+    ) -> Resolution,
+) {
     plx_base::step::assert_io_allowed("session::server_roster_worker_with_output");
     if !output.live() { return; }
     let profile_credential = roster_refresh_credential(&sess);
-    let ac = AccountClient::new(&sess.client_id,
-        Some(profile_credential.unwrap_or(&sess.account_token)));
+    let token = profile_credential.unwrap_or(&sess.account_token);
     let mut clock = LiveRetryClock { output, started: clock_now() };
     let run = retry_account_call(BACKGROUND_ACCOUNT, &mut clock, |_, _, _| {},
-        |remaining| ac.resources_with(account_timeouts(remaining)));
+        |remaining| resources_call(&sess.client_id, token, remaining));
     let resources = match run.result {
         AccountCallEnd::Answer(resources) => resources,
         AccountCallEnd::Cancelled => return,
@@ -467,7 +500,7 @@ pub(super) fn server_roster_worker_with_output(sess: Session, epoch: u64, expect
     // screen off `RegistryProgress::Activate` while candidates settle, and keeps publishing both
     // — so there is nothing here for the extra progress arrival to reach before the terminal
     // commit does the same work. `settled` alone, folded into the terminal outcome, is authoritative.
-    let resolution = resolve_roster_live_while(
+    let resolution = resolve(
         &resources,
         &household,
         &sess.client_id,

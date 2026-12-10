@@ -125,11 +125,13 @@ fn note_cue_duration(ns: i64) {
     span.longest_ns = span.longest_ns.max(ns);
 }
 
-/// How far behind the playhead a read starts, given the longest cue seen. A cue longer than any
-/// seen so far, begun further back, is not drawn until the next cue; it is then the longest seen.
-fn reopen_lead_ns(longest_cue_ns: i64) -> i64 {
+/// How far behind the playhead a read starts, given the longest cue seen and the viewer's
+/// subtitle delay. A cue longer than any seen so far, begun further back, is not drawn until the
+/// next cue; its end then counts from where the read began, so a later read reaches further back.
+fn reopen_lead_ns(longest_cue_ns: i64, delay_ns: i64) -> i64 {
     if longest_cue_ns <= 0 { return REOPEN_LEAD_NS; }
-    longest_cue_ns.saturating_add(REOPEN_LEAD_MARGIN_NS).clamp(REOPEN_LEAD_MIN_NS, REOPEN_LEAD_NS)
+    let lead = longest_cue_ns.saturating_add(REOPEN_LEAD_MARGIN_NS).max(REOPEN_LEAD_MIN_NS);
+    lead.saturating_add(delay_ns.max(0)).min(REOPEN_LEAD_NS)
 }
 
 struct Running {
@@ -453,7 +455,7 @@ fn run(spec: Spec, stop: Arc<SideStop>, job: &dyn SideReaderJobPort) {
         };
         let resume = |d: i64| {
             let longest = cue_span().longest_ns;
-            let lead = reopen_lead_ns(longest);
+            let lead = reopen_lead_ns(longest, job.subtitle_delay_ns());
             let scan_start = cfg.offset_ns - SCAN_NS;
             let from = if !first {
                 playpos().saturating_add(d).saturating_sub(lead)
@@ -515,10 +517,13 @@ mod tests {
     fn a_reopen_reads_back_only_as_far_as_the_longest_cue_seen() {
         let _g = plx_base::testlock::serial();
         let s = 1_000_000_000;
-        assert_eq!(reopen_lead_ns(0), REOPEN_LEAD_NS, "nothing seen: the full lead");
-        assert_eq!(reopen_lead_ns(2 * s), 5 * s, "a short cue still reads the minimum");
-        assert_eq!(reopen_lead_ns(6 * s), 8 * s);
-        assert_eq!(reopen_lead_ns(40 * s), REOPEN_LEAD_NS, "never more than the full lead");
+        assert_eq!(reopen_lead_ns(0, 0), REOPEN_LEAD_NS, "nothing seen: the full lead");
+        assert_eq!(reopen_lead_ns(2 * s, 0), 5 * s, "a short cue still reads the minimum");
+        assert_eq!(reopen_lead_ns(6 * s, 0), 8 * s);
+        assert_eq!(reopen_lead_ns(40 * s, 0), REOPEN_LEAD_NS, "never more than the full lead");
+        assert_eq!(reopen_lead_ns(2 * s, 9 * s), 14 * s, "a delayed track reads back the delay too");
+        assert_eq!(reopen_lead_ns(6 * s, 9 * s), REOPEN_LEAD_NS, "still never more than the full lead");
+        assert_eq!(reopen_lead_ns(2 * s, -3 * s), 5 * s, "an advance reads no less");
         let part = "http://127.0.0.1:1/library/parts/1/file.mkv";
         cue_span().start(&format!("{part}?session=a"), 2);
         note_cue_duration(6 * s);

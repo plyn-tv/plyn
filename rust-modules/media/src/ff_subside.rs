@@ -291,11 +291,14 @@ pub(super) struct Delivery {
     /// When the open image set went up: one without its own end stays open until a later set or a
     /// CLEAR says how long it stayed.
     open_since: Option<i64>,
+    /// Where the read began (remux clock), until its first image cue: a CLEAR before any set closes a set that
+    /// went up before the read, so it stayed on screen at least since then.
+    read_from: Option<i64>,
 }
 
 impl Delivery {
     pub(super) fn new() -> Self {
-        Delivery { held: None, open_since: None }
+        Delivery { held: None, open_since: None, read_from: None }
     }
 
     /// Deliver one cue stamped in Part time. `clock_ns` is [`judged_clock`]. Returns how long an image set
@@ -307,6 +310,7 @@ impl Delivery {
                 let closed = self.open_since.map(|start| pts.saturating_sub(start));
                 let own = until.map(|end| end.saturating_sub(pts));
                 self.open_since = own.is_none().then_some(pts);
+                self.read_from = None;
                 self.settle(pts, clock_ns, generation, retention);
                 let set = SubCue::BitmapSet { track, pts, cw, ch, rects, total_rects, until };
                 if pts > clock_ns {
@@ -317,7 +321,7 @@ impl Delivery {
                 closed.max(own)
             }
             SubCue::BitmapClear { track, pts } => {
-                let span = self.open_since.take().map(|start| pts.saturating_sub(start));
+                let span = self.open_since.take().or(self.read_from.take()).map(|start| pts.saturating_sub(start));
                 self.settle(pts, clock_ns, generation, retention);
                 SubCue::BitmapClear { track, pts }.push(generation, retention);
                 span
@@ -430,11 +434,12 @@ pub(crate) fn read_once(
     }
     if cfg.clock_only { return RunEnd::Measured; }
     let delta_ns = delta.unwrap_or(0);
-    if !job.seek_video(resume_part_ns(delta_ns)) {
+    let from_ns = resume_part_ns(delta_ns);
+    if !job.seek_video(from_ns) {
         return if stop.is_set() { RunEnd::Stopped } else { RunEnd::Failed };
     }
     let tracks = tracks.expect("embedded extractor has tracks");
-    let mut delivery = Delivery::new();
+    let mut delivery = Delivery { read_from: Some(from_ns.saturating_sub(delta_ns)), ..Delivery::new() };
     let judged = || {
         let (pts_shift, disp_base) = clock();
         let anchor_playhead = playhead_of(anchor_fed_pts(anchor.pts_ns, pts_shift), pts_shift, disp_base);
@@ -501,8 +506,8 @@ mod tests {
     }
 
     /// A set's time on screen is reported when the CLEAR or the next set closes it, at once for a
-    /// set that carries its own end, and never for a CLEAR with nothing open (a scan that begins
-    /// mid-set).
+    /// set that carries its own end, never for a CLEAR with nothing open, and for a read that begins
+    /// mid-set from the read's start to that CLEAR.
     #[test]
     fn a_closed_image_set_reports_how_long_it_stayed_on_screen() {
         let _g = plx_base::testlock::serial();
@@ -518,6 +523,12 @@ mod tests {
         assert_eq!(d.deliver(set(0, 130 * S), DELTA, 0, 1, r), None, "a set with its own end is not open");
         assert_eq!(d.deliver(set_until(0, 140 * S, Some(144 * S)), DELTA, 0, 1, r), Some(10 * S));
         assert_eq!(d.deliver(clear(0, 150 * S), DELTA, 0, 1, r), None, "its own end already counted");
+        let mut d = Delivery { read_from: Some(80 * S - DELTA), ..Delivery::new() };
+        assert_eq!(d.deliver(clear(0, 90 * S), DELTA, 0, 1, r), Some(10 * S), "a set open since before the read: at least that long");
+        assert_eq!(d.deliver(clear(0, 95 * S), DELTA, 0, 1, r), None, "only the read's first cue");
+        let mut d = Delivery { read_from: Some(80 * S - DELTA), ..Delivery::new() };
+        assert_eq!(d.deliver(set(0, 85 * S), DELTA, 0, 1, r), None, "a first set opens one: nothing was known open");
+        assert_eq!(d.deliver(clear(0, 88 * S), DELTA, 0, 1, r), Some(3 * S));
     }
 
     /// The key (display-clock start) of the set the renderer would draw at `playhead`.

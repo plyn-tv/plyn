@@ -295,7 +295,8 @@ the code at `DISPLAY`, then Role (Host or Guest) and Status, Connected behind th
 Reconnecting… behind the amber one (`PRESENCE_WAIT`). Now playing is one row: the room's title, and under it the
 year, where the viewer stands and the room's position ("2010 · Your copy is ready · 7:56"). The row is its own
 action, its glyph saying which: a ready copy plays with the room (`watch-party.watch`), a copy of another length
-asks first on the page's decision card, [Don't play] [Play anyway] as in the player, and no copy looks again
+asks first on the page's decision card, [Don't play] [Play anyway] as in the player, where Play anyway opens the
+copy once the room has taken it, and no copy looks again
 ("· Search again"); while the copy plays here, or is looked for, the row is inert. A copy of another length says
 why in the page's sentence, which a row's detail cannot hold in every language. People lists everyone in join
 order with a star before the host's name (`person_label`, the page and the panel) and a status that stays put; a joining person takes no focus. The host's OK on another person

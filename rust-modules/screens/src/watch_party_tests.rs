@@ -552,6 +552,47 @@ mod join_page {
         }
     }
 
+    fn watches(out: &[plx_machine::machine::Stamped<InnerHost>]) -> usize {
+        out.iter().filter(|stamped| matches!(stamped.fx, Fx::App(AppFx::Loop(crate::registry::LoopReq::WatchWithRoom)))).count()
+    }
+
+    fn answered(yes: bool) -> PartyPage {
+        let asked = super::room_page::room(false, Here::Mismatch { delta_ms: 134_000 });
+        let mut page = PartyPage::new(EntryId(0), crate::registry::publication_fixture());
+        tick_once(&mut page, asked.clone());
+        let card = row_key(&page, RowId::Mismatch);
+        let mut out = Vec::new();
+        let mut present = Present::new();
+        let mut fx = Effects::new(&mut out, MachineId::Instance(InstanceId(0)), &mut present);
+        page.step(&ScreenEvent::Activate(card), &cx_of(asked), &mut fx);
+        page.answer(yes, &mut fx);
+        drop(fx);
+        assert_eq!(watches(&out), 0, "nothing opens before the room takes the copy");
+        page
+    }
+
+    #[test]
+    fn play_anyway_opens_the_copy_once_the_room_has_taken_it() {
+        let mut page = answered(true);
+        assert_eq!(watches(&tick_once(&mut page, super::room_page::room(false, Here::Mismatch { delta_ms: 134_000 })).0), 0);
+        assert_eq!(watches(&tick_once(&mut page, super::room_page::room(false, Here::Looking)).0), 0);
+        assert_eq!(watches(&tick_once(&mut page, super::room_page::room(false, Here::Away)).0), 1);
+        assert_eq!(watches(&tick_once(&mut page, super::room_page::room(false, Here::Away)).0), 0, "once");
+    }
+
+    #[test]
+    fn dont_play_or_a_room_that_moves_on_opens_nothing() {
+        let mut declined = answered(false);
+        assert_eq!(watches(&tick_once(&mut declined, super::room_page::room(false, Here::Away)).0), 0);
+        let mut moved_on = answered(true);
+        assert_eq!(watches(&tick_once(&mut moved_on, super::room_page::room(false, Here::NoCopy)).0), 0);
+        assert_eq!(watches(&tick_once(&mut moved_on, super::room_page::room(false, Here::Away)).0), 0, "a later copy waits for its own press");
+        let mut left = answered(true);
+        let ended = PartyView { phase: Phase::Ended(plx_appkit::watch_party::Ending::Expired), ..super::room_page::room(false, Here::Away) };
+        assert_eq!(watches(&tick_once(&mut left, ended).0), 0, "an ended room opens nothing");
+        assert_eq!(watches(&tick_once(&mut left, super::room_page::room(false, Here::Away)).0), 0);
+    }
+
     #[test]
     fn landing_in_the_room_leaves_the_join_page_once_while_it_is_still_on_screen() {
         assert_eq!(pops_over(super::room_page::room(false, Here::Away), 3), 1);

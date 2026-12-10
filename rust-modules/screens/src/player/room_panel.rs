@@ -9,7 +9,7 @@ use plx_ui::icons::Icon;
 use plx_ui::form::{Form, FormId, FormSection, RowKey, RowKind};
 use plx_ui::menu::{Class, Event, Host, Menu, Out, Page, Shade};
 use plx_ui::page_stack::{popover_a11y, popover_a11y_elems};
-use plx_ui::table::{Badge, Row};
+use plx_ui::table::{Badge, Row, Section};
 use plx_ui::Rect;
 
 
@@ -80,7 +80,10 @@ pub fn panel_form(view: &PartyView) -> RoomForm {
         }
         return Form::new().section(section);
     }
-    let head = FormSection::new(format!("{title} · {}", view.code)).note(plx_appkit::watch_party::status_line(view));
+    let mut head = FormSection::from_head(Section::new(title).accessory(view.code.clone()));
+    if view.phase == Phase::Reconnecting {
+        head = head.note(msg::watch_party_reconnecting());
+    }
     let mut people = FormSection::new(msg::watch_party_people_section(view.people.len() as i64));
     for (index, person) in view.people.iter().enumerate() {
         let mut row = Row::new(plx_appkit::watch_party::person_label(person));

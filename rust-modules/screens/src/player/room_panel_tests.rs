@@ -70,6 +70,19 @@ fn every_row_has_a_name_of_its_own() {
 }
 
 #[test]
+fn the_panel_heads_with_the_code_and_says_the_link_only_once_it_is_lost() {
+    let mut table = plx_ui::form::FormTable::page(plx_ui::table_screen::BAND_BASE);
+    table.set(panel_form(&in_room(true)), None);
+    let head = &table.table.sections[0];
+    assert_eq!((head.header.as_str(), head.accessory.as_str()), (msg::watch_party_title(), "K7M-Q2X"));
+    assert!(head.rows.is_empty(), "nothing under the head while the room is connected");
+    table.set(panel_form(&PartyView { phase: Phase::Reconnecting, ..in_room(false) }), None);
+    let head = &table.table.sections[0];
+    assert_eq!(head.accessory, "K7M-Q2X");
+    assert_eq!(head.rows.iter().map(|row| (row.label.as_str(), row.is_note())).collect::<Vec<_>>(), [(msg::watch_party_reconnecting(), true)]);
+}
+
+#[test]
 fn end_room_sits_under_a_rule_and_carries_a_cross() {
     let mut table = plx_ui::form::FormTable::page(plx_ui::table_screen::BAND_BASE);
     table.set(panel_form(&in_room(true)), None);

@@ -255,25 +255,6 @@ pub fn makes_host(view: &PartyView, person: &Person) -> bool {
     view.host && !person.you && person.status != Some(Status::Joining)
 }
 
-pub fn status_line(view: &PartyView) -> String {
-    use plx_os::i18n::msg;
-    let who = match view.host_name() {
-        _ if view.host => msg::watch_party_status_you_host().to_owned(),
-        Some(name) => msg::watch_party_status_hosted(name),
-        None => String::new(),
-    };
-    let link = if view.phase == Phase::Reconnecting {
-        msg::watch_party_status_reconnecting()
-    } else {
-        msg::watch_party_status_connected()
-    };
-    if who.is_empty() {
-        link.to_owned()
-    } else {
-        format!("{who} · {link}")
-    }
-}
-
 pub fn notice_paragraphs(name: &str) -> Vec<std::borrow::Cow<'static, str>> {
     use plx_os::i18n::msg;
     vec![

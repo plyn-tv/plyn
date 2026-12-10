@@ -41,7 +41,7 @@
   },
   "watch_party.reconnecting": {
     "value": "Reconnecting…",
-    "description": "The value of the Status label while the room's connection is being restored."
+    "description": "The value of the Status label while the room's connection is being restored, and the line under the player's room panel head then."
   },
   "watch_party.room_section": {
     "value": "Room",
@@ -300,25 +300,6 @@
   "watch_party.watch_sentence": {
     "value": "Opens your copy where the room is.",
     "description": "The page's sentence while focus is on Watch with the room."
-  },
-  "watch_party.status_you_host": {
-    "value": "You're the host",
-    "description": "Under the room's code when the viewer is the host."
-  },
-  "watch_party.status_hosted": {
-    "value": "Hosted by {name}",
-    "description": "Under the room's code. {name} is the host.",
-    "args": {
-      "name": "str"
-    }
-  },
-  "watch_party.status_connected": {
-    "value": "connected",
-    "description": "Under the room's code, after who hosts: the room's connection is up. Lower case, it follows a dot."
-  },
-  "watch_party.status_reconnecting": {
-    "value": "reconnecting…",
-    "description": "Under the room's code, after who hosts, while the connection is being restored."
   },
   "watch_party.line_play": {
     "value": "{name} pressed play",

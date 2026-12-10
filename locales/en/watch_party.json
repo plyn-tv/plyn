@@ -170,10 +170,6 @@
       "name": "str"
     }
   },
-  "watch_party.host_badge": {
-    "value": "HOST",
-    "description": "A small badge beside the host's name in the list of people. Capitals, short."
-  },
   "watch_party.status_playing": {
     "value": "Playing",
     "description": "A person's state in the room: their copy is open and in step."

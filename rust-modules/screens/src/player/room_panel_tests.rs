@@ -92,3 +92,12 @@ fn end_room_sits_under_a_rule_and_carries_a_cross() {
     assert_eq!(rows[end].licon, Some(plx_ui::icons::Icon::Close));
     assert!(rows[end].danger);
 }
+
+#[test]
+fn the_host_wears_a_star_rather_than_a_badge() {
+    let mut table = plx_ui::form::FormTable::page(plx_ui::table_screen::BAND_BASE);
+    table.set(panel_form(&in_room(false)), None);
+    let rows: Vec<&Row> = table.table.sections.iter().flat_map(|section| section.rows.iter()).collect();
+    assert!(rows.iter().any(|row| row.label == "★ Anna"), "the host's row");
+    assert!(rows.iter().all(|row| row.badges.is_empty()), "no row carries a badge");
+}

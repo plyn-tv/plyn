@@ -255,6 +255,15 @@ mod room_page {
         assert_eq!(room::person_label(&room(false, Here::Away).people[0]), msg::watch_party_you("Sam"));
     }
 
+    #[test]
+    fn the_host_wears_a_star_rather_than_a_badge() {
+        assert_eq!(room::person_label(&room(false, Here::Away).people[1]), "★ Anna");
+        assert_eq!(room::person_label(&room(true, Here::Away).people[0]), format!("★ {}", msg::watch_party_you("Sam")));
+        let mut table = FormTable::page(BAND);
+        table.set(party_form(&room(true, Here::Away), "7:26"), None);
+        assert!(table.table.sections.iter().flat_map(|section| section.rows.iter()).all(|row| row.badges.is_empty()), "no row carries a badge");
+    }
+
     fn card(view: &PartyView) -> (Option<RowId>, String, String, Option<plx_ui::icons::Icon>, bool) {
         let mut table = FormTable::page(BAND);
         table.set(party_form(view, "7:26"), None);

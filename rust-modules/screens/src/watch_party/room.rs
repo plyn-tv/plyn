@@ -4,7 +4,7 @@ use plx_ui::follow_copy::PictureSlot;
 use plx_ui::form::{Form, FormSection, RowKind};
 use plx_ui::icons::Icon;
 use plx_ui::label::{HAlign, Label, VAlign};
-use plx_ui::table::{draw_caps_label, Badge, Row, BOARD_CAPS_TRACK_PX};
+use plx_ui::table::{draw_caps_label, Row, BOARD_CAPS_TRACK_PX};
 use plx_ui::{theme, Painter, Rect};
 
 use super::super::family::SettingsPage;
@@ -95,9 +95,6 @@ pub(crate) fn room_form(view: &PartyView, room_time: &str) -> Form<RowId, Act, S
     let mut people = FormSection::new(msg::watch_party_people_section(view.people.len() as i64));
     for (index, person) in view.people.iter().enumerate() {
         let mut row = Row::new(person_label(person));
-        if person.host {
-            row = row.badge(Badge::Text(msg::watch_party_host_badge().to_owned()));
-        }
         if let Some(status) = person.status {
             row = row.value(status_text(status));
         }

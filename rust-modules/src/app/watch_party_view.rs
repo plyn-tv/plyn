@@ -39,15 +39,15 @@ pub(crate) fn status_of(entry: &Json, has_media: bool) -> Option<Status> {
     }
 }
 
-pub(crate) fn here_of(state: &PartyState, attached: bool) -> Here {
+pub(crate) fn here_of(state: &PartyState, playing: Option<&str>) -> Here {
     if state.media.is_none() {
         return Here::NoMedia;
     }
     if let Some((_, delta_ms)) = &state.mismatch {
         return Here::Mismatch { delta_ms: *delta_ms };
     }
-    if state.choice.is_some() {
-        return if attached { Here::Watching } else { Here::Away };
+    if let Some(choice) = &state.choice {
+        return if playing == Some(choice.reference.as_str()) { Here::Watching } else { Here::Away };
     }
     match state.report.map(|report| report.state) {
         Some(MatchState::Unavailable) => Here::NoCopy,
@@ -106,7 +106,7 @@ fn clock_of(state: &PartyState, now_ms: i64, tick: u32) -> Option<RoomClock> {
     })
 }
 
-pub(crate) fn view_of(state: &PartyState, now_ms: i64, tick: u32, attached: bool) -> PartyView {
+pub(crate) fn view_of(state: &PartyState, now_ms: i64, tick: u32, playing: Option<&str>) -> PartyView {
     let phase = phase_of(state);
     let Some(room) = state.room.as_ref().filter(|_| phase != Phase::Outside) else {
         return PartyView { phase, ..PartyView::default() };
@@ -124,7 +124,7 @@ pub(crate) fn view_of(state: &PartyState, now_ms: i64, tick: u32, attached: bool
         waiting_on: waiting_on(room, &people),
         people,
         media: state.media.as_ref().map(media_of),
-        here: here_of(state, attached),
+        here: here_of(state, playing),
         chosen_key: None,
         clock: clock_of(state, now_ms, tick),
         failure: None,
@@ -132,7 +132,7 @@ pub(crate) fn view_of(state: &PartyState, now_ms: i64, tick: u32, attached: bool
         notice_due: false,
         offered: false,
         line: None,
-        attached,
+        attached: playing.is_some(),
         gone: false,
     }
 }

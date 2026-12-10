@@ -235,10 +235,10 @@ impl WatchParty {
 
     pub(crate) fn view(&mut self, tick: u32) -> plx_appkit::watch_party::PartyView {
         let now_ms = self.clock.at(tick);
-        let attached = self.attached.is_some();
+        let playing = self.attached.as_ref().map(|attached| attached.reference.clone());
         let mut view = self
             .state()
-            .map(|state| super::watch_party_view::view_of(state, now_ms, tick, attached))
+            .map(|state| super::watch_party_view::view_of(state, now_ms, tick, playing.as_deref()))
             .unwrap_or_default();
         view.failure = self.feed.failure();
         view.line = self.feed.line().cloned();

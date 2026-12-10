@@ -160,14 +160,15 @@ fn copy(duration_ms: i64) -> plx_owp::matching::Candidate {
 fn here_says_where_the_viewer_stands_with_the_room_s_media() {
     let party = answered(vec![copy(888_000)]);
     let state = party.state().expect("a party");
-    assert_eq!(here_of(state, false), Here::Away);
-    assert_eq!(here_of(state, true), Here::Watching);
+    assert_eq!(here_of(state, None), Here::Away);
+    assert_eq!(here_of(state, Some("m1:11:101")), Here::Watching);
+    assert_eq!(here_of(state, Some("m1:12:202")), Here::Away, "the player still plays the copy of the room's last media");
     let shorter = answered(vec![copy(754_000)]);
-    assert_eq!(here_of(shorter.state().expect("a party"), false), Here::Mismatch { delta_ms: -134_000 });
+    assert_eq!(here_of(shorter.state().expect("a party"), None), Here::Mismatch { delta_ms: -134_000 });
     let none = answered(Vec::new());
-    assert_eq!(here_of(none.state().expect("a party"), false), Here::NoCopy);
+    assert_eq!(here_of(none.state().expect("a party"), None), Here::NoCopy);
     let looking = party_after(&a_room());
-    assert_eq!(here_of(looking.state().expect("a party"), true), Here::Looking);
+    assert_eq!(here_of(looking.state().expect("a party"), Some("m1:11:101")), Here::Looking);
 }
 
 #[test]

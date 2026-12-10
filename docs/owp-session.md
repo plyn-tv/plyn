@@ -279,8 +279,8 @@ The page is a root of the Settings family, `SettingsPage::WatchParty` (`screens/
 `LoopReq::OpenSettings(SettingsPage::WatchParty)` presents it with the family's ground, stack and crumbs, and
 `settings=watch-party` boots it. Outside a room it offers Create room and Join room, both inert while a party
 connects, its sentence follows the view (connecting, a create refusal), and the picture slot lists Display name
-(the profile's, the name the others see) and Relay, "Open Watch Party (public)", as label and value lines between
-hairlines (`watch_party/facts.rs`, GLinnik21's mockups on #1711). The slot hangs `MD` under the longest sentence the
+(the profile's, the name the others see) and Relay, "Open Watch Party (public)", as label and value lines with a
+hairline under each and none above the first (`watch_party/facts.rs`, `Facts::rules_at`, GLinnik21's mockups on #1711). The slot hangs `MD` under the longest sentence the
 page can show in its state and language (`sentences`, `Header::with_picture_under_copy`) rather than at y 440, so it
 sits under the copy and focus never moves it. Create or Join with `notice_due` first opens the notice (`DecisionPrompt`, Not now seated):
 Continue sends `AcceptNotice`, then the act. Join room pushes `SettingsPage::WatchPartyJoin`: the TV keyboard goes

@@ -139,6 +139,10 @@ impl CodeBlock {
     fn code_top(slot_y: f32) -> f32 {
         slot_y + plx_ui::table::caps_band_h() + theme::space::SM
     }
+
+    pub(crate) fn rules_at(&self, slot_y: f32) -> Vec<f32> {
+        super::facts::rules(self.facts.len(), Self::facts_top(slot_y), true)
+    }
 }
 
 impl PictureSlot for CodeBlock {
@@ -152,6 +156,6 @@ impl PictureSlot for CodeBlock {
                 .v(VAlign::CapTop)
                 .draw(p, Rect::new(slot.x, Self::code_top(slot.y), slot.w, CODE_SIZE as f32));
         }
-        super::facts::draw(p, &self.facts, slot.x, Self::facts_top(slot.y), slot.w, measure);
+        super::facts::draw(p, &self.facts, slot.x, Self::facts_top(slot.y), slot.w, &self.rules_at(slot.y), measure);
     }
 }

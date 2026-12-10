@@ -67,6 +67,16 @@ fn outside_a_room_the_left_column_names_the_profile_and_the_relays() {
 }
 
 #[test]
+fn outside_a_room_no_rule_sits_above_the_first_line() {
+    let pitch = facts::line_h();
+    assert_eq!(facts::Facts(facts::outside(&outside())).rules_at(100.0), [100.0 + pitch, 100.0 + 2.0 * pitch]);
+    let block = room::CodeBlock::of(&room_page::room(true, plx_appkit::watch_party::Here::Away));
+    let top = room::CodeBlock::facts_top(100.0);
+    assert_eq!(block.rules_at(100.0), [top, top + pitch, top + 2.0 * pitch], "in a room a rule still parts the code from Role");
+    assert!(facts::rules(0, 0.0, true).is_empty());
+}
+
+#[test]
 fn typing_keeps_the_code_letters_and_the_sixth_joins_once() {
     let commit = |text: &str| TextEdit::Commit(text.into());
     assert_eq!(typed("", &commit("k7m"), false, None), Typed { code: "K7M".to_owned(), send: None });

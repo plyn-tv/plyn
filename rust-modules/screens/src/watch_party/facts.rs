@@ -81,24 +81,34 @@ fn draw_fact(p: Painter, fact: &Fact, x: f32, center: f32, w: f32, measure: &dyn
     }
 }
 
-pub(crate) fn draw(p: Painter, facts: &[Fact], x: f32, top: f32, w: f32, measure: &dyn Measure) -> f32 {
+pub(crate) fn rules(count: usize, top: f32, first_rule: bool) -> Vec<f32> {
+    if count == 0 {
+        return Vec::new();
+    }
+    (usize::from(!first_rule)..=count).map(|index| top + line_h() * index as f32).collect()
+}
+
+pub(crate) fn draw(p: Painter, facts: &[Fact], x: f32, top: f32, w: f32, rules: &[f32], measure: &dyn Measure) -> f32 {
     let pitch = line_h();
+    for y in rules {
+        rule(p, x, *y, w);
+    }
     for (index, fact) in facts.iter().enumerate() {
-        let y = top + pitch * index as f32;
-        rule(p, x, y, w);
-        draw_fact(p, fact, x, y + RULE + PAD + VALUE_SIZE as f32 * 0.5, w, measure);
+        draw_fact(p, fact, x, top + pitch * index as f32 + RULE + PAD + VALUE_SIZE as f32 * 0.5, w, measure);
     }
-    let bottom = top + pitch * facts.len() as f32;
-    if !facts.is_empty() {
-        rule(p, x, bottom, w);
-    }
-    bottom + RULE
+    top + pitch * facts.len() as f32 + RULE
 }
 
 pub(crate) struct Facts(pub(crate) Vec<Fact>);
 
+impl Facts {
+    pub(crate) fn rules_at(&self, top: f32) -> Vec<f32> {
+        rules(self.0.len(), top, false)
+    }
+}
+
 impl PictureSlot for Facts {
     fn draw(&self, p: Painter, slot: Rect, measure: &dyn Measure) {
-        draw(p, &self.0, slot.x, slot.y, slot.w, measure);
+        draw(p, &self.0, slot.x, slot.y, slot.w, &self.rules_at(slot.y), measure);
     }
 }

@@ -87,6 +87,9 @@ pub fn panel_form(view: &PartyView) -> RoomForm {
     let mut people = FormSection::new(msg::watch_party_people_section(view.people.len() as i64));
     for (index, person) in view.people.iter().enumerate() {
         let mut row = Row::new(plx_appkit::watch_party::person_label(person));
+        if person.host {
+            row = row.licon(Icon::Star);
+        }
         if let Some(status) = person.status {
             row = row.value(plx_appkit::watch_party::status_text(status));
         }

@@ -243,14 +243,11 @@ pub fn status_text(status: Status) -> &'static str {
     }
 }
 
-pub const HOST_MARK: &str = "★";
-
 pub fn person_label(person: &Person) -> String {
-    let name = if person.you { plx_os::i18n::msg::watch_party_you(&person.name) } else { person.name.clone() };
-    if person.host {
-        format!("{HOST_MARK} {name}")
+    if person.you {
+        plx_os::i18n::msg::watch_party_you(&person.name)
     } else {
-        name
+        person.name.clone()
     }
 }
 

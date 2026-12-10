@@ -299,7 +299,7 @@ asks first on the page's decision card, [Don't play] [Play anyway] as in the pla
 copy once the room has taken it, and no copy looks again
 ("· Search again"); while the copy plays here, or is looked for, the row is inert. A copy of another length says
 why in the page's sentence, which a row's detail cannot hold in every language. People lists everyone in join
-order with a star before the host's name (`person_label`, the page and the panel) and a status that stays put; a joining person takes no focus. The host's OK on another person
+order with a star in the host's icon column (`Icon::Star`, the page and the panel) and a status that stays put; a joining person takes no focus. The host's OK on another person
 asks first (`DecisionPrompt`, Cancel seated), then sends `MakeHost`. The host also has Let everyone control and
 Lock room, as switch rows of the table (GLinnik21's board 07 points them there), and End room, last, red and
 behind a cross; everyone has Leave room. The page opens on the way back (the Now playing row, when it has an

@@ -295,12 +295,15 @@ mod room_page {
     }
 
     #[test]
-    fn the_host_wears_a_star_rather_than_a_badge() {
-        assert_eq!(room::person_label(&room(false, Here::Away).people[1]), "★ Anna");
-        assert_eq!(room::person_label(&room(true, Here::Away).people[0]), format!("★ {}", msg::watch_party_you("Sam")));
+    fn the_host_carries_a_star_in_the_icon_column() {
+        assert_eq!(room::person_label(&room(false, Here::Away).people[1]), "Anna");
         let mut table = FormTable::page(BAND);
-        table.set(party_form(&room(true, Here::Away), "7:26"), None);
-        assert!(table.table.sections.iter().flat_map(|section| section.rows.iter()).all(|row| row.badges.is_empty()), "no row carries a badge");
+        table.set(party_form(&room(false, Here::Away), "7:26"), None);
+        let rows: Vec<&plx_ui::table::Row> = table.table.sections.iter().flat_map(|section| section.rows.iter()).collect();
+        let icon_of = |label: &str| rows.iter().find(|row| row.label == label).map(|row| row.licon);
+        assert_eq!(icon_of("Anna"), Some(Some(plx_ui::icons::Icon::Star)));
+        assert_eq!(icon_of(&msg::watch_party_you("Sam")), Some(None));
+        assert!(rows.iter().all(|row| row.badges.is_empty()), "no row carries a badge");
     }
 
     fn card(view: &PartyView) -> (Option<RowId>, String, String, Option<plx_ui::icons::Icon>, bool) {

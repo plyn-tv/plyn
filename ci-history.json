@@ -1,4 +1,4 @@
-{"updated":"2026-12-10T20:07:18Z",
+{"updated":"2026-12-10T20:13:52Z",
 "ci":[
 {"id":34584043937,"at":"2026-09-11T09:24:33Z","sha":"26b6a5961","title":"fix(package): use LG-compatible maintainer email","pr":null,"conclusion":"failure","attempt":1,"jobs":{"cross-build (armv7) + artifact assertions":165},"failed":["host checks (NOT a device gate)"]},
 {"id":34595106178,"at":"2026-09-11T11:39:43Z","sha":"f0dc0e49d","title":"Fix CI sibling-screen dependency gate","jobs":{"cross-build (armv7) + artifact assertions":188,"host checks (NOT a device gate)":356},"pr":null,"conclusion":"success","attempt":1},
@@ -6665,7 +6665,8 @@
 {"id":48601018517,"at":"2026-12-10T17:08:05Z","sha":"3490c8ff1","title":"Watch Party page: the left column right under the sentence","pr":1711,"event":"pull_request","conclusion":"success","attempt":1,"jobs":{"Windows launcher syntax":17,"Linux simulator build + launch":390,"macOS tests against bundled FFmpeg and ASS":299,"macOS simulator build + launch":183}},
 {"id":48619113775,"at":"2026-12-10T18:41:09Z","sha":"7b4fa1e9d","title":"theme: say what PRESENCE_ON and PRESENCE_WAIT are for","pr":1711,"event":"pull_request","conclusion":"failure","attempt":1,"jobs":{"Linux simulator build + launch":485,"Windows launcher syntax":21}},
 {"id":48620762909,"at":"2026-12-10T18:49:26Z","sha":"29c469b95","title":"Watch Party, the interface: the page, the player's panel and the room's questions (PR 3 of 3)","pr":1711,"conclusion":"failure","attempt":1,"jobs":{"Windows launcher syntax":25,"macOS simulator build + launch":308,"Linux simulator build + launch":330}},
-{"id":48626814135,"at":"2026-12-10T19:19:50Z","sha":"77864d36c","title":"tune bottom vignette","pr":1710,"event":"pull_request","conclusion":"failure","attempt":1,"jobs":{"Windows launcher syntax":21,"macOS tests against bundled FFmpeg and ASS":328,"Linux simulator build + launch":540}}
+{"id":48626814135,"at":"2026-12-10T19:19:50Z","sha":"77864d36c","title":"tune bottom vignette","pr":1710,"event":"pull_request","conclusion":"failure","attempt":1,"jobs":{"Windows launcher syntax":21,"macOS tests against bundled FFmpeg and ASS":328,"Linux simulator build + launch":540}},
+{"id":48634462584,"at":"2026-12-10T19:58:37Z","sha":"bdb8dc8b0","title":"appkit: update Watch Party room_fits expectation after shorter menu","pr":1710,"event":"pull_request","conclusion":"failure","attempt":1,"jobs":{"Linux simulator build + launch":315,"Windows launcher syntax":22,"macOS tests against bundled FFmpeg and ASS":157}}
 ],
 "nightly":[
 {"id":35412511191,"at":"2026-09-19T01:23:39Z","sha":"6d0599e36","title":"ci: nightly runs as a dry run on the pull requests that change it","pr":140,"event":"pull_request","conclusion":"failure","attempt":1,"jobs":{"plan today's nightly":10},"failed":["ARM build + gates / build + verify"]},

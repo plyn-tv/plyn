@@ -1,6 +1,5 @@
-{"updated":"2026-12-09T17:42:57Z",
+{"updated":"2026-12-10T06:51:56Z",
 "ci":[
-{"id":34538597000,"at":"2026-09-10T22:42:48Z","sha":"c68cc06dd","title":"fix: remux MDE container transcodes unless the video stream itself is transcode","pr":78,"event":"pull_request","conclusion":"success","attempt":2,"jobs":{"cross-build (armv7) + artifact assertions":173,"host checks (NOT a device gate)":240},"wall":390},
 {"id":34584043937,"at":"2026-09-11T09:24:33Z","sha":"26b6a5961","title":"fix(package): use LG-compatible maintainer email","pr":null,"conclusion":"failure","attempt":1,"jobs":{"cross-build (armv7) + artifact assertions":165},"failed":["host checks (NOT a device gate)"]},
 {"id":34595106178,"at":"2026-09-11T11:39:43Z","sha":"f0dc0e49d","title":"Fix CI sibling-screen dependency gate","jobs":{"cross-build (armv7) + artifact assertions":188,"host checks (NOT a device gate)":356},"pr":null,"conclusion":"success","attempt":1},
 {"id":34594568488,"at":"2026-09-11T11:56:01Z","sha":"e11d2c68b","title":"Prevent removed profiles autologin","pr":79,"event":"pull_request","conclusion":"failure","attempt":2,"jobs":{"cross-build (armv7) + artifact assertions":170},"wall":1643,"failed":["host checks (NOT a device gate)"]},
@@ -6992,7 +6991,8 @@
 {"day":"2026-09-05","wf":"ci","event":"push","runs":1,"failed":0,"jobs":{"cross-build (armv7) + artifact assertions":136,"host checks (NOT a device gate)":230},"longest":230},
 {"day":"2026-09-06","wf":"ci","event":"pull_request","runs":5,"failed":0,"jobs":{"cross-build (armv7) + artifact assertions":138,"host checks (NOT a device gate)":233},"longest":233},
 {"day":"2026-09-06","wf":"ci","event":"push","runs":5,"failed":0,"jobs":{"cross-build (armv7) + artifact assertions":143,"host checks (NOT a device gate)":240},"longest":240},
-{"day":"2026-09-09","wf":"ci","event":"push","runs":4,"failed":2,"jobs":{"cross-build (armv7) + artifact assertions":176,"host checks (NOT a device gate)":292},"longest":234}
+{"day":"2026-09-09","wf":"ci","event":"push","runs":4,"failed":2,"jobs":{"cross-build (armv7) + artifact assertions":176,"host checks (NOT a device gate)":292},"longest":234},
+{"day":"2026-09-10","wf":"ci","event":"pull_request","runs":1,"failed":0,"jobs":{"cross-build (armv7) + artifact assertions":173,"host checks (NOT a device gate)":240},"longest":240}
 ],
 "flaky":[
 {"run":40071490036,"at":"2026-10-24T06:58:17Z","sha":"f596f952d","pr":977,"job":"host unit tests (default features)","test":"plxnative_modules::app::bridge::home_retention_tests::home_worker_results_cross_the_addressed_dispatcher_ingest_once","fail":[1],"pass":[2]},

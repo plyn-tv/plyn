@@ -160,6 +160,16 @@ mod room_page {
     }
 
     #[test]
+    fn end_room_carries_a_cross() {
+        let mut table = FormTable::page(BAND);
+        table.set(party_form(&room(true, Here::Watching), "7:26"), None);
+        let rows: Vec<&Row> = table.table.sections.iter().flat_map(|section| section.rows.iter()).collect();
+        let end = table.index_of(&RowId::End).expect("the host ends the room");
+        assert_eq!(rows[end].licon, Some(plx_ui::icons::Icon::Close));
+        assert!(rows[end].danger);
+    }
+
+    #[test]
     fn the_host_makes_host_only_of_another_person_who_is_in() {
         let host = room(true, Here::Watching);
         let flags: Vec<bool> = host.people.iter().map(|p| room::makes_host(&host, p)).collect();

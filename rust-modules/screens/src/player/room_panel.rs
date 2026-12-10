@@ -5,6 +5,7 @@ use plx_machine::machine::GroupId;
 use plx_os::i18n::msg;
 use plx_ui::a11y::{A11y, A11yPath};
 use plx_ui::geom::IndexElem;
+use plx_ui::icons::Icon;
 use plx_ui::form::{Form, FormId, FormSection, RowKey, RowKind};
 use plx_ui::menu::{Class, Event, Host, Menu, Out, Page, Shade};
 use plx_ui::page_stack::{popover_a11y, popover_a11y_elems};
@@ -99,7 +100,8 @@ pub fn panel_form(view: &PartyView) -> RoomForm {
     let controls = FormSection::new(msg::watch_party_room_section())
         .item(RoomRow::Control, RowKind::Toggle, RoomAct::Control, Row::new(msg::watch_party_everyone_controls()).toggle(view.everyone_controls))
         .item(RoomRow::Lock, RowKind::Toggle, RoomAct::Lock, Row::new(msg::watch_party_lock()).toggle(view.locked))
-        .item(RoomRow::End, RowKind::Button, RoomAct::End, Row::new(msg::watch_party_end()).danger());
+        .separator()
+        .item(RoomRow::End, RowKind::Button, RoomAct::End, Row::new(msg::watch_party_end()).licon(Icon::Close).danger());
     Form::new().section(head).section(people).section(controls)
 }
 

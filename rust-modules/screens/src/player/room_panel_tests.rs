@@ -68,3 +68,14 @@ fn every_row_has_a_name_of_its_own() {
     unique.dedup();
     assert_eq!(unique.len(), names.len(), "{names:?}");
 }
+
+#[test]
+fn end_room_sits_under_a_rule_and_carries_a_cross() {
+    let mut table = plx_ui::form::FormTable::page(plx_ui::table_screen::BAND_BASE);
+    table.set(panel_form(&in_room(true)), None);
+    let rows: Vec<&Row> = table.table.sections.iter().flat_map(|section| section.rows.iter()).collect();
+    let end = table.index_of(&RoomRow::End).expect("the host ends the room");
+    assert!(rows[end - 1].sep && rows[end - 1].label.is_empty(), "a rule between the switches and End room");
+    assert_eq!(rows[end].licon, Some(plx_ui::icons::Icon::Close));
+    assert!(rows[end].danger);
+}

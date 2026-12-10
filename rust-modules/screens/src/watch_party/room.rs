@@ -2,6 +2,7 @@ use plx_appkit::watch_party::{Here, PartyView, Status};
 use plx_os::i18n::msg;
 use plx_ui::follow_copy::PictureSlot;
 use plx_ui::form::{Form, FormSection, RowKind};
+use plx_ui::icons::Icon;
 use plx_ui::label::{HAlign, Label, VAlign};
 use plx_ui::table::{draw_caps_label, Badge, Row, BOARD_CAPS_TRACK_PX};
 use plx_ui::{theme, Painter, Rect};
@@ -97,7 +98,7 @@ pub(crate) fn room_form(view: &PartyView, room_time: &str) -> Form<RowId, Act, S
             .item(RowId::Lock, RowKind::Toggle, Act::Lock, Row::new(msg::watch_party_lock()).toggle(view.locked))
             .separator()
             .item(RowId::Leave, RowKind::Button, Act::Leave, Row::new(msg::watch_party_leave()))
-            .item(RowId::End, RowKind::Button, Act::End, Row::new(msg::watch_party_end()).danger())
+            .item(RowId::End, RowKind::Button, Act::End, Row::new(msg::watch_party_end()).licon(Icon::Close).danger())
     } else {
         people = people.separator().item(RowId::Leave, RowKind::Button, Act::Leave, Row::new(msg::watch_party_leave()));
         let form = Form::new().section(playing).section(people);

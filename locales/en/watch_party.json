@@ -151,21 +151,17 @@
       "count": "i64"
     }
   },
-  "watch_party.watch_with_room": {
-    "value": "Watch with the room",
-    "description": "A row that opens the viewer's copy of what the room is watching, at the room's position."
-  },
   "watch_party.play_anyway": {
     "value": "Play anyway",
-    "description": "A row: play the viewer's copy although its length differs from the room's."
+    "description": "The answer that plays the viewer's copy although its length differs from the room's, in the question on the Watch Party page and in the player."
   },
   "watch_party.dont_play": {
     "value": "Don't play",
-    "description": "A row: do not play the copy of a different length."
+    "description": "The answer that does not play the copy of a different length, in the same question."
   },
   "watch_party.search_again": {
     "value": "Search again",
-    "description": "A row: look again for a copy of the room's title in the viewer's libraries."
+    "description": "The end of the Now playing card's second line when no copy was found: OK on the card looks again in the viewer's libraries."
   },
   "watch_party.you": {
     "value": "{name} (you)",
@@ -207,30 +203,27 @@
     "description": "A row for the host: end the room for everyone."
   },
   "watch_party.here_watching": {
-    "value": "Playing here, with the room.",
-    "description": "Under the room's title when the viewer's copy is playing in step."
+    "value": "Playing here, with the room",
+    "description": "A part of the second line of the Now playing card on the Watch Party page, between the title's year and the room's position: the viewer's copy is playing in step. No final full stop."
   },
-  "watch_party.here_away": {
-    "value": "Your copy is ready. The room is at {time}.",
-    "description": "Under the room's title when the viewer's copy is found but not open. {time} is the room's position, like 7:26.",
-    "args": {
-      "time": "str"
-    }
+  "watch_party.here_ready": {
+    "value": "Your copy is ready",
+    "description": "A part of the second line of the Now playing card on the Watch Party page, between the title's year and the room's position: the viewer's copy is found and not open yet; OK on the card opens it where the room is. No final full stop."
   },
   "watch_party.here_looking": {
     "value": "Looking for your copy…",
     "description": "Under the room's title while the viewer's libraries are searched."
   },
   "watch_party.here_shorter": {
-    "value": "Your copy is {delta} shorter.",
-    "description": "On the row of the room's title when the closest copy is shorter. {delta} is a length like 2:14.",
+    "value": "Your copy is {delta} shorter",
+    "description": "A part of the second line of the Now playing card on the Watch Party page, between the title's year and the room's position: the closest copy is shorter. {delta} is a length like 2:14. No final full stop.",
     "args": {
       "delta": "str"
     }
   },
   "watch_party.here_longer": {
-    "value": "Your copy is {delta} longer.",
-    "description": "On the row of the room's title when the closest copy is longer. {delta} is a length like 2:14.",
+    "value": "Your copy is {delta} longer",
+    "description": "A part of the second line of the Now playing card on the Watch Party page, between the title's year and the room's position: the closest copy is longer. {delta} is a length like 2:14. No final full stop.",
     "args": {
       "delta": "str"
     }
@@ -240,8 +233,8 @@
     "description": "The Watch Party page's sentence when the viewer's closest copy has another length than the room's video."
   },
   "watch_party.here_no_copy": {
-    "value": "No copy turned up in your libraries.",
-    "description": "Under the room's title when no copy was found."
+    "value": "No copy turned up in your libraries",
+    "description": "A part of the second line of the Now playing card on the Watch Party page, between the title's year and the room's position: no copy was found; watch_party.search_again follows it. No final full stop."
   },
   "watch_party.here_nothing_host": {
     "value": "Play a title and the room watches it with you.",

@@ -31,6 +31,7 @@ pub(crate) mod room;
 
 const NOTICE_ANSWERS: AlertAnswers = AlertAnswers::new(ALERT_GROUP, ALERT, ALERT + 1, "not_now", "continue");
 const HOST_ANSWERS: AlertAnswers = AlertAnswers::new(ALERT_GROUP, ALERT, ALERT + 1, "cancel", "make_host");
+const MISMATCH_ANSWERS: AlertAnswers = AlertAnswers::new(ALERT_GROUP, ALERT, ALERT + 1, "dont_play", "play_anyway");
 const CODE_FIELD: u32 = 0;
 const CODE_GROUP: GroupId = GroupId(0);
 const PERSON_KEYS: u32 = 100;
@@ -42,8 +43,7 @@ pub(crate) enum RowId {
     Leave,
     Media,
     Watch,
-    PlayAnyway,
-    DontPlay,
+    Mismatch,
     SearchAgain,
     Person(u8),
     Control,
@@ -59,8 +59,7 @@ impl FormId for RowId {
             RowId::Leave => 2,
             RowId::Media => 3,
             RowId::Watch => 4,
-            RowId::PlayAnyway => 5,
-            RowId::DontPlay => 6,
+            RowId::Mismatch => 5,
             RowId::SearchAgain => 7,
             RowId::Control => 8,
             RowId::Lock => 9,
@@ -75,8 +74,7 @@ impl FormId for RowId {
             RowId::Leave => Some("leave"),
             RowId::Media => None,
             RowId::Watch => Some("watch"),
-            RowId::PlayAnyway => Some("play_anyway"),
-            RowId::DontPlay => Some("dont_play"),
+            RowId::Mismatch => Some("mismatch"),
             RowId::SearchAgain => Some("search_again"),
             RowId::Control => Some("everyone_controls"),
             RowId::Lock => Some("lock"),
@@ -92,8 +90,7 @@ pub(crate) enum Act {
     Join,
     Leave,
     Watch,
-    PlayAnyway,
-    DontPlay,
+    Mismatch,
     SearchAgain,
     MakeHost(u8),
     Control,
@@ -163,7 +160,7 @@ pub(crate) fn row_sentence(view: &PartyView, id: Option<RowId>) -> Option<String
         RowId::Lock => Some(msg::watch_party_lock_sentence().to_owned()),
         RowId::Leave if view.in_room() => Some(msg::watch_party_leave_sentence().to_owned()),
         RowId::End => Some(msg::watch_party_end_sentence().to_owned()),
-        RowId::Create | RowId::Join | RowId::Leave | RowId::Media | RowId::PlayAnyway | RowId::DontPlay | RowId::SearchAgain => None,
+        RowId::Create | RowId::Join | RowId::Leave | RowId::Media | RowId::Mismatch | RowId::SearchAgain => None,
     }
 }
 
@@ -172,12 +169,10 @@ pub(crate) fn request_of(act: Act, view: &PartyView) -> Option<WatchPartyReq> {
         Act::Create => WatchPartyReq::Create,
         Act::Leave => WatchPartyReq::Leave,
         Act::End => WatchPartyReq::End,
-        Act::PlayAnyway => WatchPartyReq::AcceptMismatch,
-        Act::DontPlay => WatchPartyReq::DeclineMismatch,
         Act::SearchAgain => WatchPartyReq::SearchAgain,
         Act::Control => WatchPartyReq::EveryoneControls(!view.everyone_controls),
         Act::Lock => WatchPartyReq::Lock(!view.locked),
-        Act::Join | Act::Watch | Act::MakeHost(_) => return None,
+        Act::Join | Act::Watch | Act::Mismatch | Act::MakeHost(_) => return None,
     })
 }
 
@@ -191,6 +186,7 @@ pub(crate) fn room_time(view: &PartyView, tick: u32) -> String {
 enum Ask {
     Notice(Act),
     MakeHost(String),
+    Mismatch(i64),
 }
 
 struct PartyState {
@@ -218,6 +214,7 @@ pub struct PartyPage {
     room_time: String,
     notice: DecisionPrompt,
     host: DecisionPrompt,
+    mismatch: DecisionPrompt,
     asking: Option<Ask>,
     state: PartyState,
 }
@@ -244,6 +241,7 @@ impl PartyPage {
                 msg::settings_login_continue_unsaved_c(),
             ),
             host: DecisionPrompt::new(ALERT_GROUP, ALERT, ALERT + 1, msg::settings_cancel_c(), msg::watch_party_make_host_confirm_c()),
+            mismatch: DecisionPrompt::new(ALERT_GROUP, ALERT, ALERT + 1, msg::watch_party_dont_play_c(), msg::watch_party_play_anyway_c()),
             asking: None,
             room_time: String::new(),
             state: PartyState { sel, asking: false, in_room: view.in_room() },
@@ -254,6 +252,7 @@ impl PartyPage {
     fn prompt(&self) -> &DecisionPrompt {
         match self.asking {
             Some(Ask::MakeHost(_)) => &self.host,
+            Some(Ask::Mismatch(_)) => &self.mismatch,
             Some(Ask::Notice(_)) | None => &self.notice,
         }
     }
@@ -261,6 +260,7 @@ impl PartyPage {
     fn prompt_mut(&mut self) -> &mut DecisionPrompt {
         match self.asking {
             Some(Ask::MakeHost(_)) => &mut self.host,
+            Some(Ask::Mismatch(_)) => &mut self.mismatch,
             Some(Ask::Notice(_)) | None => &mut self.notice,
         }
     }
@@ -268,6 +268,7 @@ impl PartyPage {
     fn answers(&self) -> AlertAnswers {
         match self.asking {
             Some(Ask::MakeHost(_)) => HOST_ANSWERS,
+            Some(Ask::Mismatch(_)) => MISMATCH_ANSWERS,
             Some(Ask::Notice(_)) | None => NOTICE_ANSWERS,
         }
     }
@@ -335,6 +336,7 @@ impl PartyPage {
                 let name = self.view.people.iter().find(|person| person.peer == *peer).map(|person| person.name.clone()).unwrap_or_default();
                 self.host.open_paragraphs(msg::watch_party_make_host_question_c(), vec![Cow::Owned(msg::watch_party_make_host_body(&name))]);
             }
+            Ask::Mismatch(delta_ms) => self.mismatch.open_paragraphs(msg::watch_party_mismatch_title_c(), vec![Cow::Owned(plx_appkit::watch_party::mismatch_body(*delta_ms))]),
         }
         self.asking = Some(ask);
         self.state.asking = true;
@@ -346,12 +348,17 @@ impl PartyPage {
             Act::Create | Act::Join if self.view.notice_due => self.ask(Ask::Notice(act), fx),
             Act::Join => fx.push(Fx::Nav(NavOp::Push(SettingsPage::WatchPartyJoin))),
             Act::Watch => fx.push(Fx::App(AppFx::Loop(super::registry::LoopReq::WatchWithRoom))),
+            Act::Mismatch => {
+                if let plx_appkit::watch_party::Here::Mismatch { delta_ms } = self.view.here {
+                    self.ask(Ask::Mismatch(delta_ms), fx);
+                }
+            }
             Act::MakeHost(index) => {
                 let Some(person) = self.view.people.get(usize::from(index)).filter(|person| room::makes_host(&self.view, person)) else { return };
                 let peer = person.peer.clone();
                 self.ask(Ask::MakeHost(peer), fx);
             }
-            Act::Create | Act::Leave | Act::End | Act::PlayAnyway | Act::DontPlay | Act::SearchAgain | Act::Control | Act::Lock => {
+            Act::Create | Act::Leave | Act::End | Act::SearchAgain | Act::Control | Act::Lock => {
                 if let Some(request) = request_of(act, &self.view) {
                     fx.push(Fx::App(AppFx::WatchParty(request)));
                 }
@@ -368,6 +375,10 @@ impl PartyPage {
                 self.act(act, fx);
             }
             Some(Ask::MakeHost(peer)) if yes => fx.push(Fx::App(AppFx::WatchParty(WatchPartyReq::MakeHost { peer }))),
+            Some(Ask::Mismatch(_)) => {
+                let answer = if yes { WatchPartyReq::AcceptMismatch } else { WatchPartyReq::DeclineMismatch };
+                fx.push(Fx::App(AppFx::WatchParty(answer)));
+            }
             Some(Ask::Notice(_) | Ask::MakeHost(_)) | None => {}
         }
         self.focus(fx, GroupId(0));
@@ -410,6 +421,7 @@ impl Machine<InnerHost> for PartyPage {
                 self.follow.update(t.dt());
                 self.notice.update(t.dt());
                 self.host.update(t.dt());
+                self.mismatch.update(t.dt());
                 Handled::Yes
             }
             ScreenEvent::FocusMoved { to, .. } => {

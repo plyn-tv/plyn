@@ -21,13 +21,13 @@ pub(crate) fn delta_text(delta_ms: i64) -> String {
     }
 }
 
-pub(crate) fn here_text(view: &PartyView, room_time: &str) -> String {
+pub(crate) fn here_text(view: &PartyView) -> String {
     match view.here {
         Here::NoMedia if view.host => msg::watch_party_here_nothing_host().to_owned(),
         Here::NoMedia => msg::watch_party_here_nothing_guest().to_owned(),
         Here::Looking => msg::watch_party_here_looking().to_owned(),
         Here::Watching => msg::watch_party_here_watching().to_owned(),
-        Here::Away => msg::watch_party_here_away(room_time),
+        Here::Away => msg::watch_party_here_ready().to_owned(),
         Here::Mismatch { delta_ms } => delta_text(delta_ms),
         Here::NoCopy => msg::watch_party_here_no_copy().to_owned(),
     }
@@ -35,17 +35,35 @@ pub(crate) fn here_text(view: &PartyView, room_time: &str) -> String {
 
 pub(crate) fn media_line(view: &PartyView) -> Option<String> {
     let media = view.media.as_ref()?;
-    Some(match (&media.episode, media.year) {
-        (Some(episode), _) => format!("{} · {}", episode.show, media.title),
-        (None, Some(year)) => format!("{} · {year}", media.title),
-        (None, None) => media.title.clone(),
+    Some(match &media.episode {
+        Some(episode) => format!("{} · {}", episode.show, media.title),
+        None => media.title.clone(),
     })
+}
+
+pub(crate) fn card_line(view: &PartyView, room_time: &str) -> String {
+    let year = view.media.as_ref().filter(|media| media.episode.is_none()).and_then(|media| media.year).map(|year| year.to_string());
+    let last = match view.here {
+        Here::Away | Here::Mismatch { .. } => Some(room_time.to_owned()).filter(|time| !time.is_empty()),
+        Here::NoCopy => Some(msg::watch_party_search_again().to_owned()),
+        Here::NoMedia | Here::Looking | Here::Watching => None,
+    };
+    [year, Some(here_text(view)), last].into_iter().flatten().collect::<Vec<_>>().join(" · ")
+}
+
+fn card(view: &PartyView) -> Option<(RowId, Act, Icon)> {
+    match view.here {
+        Here::Away => Some((RowId::Watch, Act::Watch, Icon::Play)),
+        Here::Mismatch { .. } => Some((RowId::Mismatch, Act::Mismatch, Icon::Play)),
+        Here::NoCopy => Some((RowId::SearchAgain, Act::SearchAgain, Icon::Search)),
+        Here::NoMedia | Here::Looking | Here::Watching => None,
+    }
 }
 
 pub(crate) fn opening_row(view: &PartyView) -> RowId {
     match view.here {
         Here::Away => RowId::Watch,
-        Here::Mismatch { .. } => RowId::PlayAnyway,
+        Here::Mismatch { .. } => RowId::Mismatch,
         Here::NoCopy => RowId::SearchAgain,
         Here::NoMedia | Here::Looking | Here::Watching if view.host => RowId::Control,
         Here::NoMedia | Here::Looking | Here::Watching => RowId::Leave,
@@ -66,19 +84,13 @@ pub(crate) fn survivor(id: RowId, view: &PartyView) -> Option<RowId> {
 }
 
 pub(crate) fn room_form(view: &PartyView, room_time: &str) -> Form<RowId, Act, SettingsPage> {
-    let mut playing = FormSection::new(msg::watch_party_now_playing_section());
-    if let Some(line) = media_line(view) {
-        playing = playing.item(RowId::Media, RowKind::Button, Act::Leave, Row::new(line).detail(here_text(view, room_time))).inert(true);
-    } else {
-        playing = playing.note(here_text(view, room_time));
-    }
-    playing = match view.here {
-        Here::Away => playing.item(RowId::Watch, RowKind::Button, Act::Watch, Row::new(msg::watch_party_watch_with_room()).chevron(true)),
-        Here::Mismatch { .. } => playing
-            .item(RowId::PlayAnyway, RowKind::Button, Act::PlayAnyway, Row::new(msg::watch_party_play_anyway()))
-            .item(RowId::DontPlay, RowKind::Button, Act::DontPlay, Row::new(msg::watch_party_dont_play())),
-        Here::NoCopy => playing.item(RowId::SearchAgain, RowKind::Button, Act::SearchAgain, Row::new(msg::watch_party_search_again())),
-        Here::NoMedia | Here::Looking | Here::Watching => playing,
+    let playing = FormSection::new(msg::watch_party_now_playing_section());
+    let detail = card_line(view, room_time);
+    let playing = match (media_line(view), card(view)) {
+        (Some(title), Some((id, act, icon))) => playing.item(id, RowKind::Button, act, Row::new(title).server_label().detail(detail).licon(icon)),
+        (None, Some((id, act, icon))) => playing.item(id, RowKind::Button, act, Row::new(here_text(view)).licon(icon)),
+        (Some(title), None) => playing.item(RowId::Media, RowKind::Button, Act::Leave, Row::new(title).server_label().detail(detail)).inert(true),
+        (None, None) => playing.note(here_text(view)),
     };
     let mut people = FormSection::new(msg::watch_party_people_section(view.people.len() as i64));
     for (index, person) in view.people.iter().enumerate() {

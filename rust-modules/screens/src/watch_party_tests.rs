@@ -157,7 +157,7 @@ mod room_page {
     fn a_guest_sees_the_way_back_the_people_and_leave_only() {
         assert_eq!(ids(&room(false, Here::Away)), [RowId::Watch, RowId::Person(0), RowId::Person(1), RowId::Leave]);
         assert_eq!(ids(&room(false, Here::Watching)), [RowId::Person(0), RowId::Person(1), RowId::Leave]);
-        assert_eq!(ids(&room(false, Here::Mismatch { delta_ms: -134_000 })), [RowId::PlayAnyway, RowId::DontPlay, RowId::Person(0), RowId::Person(1), RowId::Leave]);
+        assert_eq!(ids(&room(false, Here::Mismatch { delta_ms: -134_000 })), [RowId::Mismatch, RowId::Person(0), RowId::Person(1), RowId::Leave]);
         assert_eq!(ids(&room(false, Here::NoCopy)), [RowId::SearchAgain, RowId::Person(0), RowId::Person(1), RowId::Leave]);
     }
 
@@ -199,8 +199,8 @@ mod room_page {
         let set = PartyView { everyone_controls: true, locked: true, ..open };
         assert_eq!(request_of(Act::Control, &set), Some(WatchPartyReq::EveryoneControls(false)));
         assert_eq!(request_of(Act::Lock, &set), Some(WatchPartyReq::Lock(false)));
-        assert_eq!(request_of(Act::PlayAnyway, &set), Some(WatchPartyReq::AcceptMismatch));
-        assert_eq!(request_of(Act::DontPlay, &set), Some(WatchPartyReq::DeclineMismatch));
+        assert_eq!(request_of(Act::SearchAgain, &set), Some(WatchPartyReq::SearchAgain));
+        assert_eq!(request_of(Act::Mismatch, &set), None, "asked first");
         assert_eq!(request_of(Act::End, &set), Some(WatchPartyReq::End));
         assert_eq!(request_of(Act::Watch, &set), None, "the loop opens the copy");
         assert_eq!(request_of(Act::MakeHost(1), &set), None, "asked first");
@@ -209,7 +209,7 @@ mod room_page {
     #[test]
     fn the_page_opens_on_the_room_s_way_back_or_on_leave() {
         assert_eq!(room::opening_row(&room(false, Here::Away)), RowId::Watch);
-        assert_eq!(room::opening_row(&room(false, Here::Mismatch { delta_ms: 1 })), RowId::PlayAnyway);
+        assert_eq!(room::opening_row(&room(false, Here::Mismatch { delta_ms: 1 })), RowId::Mismatch);
         assert_eq!(room::opening_row(&room(false, Here::NoCopy)), RowId::SearchAgain);
         assert_eq!(room::opening_row(&room(false, Here::Watching)), RowId::Leave);
         assert_eq!(room::opening_row(&room(true, Here::Watching)), RowId::Control, "a host never opens one Down from End room");
@@ -242,12 +242,49 @@ mod room_page {
 
     #[test]
     fn the_lines_say_where_the_room_is_and_how_the_copy_differs() {
-        assert_eq!(room::here_text(&room(false, Here::Away), "7:26"), msg::watch_party_here_away("7:26"));
+        assert_eq!(room::here_text(&room(false, Here::Away)), msg::watch_party_here_ready());
         assert_eq!(room::delta_text(-134_000), msg::watch_party_here_shorter("2:14"));
         assert_eq!(room::delta_text(134_000), msg::watch_party_here_longer("2:14"));
         assert_eq!(room_time(&room(false, Here::Away), 5_000), "7:26");
-        assert_eq!(room::media_line(&room(false, Here::Away)).as_deref(), Some("Sintel · 2010"));
+        assert_eq!(room::media_line(&room(false, Here::Away)).as_deref(), Some("Sintel"));
+        let episode = plx_appkit::watch_party::Episode { show: "Pioneer One".to_owned(), season: Some(1), episode: Some(2) };
+        let mut series = room(false, Here::Away);
+        series.media = Some(RoomMedia { title: "The Man".to_owned(), year: Some(2010), episode: Some(episode), duration_ms: None });
+        assert_eq!(room::media_line(&series).as_deref(), Some("Pioneer One · The Man"));
+        assert_eq!(room::card_line(&series, "7:26"), format!("{} · 7:26", msg::watch_party_here_ready()), "an episode's year says nothing");
         assert_eq!(room::person_label(&room(false, Here::Away).people[0]), msg::watch_party_you("Sam"));
+    }
+
+    fn card(view: &PartyView) -> (Option<RowId>, String, String, Option<plx_ui::icons::Icon>, bool) {
+        let mut table = FormTable::page(BAND);
+        table.set(party_form(view, "7:26"), None);
+        let row = &table.table.sections[0].rows[0];
+        (table.id_at(0).copied(), row.label.clone(), row.detail.clone(), row.licon, row.selectable())
+    }
+
+    #[test]
+    fn now_playing_is_one_card_that_does_its_own_action() {
+        use plx_ui::icons::Icon;
+        let year_and = |part: &str, time: bool| if time { format!("2010 · {part} · 7:26") } else { format!("2010 · {part}") };
+        assert_eq!(
+            card(&room(false, Here::Away)),
+            (Some(RowId::Watch), "Sintel".to_owned(), year_and(msg::watch_party_here_ready(), true), Some(Icon::Play), true)
+        );
+        assert_eq!(
+            card(&room(false, Here::Mismatch { delta_ms: 20_000 })),
+            (Some(RowId::Mismatch), "Sintel".to_owned(), year_and(&msg::watch_party_here_longer("0:20"), true), Some(Icon::Play), true)
+        );
+        assert_eq!(
+            card(&room(false, Here::NoCopy)),
+            (Some(RowId::SearchAgain), "Sintel".to_owned(), format!("2010 · {} · {}", msg::watch_party_here_no_copy(), msg::watch_party_search_again()), Some(Icon::Search), true)
+        );
+        assert_eq!(
+            card(&room(false, Here::Watching)),
+            (None, "Sintel".to_owned(), year_and(msg::watch_party_here_watching(), false), None, false),
+            "nothing to do while it plays here: an inert row, no stop"
+        );
+        let nothing = PartyView { media: None, ..room(true, Here::NoMedia) };
+        assert_eq!(card(&nothing), (None, msg::watch_party_here_nothing_host().to_owned(), String::new(), None, false));
     }
 }
 
@@ -417,6 +454,36 @@ mod join_page {
         ticked(&mut asked, super::room_page::room(true, Here::Looking));
         asked.asking = Some(Ask::MakeHost("anna".to_owned()));
         assert!(ticked(&mut asked, super::room_page::room(true, Here::Away)).is_empty(), "never from under a question");
+    }
+
+    fn sent(out: &[plx_machine::machine::Stamped<InnerHost>]) -> Vec<WatchPartyReq> {
+        out.iter()
+            .filter_map(|stamped| match &stamped.fx {
+                Fx::App(AppFx::WatchParty(request)) => Some(request.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_card_of_a_copy_of_another_length_asks_before_it_plays() {
+        let view = super::room_page::room(false, Here::Mismatch { delta_ms: 134_000 });
+        let cx = cx_of(view.clone());
+        for (yes, answer) in [(true, WatchPartyReq::AcceptMismatch), (false, WatchPartyReq::DeclineMismatch)] {
+            let mut page = PartyPage::new(EntryId(0), crate::registry::publication_fixture());
+            tick_once(&mut page, view.clone());
+            let card = row_key(&page, RowId::Mismatch);
+            let mut out = Vec::new();
+            let mut present = Present::new();
+            let mut fx = Effects::new(&mut out, MachineId::Instance(InstanceId(0)), &mut present);
+            page.step(&ScreenEvent::Activate(card), &cx, &mut fx);
+            assert_eq!(page.asking, Some(Ask::Mismatch(134_000)));
+            assert!(page.prompt().is_open());
+            page.answer(yes, &mut fx);
+            drop(fx);
+            assert_eq!(sent(&out), [answer], "one request, after the answer");
+            assert!(page.asking.is_none());
+        }
     }
 
     #[test]

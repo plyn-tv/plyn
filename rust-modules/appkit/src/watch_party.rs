@@ -255,6 +255,16 @@ pub fn makes_host(view: &PartyView, person: &Person) -> bool {
     view.host && !person.you && person.status != Some(Status::Joining)
 }
 
+pub fn mismatch_body(delta_ms: i64) -> String {
+    use plx_os::i18n::msg;
+    let delta = plx_ui::fmt::clock(delta_ms.abs());
+    if delta_ms < 0 {
+        msg::watch_party_mismatch_shorter(&delta)
+    } else {
+        msg::watch_party_mismatch_longer(&delta)
+    }
+}
+
 pub fn notice_paragraphs(name: &str) -> Vec<std::borrow::Cow<'static, str>> {
     use plx_os::i18n::msg;
     vec![

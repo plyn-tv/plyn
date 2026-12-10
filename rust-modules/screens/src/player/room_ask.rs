@@ -42,7 +42,7 @@ pub(super) fn card(ask: &RoomAsk, view: &PartyView, position_ms: i64) -> Card {
         },
         RoomAsk::Mismatch { delta_ms } => Card {
             title: msg::watch_party_mismatch_title_c(),
-            paragraphs: vec![Cow::Owned(mismatch_body(*delta_ms))],
+            paragraphs: vec![Cow::Owned(plx_appkit::watch_party::mismatch_body(*delta_ms))],
             note: false,
             answers: Answers::Two,
         },
@@ -65,15 +65,6 @@ fn stop_body(view: &PartyView) -> String {
     match view.media.as_ref().map(|media| media.title.as_str()).filter(|title| !title.is_empty()) {
         Some(title) => msg::watch_party_stop_body(title),
         None => msg::watch_party_stop_body_untitled().to_owned(),
-    }
-}
-
-fn mismatch_body(delta_ms: i64) -> String {
-    let delta = plx_ui::fmt::clock(delta_ms.abs());
-    if delta_ms < 0 {
-        msg::watch_party_mismatch_shorter(&delta)
-    } else {
-        msg::watch_party_mismatch_longer(&delta)
     }
 }
 

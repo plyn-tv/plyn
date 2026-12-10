@@ -57,11 +57,13 @@ fn the_notice_names_who_the_others_will_see() {
 }
 
 #[test]
-fn the_privacy_line_names_the_profile_only_when_there_is_a_name() {
-    assert_eq!(privacy_line(""), msg::watch_party_privacy_relays());
-    let named = privacy_line("Sam");
-    assert!(named.starts_with(msg::watch_party_privacy_relays()));
-    assert!(named.ends_with(&msg::watch_party_seen_as("Sam")));
+fn outside_a_room_the_left_column_names_the_profile_and_the_relays() {
+    let named = facts::outside(&outside());
+    let pairs: Vec<(&str, &str)> = named.iter().map(|fact| (fact.label, fact.value.as_str())).collect();
+    assert_eq!(pairs, [(msg::watch_party_fact_name(), "Sam"), (msg::watch_party_fact_relay(), msg::watch_party_relay_public())]);
+    assert!(named.iter().all(|fact| !fact.dot && fact.ink == theme::TEXT_SECONDARY));
+    let nameless = facts::outside(&PartyView::default());
+    assert_eq!(nameless.iter().map(|fact| fact.label).collect::<Vec<_>>(), [msg::watch_party_fact_relay()], "no empty name line");
 }
 
 #[test]
@@ -92,10 +94,18 @@ fn every_row_fits_its_column_and_the_code_fits_the_table_in_every_language() {
     use plx_os::i18n::{language_on_this_thread_for_test, SHIPPED};
     let frame_w = RouteLayout::screen().sectioned_table().w;
     let column = RouteLayout::screen().narrative.w;
+    let slot = RouteLayout::screen().picture_slot();
     assert!(code_boxes::WIDTH <= frame_w, "the six boxes fit the table column");
+    assert!(room::CodeBlock::facts_top(slot.y) + 2.0 * facts::line_h() + 2.0 <= slot.y + slot.h, "the code and its two lines fit the slot");
     let mut out = Vec::new();
     for language in SHIPPED {
         let _guard = language_on_this_thread_for_test(language);
+        let reconnecting = PartyView { phase: Phase::Reconnecting, ..room_page::room(false, plx_appkit::watch_party::Here::Away) };
+        let lines = facts::outside(&outside()).into_iter().chain(facts::in_room(&room_page::room(true, plx_appkit::watch_party::Here::Away))).chain(facts::in_room(&reconnecting));
+        for fact in lines {
+            let width = fact.width(&ShippedMeasure);
+            assert!(width <= slot.w, "{}: {:?} {:?} is {width}px in a {}px column", language.tag(), fact.label, fact.value, slot.w);
+        }
         let rooms = [room_page::room(true, plx_appkit::watch_party::Here::Mismatch { delta_ms: -134_000 }), room_page::room(false, plx_appkit::watch_party::Here::Away)];
         for view in [outside(), PartyView { phase: Phase::Room, ..outside() }].into_iter().chain(rooms) {
             let mut form = FormTable::page(BAND);
@@ -220,10 +230,18 @@ mod room_page {
     }
 
     #[test]
-    fn the_lines_say_who_hosts_where_the_room_is_and_how_the_copy_differs() {
-        assert_eq!(room::status_line(&room(true, Here::Watching)), format!("{} · {}", msg::watch_party_status_you_host(), msg::watch_party_status_connected()));
-        let guest = PartyView { phase: Phase::Reconnecting, ..room(false, Here::Watching) };
-        assert_eq!(room::status_line(&guest), format!("{} · {}", msg::watch_party_status_hosted("Anna"), msg::watch_party_status_reconnecting()));
+    fn in_a_room_the_left_column_says_the_role_and_the_link() {
+        let host = facts::in_room(&room(true, Here::Watching));
+        assert_eq!((host[0].label, host[0].value.as_str(), host[0].dot), (msg::watch_party_fact_role(), msg::watch_party_role_host(), false));
+        assert_eq!((host[1].label, host[1].value.as_str(), host[1].ink, host[1].dot), (msg::watch_party_fact_status(), msg::watch_party_connected(), theme::PRESENCE_ON, true));
+        let guest = facts::in_room(&PartyView { phase: Phase::Reconnecting, ..room(false, Here::Watching) });
+        assert_eq!(guest[0].value, msg::watch_party_role_guest());
+        assert_eq!((guest[1].value.as_str(), guest[1].ink, guest[1].dot), (msg::watch_party_reconnecting(), theme::PRESENCE_WAIT, true));
+        assert_eq!(room::CodeBlock::of(&room(true, Here::Watching)).facts, host);
+    }
+
+    #[test]
+    fn the_lines_say_where_the_room_is_and_how_the_copy_differs() {
         assert_eq!(room::here_text(&room(false, Here::Away), "7:26"), msg::watch_party_here_away("7:26"));
         assert_eq!(room::delta_text(-134_000), msg::watch_party_here_shorter("2:14"));
         assert_eq!(room::delta_text(134_000), msg::watch_party_here_longer("2:14"));

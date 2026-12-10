@@ -10,7 +10,7 @@ use plx_ui::{theme, Painter, Rect};
 use super::super::family::SettingsPage;
 use super::{Act, RowId};
 
-pub(crate) use plx_appkit::watch_party::{makes_host, person_label, status_line, status_text};
+pub(crate) use plx_appkit::watch_party::{makes_host, person_label, status_text};
 
 pub(crate) fn delta_text(delta_ms: i64) -> String {
     let delta = plx_ui::fmt::clock(delta_ms.abs());
@@ -109,34 +109,37 @@ pub(crate) fn room_form(view: &PartyView, room_time: &str) -> Form<RowId, Act, S
 
 pub(crate) struct CodeBlock {
     pub(crate) code: String,
-    pub(crate) status: String,
-    pub(crate) connected: bool,
+    pub(crate) facts: Vec<super::facts::Fact>,
 }
 
-pub(crate) const DOT: f32 = 12.0;
+pub(crate) const CODE_SIZE: i32 = theme::size::DISPLAY;
+
+impl CodeBlock {
+    pub(crate) fn of(view: &PartyView) -> CodeBlock {
+        CodeBlock { code: view.code.clone(), facts: super::facts::in_room(view) }
+    }
+
+    pub(crate) fn facts_top(slot_y: f32) -> f32 {
+        let (cap_top, baseline) = plx_gfx::text::text_cap_band(CODE_SIZE, 1);
+        Self::code_top(slot_y) + (baseline - cap_top) + theme::space::MD
+    }
+
+    fn code_top(slot_y: f32) -> f32 {
+        slot_y + plx_ui::table::caps_band_h() + theme::space::SM
+    }
+}
 
 impl PictureSlot for CodeBlock {
     fn draw(&self, p: Painter, slot: Rect, measure: &dyn plx_machine::machine::Measure) {
         let caps = plx_ui::table::caps_band(slot.x, slot.y, slot.w);
         draw_caps_label(p, caps, msg::watch_party_code_section(), slot.w, theme::TEXT_TERTIARY, BOARD_CAPS_TRACK_PX, measure);
-        let code_top = caps.y + caps.h + theme::space::LG;
-        let code_h = theme::size::HERO as f32 * 1.1;
         if let Ok(code) = std::ffi::CString::new(self.code.as_str()) {
-            Label::new(code.as_ptr(), theme::size::HERO, theme::TEXT_HEADING)
+            Label::new(code.as_ptr(), CODE_SIZE, theme::TEXT_HEADING)
                 .bold()
                 .h(HAlign::Left)
-                .v(VAlign::Middle)
-                .draw(p, Rect::new(slot.x, code_top, slot.w, code_h));
+                .v(VAlign::CapTop)
+                .draw(p, Rect::new(slot.x, Self::code_top(slot.y), slot.w, CODE_SIZE as f32));
         }
-        let status_top = code_top + code_h + theme::space::MD;
-        let line_h = theme::size::LABEL as f32 * 1.3;
-        let dot = if self.connected { theme::PRESENCE_ON } else { theme::TEXT_TERTIARY };
-        p.rect(Rect::new(slot.x, status_top + (line_h - DOT) * 0.5, DOT, DOT), DOT * 0.5, dot, dot, 0.0);
-        if let Ok(status) = std::ffi::CString::new(self.status.as_str()) {
-            Label::new(status.as_ptr(), theme::size::LABEL, theme::TEXT_SECONDARY)
-                .h(HAlign::Left)
-                .v(VAlign::Middle)
-                .draw(p, Rect::new(slot.x + DOT + theme::space::SM, status_top, slot.w - DOT - theme::space::SM, line_h));
-        }
+        super::facts::draw(p, &self.facts, slot.x, Self::facts_top(slot.y), slot.w, measure);
     }
 }

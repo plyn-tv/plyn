@@ -9,7 +9,7 @@ use plx_os::i18n::msg;
 use plx_ui::a11y::{A11y, A11yPath, Role, Seg};
 use plx_ui::decision_alert::AlertAnswers;
 use plx_ui::decision_prompt::{DecisionPrompt, PromptStep};
-use plx_ui::follow_copy::{FollowCopy, PictureSlot};
+use plx_ui::follow_copy::FollowCopy;
 use plx_ui::form::{Form, FormId, FormSection, FormTable, RowKey, RowKind};
 use plx_ui::frame::Budget;
 use plx_ui::route_screen::RouteLayout;
@@ -21,11 +21,12 @@ use plx_ui::table::Row;
 use plx_ui::table_screen::{Header, TableScreen};
 use plx_ui::text_buffer::TextBuffer;
 use plx_ui::text_view::TextView;
-use plx_ui::{code_boxes, error_flash, theme, Painter, Rect};
+use plx_ui::{code_boxes, error_flash, theme, Rect};
 
 use super::family::{form_focus, form_right_target, InnerHost, SettingsPage, ALERT_GROUP};
 use super::registry::{word, AppFx, ALERT, BAND};
 
+pub(crate) mod facts;
 pub(crate) mod room;
 
 const NOTICE_ANSWERS: AlertAnswers = AlertAnswers::new(ALERT_GROUP, ALERT, ALERT + 1, "not_now", "continue");
@@ -182,23 +183,8 @@ pub(crate) fn request_of(act: Act, view: &PartyView) -> Option<WatchPartyReq> {
 
 pub(crate) use plx_appkit::watch_party::notice_paragraphs;
 
-pub(crate) fn privacy_line(name: &str) -> String {
-    match name {
-        "" => msg::watch_party_privacy_relays().to_owned(),
-        name => format!("{} {}", msg::watch_party_privacy_relays(), msg::watch_party_seen_as(name)),
-    }
-}
-
 pub(crate) fn room_time(view: &PartyView, tick: u32) -> String {
     view.clock.map(|clock| plx_ui::fmt::clock(clock.at(tick))).unwrap_or_default()
-}
-
-struct PrivacyLine(String);
-
-impl PictureSlot for PrivacyLine {
-    fn draw(&self, p: Painter, slot: Rect, _measure: &dyn plx_machine::machine::Measure) {
-        RouteLayout::copy_view(&self.0, theme::TEXT_SECONDARY).draw(p, slot);
-    }
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -226,7 +212,7 @@ pub struct PartyPage {
     entry: EntryId,
     form: FormTable<RowId, Act, SettingsPage>,
     follow: FollowCopy,
-    privacy: PrivacyLine,
+    outside: facts::Facts,
     code: room::CodeBlock,
     view: PartyView,
     room_time: String,
@@ -248,8 +234,8 @@ impl PartyPage {
             entry,
             form,
             follow: FollowCopy::new(sentence(&view)),
-            privacy: PrivacyLine(privacy_line(&view.name)),
-            code: Self::code_block(&view),
+            outside: facts::Facts(facts::outside(&view)),
+            code: room::CodeBlock::of(&view),
             notice: DecisionPrompt::new(
                 ALERT_GROUP,
                 ALERT,
@@ -263,10 +249,6 @@ impl PartyPage {
             state: PartyState { sel, asking: false, in_room: view.in_room() },
             view,
         }
-    }
-
-    fn code_block(view: &PartyView) -> room::CodeBlock {
-        room::CodeBlock { code: view.code.clone(), status: room::status_line(view), connected: view.phase == Phase::Room }
     }
 
     fn prompt(&self) -> &DecisionPrompt {
@@ -293,7 +275,7 @@ impl PartyPage {
     fn view(&self) -> TableScreen<'_> {
         let header = Header::new(RouteLayout::screen(), Some(msg::browse_chrome_home()), msg::watch_party_title(), msg::watch_party_copy())
             .with_follow(&self.follow);
-        let header = if self.view.in_room() { header.with_picture(&self.code) } else { header.with_picture(&self.privacy) };
+        let header = if self.view.in_room() { header.with_picture(&self.code) } else { header.with_picture(&self.outside) };
         TableScreen::new(header, &self.form.table, GroupId(0), self.entry).keyed(&self.form)
     }
 
@@ -316,8 +298,8 @@ impl PartyPage {
         } else {
             self.form.set_sliding(form, keep.as_ref());
         }
-        self.privacy = PrivacyLine(privacy_line(&view.name));
-        self.code = Self::code_block(view);
+        self.outside = facts::Facts(facts::outside(view));
+        self.code = room::CodeBlock::of(view);
         self.state.in_room = view.in_room();
         self.view = view.clone();
         self.room_time = room_time;

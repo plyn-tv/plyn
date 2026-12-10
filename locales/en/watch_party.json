@@ -7,9 +7,41 @@
     "value": "Start a room for what you watch next. Anyone on an Open Watch Party app joins it with its code.",
     "description": "The Watch Party page's sentence under its title, outside a room. Open Watch Party is the name of the protocol other apps use."
   },
-  "watch_party.privacy_relays": {
-    "value": "Rooms use the public Open Watch Party relays.",
-    "description": "A line under the Watch Party page's sentence, followed by watch_party.seen_as when the profile has a name."
+  "watch_party.fact_name": {
+    "value": "Display name",
+    "description": "A label on the Watch Party page outside a room, drawn in capitals: the name the others in a room see. Its value is the profile's name."
+  },
+  "watch_party.fact_relay": {
+    "value": "Relay",
+    "description": "A label on the Watch Party page outside a room, drawn in capitals: which relays rooms use."
+  },
+  "watch_party.relay_public": {
+    "value": "Open Watch Party (public)",
+    "description": "The value of the Relay label: rooms use the public Open Watch Party relays. Open Watch Party is the protocol's name."
+  },
+  "watch_party.fact_role": {
+    "value": "Role",
+    "description": "A label under a room's code, drawn in capitals: whether the viewer hosts the room."
+  },
+  "watch_party.role_host": {
+    "value": "Host",
+    "description": "The value of the Role label when the viewer hosts the room."
+  },
+  "watch_party.role_guest": {
+    "value": "Guest",
+    "description": "The value of the Role label when someone else hosts the room."
+  },
+  "watch_party.fact_status": {
+    "value": "Status",
+    "description": "A label under a room's code, drawn in capitals: the room's connection."
+  },
+  "watch_party.connected": {
+    "value": "Connected",
+    "description": "The value of the Status label while the room's connection is up."
+  },
+  "watch_party.reconnecting": {
+    "value": "Reconnecting…",
+    "description": "The value of the Status label while the room's connection is being restored."
   },
   "watch_party.room_section": {
     "value": "Room",

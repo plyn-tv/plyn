@@ -392,6 +392,7 @@ pub(crate) struct MenuPlayAwait {
     /// `playMedia`), whereas ordinary launcher `for_link` keeps the `open_detail` fallback.
     suppress_unplayable_detail: bool,
     from_companion: bool,
+    outlasts_player: bool,
     #[cfg(feature = "devtriggers")]
     api: bool,
 }
@@ -419,6 +420,7 @@ impl MenuPlayAwait {
             open: false, stay_on_miss: false, offset_ns: None, play_queue_id: None, version: None,
             suppress_unplayable_detail: false,
             from_companion: false,
+            outlasts_player: false,
             #[cfg(feature = "devtriggers")]
             api: false,
         }
@@ -466,13 +468,26 @@ impl MenuPlayAwait {
         self.from_companion
     }
 
-    #[cfg(feature = "devtriggers")]
-    pub(super) fn for_api(sid: plx_plex::plex::ServerId, rk: String, now: u32) -> Self {
-        Self { api: true, hud_ms: plx_screens::player::input::HUD_HEADLESS_MS, ..Self::for_link(sid, rk, false, now) }
+    pub(crate) fn outlasting_player(mut self) -> Self {
+        self.outlasts_player = true;
+        self
     }
 
     #[cfg(feature = "devtriggers")]
     pub(super) fn is_api(&self) -> bool { self.api }
+
+    fn waits_behind_player(&self, expired: bool) -> bool {
+        #[cfg(feature = "devtriggers")]
+        let api = self.api;
+        #[cfg(not(feature = "devtriggers"))]
+        let api = false;
+        !expired && (self.outlasts_player || api)
+    }
+
+    #[cfg(feature = "devtriggers")]
+    pub(super) fn for_api(sid: plx_plex::plex::ServerId, rk: String, now: u32) -> Self {
+        Self { api: true, hud_ms: plx_screens::player::input::HUD_HEADLESS_MS, ..Self::for_link(sid, rk, false, now) }
+    }
 
 }
 
@@ -664,8 +679,7 @@ pub(crate) unsafe fn menu_play_tick_with(
     if super::bridge::player(pages).is_some() {
         // An explicit replacement has asked the shared exit to pop the old player.
         // Its navigation commit may still be pending on this frame.
-        #[cfg(feature = "devtriggers")]
-        if wait.is_api() && !expired {
+        if wait.waits_behind_player(expired) {
             return;
         }
         if let Some(cleared) = menu_play_await.take() {
@@ -1444,6 +1458,10 @@ pub(super) unsafe fn apply_item_action<R: super::playback::PlaybackResources>(
 #[cfg(test)]
 #[path = "menu_play_season_tests.rs"]
 mod menu_play_season_tests;
+
+#[cfg(test)]
+#[path = "menu_play_wait_tests.rs"]
+mod menu_play_wait_tests;
 
 #[cfg(all(test, feature = "sim"))]
 #[path = "item_menu_player_return_tests.rs"]

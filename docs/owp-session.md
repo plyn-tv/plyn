@@ -322,7 +322,11 @@ The player asks the room's questions on its one decision card, the repair confir
 raised by `AskWatch`, which never asks on the first view it sees, and held back while a repair question is up.
 The host's Back or Stop, while others watch the room's playback with them (`PartyView::leaving_stops_others`),
 asks "Stop for everyone?" first: Keep watching is seated, Leave exits. A new mismatch asks Don't play or Play
-anyway; Play anyway accepts the copy and opens it as Watch with the room does once the view says it is chosen. A
+anyway; Play anyway accepts the copy and opens it as Watch with the room does once the view says it is chosen.
+The view says `Watching` only while the attached player plays the chosen copy (`here_of` compares the
+references), so a player still on the room's last media reads `Away`. Watch with the room over a player stops it
+(`exit_player`) and its wait outlasts the old player's exit (`MenuPlayAwait::outlasting_player`), within the same
+12 s ceiling. A
 guest watching with the room when the host ends it is paused and told where, with one OK. A room gone while away
 offers Not now or Rejoin. The decline is always on the left, and the hint under a question is its note. The kind
 of question is not in the player's canonical state, as the room's line is not: no recording has a room.

@@ -90,7 +90,7 @@ impl Bridge<'_> {
 pub(crate) fn watch_with_room(
     pages: &mut plx_ui::dispatch::Dispatcher<super::bridge::AppHost>,
     bridge: &mut Bridge<'_>,
-    wait: &mut Option<super::input::MenuPlayAwait>,
+    resources: &mut super::content::CommandResources<'_>,
     now: u32,
 ) {
     let Some(launch) = bridge.watch_party_launch(now) else {
@@ -102,14 +102,18 @@ pub(crate) fn watch_with_room(
         return;
     };
     super::bridge::dismiss_surfaces(pages);
+    let replacing = super::bridge::player(pages).is_some();
+    if replacing {
+        super::playback::exit_player(resources.player, &mut resources.adapters.player, resources.repause_at, resources.refresh_hubs, pages);
+    }
     bridge.metadata_run(plx_data::stores::metadata::MetadataCmd::RequestDetail { sid, rk: launch.rating_key.clone() });
     let version = Some(plx_plex::plex::MediaId(launch.version));
-    *wait = Some(
-        super::input::MenuPlayAwait::for_external_launch(sid, launch.rating_key, false, launch.resume_ns, None, true, now)
-            .with_version(version),
-    );
+    let wait = super::input::MenuPlayAwait::for_external_launch(sid, launch.rating_key, false, launch.resume_ns, None, true, now)
+        .with_version(version);
+    *resources.menu_play_await = Some(if replacing { wait.outlasting_player() } else { wait });
     plx_base::eventlog::log(&format!(
-        "watchparty: watch opens the chosen copy{}",
+        "watchparty: watch opens the chosen copy{}{}",
+        if replacing { " in place of the playing one" } else { "" },
         if launch.resume_ns.is_some() { " at the room position" } else { "" }
     ));
 }

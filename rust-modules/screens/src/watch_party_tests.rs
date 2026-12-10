@@ -92,14 +92,19 @@ fn every_row_fits_its_column_and_the_code_fits_the_table_in_every_language() {
     use plx_base::fontcov::advances::ShippedMeasure;
     use plx_machine::machine::Measure;
     use plx_os::i18n::{language_on_this_thread_for_test, SHIPPED};
-    let frame_w = RouteLayout::screen().sectioned_table().w;
-    let column = RouteLayout::screen().narrative.w;
-    let slot = RouteLayout::screen().picture_slot();
+    let layout = RouteLayout::screen();
+    let frame_w = layout.sectioned_table().w;
+    let column = layout.narrative.w;
     assert!(code_boxes::WIDTH <= frame_w, "the six boxes fit the table column");
-    assert!(room::CodeBlock::facts_top(slot.y) + 2.0 * facts::line_h() + 2.0 <= slot.y + slot.h, "the code and its two lines fit the slot");
     let mut out = Vec::new();
     for language in SHIPPED {
         let _guard = language_on_this_thread_for_test(language);
+        let mut crowded = room_page::room(true, plx_appkit::watch_party::Here::Away);
+        crowded.people[1].name = "W".repeat(32);
+        let slot = layout.picture_under_copy(true, msg::watch_party_title(), &sentences(&crowded), &ShippedMeasure);
+        assert!(room::CodeBlock::facts_top(slot.y) + 2.0 * facts::line_h() + 2.0 <= slot.y + slot.h, "{}: the code and its two lines fit the slot", language.tag());
+        let entry = layout.picture_under_copy(true, msg::watch_party_title(), &sentences(&outside()), &ShippedMeasure);
+        assert!(entry.y + 2.0 * facts::line_h() + 2.0 <= entry.y + entry.h, "{}: the two lines fit the slot", language.tag());
         let reconnecting = PartyView { phase: Phase::Reconnecting, ..room_page::room(false, plx_appkit::watch_party::Here::Away) };
         let lines = facts::outside(&outside()).into_iter().chain(facts::in_room(&room_page::room(true, plx_appkit::watch_party::Here::Away))).chain(facts::in_room(&reconnecting));
         for fact in lines {
@@ -120,6 +125,40 @@ fn every_row_fits_its_column_and_the_code_fits_the_table_in_every_language() {
         }
     }
     plx_ui::table::assert_no_fit_failures(&out);
+}
+
+#[test]
+fn every_sentence_the_page_can_show_is_one_the_left_column_hangs_under() {
+    use plx_appkit::watch_party::Here;
+    let refusals = [
+        Refusal::NotFound,
+        Refusal::Full,
+        Refusal::Locked,
+        Refusal::InvalidCode,
+        Refusal::RelayFull,
+        Refusal::Unreachable,
+        Refusal::Busy,
+        Refusal::NotAllowed,
+        Refusal::Other,
+    ];
+    let mut views = vec![outside(), PartyView { phase: Phase::Connecting, ..outside() }];
+    views.extend(refusals.map(|refusal| PartyView { failure: Some(Failure { asked: Asked::Create, refusal }), ..outside() }));
+    for host in [true, false] {
+        for here in [Here::NoMedia, Here::Looking, Here::Watching, Here::Away, Here::Mismatch { delta_ms: -134_000 }, Here::NoCopy] {
+            views.push(room_page::room(host, here));
+            views.push(PartyView { phase: Phase::Reconnecting, ..room_page::room(host, here) });
+        }
+    }
+    for view in views {
+        let mut table = FormTable::page(BAND);
+        table.set(party_form(&view, "7:26"), None);
+        let said = sentences(&view);
+        let ids: Vec<Option<RowId>> = (0..table.table.n_rows() as usize).map(|i| table.id_at(i).copied()).chain([None]).collect();
+        for id in ids {
+            let shown = row_sentence(&view, id).unwrap_or_else(|| sentence(&view).to_owned());
+            assert!(said.contains(&shown), "{shown:?} on {id:?} is not measured");
+        }
+    }
 }
 
 mod room_page {
@@ -373,6 +412,24 @@ mod join_page {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn the_left_column_hangs_md_under_two_lines_of_english() {
+        use plx_base::fontcov::advances::ShippedMeasure;
+        use plx_os::i18n::{language_on_this_thread_for_test, SHIPPED};
+        let english = SHIPPED.into_iter().find(|language| language.tag() == "en").expect("English ships");
+        let _guard = language_on_this_thread_for_test(english);
+        let layout = RouteLayout::screen();
+        let copy = layout.narrative_copy_frame(true, msg::watch_party_title(), layout.action.y, &ShippedMeasure);
+        let two_lines = copy.y + 2.0 * (plx_ui::route_screen::COPY_SIZE as f32 + theme::space::XS) + theme::space::MD;
+        for view in [outside(), super::room_page::room(true, Here::Away)] {
+            let mut page = PartyPage::new(EntryId(0), crate::registry::publication_fixture());
+            tick_once(&mut page, view);
+            let slot = page.view().header.picture_slot(&ShippedMeasure);
+            assert_eq!(slot.y, two_lines);
+            assert!(slot.y < plx_ui::route_screen::PICTURE_TOP);
+        }
     }
 
     #[test]

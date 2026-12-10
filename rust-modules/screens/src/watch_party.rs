@@ -164,6 +164,33 @@ pub(crate) fn row_sentence(view: &PartyView, id: Option<RowId>) -> Option<String
     }
 }
 
+pub(crate) fn sentences(view: &PartyView) -> Vec<String> {
+    if !view.in_room() {
+        return [
+            msg::watch_party_copy(),
+            msg::watch_party_connecting(),
+            msg::watch_party_refused_relay_full(),
+            msg::watch_party_refused_unreachable(),
+            msg::watch_party_refused_create(),
+        ]
+        .map(str::to_owned)
+        .into();
+    }
+    let room = [
+        msg::watch_party_room_copy_host(),
+        msg::watch_party_room_copy_guest(),
+        msg::watch_party_mismatch_sentence(),
+        msg::watch_party_watch_sentence(),
+        msg::watch_party_control_sentence(),
+        msg::watch_party_lock_sentence(),
+        msg::watch_party_leave_sentence(),
+        msg::watch_party_end_sentence(),
+    ]
+    .map(str::to_owned);
+    let make_host = view.people.iter().filter(|person| !person.you).map(|person| msg::watch_party_make_host_sentence(&person.name));
+    room.into_iter().chain(make_host).collect()
+}
+
 pub(crate) fn request_of(act: Act, view: &PartyView) -> Option<WatchPartyReq> {
     Some(match act {
         Act::Create => WatchPartyReq::Create,
@@ -210,6 +237,7 @@ pub struct PartyPage {
     follow: FollowCopy,
     outside: facts::Facts,
     code: room::CodeBlock,
+    said: Vec<String>,
     view: PartyView,
     room_time: String,
     notice: DecisionPrompt,
@@ -233,6 +261,7 @@ impl PartyPage {
             follow: FollowCopy::new(sentence(&view)),
             outside: facts::Facts(facts::outside(&view)),
             code: room::CodeBlock::of(&view),
+            said: sentences(&view),
             notice: DecisionPrompt::new(
                 ALERT_GROUP,
                 ALERT,
@@ -276,7 +305,11 @@ impl PartyPage {
     fn view(&self) -> TableScreen<'_> {
         let header = Header::new(RouteLayout::screen(), Some(msg::browse_chrome_home()), msg::watch_party_title(), msg::watch_party_copy())
             .with_follow(&self.follow);
-        let header = if self.view.in_room() { header.with_picture(&self.code) } else { header.with_picture(&self.outside) };
+        let header = if self.view.in_room() {
+            header.with_picture_under_copy(&self.code, &self.said)
+        } else {
+            header.with_picture_under_copy(&self.outside, &self.said)
+        };
         TableScreen::new(header, &self.form.table, GroupId(0), self.entry).keyed(&self.form)
     }
 
@@ -301,6 +334,7 @@ impl PartyPage {
         }
         self.outside = facts::Facts(facts::outside(view));
         self.code = room::CodeBlock::of(view);
+        self.said = sentences(view);
         self.state.in_room = view.in_room();
         self.view = view.clone();
         self.room_time = room_time;

@@ -166,6 +166,8 @@ Every Settings drill-down is a family-stack push through `family::form_activate`
   ordinal accessibility ids; every other row names itself.
 - **A row's detail is one line in every language**: what does not fit goes to the page's sentence
   (`FollowCopy`), which the fit test in `watch_party_tests.rs` holds for all fourteen catalogs.
+- **A new sentence goes into `sentences`**: the left column hangs under the longest one the page can show, and
+  `every_sentence_the_page_can_show_is_one_the_left_column_hangs_under` fails for one left out.
 
 ## The Watchlist surfaces (page, catalog page, disc, menu rows)
 

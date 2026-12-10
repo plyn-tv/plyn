@@ -280,7 +280,9 @@ The page is a root of the Settings family, `SettingsPage::WatchParty` (`screens/
 `settings=watch-party` boots it. Outside a room it offers Create room and Join room, both inert while a party
 connects, its sentence follows the view (connecting, a create refusal), and the picture slot lists Display name
 (the profile's, the name the others see) and Relay, "Open Watch Party (public)", as label and value lines between
-hairlines (`watch_party/facts.rs`, GLinnik21's mockups on #1711). Create or Join with `notice_due` first opens the notice (`DecisionPrompt`, Not now seated):
+hairlines (`watch_party/facts.rs`, GLinnik21's mockups on #1711). The slot hangs `MD` under the longest sentence the
+page can show in its state and language (`sentences`, `Header::with_picture_under_copy`) rather than at y 440, so it
+sits under the copy and focus never moves it. Create or Join with `notice_due` first opens the notice (`DecisionPrompt`, Not now seated):
 Continue sends `AcceptNotice`, then the act. Join room pushes `SettingsPage::WatchPartyJoin`: the TV keyboard goes
 up once, every edit goes through `code_from` (a prediction replaces the word typed so far, as
 `TextBuffer::commit` does), the remote's number keys type digits, and the sixth letter sends `Join` once while
@@ -296,7 +298,7 @@ action, its glyph saying which: a ready copy plays with the room (`watch-party.w
 asks first on the page's decision card, [Don't play] [Play anyway] as in the player, and no copy looks again
 ("· Search again"); while the copy plays here, or is looked for, the row is inert. A copy of another length says
 why in the page's sentence, which a row's detail cannot hold in every language. People lists everyone in join
-order with HOST and a status that stays put; a joining person takes no focus. The host's OK on another person
+order with a star before the host's name (`person_label`, the page and the panel) and a status that stays put; a joining person takes no focus. The host's OK on another person
 asks first (`DecisionPrompt`, Cancel seated), then sends `MakeHost`. The host also has Let everyone control and
 Lock room, as switch rows of the table (GLinnik21's board 07 points them there), and End room, last, red and
 behind a cross; everyone has Leave room. The page opens on the way back (the Now playing row, when it has an

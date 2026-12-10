@@ -359,7 +359,10 @@ name or a reference. A test checks it.
 
 Each pump, `WatchParty::drain_feed` writes one line per outcome and event, then the connection state, in every
 build (`app/watch_party_feed.rs`). They never carry the room code, a name, a peer ID or a relay's message: a
-created or joined room is `room ok`, a failure its code alone. The event log can travel with an opted-in crash
+created or joined room is `room ok`, a failure its code alone. An action's kind and an error's code come from the
+network as free text, so each is logged only when it is a word the spec or the client knows (`LOGGED_KINDS`,
+`LOGGED_CODES`), and as `other` otherwise: a peer or a relay cannot write a name, a code or a line of its own
+into the log. The event log can travel with an opted-in crash
 report (PRIVACY.md), and the code is what lets anyone into the room. A test checks it. The `owp` trigger's own
 lines name only the command's verb.
 

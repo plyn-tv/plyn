@@ -70,6 +70,50 @@ fn the_lines_say_what_happened() {
 }
 
 #[test]
+fn text_from_the_network_reaches_the_log_only_as_a_word_it_knows() {
+    let forged = format!("Sintel {CODE}\nwatchparty: forged");
+    let error = PartyError { code: forged.clone(), re: None, message: String::new() };
+    let room = plx_owp::json::read("{}").expect("a room").value;
+    let events = [
+        PartyEvent::Action { kind: forged, by_peer_id: None, by: None, by_me: false, room: room.clone() },
+        PartyEvent::Error { error: error.clone() },
+        PartyEvent::Ended { reason: EndReason::Kicked, error: Some(error.clone()) },
+    ];
+    assert_eq!(
+        lines(&[(5, Outcome::Failed(error))], &events, None),
+        ["watchparty: call 5 failed: other", "watchparty: action other", "watchparty: error other", "watchparty: ended: kicked (other)"]
+    );
+    for kind in ["play", "pause", "seek", "rate", "media", "stall", "ended", "host"] {
+        let event = PartyEvent::Action { kind: kind.to_owned(), by_peer_id: None, by: None, by_me: false, room: room.clone() };
+        assert_eq!(event_line(&event), format!("watchparty: action {kind}"));
+    }
+    let codes = [
+        "invalid_message",
+        "unsupported",
+        "rate_limited",
+        "relay_full",
+        "room_not_found",
+        "room_full",
+        "room_locked",
+        "forbidden",
+        "not_in_room",
+        "already_in_room",
+        "resume_failed",
+        "client_blocked",
+        "queue_full",
+        "invalid_code",
+        "unreachable",
+        "no_room",
+        "no_name",
+        "no_relay",
+    ];
+    for code in codes {
+        let failed = Outcome::Failed(PartyError { code: code.to_owned(), re: None, message: String::new() });
+        assert_eq!(outcome_line(1, &failed), format!("watchparty: call 1 failed: {code}"));
+    }
+}
+
+#[test]
 fn the_state_follows_only_a_pass_that_said_something() {
     let party = super::super::watch_party::WatchParty::in_room_for_test();
     let state = party.state();

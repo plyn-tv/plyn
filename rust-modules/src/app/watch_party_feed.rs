@@ -118,27 +118,56 @@ impl PartyFeed {
     }
 }
 
+const LOGGED_KINDS: [&str; 8] = ["play", "pause", "seek", "rate", "media", "stall", "ended", "host"];
+
+const LOGGED_CODES: [&str; 18] = [
+    "invalid_message",
+    "unsupported",
+    "rate_limited",
+    "relay_full",
+    "room_not_found",
+    "room_full",
+    "room_locked",
+    "forbidden",
+    "not_in_room",
+    "already_in_room",
+    "resume_failed",
+    "client_blocked",
+    "queue_full",
+    "invalid_code",
+    "unreachable",
+    "no_room",
+    "no_name",
+    "no_relay",
+];
+
+fn logged(text: &str, known: &[&'static str]) -> &'static str {
+    known.iter().copied().find(|word| *word == text).unwrap_or("other")
+}
+
 pub(crate) fn outcome_line(call: u64, outcome: &Outcome) -> String {
     let said = match outcome {
         Outcome::Done => "done".to_owned(),
         Outcome::Code(_) => "room ok".to_owned(),
         Outcome::Answer(answer) => format!("answer {answer}"),
-        Outcome::Failed(error) => format!("failed: {}", error.code),
+        Outcome::Failed(error) => format!("failed: {}", logged(&error.code, &LOGGED_CODES)),
     };
     format!("watchparty: call {call} {said}")
 }
 
 pub(crate) fn event_line(event: &PartyEvent) -> String {
     let said = match event {
-        PartyEvent::Action { kind, by_me, .. } => format!("action {kind}{}", if *by_me { " (mine)" } else { "" }),
+        PartyEvent::Action { kind, by_me, .. } => format!("action {}{}", logged(kind, &LOGGED_KINDS), if *by_me { " (mine)" } else { "" }),
         PartyEvent::ParticipantJoined { .. } => "a participant joined".to_owned(),
         PartyEvent::ParticipantLeft { .. } => "a participant left".to_owned(),
-        PartyEvent::Error { error } => format!("error {}", error.code),
+        PartyEvent::Error { error } => format!("error {}", logged(&error.code, &LOGGED_CODES)),
         PartyEvent::ResolveFailed { .. } => "resolve failed".to_owned(),
         PartyEvent::PlayBlocked { .. } => "play blocked".to_owned(),
-        PartyEvent::Ended { reason, error } => {
-            format!("ended: {}{}", reason.name(), error.as_ref().map(|error| format!(" ({})", error.code)).unwrap_or_default())
-        }
+        PartyEvent::Ended { reason, error } => format!(
+            "ended: {}{}",
+            reason.name(),
+            error.as_ref().map(|error| format!(" ({})", logged(&error.code, &LOGGED_CODES))).unwrap_or_default()
+        ),
     };
     format!("watchparty: {said}")
 }

@@ -482,6 +482,17 @@ pub fn falls_back(font: SubtitleFont, tag: &str, system: Option<Drawn>) -> bool 
     }
 }
 
+/// **The face a pick draws in**: the pick itself, except the television's own face where the set's file was not
+/// read (`system` is `None`: a host, a set without the file, an unreadable one), which draws Inter. libass falls back
+/// to the family "Inter" for a style naming a face it was handed no file for, so the style names Inter's family,
+/// weight and em too, and the captions match a pick of Inter and the style page's sample.
+pub fn drawn_font(font: SubtitleFont, system: Option<Drawn>) -> SubtitleFont {
+    match FontFace::of(font).files {
+        FaceFiles::System(_) if system.is_none() => SubtitleFont::Inter,
+        _ => font,
+    }
+}
+
 /// The viewer picks the synthesized header is a function of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TextStyle {
@@ -491,7 +502,8 @@ pub struct TextStyle {
     /// rung ([`SubtitleTone::text_rgb8`]), because the greys only dim and are applied as a tint at
     /// draw time, so a change among them must not restyle a track.
     pub tone: SubtitleTone,
-    /// The viewer's typeface pick: the family the header's styles name ([`FontFace::of`]).
+    /// The viewer's typeface pick as it draws ([`drawn_font`]): the family the header's styles name
+    /// ([`FontFace::of`]).
     pub font: SubtitleFont,
 }
 
@@ -521,7 +533,7 @@ impl TextStyle {
             size: crate::route::subtitle_size(),
             position: crate::route::subtitle_position(),
             tone: header_tone(crate::player::subtitle_tone()),
-            font: crate::route::subtitle_font(),
+            font: drawn_font(crate::route::subtitle_font(), system_face_letters()),
         }
     }
 
@@ -832,6 +844,24 @@ mod tests {
         assert_eq!(TextStyle::current().tone, SubtitleTone::White, "a grey is not the header's business");
         assert_ne!(generation(), yellow, "a stored header built for yellow is stale after the pick moves");
         crate::player::restore_subtitle_tone(before);
+    }
+
+    /// **LG Display where the set's file was not read is styled as Inter** (PR #1650 review). libass falls back to
+    /// the family "Inter" when a style names a face it was handed no file for, so a header naming LG Display's
+    /// family, its regular weight and its em drew Inter Regular about 16% smaller than the Inter Bold a pick of Inter
+    /// draws, and than the style page's sample, which draws Inter Bold then.
+    #[test]
+    fn lg_display_without_the_sets_file_is_styled_as_inter() {
+        let _g = plx_base::testlock::serial();
+        assert_eq!(system_face_letters(), None, "premise: a host has read no television face");
+        let before = crate::route::subtitle_font();
+        crate::route::restore_subtitle_font(SubtitleFont::LgDisplay);
+        let style = TextStyle::current();
+        crate::route::restore_subtitle_font(before);
+        assert_eq!(style.font, SubtitleFont::Inter, "the header, the line spacing and the faces handed libass are Inter's");
+        let read = Some(Drawn { scripts: 0, cjk: false });
+        assert_eq!(drawn_font(SubtitleFont::LgDisplay, read), SubtitleFont::LgDisplay, "read at boot: the set's own face");
+        assert_eq!(drawn_font(SubtitleFont::Arimo, None), SubtitleFont::Arimo, "a face the package ships is always there");
     }
 
     #[test]

@@ -46,6 +46,15 @@ thread_local! {
     static FACES: RefCell<Vec<((PathBuf, i32), super::rtl::Face)>> = const { RefCell::new(Vec::new()) };
     /// Each face file's cmap, read once (`None`: the file is missing or not a font).
     static COVERAGE: RefCell<Vec<(PathBuf, Option<plx_base::fontcov::Coverage>)>> = const { RefCell::new(Vec::new()) };
+    #[cfg(any(test, feature = "test-support"))]
+    static ASKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Test-support: how many lines [`caption_run`] was asked for on this thread, ever. A draw that must do no face work
+/// (a recording walk) compares two readings.
+#[cfg(any(test, feature = "test-support"))]
+pub fn asked() -> u64 {
+    ASKED.with(|n| n.get())
 }
 
 /// Does the face file `path` map every letter of `text`? Read once per file; a missing file maps nothing.
@@ -87,6 +96,8 @@ fn shape(path: &Path, px: i32, text: &str) -> Option<super::rtl::Shaped> {
 /// file is missing or lacks a letter of `text`, the text facade is unavailable or nothing renders: the
 /// caller draws its own face.
 pub fn caption_run(path: &Path, px: i32, text: &str) -> Option<CaptionRun> {
+    #[cfg(any(test, feature = "test-support"))]
+    ASKED.with(|n| n.set(n.get().wrapping_add(1)));
     if text.is_empty() || px <= 0 {
         return None;
     }
@@ -99,7 +110,7 @@ pub fn caption_run(path: &Path, px: i32, text: &str) -> Option<CaptionRun> {
     }
     let shaped = shape(path, px, text)?;
     let rgba: Vec<u8> = shaped.alpha.iter().flat_map(|&a| [a, a, a, a]).collect();
-    let tex = super::gfx::upload_rgba(0, shaped.w, shaped.h, rgba.as_ptr());
+    let tex = upload(shaped.w, shaped.h, &rgba);
     if tex == 0 {
         return None;
     }
@@ -113,6 +124,29 @@ pub fn caption_run(path: &Path, px: i32, text: &str) -> Option<CaptionRun> {
         }
     });
     Some(run)
+}
+
+/// Upload a line, or, in a HOST TEST, do not: the seam `ui::icons::upload` and `ui::underlay::upload` have. A host
+/// test has no GL context, so the GL imports there are inert ([`crate::gl_boundary`]) and a real upload would name no
+/// texture, which [`caption_run`] reads as "nothing renders"; a test that renders a line (the native tests below, with
+/// the host `libass-plx` staged) is handed a stand-in name instead, specced in `gfx::tex_ledger` as the real upload
+/// would be, so it sees the run the television draws.
+fn upload(w: i32, h: i32, rgba: &[u8]) -> c_uint {
+    #[cfg(not(any(test, feature = "test-support")))]
+    {
+        super::gfx::upload_rgba(0, w, h, rgba.as_ptr())
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let _ = rgba;
+        /// Far above any name a test hand-picks, and apart from `ui::icons`' stand-ins.
+        const STAND_IN_BASE: u32 = 0x4352_0000;
+        static NEXT: AtomicU32 = AtomicU32::new(STAND_IN_BASE);
+        let tex = NEXT.fetch_add(1, Ordering::Relaxed);
+        super::gfx::tex_ledger::specified(tex, w, h);
+        tex
+    }
 }
 
 #[cfg(test)]
@@ -151,6 +185,9 @@ mod native_tests {
             assert!(large.w > small.w * 3 / 2, "{file}: twice the em is wider");
             assert!(small.alpha.iter().any(|&a| a > 200), "{file}: solid ink");
         }
+        let run = caption_run(&pkg.join("subfont-arimo-bold.ttf"), 36, "Hxg").expect("a line the face maps is a run");
+        assert!(run.tex != 0 && run.w > 20 && run.ascent > 0, "{run:?}");
+        assert_eq!(caption_run(&pkg.join("subfont-arimo-bold.ttf"), 36, "Hxg"), Some(run), "a redraw is served from the cache");
         assert!(caption_run(&pkg.join("no-such-face.ttf"), 36, "Hxg").is_none(), "a missing file draws nothing (before any upload)");
         assert!(caption_run(&pkg.join("subfont-arimo-bold.ttf"), 36, "字幕").is_none(), "a letter the face lacks: the caller draws Inter");
     }

@@ -225,6 +225,8 @@ pub struct SubtitleStylePage {
     font: SubtitleFont,
     tone: SubtitleTone,
     txn: Txn,
+    /// Whose settings the page opened on: the seat and its publication's generation ([`Self::stale`]).
+    opened_for: (plx_plex::plex::session::Seat, u32),
     /// The changed settings still to be written after the one in flight.
     queue: Vec<Value>,
     /// A saved setting changed since the last write was asked for.
@@ -266,6 +268,7 @@ impl SubtitleStylePage {
             font,
             tone,
             txn: Txn::new(true, &inputs.profile),
+            opened_for: (inputs.profile.seat(), inputs.profile.generation),
             queue: Vec::new(),
             dirty: false,
             in_flight: None,
@@ -372,6 +375,15 @@ impl SubtitleStylePage {
         out
     }
 
+    /// The profile changed under the page since it opened. A write lands on whoever is seated when the app takes it, so
+    /// from then on nothing the page holds may be written. The account transaction cannot say so alone: it holds a
+    /// request only once an account load has landed, and the page opens from an `Audio & subtitles` page whose load
+    /// failed (only Retry and the Style editor row) with none.
+    fn stale(&self) -> bool {
+        let profile = &self.inputs.profile;
+        (profile.seat(), profile.generation) != self.opened_for
+    }
+
     /// Ask for `value` to be written, the write in flight from now on.
     fn save(&mut self, value: Value, fx: &mut Effects<'_, InnerHost>) {
         self.in_flight = Some(value.clone());
@@ -414,7 +426,7 @@ impl SubtitleStylePage {
     /// first asks for all of it now, in order behind the write in flight, its receipts unread: the app answers
     /// a receipt nobody reads without fault, and the rows that would have said a failure are gone.
     fn send_rest(&mut self, fx: &mut Effects<'_, InnerHost>) {
-        if !(self.dirty || !self.queue.is_empty()) || self.txn.stale(&self.inputs.profile) {
+        if !(self.dirty || !self.queue.is_empty()) || self.stale() {
             return;
         }
         self.dirty = false;
@@ -524,7 +536,7 @@ impl Machine<InnerHost> for SubtitleStylePage {
                 fx.invalidate(plx_machine::present::Provenance::Resource(plx_machine::present::ResourceKind::Texture));
             }
             self.cycle.tick(*t, self.shown && !self.suspended, &mut fx.present());
-            if self.txn.stale(&self.inputs.profile) {
+            if self.stale() {
                 // The profile changed under the page: nothing here can be saved any more.
                 self.txn.snapshot = None;
                 self.txn.pending = None;
@@ -536,22 +548,18 @@ impl Machine<InnerHost> for SubtitleStylePage {
             }
             let landed = self.txn.poll(&mut self.state.io, fx, &self.inputs.profile);
             if landed != Landed::Nothing {
-                // its receipt is read: what it wrote is stored, or it failed and nothing landed
+                // its receipt is read: what it wrote is stored, or it failed and is not
                 self.in_flight = None;
-            }
-            if landed == Landed::Changed {
-                // a failed write: the rest are not attempted, and the rows say what is in force
-                self.queue.clear();
-                self.dirty = false;
             }
             if landed != Landed::Nothing {
                 // the failure note comes or goes with the write that landed
                 self.rebuild();
                 fx.invalidate(plx_machine::present::Provenance::Landing(MachineId::Session));
             }
-            if landed != Landed::Changed {
-                self.flush(fx);
-            }
+            // A failed write still goes on to the steps made behind it: its pick stays live for the session
+            // (`route::How::Optimistic`), so the rows and the picture stay what the player uses only if they reach
+            // the app too. A step made while it was in flight writes the failed setting once more, and no more.
+            self.flush(fx);
             if cx.focus.current.is_none() {
                 self.seat(fx);
             }
@@ -666,13 +674,45 @@ impl Screen<InnerHost> for SubtitleStylePage {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use super::super::tests::{context, drive, tick};
+    use super::super::tests::tick;
     use plx_ui::a11y::Role;
+
+    /// The fixture's inputs with `uuid` seated at `generation`.
+    fn seated(uuid: &str, generation: u32) -> crate::registry::ScreenInputs {
+        use plx_plex::plex::session::{CurrentProfile, UserRef};
+        crate::registry::ScreenInputs {
+            profile: std::sync::Arc::new(CurrentProfile {
+                user: Some(UserRef { uuid: uuid.into(), ..Default::default() }),
+                stamp: "account".into(),
+                generation,
+            }),
+            ..crate::registry::capture_fixture()
+        }
+    }
+
+    /// The inputs every page here opens on and is stepped with: one seated profile of their own, so a profile another
+    /// test publishes meanwhile is no switch under the page ([`SubtitleStylePage::stale`]).
+    fn inputs() -> &'static crate::registry::ScreenInputs {
+        Box::leak(Box::new(seated("style", 1)))
+    }
+
+    fn context<'a>(focus: u32) -> Cx<'a, InnerHost> {
+        let mut cx = super::super::tests::context(focus);
+        cx.views.inputs = inputs();
+        cx
+    }
+
+    fn drive(page: &mut SubtitleStylePage, ev: ScreenEvent<InnerHost>, focus: u32) -> Vec<plx_machine::machine::Stamped<InnerHost>> {
+        let mut out = Vec::new();
+        let mut present = plx_machine::present::Present::new();
+        Machine::<InnerHost>::step(page, &ev, &context(focus), &mut Effects::new(&mut out, MachineId::Instance(InstanceId(0)), &mut present));
+        out
+    }
 
     /// **The page's rows name themselves** by their field, each found again by its id (the registry's
     /// accessibility census, `registry::a11y_coverage`); the header is a pointer target, not a row.
     pub(crate) fn subtitle_style_conforms() -> plx_ui::a11y::Namespaces {
-        let mut page = SubtitleStylePage::new(EntryId(0), &crate::registry::capture_fixture());
+        let mut page = SubtitleStylePage::new(EntryId(0), inputs());
         drive(&mut page, tick(), 1);
         let cx = context(1);
         let namespaces = vec![plx_ui::a11y::conform::<InnerHost, _>(&page, &cx)];
@@ -690,7 +730,7 @@ pub(super) mod tests {
     }
 
     fn page() -> SubtitleStylePage {
-        SubtitleStylePage::new(EntryId(1), &crate::registry::capture_fixture())
+        SubtitleStylePage::new(EntryId(1), inputs())
     }
 
     #[test]
@@ -891,6 +931,71 @@ pub(super) mod tests {
         }).collect();
         assert_eq!(positions.last(), Some(&stored), "the stored position is the last one written: {positions:?}");
         assert_eq!(positions.len(), 2);
+    }
+
+    /// **A profile switch under the page writes nothing for the profile seated next** (PR #1650 review). The account
+    /// transaction holds a request only once an account load has landed; opened from an `Audio & subtitles` page whose
+    /// load failed (only Retry and the Style editor row) it holds none, so the page itself keeps whose settings it opened
+    /// on. A switch with a write in flight and a step waiting behind it pops the page and writes neither, nor does the
+    /// teardown that follows.
+    #[test]
+    fn a_profile_switch_under_the_page_writes_nothing_for_the_next_profile() {
+        let mut page = page();
+        assert!(page.txn.request.is_none(), "premise: no account load has landed");
+        let mut out = Vec::new();
+        let mut present = plx_machine::present::Present::new();
+        let mut fx = Effects::new(&mut out, MachineId::Instance(InstanceId(0)), &mut present);
+        page.run(Out::Stepped(Field::Size, 1), &mut fx);
+        page.run(Out::Stepped(Field::Size, 1), &mut fx);
+        drop(fx);
+        assert_eq!(super::super::tests::preference_commands(&out), 1, "premise: one write in flight, a step waiting");
+        let next = seated("next", 2);
+        let mut cx = context(Field::Size.key().0);
+        cx.views.inputs = &next;
+        for (label, ev) in [("tick", tick()), ("teardown", ScreenEvent::WillLeave(plx_machine::machine::Leave::ForGood))] {
+            let mut out = Vec::new();
+            Machine::<InnerHost>::step(&mut page, &ev, &cx, &mut Effects::new(&mut out, MachineId::Instance(InstanceId(0)), &mut present));
+            assert_eq!(super::super::tests::preference_commands(&out), 0, "{label}: nothing is written for the next profile");
+            if label == "tick" {
+                assert!(super::super::tests::popped(&out), "the switch pops the page");
+            }
+        }
+    }
+
+    /// **A failed write does not drop the steps made behind it** (PR #1650 review). An optimistic write that fails
+    /// keeps its pick live for the session (`route::How::Optimistic`), so the panel and the picture stay what the
+    /// player uses only if the steps made while it was in flight still reach the app: they are written after the
+    /// failure's receipt as after a success's.
+    #[test]
+    fn a_failed_write_still_writes_the_steps_made_behind_it() {
+        use plx_media::route::Choice;
+        let mut page = page();
+        let mut out = Vec::new();
+        let mut present = plx_machine::present::Present::new();
+        let mut fx = Effects::new(&mut out, MachineId::Instance(InstanceId(0)), &mut present);
+        page.run(Out::Stepped(Field::Size, 1), &mut fx);
+        page.run(Out::Stepped(Field::Size, 1), &mut fx);
+        page.run(Out::Stepped(Field::Font, 1), &mut fx);
+        drop(fx);
+        let (size, font) = (page.size, page.font);
+        let mut answers = vec![false];
+        let (mut sizes, mut fonts) = (Vec::new(), Vec::new());
+        for _ in 0..6 {
+            for e in out {
+                if let Fx::App(AppFx::Preferences(PreferenceCmd::Choose(choice, reply))) = e.fx {
+                    match choice {
+                        Choice::SubtitleSize(s) => sizes.push(s),
+                        Choice::SubtitleFont(f) => fonts.push(f),
+                        _ => {}
+                    }
+                    reply.send(if answers.is_empty() { true } else { answers.remove(0) }).unwrap();
+                }
+            }
+            out = drive(&mut page, tick(), Field::Font.key().0);
+        }
+        assert_eq!(sizes.last(), Some(&size), "the last size stepped is written after the failure: {sizes:?}");
+        assert_eq!(fonts.last(), Some(&font), "and the font: {fonts:?}");
+        assert!(!page.state.io.busy, "nothing is left in flight");
     }
 
     /// **The page opens on Auto, the pictures in turn**: its Tick hands the shared cycle every bundled picture, a

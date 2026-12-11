@@ -5065,9 +5065,11 @@ pub(crate) fn player_section_up(d: &Dispatcher<AppHost>) -> bool {
 /// sits UNDER that route's own popovers (the account/item menu carries the same toggle there) —
 /// this is the player route catching up to a rule the rest of the app already keeps, now that one
 /// of its own panels carries a control too. Info and Chapters were surfaces when this rule was made and
-/// are sections now; the rule did not change, only where it reads them.
+/// are sections now; the rule did not change, only where it reads them. Nor while any other surface stands over the
+/// player: the Style editor row presents Settings' full-screen Subtitle style page there, and once the Tracks panel
+/// has faded nothing else held the panel back from painting over that page.
 pub(crate) fn player_diagnostics_visible(d: &Dispatcher<AppHost>) -> bool {
-    !player_overlay_up(d) && !player_section_up(d)
+    !player_overlay_up(d) && !player_section_up(d) && !d.surface_up()
 }
 
 /// Dismiss every player panel — the exit ritual's half of `close_player_overlays`.

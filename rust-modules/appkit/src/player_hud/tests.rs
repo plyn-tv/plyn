@@ -2319,3 +2319,18 @@ mod caption_rise_pins {
         }
     }
 }
+
+/// **The prewarm walk does no face work** (PR #1650 review). Pushing the Subtitle style page runs its draw with a
+/// recording painter (`Screen::draw_warm`), which submits nothing, so a face other than Inter is not read, shaped
+/// or uploaded for it: the walk records the sample's text as Inter's lines, the text it warms.
+#[test]
+fn a_recording_walk_asks_no_line_of_a_subtitle_face() {
+    use plx_plex::plex::session::{SubtitleFont, SubtitlePosition, SubtitleSize, SubtitleTone};
+    let before = plx_gfx::caption_run::asked();
+    let runs = plx_ui::draw_census::capture_runs(|| {
+        super::draw_caption_sample(plx_ui::Painter::recording(), "This is how subtitles look", SubtitleSize::Medium,
+            SubtitlePosition::LOW, SubtitleTone::White, SubtitleFont::Arimo, &plx_ui::fixture::FixtureMeasure)
+    });
+    assert_eq!(plx_gfx::caption_run::asked(), before, "no line is asked of the face");
+    assert!(runs.iter().any(|r| r.text.contains("subtitles")), "the walk records the sample's text: {runs:?}");
+}

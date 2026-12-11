@@ -4097,7 +4097,8 @@ pub(crate) unsafe fn draw(app: &mut App, fr: &mut Frame) -> (i32, i32, i32, i32)
                         // Skipped rather than drawn while one of the player's own panels is
                         // up — `More` carries this very panel's own toggle, and the panel's
                         // content routinely spans wide enough to reach any of their bottom-right
-                        // rects. See `bridge::player_diagnostics_visible` (issue #163).
+                        // rects — or any surface stands over the player (the Subtitle style
+                        // page). See `bridge::player_diagnostics_visible` (issue #163).
                         if super::bridge::player_diagnostics_visible(pages) {
                             diagnostics.draw();
                         }

@@ -134,7 +134,9 @@ fn caption_geometry_for_block(
 /// the subtitles use, at the em that gives Inter Bold's cap height at this size (the libass style's own
 /// rule, `text_style::font_size_for`), on Inter's baseline. A face whose file is missing (LG Display off
 /// the television) draws Inter, as the subtitles then do, and so does a sample holding a letter the face
-/// does not map (`caption_run` reads its cmap), where libass would fall back to Inter for that letter.
+/// does not map (`caption_run` reads its cmap), where libass would fall back to Inter for that letter. A recording
+/// walk (the Settings push's prewarm, `Screen::draw_warm`) submits nothing, so it does no face work: it records Inter's
+/// lines, the text it warms.
 pub fn draw_caption_sample(
     p: Painter,
     text: &str,
@@ -152,7 +154,7 @@ pub fn draw_caption_sample(
     let baseline = SUB_BASE_Y - position_lift(position);
     let lay = caption_layout(lines.len(), scale, baseline, SCR_H);
     let ink = subtitle_ink_for(tone);
-    if let Some(path) = sample_face_file(font) {
+    if let Some(path) = sample_face_file(font).filter(|_| !p.is_recording()) {
         let face = plx_media::player::text_style::FontFace::of(font);
         let px = (lay.face as f64 * plx_media::player::text_style::INTER_CAP_EM / face.cap_em).round() as i32;
         let runs: Option<Vec<plx_gfx::caption_run::CaptionRun>> =

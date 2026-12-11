@@ -81,7 +81,9 @@ that has the script instead of the CJK default's missing-glyph boxes. Add order 
 Style in the player's Subtitles menu, or the Font row of Settings > Audio & subtitles > Subtitle style) is the one
 addition: its face (`pkg/subfont-arimo-bold.ttf`, or the set's own LG Display from `/usr/share/fonts`, about 13 MB)
 is read once per process and lent to libass by reference (`fonts::choice`, `plx_ass_add_font_borrowed`), and the
-synthesized style names its family at the em that gives Inter Bold's cap height (`text_style::FontFace`). A letter
+synthesized style names its family at the em that gives Inter Bold's cap height (`text_style::FontFace`). Where
+LG Display's file was not read at boot (a host, a set without it) the pick is styled as Inter
+(`text_style::drawn_font`), whose face libass would draw anyway, so the captions keep Inter Bold's weight and size. A letter
 the picked face lacks falls to the Noto faces above, so the pickers say so for a subtitle whose language the face
 has no letters for (`text_style::falls_back`; LG Display's letters are read from the set's file at boot,
 `text_style::read_system_face`). `tools/cut-noto-subs.py` cuts them

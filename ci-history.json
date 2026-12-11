@@ -1,4 +1,4 @@
-{"updated":"2026-12-11T00:34:45Z",
+{"updated":"2026-12-11T02:32:16Z",
 "ci":[
 {"id":34701092026,"at":"2026-09-12T15:03:51Z","sha":"375027e11","title":"ci: add isolated public canary workflow","pr":85,"event":"pull_request","conclusion":"success","attempt":1,"jobs":{"host checks (NOT a device gate)":326,"cross-build (armv7) + artifact assertions":184}},
 {"id":34701819442,"at":"2026-09-12T15:18:14Z","sha":"b0a1a4f05","title":"ci: add isolated public canary workflow","jobs":{"host checks (NOT a device gate)":316,"cross-build (armv7) + artifact assertions":163},"pr":85,"conclusion":"success","attempt":1},
@@ -6660,7 +6660,8 @@
 {"id":48654684155,"at":"2026-12-10T21:44:11Z","sha":"b6d3a7ee1","title":"session: test server_roster_worker credential selection and update stale docs","pr":1706,"event":"pull_request","conclusion":"success","attempt":1,"jobs":{"macOS tests against bundled FFmpeg and ASS":244,"macOS simulator build + launch":370,"Windows launcher syntax":20,"Linux simulator build + launch":442}},
 {"id":48657825473,"at":"2026-12-10T22:01:21Z","sha":"e3f7c7655","title":"Bind background roster grants to the seated Plex profile","pr":1706,"conclusion":"success","attempt":1,"jobs":{"macOS tests against bundled FFmpeg and ASS":283,"macOS simulator build + launch":317,"Windows launcher syntax":22,"Linux simulator build + launch":366}},
 {"id":48675203691,"at":"2026-12-10T23:44:10Z","sha":"74738a49c","title":"Side reader: the look-back covers a subtitle delay and learns a cue begun before the read","pr":1694,"event":"pull_request","conclusion":"success","attempt":1,"jobs":{"macOS simulator build + launch":361,"Linux simulator build + launch":358,"Windows launcher syntax":25,"macOS tests against bundled FFmpeg and ASS":261}},
-{"id":48681563349,"at":"2026-12-11T00:26:24Z","sha":"43e466f97","title":"Side reader: read back only as far as the longest image cue seen","pr":1694,"conclusion":"success","attempt":1,"jobs":{"Linux simulator build + launch":365,"macOS tests against bundled FFmpeg and ASS":256,"Windows launcher syntax":20,"macOS simulator build + launch":346}}
+{"id":48681563349,"at":"2026-12-11T00:26:24Z","sha":"43e466f97","title":"Side reader: read back only as far as the longest image cue seen","pr":1694,"conclusion":"success","attempt":1,"jobs":{"Linux simulator build + launch":365,"macOS tests against bundled FFmpeg and ASS":256,"Windows launcher syntax":20,"macOS simulator build + launch":346}},
+{"id":47612937246,"at":"2026-12-11T02:18:05Z","sha":"936b65615","title":"Price Han with the CJK fallback and register zh in the recorder","pr":1643,"event":"pull_request","conclusion":"success","attempt":2,"jobs":{"macOS simulator build + launch":274,"macOS tests against bundled FFmpeg and ASS":837,"Linux simulator build + launch":397,"Windows launcher syntax":20},"wall":421652}
 ],
 "nightly":[
 {"id":35412511191,"at":"2026-09-19T01:23:39Z","sha":"6d0599e36","title":"ci: nightly runs as a dry run on the pull requests that change it","pr":140,"event":"pull_request","conclusion":"failure","attempt":1,"jobs":{"plan today's nightly":10},"failed":["ARM build + gates / build + verify"]},

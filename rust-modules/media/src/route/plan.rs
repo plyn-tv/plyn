@@ -1167,6 +1167,11 @@ pub(super) fn copied_video_dv(
 /// adjudicated the whole request and can serve NEITHER lane; there is nothing left for the client
 /// to try, which is what makes it a stop rather than another fallback.
 pub(super) const DECISION_UNPLAYABLE: i64 = 2000;
+/// `directPlayDecisionCode` 1000 — "Direct play OK."
+pub(super) const DECISION_DIRECT_PLAY_OK: i64 = 1000;
+/// `transcodeDecisionCode` 4005 — no conversion profile/encoders found in the client profile
+/// (expected when `forced_direct_profile_for` deliberately omits `add-transcode-target`).
+pub(super) const DECISION_NO_CONVERSION_PROFILE: i64 = 4005;
 
 
 /// The two verdict NUMBERS of a `/decision` body — `generalDecisionCode` and `transcodeDecisionCode`

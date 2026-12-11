@@ -1,4 +1,4 @@
-{"updated":"2026-12-11T15:08:35Z",
+{"updated":"2026-12-11T15:12:31Z",
 "ci":[
 {"id":34701092026,"at":"2026-09-12T15:03:51Z","sha":"375027e11","title":"ci: add isolated public canary workflow","pr":85,"event":"pull_request","conclusion":"success","attempt":1,"jobs":{"host checks (NOT a device gate)":326,"cross-build (armv7) + artifact assertions":184}},
 {"id":34701819442,"at":"2026-09-12T15:18:14Z","sha":"b0a1a4f05","title":"ci: add isolated public canary workflow","jobs":{"host checks (NOT a device gate)":316,"cross-build (armv7) + artifact assertions":163},"pr":85,"conclusion":"success","attempt":1},
@@ -6671,7 +6671,8 @@
 {"id":48733278090,"at":"2026-12-11T07:04:06Z","sha":"2a3bab910","title":"fix(playback): keep remux recovery on the route owner","pr":1704,"event":"pull_request","conclusion":"success","attempt":1,"jobs":{"Linux simulator build + launch":365,"Windows launcher syntax":22,"macOS tests against bundled FFmpeg and ASS":275,"macOS simulator build + launch":291}},
 {"id":48709524853,"at":"2026-12-11T11:44:06Z","sha":"c76fe863d","title":"Avoid a literal private IP in the Chinese HUD hint","pr":1643,"event":"pull_request","conclusion":"failure","attempt":2,"jobs":{"Windows launcher syntax":18},"wall":28153,"failed":["Linux simulator build + launch","macOS simulator build + launch","macOS tests against bundled FFmpeg and ASS"]},
 {"id":48779040388,"at":"2026-12-11T12:05:07Z","sha":"a06f6be1e","title":"Burn the subtitle when a remux dies under the side reader","pr":1704,"conclusion":"success","attempt":1,"jobs":{"Windows launcher syntax":30,"macOS simulator build + launch":357,"macOS tests against bundled FFmpeg and ASS":191,"Linux simulator build + launch":432}},
-{"id":48805834074,"at":"2026-12-11T14:45:35Z","sha":"782b03a35","title":"build-budgets: raise binary_bytes to 22,250,000 for the Subtitle style page","pr":1650,"event":"pull_request","conclusion":"success","attempt":1,"jobs":{"Windows launcher syntax":17,"macOS simulator build + launch":419,"Linux simulator build + launch":385,"macOS tests against bundled FFmpeg and ASS":250}}
+{"id":48805834074,"at":"2026-12-11T14:45:35Z","sha":"782b03a35","title":"build-budgets: raise binary_bytes to 22,250,000 for the Subtitle style page","pr":1650,"event":"pull_request","conclusion":"success","attempt":1,"jobs":{"Windows launcher syntax":17,"macOS simulator build + launch":419,"Linux simulator build + launch":385,"macOS tests against bundled FFmpeg and ASS":250}},
+{"id":48808652259,"at":"2026-12-11T15:00:50Z","sha":"c89abeb01","title":"Subtitles: one Subtitle style page (position, size, font, color over sample pictures)","pr":1650,"conclusion":"success","attempt":1,"jobs":{"macOS simulator build + launch":307,"Windows launcher syntax":21,"Linux simulator build + launch":689,"macOS tests against bundled FFmpeg and ASS":193}}
 ],
 "nightly":[
 {"id":35412511191,"at":"2026-09-19T01:23:39Z","sha":"6d0599e36","title":"ci: nightly runs as a dry run on the pull requests that change it","pr":140,"event":"pull_request","conclusion":"failure","attempt":1,"jobs":{"plan today's nightly":10},"failed":["ARM build + gates / build + verify"]},

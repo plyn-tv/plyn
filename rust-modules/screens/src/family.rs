@@ -222,7 +222,7 @@ impl ScreenArg for SettingsPage {
             SettingsPage::HudDetail(..) => 118,
             SettingsPage::HudAbout(..) => 119,
             SettingsPage::HudPreview(..) => 120,
-            SettingsPage::SubtitleStyle => 123,
+            SettingsPage::SubtitleStyle => 125,
             SettingsPage::Diagnostics => 121,
             SettingsPage::WatchParty => 123,
             SettingsPage::WatchPartyJoin => 124,
@@ -506,6 +506,8 @@ mod tests {
             SettingsPage::HudAbout(plx_data::hudpacks::Sha::of(b"test")),
             SettingsPage::HudPreview(plx_data::hudpacks::Sha::of(b"test")),
             SettingsPage::SubtitleStyle,
+            SettingsPage::WatchParty,
+            SettingsPage::WatchPartyJoin,
         ];
         let mut ids: Vec<u32> = pages.iter().map(|p| plx_ui::screen::ScreenArg::id(p).0).collect();
         ids.sort_unstable();

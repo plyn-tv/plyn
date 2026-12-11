@@ -7466,10 +7466,10 @@ mod classic_placement_tests {
         assert_eq!(
             got.iter().map(|(n, r)| (n.as_str(), *r)).collect::<Vec<_>>(),
             [
-                ("audio root (3 dubs)", [1824.0, 764.0, 468.0, 356.0]),
-                ("subtitles root (3 dubs)", [1824.0, 764.0, 447.0, 488.0]),
+                ("audio root (3 dubs)", [1824.0, 764.0, 468.0, 334.0]),
+                ("subtitles root (3 dubs)", [1824.0, 764.0, 447.0, 466.0]),
                 // Size, Position, Color and Font, then the Style editor row in its own section
-                ("style page (3 dubs)", [1824.0, 764.0, 440.0, 440.0]),
+                ("style page (3 dubs)", [1824.0, 764.0, 440.0, 406.0]),
             ],
         );
     }

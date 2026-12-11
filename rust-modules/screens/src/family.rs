@@ -78,6 +78,8 @@ pub enum SettingsPage {
     /// full-screen page where every caption look is set, over sample pictures of several aspect ratios
     /// (`preferences::subtitle_style`).
     SubtitleStyle,
+    WatchParty,
+    WatchPartyJoin,
 }
 
 /// Which preference a [`SettingsPage::Picker`] edits. The parent page (`Playback` for the local ones,
@@ -154,7 +156,9 @@ impl SettingsPage {
             | SettingsPage::PlayerHud
             | SettingsPage::HudGallery
             | SettingsPage::HudDetail(_)
-            | SettingsPage::HudAbout(_) => true,
+            | SettingsPage::HudAbout(_)
+            | SettingsPage::WatchParty
+            | SettingsPage::WatchPartyJoin => true,
             SettingsPage::HudPreview(_) | SettingsPage::SubtitleStyle | SettingsPage::ConsentStage(_) => false,
         }
     }
@@ -173,6 +177,7 @@ impl SettingsPage {
             SettingsPage::PlayerHud => vec![SettingsPage::Root, SettingsPage::Playback, self],
             SettingsPage::UnderPostersDetails(_) => vec![SettingsPage::Root, SettingsPage::UnderPosters, self],
             SettingsPage::SubtitleStyle => vec![SettingsPage::Root, SettingsPage::AudioSubtitles, self],
+            SettingsPage::WatchPartyJoin => vec![SettingsPage::WatchParty, self],
             page => vec![page],
         }
     }
@@ -219,6 +224,8 @@ impl ScreenArg for SettingsPage {
             SettingsPage::HudPreview(..) => 120,
             SettingsPage::SubtitleStyle => 123,
             SettingsPage::Diagnostics => 121,
+            SettingsPage::WatchParty => 123,
+            SettingsPage::WatchPartyJoin => 124,
         })
     }
     fn title(&self) -> Option<&str> {
@@ -266,6 +273,8 @@ impl LogicalState for SettingsPage {
             | SettingsPage::HudGallery
             | SettingsPage::Diagnostics
             | SettingsPage::SubtitleStyle
+            | SettingsPage::WatchParty
+            | SettingsPage::WatchPartyJoin
             | SettingsPage::About => 0,
             SettingsPage::Document(i) | SettingsPage::Preview(i) | SettingsPage::ConsentStage(i) => *i,
             SettingsPage::Picker(kind) => *kind as u8,
@@ -299,6 +308,8 @@ impl LogicalState for SettingsPage {
             SettingsPage::HudPreview(..) => "hud-preview",
             SettingsPage::SubtitleStyle => "subtitle-style",
             SettingsPage::Diagnostics => "diagnostics",
+            SettingsPage::WatchParty => "watch-party",
+            SettingsPage::WatchPartyJoin => "watch-party-join",
         });
         if let SettingsPage::Document(i) | SettingsPage::Preview(i) | SettingsPage::ConsentStage(i) = self {
             out.push_str(&format!("[{i}]"));

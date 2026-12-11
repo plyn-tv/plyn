@@ -106,6 +106,7 @@ fn every_marker_names_its_own_field() {
     check_row::<DirectPlayModePref>(DirectPlayMode::Forced);
     check_row::<SubtitleTonePref>(SubtitleTone::Grey);
     check_row::<SubtitleSizePref>(SubtitleSize::Large);
+    check_row::<super::AutomaticForcedSubtitlesPref>(true);
     check_row::<SubtitlePositionPref>(SubtitlePosition::High);
     check_row::<HdrOverlayBrightnessPref>(HdrOverlayBrightness::Half);
     check_row::<NextEpisodeModePref>(NextEpisodeMode::Off);
@@ -236,6 +237,7 @@ fn the_declared_live_and_settings_facts_are_the_ones_main_has() {
         ("deck_press", Some(Confirm)),
         ("under_posters", Some(Confirm)),
         ("subtitle_size", Some(Optimistic)),
+        ("automatic_forced_subtitles", Some(Confirm)),
         ("subtitle_position", Some(Optimistic)),
         ("hdr_overlay_brightness", Some(Optimistic)),
         ("subtitle_tone", Some(Optimistic)),
@@ -391,6 +393,7 @@ fn garbage_fixtures() -> Vec<(&'static str, Vec<Value>)> {
         ("trailer_autoplay", not_a_bool()),
         ("detail_autoplay", generic()),
         ("hud_end_time", not_a_bool()),
+        ("automatic_forced_subtitles", not_a_bool()),
         ("last_hero_blur", vec![Value::Null, json!("zzz"), json!(17), json!([1, "x"]), json!([[1, 2, 3]]), json!({"unexpected": 1})]),
         // A list's garbage is anything that is not an array; a mixed array is driven separately.
         ("plaintext_consent", not_a_list()),

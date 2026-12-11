@@ -68,6 +68,7 @@ fn the_record_has_one_field_for_each_setting_with_a_legacy_fallback() {
         trailer_autoplay: Some(false),
         detail_autoplay: Some(DetailAutoplay::ThemeMusic),
         hud_end_time: Some(false),
+        automatic_forced_subtitles: Some(true),
         hud_selection: Some("com.example.hud".into()),
         // A capability plex.tv granted, not a setting: it has no row and no legacy fallback, so it stays absent here.
         marker_grants: None,
@@ -86,6 +87,20 @@ fn the_record_has_one_field_for_each_setting_with_a_legacy_fallback() {
     assert!(effective::<HudEndTimePref>(&Preferences::default(), None), "a profile with no pick defaults the end-time label on");
     assert!(!effective::<HudEndTimePref>(&Preferences::default(), Some(&full)), "a profile's explicit OFF overrides the default");
     assert!(DESCRIPTORS.iter().filter(|d| d.fallback == Fallback::LegacyInstallKey).all(|d| d.scope == Scope::Profile));
+}
+
+#[test]
+fn fill_absent_preserves_explicit_automatic_forced_subtitles() {
+    for (current, incoming, expected) in [
+        (None, Some(true), Some(true)),
+        (None, Some(false), Some(false)),
+        (Some(false), Some(true), Some(false)),
+    ] {
+        let mut dest = ProfilePrefs { automatic_forced_subtitles: current, ..Default::default() };
+        let src = ProfilePrefs { automatic_forced_subtitles: incoming, ..Default::default() };
+        fill_absent(&mut dest, &src);
+        assert_eq!(dest.automatic_forced_subtitles, expected);
+    }
 }
 
 /// A record that picked nothing serializes to nothing, and a session that never picked anything per

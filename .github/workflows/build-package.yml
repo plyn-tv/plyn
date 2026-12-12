@@ -206,13 +206,14 @@ jobs:
 
       - if: inputs.caches
         name: Cache the bundled FFmpeg
-        # Same work-tree cache and key as ci.yml's cross-build job so callers opting into
-        # `caches: true` share it instead of rebuilding FFmpeg from scratch (~77 s). Nightly, RC
-        # and release deliberately pass `caches: false` for reproducibility.
+        # Same work-tree cache layout as ci.yml's cross-build job, with a distinct `ffmpeg-release-`
+        # key because this job sets `RELEASE=1` (which changes `ci/build-ffmpeg.sh`'s configure
+        # flags and `$KEY` — sharing ci.yml's dev key would hit a dev tree and miss `$KEY`).
+        # Nightly, RC and release deliberately pass `caches: false` for reproducibility.
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/plxnative/ffmpeg
-          key: ffmpeg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('ci/build-ffmpeg.sh', 'ci/deps.py', 'ci/dependencies.json', 'ci/arm-cc.py', 'ci/check-link-evidence.py', 'ci/stage-link-evidence.py', '.github/actions/webos-ndk/action.yml') }}
+          key: ffmpeg-release-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('ci/build-ffmpeg.sh', 'ci/deps.py', 'ci/dependencies.json', 'ci/arm-cc.py', 'ci/check-link-evidence.py', 'ci/stage-link-evidence.py', '.github/actions/webos-ndk/action.yml') }}
 
       - if: inputs.caches
         name: Cache the bundled libass stack

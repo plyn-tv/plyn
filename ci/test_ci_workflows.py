@@ -626,19 +626,22 @@ class ArmLibraryCaches(unittest.TestCase):
                     self.assertNotIn("ffmpeg-prefix", path, f"{wf}:{job}")
                     self.assertNotIn("ffmpeg-build", path, f"{wf}:{job}")
 
-    def test_arm_ffmpeg_caches_share_one_key_covering_every_input(self):
+    def test_arm_ffmpeg_caches_cover_every_input_with_distinct_release_key(self):
         sh = (ROOT / "ci/build-ffmpeg.sh").read_text()
         inherited = set(re.findall(r'"\$ROOT/(ci/[\w.-]+)"', re.search(r"INHERITED=.*", sh).group(0)))
         expected = {"ci/build-ffmpeg.sh", "ci/deps.py", "ci/dependencies.json",
                     "ci/stage-link-evidence.py", self.NDK_ACTION, *inherited}
-        keys = set()
+        keys = {}
         for wf, job in self.FFMPEG_JOBS:
             key = cache_of(job, self.FFMPEG_WORK, wf)["key"]
             self.assertEqual(hashed(key), expected, f"{wf}:{job}")
             self.assertIn("runner.os", key, f"{wf}:{job}")
             self.assertIn("runner.arch", key, f"{wf}:{job}")
-            keys.add(key)
-        self.assertEqual(len(keys), 1, "ci.yml and build-package.yml must share one FFmpeg cache entry")
+            keys[wf] = key
+        # ci.yml builds dev FFmpeg (no RELEASE=1) while build-package.yml sets RELEASE=1, which
+        # changes ci/build-ffmpeg.sh's configure flags and $KEY; sharing one key would collide.
+        self.assertNotEqual(keys["ci.yml"], keys["build-package.yml"],
+                            "dev and RELEASE=1 FFmpeg caches must not share one key")
 
     def test_arm_libass_caches_share_one_key_covering_every_input(self):
         expected = set(makefile_list("LIBASS_INPUTS")) | {self.NDK_ACTION}

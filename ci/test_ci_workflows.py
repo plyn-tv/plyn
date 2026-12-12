@@ -605,9 +605,10 @@ class HostLibraryCaches(unittest.TestCase):
 class ArmLibraryCaches(unittest.TestCase):
     """The ARM cross-build jobs share one FFmpeg work-tree cache and one libass static-stack cache.
 
-    `ci.yml` (`cross-build`), `build-package.yml` (`build`), and `tizen-package.yml` (`package`)
-    all invoke `ci/build-libass.py` for ARMv7; `ci.yml` and `build-package.yml` also invoke
-    `ci/build-ffmpeg.sh`. Keeping their cache paths and keys identical lets nightly/RC/Tizen runs
+    `ci.yml` (`cross-build`), `build-package.yml` (`build`, when `caches: true`), and
+    `tizen-package.yml` (`package`, `armv7`) all invoke `ci/build-libass.py` for ARMv7; `ci.yml`
+    and `build-package.yml` also invoke `ci/build-ffmpeg.sh`. Keeping their cache paths and keys
+    identical lets `tizen-package.yml` and any `build-package.yml` caller opting into `caches: true`
     reuse the warm entries populated by `ci.yml`, and ensures `build-package.yml` does not revert
     to caching `vendor/ffmpeg-prefix` (which mtime-invalidates on every fresh checkout).
     """

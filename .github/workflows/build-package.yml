@@ -78,11 +78,10 @@ on:
         default: true
       caches:
         description: >
-          Enable the Rust incremental cache, the vendored-FFmpeg cache and the pinned-downloads
+          Enable the Rust incremental cache, the vendored-FFmpeg and libass caches, and the pinned-downloads
           cache (vendor/downloads: the FFmpeg, Sentry Native, libass and nanosvg archives). Release deliberately
-          builds uncached (a release must be reproducible from a clean checkout); nightly also
-          builds uncached today (it runs once a day, so the turnaround benefit is smaller). The
-          flag stays for a caller that wants the trade.
+          builds uncached (a release must be reproducible from a clean checkout); nightly and RC also
+          build uncached today. The flag stays for a caller that wants the trade.
         type: boolean
         default: false
       fwcompat:
@@ -207,8 +206,9 @@ jobs:
 
       - if: inputs.caches
         name: Cache the bundled FFmpeg
-        # Same work-tree cache and key as ci.yml's cross-build job so nightly/RC runs share it
-        # instead of rebuilding FFmpeg from scratch (~77 s).
+        # Same work-tree cache and key as ci.yml's cross-build job so callers opting into
+        # `caches: true` share it instead of rebuilding FFmpeg from scratch (~77 s). Nightly, RC
+        # and release deliberately pass `caches: false` for reproducibility.
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/plxnative/ffmpeg
@@ -216,7 +216,8 @@ jobs:
 
       - if: inputs.caches
         name: Cache the bundled libass stack
-        # Same content-stamped static stack cache and key as ci.yml's cross-build job.
+        # Same content-stamped static stack cache and key as ci.yml's cross-build job, for
+        # callers that opt into `caches: true`.
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: vendor/libass-prefix

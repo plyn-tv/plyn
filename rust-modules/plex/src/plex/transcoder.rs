@@ -608,8 +608,11 @@ impl Client {
     }
 
     /// Strict Original override: advertise the software feed formats without device limits.
-    /// No transcode target or direct-stream alternative is offered. The caller must still reject
-    /// any verdict other than directplay; a server refusal is not permission to transcode.
+    /// No transcode target or direct-stream alternative is offered. The caller must still never
+    /// transcode, admitting direct play only when `Part.decision == "directplay"` or when
+    /// `generalDecisionCode == 2000` with `directPlayDecisionCode == 1000` and
+    /// `transcodeDecisionCode == 4005` (no conversion profile); any other verdict or server refusal
+    /// must be rejected.
     pub fn mde_decision_forced(
         &self,
         rating_key: &str,

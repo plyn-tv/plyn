@@ -3496,10 +3496,12 @@ fn append_playing_sub(state: &mut MetadataState, sid: plx_plex::plex::ServerId, 
 }
 
 /// MAIN THREAD: install a fetched playing-item store.
-fn install_playing(state: &mut MetadataState, pt: Option<PlayingItem>) {
+fn install_playing(state: &mut MetadataState, pt: Option<PlayingItem>, source_ready: bool) {
     state.skipped.clear(); // a different leaf's markers, so a fresh slate
     if let Some(pt) = &pt {
-        state.played_since_load = Some((pt.sid, pt.rk.clone()));
+        if source_ready {
+            state.played_since_load = Some((pt.sid, pt.rk.clone()));
+        }
         plx_base::eventlog::log(&format!(
             "playing item: rk={} audio={} subs={} markers={} chapters={}",
             pt.rk,
@@ -4794,7 +4796,11 @@ pub fn run_with_keys(state: &mut MetadataState, adapter: &std::sync::Arc<Metadat
             }
         },
         MetadataCmd::InstallPlaying(p) => {
-            install_playing(state, p);
+            install_playing(state, p, true);
+            true
+        }
+        MetadataCmd::InstallPlaybackPlan { playing, source_ready } => {
+            install_playing(state, playing, source_ready);
             true
         }
         MetadataCmd::AppendPlayingSub { sid, rk, stream } => append_playing_sub(state, sid, &rk, stream),

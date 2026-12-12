@@ -513,7 +513,7 @@ fn the_playing_item_cache_is_not_trusted_once_the_item_has_played() {
     set_current_for_test(test_state(), Some(page(vec![embedded.clone()])));
     assert!(cached_playing(test_state(), SRV_A, "42").is_some(), "precondition: a page nobody played from is a cache");
 
-    install_playing(test_state(), cached_playing(test_state(), SRV_A, "42"));
+    install_playing(test_state(), cached_playing(test_state(), SRV_A, "42"), true);
     assert!(
         cached_playing(test_state(), SRV_A, "42").is_none(),
         "the item played since this page was read: its stream list may be stale — fetch it"
@@ -525,7 +525,7 @@ fn the_playing_item_cache_is_not_trusted_once_the_item_has_played() {
 
     // a fresh landing of the played item is a fresh read
     set_current_for_test(test_state(), Some(page(vec![embedded.clone()])));
-    install_playing(test_state(), cached_playing(test_state(), SRV_A, "42"));
+    install_playing(test_state(), cached_playing(test_state(), SRV_A, "42"), true);
     assert!(install_landed_detail(test_state(), test_adapter(), Some(page(vec![embedded])), &plx_plex::plex::ClientKeys::default(), false));
     assert!(cached_playing(test_state(), SRV_A, "42").is_some(), "read after the playback: trusted again");
     clear(test_state(), test_adapter());
@@ -912,6 +912,40 @@ fn a_pick_is_spent_by_exactly_the_playback_it_fed() {
     assert_eq!(state.picks.len(), 1);
     assert!(super::run(state, test_adapter(), MetadataCmd::SpendPick { sid: SRV_A, rk: "m1".into(), part_id: 11 }));
     assert!(state.picks.is_empty(), "the playback that started under the pick spent it");
+    clear(test_state(), test_adapter());
+}
+
+/// A refused route plan installs its metadata for the failure screen but does not spend the
+/// detail page's pre-play track state (#1664); only a plan with a source marks the item played.
+#[test]
+fn a_refused_playback_plan_does_not_mark_the_item_as_played_since_load() {
+    use crate::stores::metadata::MetadataCmd;
+
+    let _serial = plx_base::testlock::serial();
+    let keys = plx_plex::plex::ClientKeys::default();
+    let off = PreplayPick { part_id: 11, audio_sid: 11, sub: SubPick::Off };
+    let state = test_state();
+    assert!(install_landed_detail(state, test_adapter(), Some(pick_page("m1", 11)), &keys, false));
+    assert!(super::run(
+        state,
+        test_adapter(),
+        MetadataCmd::PatchTracks { sid: SRV_A, rk: "m1".into(), pick: off }
+    ));
+    let playing = cached_playing(state, SRV_A, "m1").expect("the page's streams");
+
+    assert!(super::run(
+        state,
+        test_adapter(),
+        MetadataCmd::InstallPlaybackPlan { playing: Some(playing.clone()), source_ready: false }
+    ));
+    assert!(state.played_since_load.is_none());
+
+    assert!(super::run(
+        state,
+        test_adapter(),
+        MetadataCmd::InstallPlaybackPlan { playing: Some(playing), source_ready: true }
+    ));
+    assert_eq!(state.played_since_load, Some((SRV_A, "m1".into())));
     clear(test_state(), test_adapter());
 }
 

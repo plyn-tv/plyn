@@ -82,17 +82,6 @@ highp vec3 pillArc(highp vec2 q){
   if (qe.x * inversesqrt(dot(qe, qe)) >= ef.x * inversesqrt(dot(ef, ef))) return vec3(ec, u_pill1.z);
   return vec3(fc, u_pill1.y);
 }
-highp float sdPill(highp vec2 p){
-  highp vec2 q = vec2(abs(p.x), -abs(p.y));
-  highp vec3 a = pillArc(q);
-  return length(q - a.xy) - a.z;
-}
-highp vec2 pillNormal(highp vec2 p){
-  highp vec2 q = vec2(abs(p.x), -abs(p.y));
-  highp vec3 a = pillArc(q);
-  highp vec2 n = normalize(q - a.xy + vec2(1e-5));
-  return vec2(p.x < 0.0 ? -n.x : n.x, p.y > 0.0 ? -n.y : n.y);
-}
 highp float sdBox(highp vec2 p, highp vec2 b, highp float r){
   highp vec2 q = abs(p) - b + vec2(r);
   return length(max(q,0.0)) + min(max(q.x,q.y),0.0) - r;

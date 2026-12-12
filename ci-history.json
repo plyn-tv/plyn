@@ -1,4 +1,4 @@
-{"updated":"2026-12-12T00:50:15Z",
+{"updated":"2026-12-12T02:28:21Z",
 "ci":[
 {"id":34729435146,"at":"2026-09-13T01:00:40Z","sha":"6dcbc0152","title":"refactor: extract browse core state","pr":null,"conclusion":"failure","attempt":1,"jobs":{"cross-build (armv7) + artifact assertions":184},"failed":["host checks (NOT a device gate)"]},
 {"id":34733614495,"at":"2026-09-13T02:40:16Z","sha":"c4b8cf34a","title":"Sequential media GETs reuse the HTTP/1.1 demux socket","pr":89,"event":"pull_request","conclusion":"failure","attempt":1,"jobs":{"cross-build (armv7) + artifact assertions":194},"failed":["host checks (NOT a device gate)"]},
@@ -6677,7 +6677,8 @@
 {"id":48902965886,"at":"2026-12-12T00:04:25Z","sha":"8e7846cc5","title":"Packaging: bundle subtitle font and scenes in source tarball and all targets","pr":1718,"event":"pull_request","conclusion":"success","attempt":1,"jobs":{"Windows launcher syntax":18,"Linux simulator build + launch":369,"macOS tests against bundled FFmpeg and ASS":286,"macOS simulator build + launch":328}},
 {"id":48904906638,"at":"2026-12-12T00:19:44Z","sha":"da8619e7d","title":"docs(playback): update mde_decision_forced and DECISION_UNPLAYABLE docstrings for #1663","pr":1719,"event":"pull_request","conclusion":"success","attempt":1,"jobs":{"macOS simulator build + launch":390,"macOS tests against bundled FFmpeg and ASS":270,"Linux simulator build + launch":406,"Windows launcher syntax":21}},
 {"id":48906644005,"at":"2026-12-12T00:33:36Z","sha":"4bd3b00b2","title":"Packaging: bundle subtitle font and scenes in source tarball and all targets","pr":1718,"conclusion":"success","attempt":1,"jobs":{"macOS simulator build + launch":325,"Windows launcher syntax":28,"macOS tests against bundled FFmpeg and ASS":224,"Linux simulator build + launch":416}},
-{"id":48907616301,"at":"2026-12-12T00:41:32Z","sha":"e6cf984f3","title":"Playback: fix Force Direct Play /decision refusals under Generic profile","pr":1719,"conclusion":"success","attempt":1,"jobs":{"Linux simulator build + launch":432,"Windows launcher syntax":20,"macOS tests against bundled FFmpeg and ASS":201,"macOS simulator build + launch":372}}
+{"id":48907616301,"at":"2026-12-12T00:41:32Z","sha":"e6cf984f3","title":"Playback: fix Force Direct Play /decision refusals under Generic profile","pr":1719,"conclusion":"success","attempt":1,"jobs":{"Linux simulator build + launch":432,"Windows launcher syntax":20,"macOS tests against bundled FFmpeg and ASS":201,"macOS simulator build + launch":372}},
+{"id":48913315589,"at":"2026-12-12T02:20:48Z","sha":"8126d3abe","title":"Polish the Chinese player wording","pr":1643,"event":"pull_request","conclusion":"success","attempt":2,"jobs":{"macOS simulator build + launch":265,"Linux simulator build + launch":434,"macOS tests against bundled FFmpeg and ASS":114,"Windows launcher syntax":20},"wall":3429}
 ],
 "nightly":[
 {"id":35412511191,"at":"2026-09-19T01:23:39Z","sha":"6d0599e36","title":"ci: nightly runs as a dry run on the pull requests that change it","pr":140,"event":"pull_request","conclusion":"failure","attempt":1,"jobs":{"plan today's nightly":10},"failed":["ARM build + gates / build + verify"]},

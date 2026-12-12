@@ -206,12 +206,21 @@ jobs:
         uses: ./.github/actions/webos-ndk
 
       - if: inputs.caches
+        name: Cache the bundled FFmpeg
+        # Same work-tree cache and key as ci.yml's cross-build job so nightly/RC runs share it
+        # instead of rebuilding FFmpeg from scratch (~77 s).
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
-            vendor/ffmpeg-prefix
-            vendor/ffmpeg-build
-          key: ffmpeg-${{ runner.arch }}-${{ hashFiles('ci/build-ffmpeg.sh', 'ci/deps.py', 'ci/dependencies.json') }}
+          path: ~/.cache/plxnative/ffmpeg
+          key: ffmpeg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('ci/build-ffmpeg.sh', 'ci/deps.py', 'ci/dependencies.json', 'ci/arm-cc.py', 'ci/check-link-evidence.py', 'ci/stage-link-evidence.py', '.github/actions/webos-ndk/action.yml') }}
+
+      - if: inputs.caches
+        name: Cache the bundled libass stack
+        # Same content-stamped static stack cache and key as ci.yml's cross-build job.
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: vendor/libass-prefix
+          key: arm-libass-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('ci/build-libass.sh', 'ci/build-libass.py', 'ci/dependencies.json', 'ci/deps.py', 'ci/arm-cc.py', 'ci/check-link-evidence.py', 'ci/stage-link-evidence.py', 'ci/patches/libass-0001-grow-font-faces.patch', '.github/actions/webos-ndk/action.yml', 'src/ass.c', 'src/ass_text.c', 'src/ass_fonts.c', 'src/ass_internal.h', 'src/ass_composite.h', 'include/ass.h') }}
 
       - name: Build + package
         # No src/config.local.h exists in a clean checkout, so src/app.h's __has_include falls back

@@ -13406,6 +13406,44 @@ mod tests {
         assert!(!prod.contains("static mut GL_"), "the glass's locations are GlassUniforms, not a static per uniform");
     }
 
+    #[test]
+    fn the_settled_frost_glass_carries_no_morph_deep_wash_clear_or_spec() {
+        let code = shader_code(FS_GLASS_SETTLED);
+        for forbidden in [
+            "u_boff",
+            "u_mrg",
+            "u_mrg_rk",
+            "u_mrg_tint",
+            "u_deep",
+            "u_wash_on",
+            "u_clear",
+            "u_spec",
+            "pow(",
+        ] {
+            assert!(
+                !code.contains(forbidden),
+                "fs_glass_settled.frag must omit `{forbidden}` to avoid Midgard register spilling"
+            );
+        }
+        assert!(code.contains("plx_dither("), "settled frost keeps the shared output dither");
+    }
+
+    #[test]
+    fn the_focus_interior_program_matches_the_focus_shaders_gloss_exit() {
+        let gloss = shader_code(FS_TEX_GLOSS);
+        let focus = preprocess(FS_IMG.to_str().unwrap(), &["PLX_FOCUS"]);
+        const GLOSS_EXPR: &str =
+            "tex = mix(tex, vec3(1.0), clamp(1.0 - v_gloss / 0.34, 0.0, 1.0) * 0.14 * u_focus.x);";
+        assert!(focus.contains(GLOSS_EXPR), "fs_img.frag PLX_FOCUS gloss expression moved");
+        assert!(gloss.contains(GLOSS_EXPR), "fs_tex_gloss.frag must match PLX_FOCUS's gloss expression");
+        for forbidden in ["u_card", "u_rimw", "u_rimcol", "u_shinv", "u_shcol", "sdBox", "length("] {
+            assert!(
+                !gloss.contains(forbidden),
+                "fs_tex_gloss.frag must not carry `{forbidden}`"
+            );
+        }
+    }
+
     /// Under a live rounded clip a flat or ramp rect is the rect program's SDF fill (its flat fast
     /// path is the same expression), because the dedicated `fs_flat` / `fs_ramp` stay branch-free
     /// and unmasked; every other rect keeps its program, and nothing changes while no clip is live.
@@ -14571,43 +14609,5 @@ mod fault_tests {
         assert!(!body.contains(concat!("link_", "program(")), "a required program linked from the frame");
         assert_eq!(body.matches(concat!("link_optional_", "program(")).count(), 4,
             "the blur, the glass, the frost and the settled-frost programs are all optional");
-    }
-
-    #[test]
-    fn the_settled_frost_glass_carries_no_morph_deep_wash_clear_or_spec() {
-        let code = shader_code(FS_GLASS_SETTLED);
-        for forbidden in [
-            "u_boff",
-            "u_mrg",
-            "u_mrg_rk",
-            "u_mrg_tint",
-            "u_deep",
-            "u_wash_on",
-            "u_clear",
-            "u_spec",
-            "pow(",
-        ] {
-            assert!(
-                !code.contains(forbidden),
-                "fs_glass_settled.frag must omit `{forbidden}` to avoid Midgard register spilling"
-            );
-        }
-        assert!(code.contains("plx_dither("), "settled frost keeps the shared output dither");
-    }
-
-    #[test]
-    fn the_focus_interior_program_matches_the_focus_shaders_gloss_exit() {
-        let gloss = shader_code(FS_TEX_GLOSS);
-        let focus = preprocess(FS_IMG.to_str().unwrap(), &["PLX_FOCUS"]);
-        const GLOSS_EXPR: &str =
-            "tex = mix(tex, vec3(1.0), clamp(1.0 - v_gloss / 0.34, 0.0, 1.0) * 0.14 * u_focus.x);";
-        assert!(focus.contains(GLOSS_EXPR), "fs_img.frag PLX_FOCUS gloss expression moved");
-        assert!(gloss.contains(GLOSS_EXPR), "fs_tex_gloss.frag must match PLX_FOCUS's gloss expression");
-        for forbidden in ["u_card", "u_rimw", "u_rimcol", "u_shinv", "u_shcol", "sdBox", "length("] {
-            assert!(
-                !gloss.contains(forbidden),
-                "fs_tex_gloss.frag must not carry `{forbidden}`"
-            );
-        }
     }
 }

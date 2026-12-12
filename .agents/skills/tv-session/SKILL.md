@@ -67,7 +67,8 @@ The stored session it leaves on the install is mock-only; clear `state/` under t
 root when done. Before sending any key against a mock, verify both `pms: server 0
 version=1.41.0.0000-synthetic` and explicit mock sign-in (`token: using … (test identity)` or
 `login: server installed`) in the log — a mock `plex.tv` stand-in alone does not prove PMS is
-mocked, and `--guest --mock` never prints `owned=1`.
+mocked (`--guest --mock` registers its server undescribed with `owned` false, whereas
+`--mock-plextv` signs in as `login: server installed`).
 
 **Watchlist writes.** The same `--mock-plextv` boot arms `plxnative-discover`, so a Watchlist
 add/remove on the set goes to the mock, and so do a person page's biography and filmography reads

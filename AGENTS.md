@@ -129,10 +129,10 @@ the macOS simulator are valuable, but they cannot prove every device behavior.
   `ci/list-caps.ini`. Never cap user-reachable content (episodes, shelves, tabs, history); bound
   memory/per-frame work via windowing or paging.
 - **Certificate-pinned files (`ci/proofs/*.json`):** make no byte change (even comments) to
-  `Cargo.toml`, `Cargo.lock`, `.cargo/*`, or pinned sources (`os/src/{i18n/mod,lib}.rs`,
-  `os/build.rs`, `os/build_support/catalog.rs`, `build_support/install_identities.rs`,
-  `machine/src/{lib,machine}.rs`; JSON keys are relative to `rust-modules/`) without re-sealing;
-  run `python3 ci/test_readonly_generated.py && python3 ci/test_readonly_dependencies.py`.
+  `*/Cargo.toml`, `Cargo.lock`, `.cargo/*`, or pinned sources (e.g. `*/src/lib.rs`,
+  `storage/src/main.rs`, `os/src/i18n/mod.rs`, `os/build.rs`, `machine/src/machine.rs`; JSON keys
+  are relative to `rust-modules/`) without re-sealing; run
+  `python3 ci/test_readonly_generated.py && python3 ci/test_readonly_dependencies.py`.
 - **V13 replay anchors:** when an intended UI change or `SCREEN_SHAPES_PIN` move causes the two live
   anchors (`v13-owned-input-content`, `13-by-id-filmography`) to diverge/refuse, re-record them
   in the same PR with attribution and run `make check-replay` (pre-V13 fixtures stay untouched).

@@ -323,7 +323,7 @@
    "test": "plxnative_modules::app::bridge::home_retention_tests::home_worker_results_cross_the_addressed_dispatcher_ingest_once"
   }
  ],
- "generated": "2026-12-12T00:41:18Z",
+ "generated": "2026-12-12T00:49:07Z",
  "metrics": [
   {
    "change30_pct": 2.0,
@@ -368,18 +368,18 @@
    "unit": "s"
   },
   {
-   "change30_pct": -2.4,
-   "change7_pct": -2.4,
+   "change30_pct": -2.7,
+   "change7_pct": -2.7,
    "d30": 463,
-   "delta30": -11,
-   "delta7": -11.0,
+   "delta30": -12.5,
+   "delta7": -12.5,
    "group": "ci",
    "id": "push_wait",
    "kind": "wait",
    "label": "Wait after merge",
-   "n_now": 39,
+   "n_now": 40,
    "n_prev": 28,
-   "now": 452,
+   "now": 450.5,
    "prev7": 463.0,
    "shown": true,
    "state": "flat",
@@ -412,8 +412,8 @@
   {
    "change30_pct": 11.5,
    "change7_pct": 4.7,
-   "d30": 1115,
-   "delta30": 128,
+   "d30": 1114.5,
+   "delta30": 128.5,
    "delta7": 55.5,
    "group": "ci",
    "id": "nightly|ARM build + gates / build + verify",
@@ -452,18 +452,18 @@
    "unit": "s"
   },
   {
-   "change30_pct": 22.7,
-   "change7_pct": -4.6,
+   "change30_pct": 23.4,
+   "change7_pct": -4.1,
    "d30": 321.0,
-   "delta30": 73.0,
-   "delta7": -19.0,
+   "delta30": 75.0,
+   "delta7": -17.0,
    "group": "ci",
    "id": "sim|Linux simulator build + launch",
    "kind": "job",
    "label": "Simulator CI: Linux simulator build + launch",
-   "n_now": 34,
+   "n_now": 35,
    "n_prev": 24,
-   "now": 394.0,
+   "now": 396,
    "prev7": 413.0,
    "shown": true,
    "state": "flat",
@@ -494,6 +494,27 @@
    "unit": "s"
   },
   {
+   "change30_pct": 58.0,
+   "change7_pct": -1.4,
+   "d30": 205.0,
+   "delta30": 119.0,
+   "delta7": -4.5,
+   "group": "ci",
+   "id": "sim|macOS simulator build + launch",
+   "kind": "job",
+   "label": "Simulator CI: macOS simulator build + launch",
+   "n_now": 35,
+   "n_prev": 24,
+   "now": 324,
+   "prev7": 328.5,
+   "shown": true,
+   "state": "flat",
+   "state30": "worse",
+   "threshold_abs": 30.0,
+   "threshold_pct": 20.0,
+   "unit": "s"
+  },
+  {
    "change30_pct": null,
    "change7_pct": -22.4,
    "d30": null,
@@ -512,27 +533,6 @@
    "state30": "new",
    "threshold_abs": 120.0,
    "threshold_pct": 25.0,
-   "unit": "s"
-  },
-  {
-   "change30_pct": 56.3,
-   "change7_pct": -2.4,
-   "d30": 205.0,
-   "delta30": 115.5,
-   "delta7": -8.0,
-   "group": "ci",
-   "id": "sim|macOS simulator build + launch",
-   "kind": "job",
-   "label": "Simulator CI: macOS simulator build + launch",
-   "n_now": 34,
-   "n_prev": 24,
-   "now": 320.5,
-   "prev7": 328.5,
-   "shown": true,
-   "state": "flat",
-   "state30": "worse",
-   "threshold_abs": 30.0,
-   "threshold_pct": 20.0,
    "unit": "s"
   },
   {
@@ -599,18 +599,18 @@
    "unit": "s"
   },
   {
-   "change30_pct": 2.5,
-   "change7_pct": -10.4,
+   "change30_pct": 1.8,
+   "change7_pct": -10.9,
    "d30": 224.0,
-   "delta30": 5.5,
-   "delta7": -26.5,
+   "delta30": 4.0,
+   "delta7": -28.0,
    "group": "ci",
    "id": "sim|macOS tests against bundled FFmpeg and ASS",
    "kind": "job",
    "label": "Simulator CI: macOS tests against bundled FFmpeg and ASS",
-   "n_now": 34,
+   "n_now": 35,
    "n_prev": 24,
-   "now": 229.5,
+   "now": 228,
    "prev7": 256.0,
    "shown": true,
    "state": "flat",
@@ -620,10 +620,10 @@
    "unit": "s"
   },
   {
-   "change30_pct": 54.2,
+   "change30_pct": 51.0,
    "change7_pct": -1.3,
-   "d30": 24,
-   "delta30": 13,
+   "d30": 24.5,
+   "delta30": 12.5,
    "delta7": -0.5,
    "group": "ci",
    "id": "nightly|publish nightly prerelease",
@@ -641,10 +641,10 @@
    "unit": "s"
   },
   {
-   "change30_pct": 55.0,
+   "change30_pct": 51.2,
    "change7_pct": -10.1,
-   "d30": 20,
-   "delta30": 11,
+   "d30": 20.5,
+   "delta30": 10.5,
    "delta7": -3.5,
    "group": "ci",
    "id": "nightly|plan today's nightly",
@@ -662,18 +662,18 @@
    "unit": "s"
   },
   {
-   "change30_pct": 7.9,
-   "change7_pct": -2.4,
+   "change30_pct": 5.3,
+   "change7_pct": -4.8,
    "d30": 19.0,
-   "delta30": 1.5,
-   "delta7": -0.5,
+   "delta30": 1.0,
+   "delta7": -1.0,
    "group": "ci",
    "id": "sim|Windows launcher syntax",
    "kind": "job",
    "label": "Simulator CI: Windows launcher syntax",
-   "n_now": 34,
+   "n_now": 35,
    "n_prev": 24,
-   "now": 20.5,
+   "now": 20,
    "prev7": 21.0,
    "shown": false,
    "state": "flat",
@@ -774,6 +774,11 @@
      "pr": 1718,
      "sha": "4bd3b00b2",
      "title": "Packaging: bundle subtitle font and scenes in source tarball and all targets"
+    },
+    {
+     "pr": 1719,
+     "sha": "e6cf984f3",
+     "title": "Playback: fix Force Direct Play /decision refusals under Generic profile"
     }
    ],
    "from": 226,
@@ -802,7 +807,7 @@
    "group": "ci",
    "id": "sim|Linux simulator build + launch",
    "label": "Simulator CI: Linux simulator build + launch",
-   "now": 394.0
+   "now": 396
   },
   {
    "group": "ci",
@@ -812,9 +817,9 @@
   },
   {
    "group": "ci",
-   "id": "nightly|build Samsung nightly / Tizen package (armv7)",
-   "label": "Nightly: build Samsung nightly / Tizen package (armv7)",
-   "now": 323
+   "id": "sim|macOS simulator build + launch",
+   "label": "Simulator CI: macOS simulator build + launch",
+   "now": 324
   }
  ],
  "slowest_local": [],

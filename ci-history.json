@@ -1,12 +1,5 @@
-{"updated":"2026-12-11T16:55:05Z",
+{"updated":"2026-12-12T00:10:45Z",
 "ci":[
-{"id":34701092026,"at":"2026-09-12T15:03:51Z","sha":"375027e11","title":"ci: add isolated public canary workflow","pr":85,"event":"pull_request","conclusion":"success","attempt":1,"jobs":{"host checks (NOT a device gate)":326,"cross-build (armv7) + artifact assertions":184}},
-{"id":34701819442,"at":"2026-09-12T15:18:14Z","sha":"b0a1a4f05","title":"ci: add isolated public canary workflow","jobs":{"host checks (NOT a device gate)":316,"cross-build (armv7) + artifact assertions":163},"pr":85,"conclusion":"success","attempt":1},
-{"id":34703222685,"at":"2026-09-12T15:46:13Z","sha":"db0e2e343","title":"Pin the canary Rust toolchain","pr":86,"event":"pull_request","conclusion":"success","attempt":1,"jobs":{"cross-build (armv7) + artifact assertions":158,"host checks (NOT a device gate)":371}},
-{"id":34703557573,"at":"2026-09-12T15:52:51Z","sha":"8c205f396","title":"Pin the canary Rust toolchain","jobs":{"host checks (NOT a device gate)":365,"cross-build (armv7) + artifact assertions":178},"pr":86,"conclusion":"success","attempt":1},
-{"id":34707423441,"at":"2026-09-12T17:10:22Z","sha":"235e51995","title":"refactor: establish owned UI and controlled bootstrap","pr":null,"conclusion":"failure","attempt":1,"jobs":{"cross-build (armv7) + artifact assertions":175},"failed":["host checks (NOT a device gate)"]},
-{"id":34717365886,"at":"2026-09-12T20:31:52Z","sha":"c5d54fd71","title":"refactor: own consent and controlled content replay","pr":null,"conclusion":"failure","attempt":1,"jobs":{"cross-build (armv7) + artifact assertions":181},"failed":["host checks (NOT a device gate)"]},
-{"id":34726351292,"at":"2026-09-12T23:48:02Z","sha":"9ab256b7f","title":"refactor: add product focus resolution replay","pr":null,"conclusion":"failure","attempt":1,"jobs":{"cross-build (armv7) + artifact assertions":178},"failed":["host checks (NOT a device gate)"]},
 {"id":34729435146,"at":"2026-09-13T01:00:40Z","sha":"6dcbc0152","title":"refactor: extract browse core state","pr":null,"conclusion":"failure","attempt":1,"jobs":{"cross-build (armv7) + artifact assertions":184},"failed":["host checks (NOT a device gate)"]},
 {"id":34733614495,"at":"2026-09-13T02:40:16Z","sha":"c4b8cf34a","title":"Sequential media GETs reuse the HTTP/1.1 demux socket","pr":89,"event":"pull_request","conclusion":"failure","attempt":1,"jobs":{"cross-build (armv7) + artifact assertions":194},"failed":["host checks (NOT a device gate)"]},
 {"id":34738270788,"at":"2026-09-13T04:36:03Z","sha":"c64da9ae4","title":"refactor: give bridge ownership of browse store","pr":null,"conclusion":"failure","attempt":1,"jobs":{"cross-build (armv7) + artifact assertions":189},"failed":["host checks (NOT a device gate)"]},
@@ -6676,7 +6669,8 @@
 {"id":48805834074,"at":"2026-12-11T14:45:35Z","sha":"782b03a35","title":"build-budgets: raise binary_bytes to 22,250,000 for the Subtitle style page","pr":1650,"event":"pull_request","conclusion":"success","attempt":1,"jobs":{"Windows launcher syntax":17,"macOS simulator build + launch":419,"Linux simulator build + launch":385,"macOS tests against bundled FFmpeg and ASS":250}},
 {"id":48808652259,"at":"2026-12-11T15:00:50Z","sha":"c89abeb01","title":"Subtitles: one Subtitle style page (position, size, font, color over sample pictures)","pr":1650,"conclusion":"success","attempt":1,"jobs":{"macOS simulator build + launch":307,"Windows launcher syntax":21,"Linux simulator build + launch":689,"macOS tests against bundled FFmpeg and ASS":193}},
 {"id":48826203482,"at":"2026-12-11T16:32:59Z","sha":"4c03996f7","title":"Track menu: keep a subtitle pick's checkmark until the session reports it","pr":1717,"event":"pull_request","conclusion":"failure","attempt":1,"jobs":{"Linux simulator build + launch":622,"Windows launcher syntax":24}},
-{"id":48827437645,"at":"2026-12-11T16:39:36Z","sha":"5e389d71b","title":"Track menu: keep a subtitle pick's checkmark until the session reports it","pr":1717,"conclusion":"success","attempt":1,"jobs":{"Windows launcher syntax":22,"macOS tests against bundled FFmpeg and ASS":278,"macOS simulator build + launch":315,"Linux simulator build + launch":396}}
+{"id":48827437645,"at":"2026-12-11T16:39:36Z","sha":"5e389d71b","title":"Track menu: keep a subtitle pick's checkmark until the session reports it","pr":1717,"conclusion":"success","attempt":1,"jobs":{"Windows launcher syntax":22,"macOS tests against bundled FFmpeg and ASS":278,"macOS simulator build + launch":315,"Linux simulator build + launch":396}},
+{"id":48902965886,"at":"2026-12-12T00:04:25Z","sha":"8e7846cc5","title":"Packaging: bundle subtitle font and scenes in source tarball and all targets","pr":1718,"event":"pull_request","conclusion":"success","attempt":1,"jobs":{"Windows launcher syntax":18,"Linux simulator build + launch":369,"macOS tests against bundled FFmpeg and ASS":286,"macOS simulator build + launch":328}}
 ],
 "nightly":[
 {"id":35412511191,"at":"2026-09-19T01:23:39Z","sha":"6d0599e36","title":"ci: nightly runs as a dry run on the pull requests that change it","pr":140,"event":"pull_request","conclusion":"failure","attempt":1,"jobs":{"plan today's nightly":10},"failed":["ARM build + gates / build + verify"]},
@@ -7027,7 +7021,9 @@
 {"day":"2026-09-09","wf":"ci","event":"push","runs":4,"failed":2,"jobs":{"cross-build (armv7) + artifact assertions":176,"host checks (NOT a device gate)":292},"longest":234},
 {"day":"2026-09-10","wf":"ci","event":"pull_request","runs":1,"failed":0,"jobs":{"cross-build (armv7) + artifact assertions":173,"host checks (NOT a device gate)":240},"longest":240},
 {"day":"2026-09-11","wf":"ci","event":"pull_request","runs":10,"failed":4,"jobs":{"cross-build (armv7) + artifact assertions":166,"host checks (NOT a device gate)":378},"longest":374},
-{"day":"2026-09-11","wf":"ci","event":"push","runs":8,"failed":1,"jobs":{"cross-build (armv7) + artifact assertions":170,"host checks (NOT a device gate)":359},"longest":358}
+{"day":"2026-09-11","wf":"ci","event":"push","runs":8,"failed":1,"jobs":{"cross-build (armv7) + artifact assertions":170,"host checks (NOT a device gate)":359},"longest":358},
+{"day":"2026-09-12","wf":"ci","event":"pull_request","runs":2,"failed":0,"jobs":{"cross-build (armv7) + artifact assertions":171,"host checks (NOT a device gate)":348},"longest":348},
+{"day":"2026-09-12","wf":"ci","event":"push","runs":5,"failed":3,"jobs":{"cross-build (armv7) + artifact assertions":178,"host checks (NOT a device gate)":340},"longest":181}
 ],
 "flaky":[
 {"run":40071490036,"at":"2026-10-24T06:58:17Z","sha":"f596f952d","pr":977,"job":"host unit tests (default features)","test":"plxnative_modules::app::bridge::home_retention_tests::home_worker_results_cross_the_addressed_dispatcher_ingest_once","fail":[1],"pass":[2]},

@@ -16,13 +16,13 @@ the macOS simulator are valuable, but they cannot prove every device behavior.
 - `docs/agent-reference.md` is the detailed architecture, build, portability, and verification
   reference. Read the relevant section before changing a subsystem; do not load the whole file
   when a narrower section is enough.
-- Before playback work, read `rust-modules/media/src/player/CLAUDE.md`.
-- Before Plex data-layer work, read `rust-modules/plex/src/plex/CLAUDE.md` and `docs/pms-api.md`.
+- Before playback work, read `rust-modules/media/src/player/AGENTS.md`.
+- Before Plex data-layer work, read `rust-modules/plex/src/plex/AGENTS.md` and `docs/pms-api.md`.
 - Before adding or changing a `data/` store, read `rust-modules/data/src/AGENTS.md` (the store, runner and
   Bridge split, and the Sans-IO recipe for it).
-- Before UI work, read `rust-modules/ui/src/CLAUDE.md` and use the shared theme, layout, and widget
+- Before UI work, read `rust-modules/ui/src/AGENTS.md` and use the shared theme, layout, and widget
   systems instead of adding screen-local visual primitives. Before touching a screen, also read
-  `rust-modules/screens/src/CLAUDE.md`; the restructure's design record is
+  `rust-modules/screens/src/AGENTS.md`; the restructure's design record is
   `docs/ui-restructure-spec-v4.md`, which `rust-modules/ui/src/lib.rs` cites by section number.
 - Repository skills live in `.agents/skills/`. Use the matching skill whenever its description
   fits the task; the TV, simulator, FFI, release, and verification workflows have non-obvious
@@ -38,7 +38,7 @@ the macOS simulator are valuable, but they cannot prove every device behavior.
   never in a screen. PR #843's library redesign routed the Up key by hand, so Up from the
   Recommended page's breadcrumb could not reach the top navigation, and its new header pills had
   no transitions, while the shared `FocusEngine` and the nav pill's animated `TabStrip` already
-  existed. `rust-modules/ui/src/CLAUDE.md` (rule 4) names the ready-made ones for UI work.
+  existed. `rust-modules/ui/src/AGENTS.md` (rule 4) names the ready-made ones for UI work.
   Fix reported bugs in the shared mechanism and migrate every consumer, not only one call site.
 - **Trunk-based development, and `main` takes SQUASH merges only.** Work happens on short-lived
   branches or worktrees cut from `main`. Commit as often as is useful on a branch — there is no

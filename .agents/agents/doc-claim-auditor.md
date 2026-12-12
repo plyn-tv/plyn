@@ -94,14 +94,14 @@ Ranked by blast radius, which is also the order to report findings in:
 
 1. **`AGENTS.md`** (root). Loaded into every Codex session and imported by Claude, so a false claim
    here is repeated to every agent. A finding here outranks the identical finding anywhere else.
-2. **`docs/agent-reference.md` and the nested module guides**: a `CLAUDE.md` under
-   `rust-modules/ui/src/`, `rust-modules/screens/src/`, `rust-modules/plex/src/plex/` and
-   `rust-modules/media/src/player/`, and `rust-modules/data/src/AGENTS.md` (its `CLAUDE.md` imports it
-   and `docs/sans-io-guide.md`). The long-form
+2. **`docs/agent-reference.md` and the nested module guides**: an `AGENTS.md` (with a `CLAUDE.md`
+   `@AGENTS.md` shim) under `rust-modules/ui/src/`, `rust-modules/screens/src/`,
+   `rust-modules/plex/src/plex/`, `rust-modules/media/src/player/`, and `rust-modules/data/src/`
+   (its `CLAUDE.md` also imports `docs/sans-io-guide.md`). The long-form
    reference is imported by Claude and routed from `AGENTS.md`; each nested guide is the "read this
    before touching X" file for its directory,
    and the root file delegates whole subjects to them (the Starfish/ACB ABI and bind-order rules
-   live *only* in `player/CLAUDE.md`).
+   live *only* in `player/AGENTS.md`).
 3. **`.agents/skills/*/SKILL.md`** — count them yourself, `ls -d .agents/skills/*/ | wc -l`. This
    line carried a hard number for exactly one day: it said "9 of them" while eleven sat on disk,
    because two more skills were being written in the same batch as this file. Every one of them

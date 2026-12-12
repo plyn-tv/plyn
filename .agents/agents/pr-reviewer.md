@@ -84,9 +84,9 @@ not reported. The table adds to the rubric above; it never replaces reading the 
 
 ## Module guides: open only the one the diff touches
 
-`rust-modules/ui/src/CLAUDE.md` (its rule 4 names the ready-made mechanisms),
-`rust-modules/screens/src/CLAUDE.md` (a screen), `rust-modules/media/src/player/CLAUDE.md`
-(playback), `rust-modules/plex/src/plex/CLAUDE.md` with `docs/pms-api.md` (Plex data layer),
+`rust-modules/ui/src/AGENTS.md` (its rule 4 names the ready-made mechanisms),
+`rust-modules/screens/src/AGENTS.md` (a screen), `rust-modules/media/src/player/AGENTS.md`
+(playback), `rust-modules/plex/src/plex/AGENTS.md` with `docs/pms-api.md` (Plex data layer),
 `rust-modules/data/src/AGENTS.md` (a `data/` store) and `docs/sans-io-guide.md` (any machine's step).
 Anything else: one named section of `docs/agent-reference.md`, never the whole file.
 

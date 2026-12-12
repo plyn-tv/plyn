@@ -250,6 +250,10 @@ Confirmed present in the tree, 2026-08-23:
    false claim about the suite but a true one about July. A measurement, count or code line-number
    inside a dated review is out of scope. What stays IN scope there is a *live instruction* —
    "run X", "the file is at Y" — because a reader following it today goes somewhere wrong.
+6. **Certificate-pinned files (`ci/proofs/*.json`).** Never recommend comment or doc edits inside
+   `Cargo.toml`, `Cargo.lock`, `.cargo/*`, or sources pinned in `ci/proofs/*.json` (e.g.
+   `os/src/i18n/mod.rs`); any byte change breaks `ci/test_readonly_generated.py` and
+   `ci/test_readonly_dependencies.py`.
 
 ## Traps in doing this job
 

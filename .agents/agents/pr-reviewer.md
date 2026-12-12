@@ -53,7 +53,11 @@ last two bullets); it is the source; this list only indexes it. Cite a rule by i
   and key routing, motion, glass, scrolling, captions, menus, data fetching) find the shared
   mechanism, check the diff used it, and name its path in the finding.
 - **"Logic never performs IO."** A machine that starts a worker, reads a process-global registry
-  or forks on `cfg(test)`. The ledgers under `ci/allow/` only shrink; a new line is a finding.
+  or forks on `cfg(test)`. The ledgers under `ci/allow/` only shrink; a new line is a finding. Also
+  flag external helpers poking machine state instead of typed events, and multi-flag/`Option` retry
+  flows that belong in `ci/machines.ini`.
+- **UI & scope guardrails.** Flag unrequested visible UI elements (labels, captions, hints, glyphs
+  not requested or in design materials) and new hard caps on user-reachable content.
 - **"New module references only point down"** (`ci/module-layers.ini`); only the webOS port names
   webOS. A new line in `ci/allow/layers.txt` is a finding.
 - **"Trunk-based development, and `main` takes SQUASH merges only."** The PR is shaped for one

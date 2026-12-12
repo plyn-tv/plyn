@@ -247,13 +247,17 @@ smallest worked example.
 ## Verifying a screen change
 
 Captures are the check — see the `ui-sim` and `which-tier` skills, and `../../ui/src/CLAUDE.md`'s
-"When you're done". Two traps specific to this directory:
+"When you're done". **Never add unrequested visible UI elements** (labels, captions, hints, glyphs)
+without owner approval or design-spec backing. Two traps specific to this directory:
 
 - A screen's `name()` is the heartbeat word and must stay byte-identical to the route word the
   test manifest selects on (spec §15.3). Renaming it silently unselects every fps scene for that
   screen.
 - The person page's bio provider 401s on an injected token, so a headless boot cannot reach it —
   sign in, or drive that leg a different way.
+- When an intended UI change or `SCREEN_SHAPES_PIN` move causes the two live V13 replay anchors
+  (`v13-owned-input-content`, `13-by-id-filmography`) to diverge or refuse, re-record them in the
+  same PR (`tests/focusfp.sh --rec --only 12,13`, documenting attribution) and run `make check-replay`.
 
 ## Under posters settings page (library redesign)
 

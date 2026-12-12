@@ -479,9 +479,11 @@ the spike, not dead code to delete.
 ## Product idiom (settled owner verdicts)
 
 The reference clients are a checklist of CAPABILITIES, never a mockup. Plex says *what* a screen
-must be able to do; Apple TV is what it should look like; the presentation stays ours. Each rule
-below is a verdict the owner has already given — satisfy the capability, and do not re-open the
-presentation in a design pass.
+must be able to do; Apple TV is what it should look like; the presentation stays ours. **Never add
+unrequested visible UI elements** (labels, captions, hints, glyphs): a visible element lands only
+when requested by the owner or shown in design materials; an agent design review is not design
+authority. Each rule below is a verdict the owner has already given — satisfy the capability, and
+do not re-open the presentation in a design pass.
 
 1. **Menus are popovers, never full-screen sheets.** A new menu — playback settings, a quality
    ladder, an item context menu, the play-queue list — is a `popover.rs` container over the live

@@ -11,6 +11,7 @@ use plx_owp::reconcile::{END_MARGIN_MS, SEEK_LEAD_MS};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub(crate) const EXIT_WAIT_MS: u32 = 1000;
+pub(crate) const SEEK_ACCURACY_LIMIT_MS: i64 = 15_000;
 
 #[derive(Default)]
 pub(crate) struct Monotonic {
@@ -83,6 +84,12 @@ struct Hosting {
     reference: String,
 }
 
+struct SeekStarted {
+    cmd: u64,
+    since_ms: i64,
+    target_ms: i64,
+}
+
 pub(crate) struct WatchParty {
     adapter: WatchPartyAdapter,
     relays: Option<Relays>,
@@ -113,7 +120,9 @@ pub(crate) struct WatchParty {
     away_in_room: bool,
     gone: bool,
     landing_ms: i64,
-    seek_started: Option<(u64, i64)>,
+    seek_started: Option<SeekStarted>,
+    seek_unmeasured: Option<SeekStarted>,
+    seek_accuracy_ms: i64,
     room_rate_set: Option<f64>,
     rate_landing_ms: Option<i64>,
     rate_reload_started: Option<i64>,
@@ -163,6 +172,8 @@ impl WatchParty {
             gone: false,
             landing_ms: 0,
             seek_started: None,
+            seek_unmeasured: None,
+            seek_accuracy_ms: 0,
             room_rate_set: None,
             rate_landing_ms: None,
             rate_reload_started: None,
@@ -535,7 +546,8 @@ impl WatchParty {
         }
         if self.attached.is_some() {
             let observed = player.observe();
-            self.reads = Some(observed.reads);
+            self.reads = Some(self.with_accuracy(observed.reads));
+            self.measure_landing();
             self.track(TrackerEvent::Observed { now_ms: self.now_ms, progress: observed.progress });
             self.rate_reload_landed(observed.progress.settled);
             self.follow_room_rate(player);
@@ -602,6 +614,8 @@ impl WatchParty {
         let Some(attached) = self.attached.take() else { return };
         self.reads = None;
         self.seek_started = None;
+        self.seek_unmeasured = None;
+        self.seek_accuracy_ms = 0;
         self.rate_reload_started = None;
         self.pressed.clear();
         self.track(TrackerEvent::Detached);
@@ -641,12 +655,30 @@ impl WatchParty {
     }
 
     fn landed(&mut self) {
-        let Some((seek, since_ms)) = self.seek_started.take() else { return };
-        let took_ms = self.now_ms - since_ms;
-        if took_ms < COMMAND_LIMIT_MS {
-            self.landing_ms = took_ms;
-            plx_base::eventlog::log(&format!("watchparty: seek {seek} landed in {took_ms} ms"));
+        let Some(seek) = self.seek_started.take() else { return };
+        let took_ms = self.now_ms - seek.since_ms;
+        if took_ms >= COMMAND_LIMIT_MS {
+            return;
         }
+        self.landing_ms = took_ms;
+        plx_base::eventlog::log(&format!("watchparty: seek {} landed in {took_ms} ms", seek.cmd));
+        self.seek_unmeasured = Some(seek);
+        self.measure_landing();
+    }
+
+    fn measure_landing(&mut self) {
+        let Some(position_ms) = self.reads.as_ref().filter(|reads| reads.first_frame_shown).map(|reads| reads.position_ms) else { return };
+        let Some(seek) = self.seek_unmeasured.take() else { return };
+        let off_ms = position_ms.saturating_sub(seek.target_ms).saturating_abs();
+        self.seek_accuracy_ms = self.seek_accuracy_ms.max(off_ms.min(SEEK_ACCURACY_LIMIT_MS));
+        if let Some(reads) = self.reads.take() {
+            self.reads = Some(self.with_accuracy(reads));
+        }
+        plx_base::eventlog::log(&format!("watchparty: seek {} off by {off_ms} ms", seek.cmd));
+    }
+
+    fn with_accuracy(&self, reads: Reads) -> Reads {
+        Reads { seek_accuracy_ms: self.seek_accuracy_ms, ..reads }
     }
 
     fn ahead_of_landing(&self, action: PlayerAction) -> PlayerAction {
@@ -683,8 +715,9 @@ impl WatchParty {
                 match result {
                     Ok(Some(expect)) => {
                         self.track(TrackerEvent::Started { cmd, expect, now_ms: self.now_ms });
-                        if matches!(action, PlayerAction::Seek { .. }) {
-                            self.seek_started = Some((cmd, self.now_ms));
+                        if let PlayerAction::Seek { position_ms } = action {
+                            self.seek_started = Some(SeekStarted { cmd, since_ms: self.now_ms, target_ms: position_ms });
+                            self.seek_unmeasured = None;
                         }
                     }
                     Ok(None) => self.run(PartyInput::CommandDone { at: self.moment(), cmd, result: Ok(()) }),

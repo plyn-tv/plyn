@@ -271,6 +271,7 @@ mod room_player {
     use super::*;
     use crate::app::watch_party_media::{Resolution, Via};
     use crate::app::watch_party_player::{nearest_rate, Observed, PlayerPort, PlayingFile};
+    use crate::app::watch_party_seek::{SeekEvent, SEEK_ACCURACY_LIMIT_MS};
     use crate::app::watch_party_tracker::{Expect, Progress};
     use plx_owp::matching::Candidate;
     use plx_owp::message::PlayerState;
@@ -871,7 +872,7 @@ mod room_player {
         party.pump_with(1200, &mut player);
         party.pump_with(11_300, &mut player);
         assert_eq!(party.landing_ms, 0, "the 10 s limit closed it");
-        assert_eq!(party.seek_accuracy_ms, 0, "nor is its miss measured");
+        assert_eq!(party.seek.accuracy_ms(), 0, "nor is its miss measured");
 
         party.commands.push((902, attached, PlayerAction::Seek { position_ms: 70_000 }));
         party.pump_with(11_400, &mut player);
@@ -881,11 +882,11 @@ mod room_player {
     }
 
     fn accuracy_after(party: &mut WatchParty, target_ms: i64, landed_ms: i64) -> Option<i64> {
-        party.seek_started = Some(SeekStarted { cmd: 1, since_ms: party.now_ms, target_ms });
+        party.measure(SeekEvent::Started { cmd: 1, now_ms: party.now_ms, target_ms });
         if let Some(reads) = party.reads.as_mut() {
             reads.position_ms = landed_ms;
         }
-        party.landed();
+        party.measure(SeekEvent::Done { cmd: 1, now_ms: party.now_ms, shown_at_ms: party.shown_at_ms() });
         party.moment().player.map(|reads| reads.seek_accuracy_ms)
     }
 
@@ -915,7 +916,7 @@ mod room_player {
         assert_eq!(accuracy_after(&mut party, 70_000, 66_000), Some(4000));
         let file = player.file.take();
         party.pump_with(1200, &mut player);
-        assert_eq!(party.seek_accuracy_ms, 0, "detached with its file");
+        assert_eq!(party.seek.accuracy_ms(), 0, "detached with its file");
         player.file = file;
         party.pump_with(1300, &mut player);
         assert!(party.attached.is_some(), "attached again");
@@ -928,7 +929,8 @@ mod room_player {
         guest_with_choice(&mut party, 1000);
         let mut player = FakePlayer::on("m1", "11");
         party.pump_with(1100, &mut player);
-        party.seek_unmeasured = Some(SeekStarted { cmd: 900, since_ms: 1100, target_ms: 60_000 });
+        party.measure(SeekEvent::Started { cmd: 900, now_ms: 1100, target_ms: 60_000 });
+        party.measure(SeekEvent::Done { cmd: 900, now_ms: 1100, shown_at_ms: None });
         player.frame_shown = false;
         let file = player.file.take();
         party.pump_with(1200, &mut player);
@@ -937,7 +939,7 @@ mod room_player {
         player.position_ms = 20_000;
         party.pump_with(1300, &mut player);
         assert!(party.attached.is_some(), "attached again");
-        assert_eq!(party.seek_accuracy_ms, 0, "the old file's target is not measured on this one");
+        assert_eq!(party.seek.accuracy_ms(), 0, "the old file's target is not measured on this one");
     }
 
     #[test]
@@ -947,7 +949,8 @@ mod room_player {
         let mut player = FakePlayer::on("m1", "11");
         party.pump_with(1100, &mut player);
         let attached = party.attached.as_ref().map(|attached| attached.player).expect("attached");
-        party.seek_unmeasured = Some(SeekStarted { cmd: 900, since_ms: 1100, target_ms: 60_000 });
+        party.measure(SeekEvent::Started { cmd: 900, now_ms: 1100, target_ms: 60_000 });
+        party.measure(SeekEvent::Done { cmd: 900, now_ms: 1100, shown_at_ms: None });
         player.frame_shown = false;
         player.progress.settled = false;
         party.commands.push((901, attached, PlayerAction::Seek { position_ms: 120_000 }));
@@ -955,7 +958,7 @@ mod room_player {
         player.position_ms = 120_000;
         player.frame_shown = true;
         party.pump_with(1300, &mut player);
-        assert_eq!(party.seek_accuracy_ms, 0, "the old target is not measured against the new seek's position");
+        assert_eq!(party.seek.accuracy_ms(), 0, "the old target is not measured against the new seek's position");
     }
 
     fn paused_room_on_keyframes(seeds_target: bool) -> (WatchParty, FakePlayer) {
@@ -989,7 +992,7 @@ mod room_player {
         let seeks = player.runs.iter().filter(|action| matches!(action, PlayerAction::Seek { .. })).count();
         assert_eq!(seeks, 1, "the landing read 60 s, the picture 56 s: {:?}", player.runs);
         assert_eq!((player.position_ms, player.frame_shown), (56_000, true));
-        assert_eq!(party.seek_accuracy_ms, 4000);
+        assert_eq!(party.seek.accuracy_ms(), 4000);
         assert_eq!(party.state().map(|state| state.player), Some(PlayerState::Ready));
     }
 

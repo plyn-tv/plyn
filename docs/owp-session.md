@@ -214,6 +214,15 @@ whether the player page is up):
   also when it waits behind another command, and any seek while the room is paused or waiting, lands where
   it was asked, since the room waits there (SPEC.md §7.8). A seek closed by the 10 s limit or by a detach
   is not a landing time.
+- A seek lands on the keyframe before the asked position, so the reads declare a seek accuracy (SDK.md
+  §11.2): the widest miss between an asked and a landed position on the attached file, up to 15 s
+  (`SEEK_ACCURACY_LIMIT_MS`), and 0 again on the next file. It raises the SDK's seek thresholds, 500 ms in a
+  held room and 1 s in a running one, so a keyframe 4 s short is not sought again every 2 s, and a held
+  player that far off does not report `loading` and keep the room's play waiting. The miss is read at the
+  first position with the landed picture shown (`first_frame_shown`), since a reload can read its asked
+  position until then; the log says `seek N off by K ms` after `seek N landed in M ms`. The first seek of a
+  file lands unmeasured; a seek closed by the 10 s limit, or followed by another seek or a detach before
+  its picture shows, is not measured.
 - The player attaches without rate control (`canSetRate` false), so the SDK follows drift by seeking alone,
   past 1 s (SDK.md §11.2), and never nudges the speed: a speed change here is a reload, and the playback offers
   only the 0.25 steps of `PLAY_RATES`. The runtime sets the room's speed on the player itself when it changes,

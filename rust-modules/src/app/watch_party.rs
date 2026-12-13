@@ -537,7 +537,7 @@ impl WatchParty {
         if self.attached.is_some() {
             let observed = player.observe();
             self.reads = Some(self.with_accuracy(observed.reads));
-            self.measure(SeekEvent::Observed { shown_at_ms: self.shown_at_ms() });
+            self.measure(SeekEvent::Observed { shown_at_ms: self.shown_at_ms(), seeks_abandoned: player.seeks_abandoned() });
             self.track(TrackerEvent::Observed { now_ms: self.now_ms, progress: observed.progress });
             self.rate_reload_landed(observed.progress.settled);
             self.follow_room_rate(player);
@@ -694,6 +694,7 @@ impl WatchParty {
                 let attached = self.attached.as_ref().is_some_and(|attached| attached.player == target);
                 let led = !self.was_pressed(action) && self.room_moves();
                 let action = if led { self.ahead_of_landing(action) } else { action };
+                let seeks_abandoned = player.seeks_abandoned();
                 let result = if attached {
                     player.run(action)
                 } else {
@@ -704,7 +705,7 @@ impl WatchParty {
                     Ok(Some(expect)) => {
                         self.track(TrackerEvent::Started { cmd, expect, now_ms: self.now_ms });
                         if let PlayerAction::Seek { position_ms } = action {
-                            self.measure(SeekEvent::Started { cmd, now_ms: self.now_ms, target_ms: position_ms });
+                            self.measure(SeekEvent::Started { cmd, now_ms: self.now_ms, target_ms: position_ms, seeks_abandoned });
                         }
                     }
                     Ok(None) => self.run(PartyInput::CommandDone { at: self.moment(), cmd, result: Ok(()) }),

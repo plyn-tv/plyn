@@ -342,6 +342,8 @@ mod room_player {
         frame_shown: bool,
         seeds_target: bool,
         shows_in: Option<(u32, i64)>,
+        gives_up: bool,
+        seeks_abandoned: u32,
     }
 
     impl FakePlayer {
@@ -370,6 +372,8 @@ mod room_player {
                 frame_shown: true,
                 seeds_target: false,
                 shows_in: None,
+                gives_up: false,
+                seeks_abandoned: 0,
             }
         }
     }
@@ -393,12 +397,18 @@ mod room_player {
             }
         }
 
+        fn seeks_abandoned(&self) -> u32 {
+            self.seeks_abandoned
+        }
+
         fn run(&mut self, action: PlayerAction) -> Result<Option<Expect>, HostError> {
             self.runs.push(action);
             if self.refuse {
                 return Err(HostError::new("refused"));
             }
-            if let (PlayerAction::Seek { position_ms }, Some(keyframe_ms)) = (action, self.keyframe_ms) {
+            if let (PlayerAction::Seek { .. }, true) = (action, self.gives_up) {
+                self.seeks_abandoned += 1;
+            } else if let (PlayerAction::Seek { position_ms }, Some(keyframe_ms)) = (action, self.keyframe_ms) {
                 let landed_ms = position_ms - position_ms.rem_euclid(keyframe_ms);
                 if self.seeds_target {
                     self.position_ms = position_ms;
@@ -882,7 +892,7 @@ mod room_player {
     }
 
     fn accuracy_after(party: &mut WatchParty, target_ms: i64, landed_ms: i64) -> Option<i64> {
-        party.measure(SeekEvent::Started { cmd: 1, now_ms: party.now_ms, target_ms });
+        party.measure(SeekEvent::Started { cmd: 1, now_ms: party.now_ms, target_ms, seeks_abandoned: 0 });
         if let Some(reads) = party.reads.as_mut() {
             reads.position_ms = landed_ms;
         }
@@ -929,7 +939,7 @@ mod room_player {
         guest_with_choice(&mut party, 1000);
         let mut player = FakePlayer::on("m1", "11");
         party.pump_with(1100, &mut player);
-        party.measure(SeekEvent::Started { cmd: 900, now_ms: 1100, target_ms: 60_000 });
+        party.measure(SeekEvent::Started { cmd: 900, now_ms: 1100, target_ms: 60_000, seeks_abandoned: 0 });
         party.measure(SeekEvent::Done { cmd: 900, now_ms: 1100, shown_at_ms: None });
         player.frame_shown = false;
         let file = player.file.take();
@@ -949,7 +959,7 @@ mod room_player {
         let mut player = FakePlayer::on("m1", "11");
         party.pump_with(1100, &mut player);
         let attached = party.attached.as_ref().map(|attached| attached.player).expect("attached");
-        party.measure(SeekEvent::Started { cmd: 900, now_ms: 1100, target_ms: 60_000 });
+        party.measure(SeekEvent::Started { cmd: 900, now_ms: 1100, target_ms: 60_000, seeks_abandoned: 0 });
         party.measure(SeekEvent::Done { cmd: 900, now_ms: 1100, shown_at_ms: None });
         player.frame_shown = false;
         player.progress.settled = false;
@@ -993,6 +1003,30 @@ mod room_player {
         assert_eq!(seeks, 1, "the landing read 60 s, the picture 56 s: {:?}", player.runs);
         assert_eq!((player.position_ms, player.frame_shown), (56_000, true));
         assert_eq!(party.seek.accuracy_ms(), 4000);
+        assert_eq!(party.state().map(|state| state.player), Some(PlayerState::Ready));
+    }
+
+    #[test]
+    fn a_seek_the_player_gave_up_on_is_not_measured_and_the_room_seeks_again() {
+        let mut party = rig(Some(BASE));
+        guest_with_choice(&mut party, 1000);
+        clocked(&mut party, 1000);
+        let mut player = FakePlayer::on("m1", "11");
+        player.progress.paused = true;
+        player.position_ms = 50_000;
+        player.gives_up = true;
+        for tick in (1100..=6_000).step_by(100) {
+            party.pump_with(tick, &mut player);
+        }
+        let seeks = player.runs.iter().filter(|action| matches!(action, PlayerAction::Seek { .. })).count();
+        assert!(seeks >= 2, "a seek given up on is tried again: {:?}", player.runs);
+        assert_eq!((player.position_ms, party.seek.accuracy_ms()), (50_000, 0), "the old picture is no landing");
+        player.gives_up = false;
+        player.keyframe_ms = Some(7000);
+        for tick in (6_100..=12_000).step_by(100) {
+            party.pump_with(tick, &mut player);
+        }
+        assert_eq!((player.position_ms, party.seek.accuracy_ms()), (56_000, 4000));
         assert_eq!(party.state().map(|state| state.player), Some(PlayerState::Ready));
     }
 

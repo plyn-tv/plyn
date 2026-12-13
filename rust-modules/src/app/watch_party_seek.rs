@@ -7,15 +7,15 @@ pub(crate) const SEEK_ACCURACY_LIMIT_MS: i64 = 15_000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SeekState {
     Idle,
-    Running { cmd: u64, since_ms: i64, target_ms: i64 },
+    Running { cmd: u64, since_ms: i64, target_ms: i64, seeks_abandoned: u32 },
     Landed { cmd: u64, target_ms: i64 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SeekEvent {
-    Started { cmd: u64, now_ms: i64, target_ms: i64 },
+    Started { cmd: u64, now_ms: i64, target_ms: i64, seeks_abandoned: u32 },
     Done { cmd: u64, now_ms: i64, shown_at_ms: Option<i64> },
-    Observed { shown_at_ms: Option<i64> },
+    Observed { shown_at_ms: Option<i64>, seeks_abandoned: u32 },
     Detached,
 }
 
@@ -46,10 +46,10 @@ impl SeekLanding {
 
     fn transition(&mut self, event: SeekEvent, effects: &mut Vec<SeekEffect>) {
         match (event, self.state) {
-            (SeekEvent::Started { cmd, now_ms, target_ms }, SeekState::Idle | SeekState::Running { .. } | SeekState::Landed { .. }) => {
-                self.state = SeekState::Running { cmd, since_ms: now_ms, target_ms };
+            (SeekEvent::Started { cmd, now_ms, target_ms, seeks_abandoned }, SeekState::Idle | SeekState::Running { .. } | SeekState::Landed { .. }) => {
+                self.state = SeekState::Running { cmd, since_ms: now_ms, target_ms, seeks_abandoned };
             }
-            (SeekEvent::Done { cmd, now_ms, shown_at_ms }, SeekState::Running { cmd: running, since_ms, target_ms }) if cmd == running => {
+            (SeekEvent::Done { cmd, now_ms, shown_at_ms }, SeekState::Running { cmd: running, since_ms, target_ms, .. }) if cmd == running => {
                 let took_ms = now_ms - since_ms;
                 if took_ms >= COMMAND_LIMIT_MS {
                     self.state = SeekState::Idle;
@@ -64,7 +64,10 @@ impl SeekLanding {
                     effects.push(SeekEffect::Missed { cmd, off_ms });
                 }
             }
-            (SeekEvent::Observed { shown_at_ms: Some(position_ms) }, SeekState::Landed { cmd, target_ms }) => {
+            (SeekEvent::Observed { seeks_abandoned, .. }, SeekState::Running { seeks_abandoned: at_start, .. }) if seeks_abandoned != at_start => {
+                self.state = SeekState::Idle;
+            }
+            (SeekEvent::Observed { shown_at_ms: Some(position_ms), .. }, SeekState::Landed { cmd, target_ms }) => {
                 let off_ms = off_by(target_ms, position_ms);
                 self.accuracy_ms = widest(self.accuracy_ms, off_ms);
                 self.state = SeekState::Idle;

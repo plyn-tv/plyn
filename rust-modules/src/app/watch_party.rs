@@ -1,4 +1,5 @@
 use super::adapters::watch_party::{Arrival, WatchPartyAdapter};
+use super::watch_party_follow::{FollowEffect, FollowEvent, RoomFollow};
 use super::watch_party_media as copies;
 use super::watch_party_player::{NoPlayer, PlayerPort, PlayingFile};
 use super::watch_party_seek::{SeekEffect, SeekEvent, SeekLanding};
@@ -121,6 +122,8 @@ pub(crate) struct WatchParty {
     pressed: VecDeque<(u64, i64)>,
     room_rate_refused: Option<f64>,
     feed: super::watch_party_feed::PartyFeed,
+    follow: RoomFollow,
+    following: Vec<FollowEffect>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -170,6 +173,8 @@ impl WatchParty {
             pressed: VecDeque::new(),
             room_rate_refused: None,
             feed: super::watch_party_feed::PartyFeed::default(),
+            follow: RoomFollow::new(),
+            following: Vec::new(),
         }
     }
 
@@ -211,6 +216,8 @@ impl WatchParty {
         self.rate_landing_ms = None;
         self.rate_reload_started = None;
         self.pressed.clear();
+        self.follow = RoomFollow::new();
+        self.following.clear();
         Ok(())
     }
 
@@ -232,6 +239,10 @@ impl WatchParty {
 
     pub(crate) fn take_events(&mut self) -> Vec<PartyEvent> {
         std::mem::take(&mut self.events)
+    }
+
+    pub(crate) fn take_following(&mut self) -> Vec<FollowEffect> {
+        std::mem::take(&mut self.following)
     }
 
     pub(crate) fn view(&mut self, tick: u32) -> plx_appkit::watch_party::PartyView {
@@ -355,6 +366,31 @@ impl WatchParty {
             reference: "m1:11:101".to_owned(),
         });
         party
+    }
+
+    #[cfg(test)]
+    pub(crate) fn guest_choosing_for_test(reference: &str) -> WatchParty {
+        let mut party = WatchParty::guest_for_test("everyone");
+        party.attached = None;
+        let (search, _) = party.adapter.fixture_mut().resolves.last().expect("a room with media is resolved").clone();
+        let candidate = plx_owp::matching::Candidate {
+            id: reference.to_owned(),
+            reference: reference.to_owned(),
+            duration_ms: Some(888_000),
+            ..plx_owp::matching::Candidate::default()
+        };
+        let resolution = copies::Resolution { answer: Ok(vec![candidate]), via: Some(copies::Via::Guid), unanswered: 0 };
+        party.adapter.fixture_mut().arrive(Arrival::Resolved { key: search, resolution });
+        party.pump(1000);
+        party.take_outcomes();
+        party
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_media_for_test(&mut self) {
+        let key = self.adapter.fixture_mut().opened.last().expect("a joined room has a connection").0;
+        let room = r#"{"type":"room","rev":9,"code":"K7MQ2X","epoch":3,"phase":"paused","positionMs":0,"atMs":1000000,"rate":1,"control":"everyone","locked":false,"waitingOn":[],"participants":[{"peerId":"ben","name":"Ben","client":"Example/1.0","host":true,"connected":true,"player":"idle","match":null,"offsetMs":0},{"peerId":"ann","name":"Ann","client":"PlxNative/0.0.0-test","host":false,"connected":true,"player":"idle","match":null,"offsetMs":0}],"media":null}"#;
+        self.adapter.fixture_mut().arrive(Arrival::Net { key, event: plx_owp::party::NetEvent::Text(room.to_owned()) });
     }
 
     pub(crate) fn background(&mut self, tick: u32) {
@@ -499,6 +535,9 @@ impl WatchParty {
         let file = player.file();
         self.position_ms = file.as_ref().map(|_| player.observe().reads.position_ms);
         let seat = self.seat();
+        if !self.suspended {
+            self.follow_room(seat, file.as_ref());
+        }
         if seat == Seat::Alone || file.as_ref() != self.unshared.as_ref() {
             self.unshared = None;
         }
@@ -542,6 +581,26 @@ impl WatchParty {
             self.rate_reload_landed(observed.progress.settled);
             self.follow_room_rate(player);
         }
+    }
+
+    fn follow_room(&mut self, seat: Seat, file: Option<&PlayingFile>) {
+        let on = |reference: &str| file.is_some_and(|file| file.is(reference));
+        let state = self.party.as_ref().map(Party::state);
+        let event = match state.and_then(|state| Some((state, state.room.as_ref()?))) {
+            Some((state, room)) => {
+                let choice = state.choice.as_ref().map(|choice| choice.reference.clone());
+                FollowEvent::Room {
+                    epoch: plx_owp::party::view::epoch(room),
+                    media: state.media.is_some(),
+                    on_choice: choice.as_deref().is_some_and(on),
+                    on_chosen: self.follow.chosen().is_some_and(on),
+                    choice,
+                    guest: matches!(seat, Seat::Guest { .. }),
+                }
+            }
+            None => FollowEvent::Outside,
+        };
+        self.follow.step(event, &mut self.following);
     }
 
     fn follow_room_rate(&mut self, player: &mut impl PlayerPort) {

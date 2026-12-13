@@ -249,8 +249,8 @@ epoch without media (`clearMedia`) closes the player when it is on the room's ch
 by the loop or already playing (`exit_player`); a copy the loop opened that is still loading closes when it shows,
 unless another file shows first. The empty choice of a new epoch with media, such as the host's next
 episode, closes nothing, and the new copy opens once it is chosen. The host never opens the room's choice.
-`RoomFollow` (`app/watch_party_follow.rs`) keeps the epoch and its choice, and is stepped at the top of every
-pump, before a changed file detaches the player.
+`RoomFollow` (`app/watch_party_follow.rs`) keeps the epoch and its choice, and is stepped at the end of every
+pump, after the arrivals, so the copy it opens is the choice the loop reads.
 
 A guest's auto-advance, Up Next and Previous/Next are off, and the HUD does not offer them. Skip Intro and
 AutoSkip seek through the room only when the guest may control it, and are off otherwise, on the HUD too. One

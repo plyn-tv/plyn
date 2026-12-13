@@ -381,7 +381,6 @@ impl WatchParty {
         };
         let resolution = copies::Resolution { answer: Ok(vec![candidate]), via: Some(copies::Via::Guid), unanswered: 0 };
         party.adapter.fixture_mut().arrive(Arrival::Resolved { key: search, resolution });
-        party.pump(1000);
         party.take_outcomes();
         party
     }
@@ -529,15 +528,15 @@ impl WatchParty {
             }
         }
         self.execute(player);
+        if !self.suspended {
+            self.follow_room(self.seat(), player.file().as_ref());
+        }
     }
 
     fn follow(&mut self, tick: u32, player: &mut impl PlayerPort) {
         let file = player.file();
         self.position_ms = file.as_ref().map(|_| player.observe().reads.position_ms);
         let seat = self.seat();
-        if !self.suspended {
-            self.follow_room(seat, file.as_ref());
-        }
         if seat == Seat::Alone || file.as_ref() != self.unshared.as_ref() {
             self.unshared = None;
         }

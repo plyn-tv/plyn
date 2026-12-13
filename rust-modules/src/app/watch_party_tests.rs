@@ -292,6 +292,15 @@ mod room_player {
     }
 
     fn finding(party: &mut WatchParty, tick: u32, duration_ms: i64, host: bool) {
+        found_arrives(party, tick, duration_ms, host);
+        party.pump(tick);
+    }
+
+    fn choice_arrives(party: &mut WatchParty, tick: u32) {
+        found_arrives(party, tick, 888_000, false);
+    }
+
+    fn found_arrives(party: &mut WatchParty, tick: u32, duration_ms: i64, host: bool) {
         party.call(tick, Request::Join { code: "K7MQ2X".to_owned(), create: false }).expect("a started party takes calls");
         let (key, url) = fixture(party).opened.last().expect("join opens a connection").clone();
         fixture(party).arrive(Arrival::Net { key, event: NetEvent::Opened });
@@ -308,7 +317,6 @@ mod room_player {
         let candidate = Candidate { id: CHOSEN.to_owned(), reference: CHOSEN.to_owned(), duration_ms: Some(duration_ms), ..Candidate::default() };
         let resolution = Resolution { answer: Ok(vec![candidate]), via: Some(Via::Guid), unanswered: 0 };
         fixture(party).arrive(Arrival::Resolved { key: search, resolution });
-        party.pump(tick);
     }
 
     fn guest_with_choice(party: &mut WatchParty, tick: u32) {
@@ -1157,14 +1165,14 @@ mod room_player {
     #[test]
     fn a_guest_away_from_the_room_s_choice_opens_it_once() {
         let mut party = rig(Some(BASE));
-        guest_with_choice(&mut party, 1000);
+        choice_arrives(&mut party, 1000);
         let mut player = away();
         assert_eq!(following(&mut party, 1100, &mut player), [FollowEffect::Open]);
         for tick in 0..100 {
             assert_eq!(following(&mut party, 1200 + tick, &mut player), [], "a copy that did not open is not asked for again");
         }
         let mut on_it = rig(Some(BASE));
-        guest_with_choice(&mut on_it, 1000);
+        choice_arrives(&mut on_it, 1000);
         assert_eq!(following(&mut on_it, 1100, &mut FakePlayer::on("m1", "11")), [], "a player already on the copy");
     }
 
@@ -1191,7 +1199,7 @@ mod room_player {
     #[test]
     fn nothing_opens_while_the_app_is_away() {
         let mut party = rig(Some(BASE));
-        guest_with_choice(&mut party, 1000);
+        choice_arrives(&mut party, 1000);
         let mut player = away();
         party.background(1050);
         assert_eq!(following(&mut party, 1100, &mut player), []);
@@ -1203,7 +1211,7 @@ mod room_player {
     fn cleared_media_closes_the_guest_s_player_on_the_room_s_copy_only() {
         for (file, closes) in [(Some("11"), true), (Some("12"), false), (None, false)] {
             let mut party = rig(Some(BASE));
-            guest_with_choice(&mut party, 1000);
+            choice_arrives(&mut party, 1000);
             let mut player = match file {
                 Some(rating_key) => FakePlayer::on("m1", rating_key),
                 None => away(),
@@ -1223,7 +1231,7 @@ mod room_player {
     fn a_clear_while_the_opened_copy_loads_closes_it_once_it_shows() {
         for (shows, closes) in [("11", true), ("12", false)] {
             let mut party = rig(Some(BASE));
-            guest_with_choice(&mut party, 1000);
+            choice_arrives(&mut party, 1000);
             let mut player = away();
             assert_eq!(following(&mut party, 1100, &mut player), [FollowEffect::Open]);
             new_epoch(&mut party, "null");
@@ -1241,7 +1249,7 @@ mod room_player {
     #[test]
     fn a_new_episode_opens_once_its_copy_is_chosen_and_closes_nothing() {
         let mut party = rig(Some(BASE));
-        guest_with_choice(&mut party, 1000);
+        choice_arrives(&mut party, 1000);
         let mut player = FakePlayer::on("m1", "11");
         assert_eq!(following(&mut party, 1100, &mut player), []);
         new_epoch(&mut party, r#"{"kind":"movie","title":"Sintel","year":2010,"durationMs":900000}"#);

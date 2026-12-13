@@ -368,7 +368,7 @@ impl WatchParty {
         party
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "sim", feature = "play-feed"))]
     pub(crate) fn guest_choosing_for_test(reference: &str) -> WatchParty {
         let mut party = WatchParty::guest_for_test("everyone");
         party.attached = None;
@@ -386,7 +386,7 @@ impl WatchParty {
         party
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "sim", feature = "play-feed"))]
     pub(crate) fn clear_media_for_test(&mut self) {
         let key = self.adapter.fixture_mut().opened.last().expect("a joined room has a connection").0;
         let room = r#"{"type":"room","rev":9,"code":"K7MQ2X","epoch":3,"phase":"paused","positionMs":0,"atMs":1000000,"rate":1,"control":"everyone","locked":false,"waitingOn":[],"participants":[{"peerId":"ben","name":"Ben","client":"Example/1.0","host":true,"connected":true,"player":"idle","match":null,"offsetMs":0},{"peerId":"ann","name":"Ann","client":"PlxNative/0.0.0-test","host":false,"connected":true,"player":"idle","match":null,"offsetMs":0}],"media":null}"#;

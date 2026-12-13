@@ -386,4 +386,5 @@ lines name only the command's verb.
 adapter's commands) and `Matching` (the resolve, probe and cancellation lifecycle of SDK.md §9). `Party`
 decides when matching starts and applies its result to the player. `Relays` is registered on its own.
 `CommandTracker` (`app/watch_party_tracker.rs`) is registered for the application's one room command in
-flight per player. Each machine's `transition` does every write.
+flight per player, and `SeekLanding` (`app/watch_party_seek.rs`) for a room seek's landing and its miss.
+Each machine's `transition` does every write.

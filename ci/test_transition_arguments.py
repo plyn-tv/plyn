@@ -200,11 +200,7 @@ class TransitionArguments(unittest.TestCase):
         source = (ROOT / 'rust-modules/session/src/auth/owner.rs').read_text(encoding='utf-8')
         self.assertIn('tick_ms: u32', source)
         problems, report = gate.check(ROOT / 'rust-modules', ROOT / 'ci/machines.ini')
-<<<<<<< HEAD
-        self.assertEqual(sum(line.startswith('machine ') for line in report), 22)
-=======
-        self.assertEqual(sum(line.startswith('machine ') for line in report), 21)
->>>>>>> origin/main
+        self.assertEqual(sum(line.startswith('machine ') for line in report), 23)
         self.assertEqual(problems, [])
 
 

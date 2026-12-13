@@ -246,7 +246,8 @@ player already on that copy is not opened again, a reconnect in the same epoch o
 copy fails to open is spent all the same, so it is not asked for again; the page's Watch with the room stays for a
 guest who left the player. Nothing opens while the app is away; the return opens a choice made meanwhile. A new
 epoch without media (`clearMedia`) closes the player when it is on the room's choice of the epoch before, opened
-by the loop or already playing (`exit_player`). The empty choice of a new epoch with media, such as the host's next
+by the loop or already playing (`exit_player`); a copy the loop opened that is still loading closes when it shows,
+unless another file shows first. The empty choice of a new epoch with media, such as the host's next
 episode, closes nothing, and the new copy opens once it is chosen. The host never opens the room's choice.
 `RoomFollow` (`app/watch_party_follow.rs`) keeps the epoch and its choice, and is stepped at the top of every
 pump, before a changed file detaches the player.
@@ -320,7 +321,7 @@ Reconnecting… behind the amber one (`PRESENCE_WAIT`). Now playing is one row: 
 year, where the viewer stands and the room's position ("2010 · Your copy is ready · 7:56"). The row is its own
 action, its glyph saying which: a ready copy plays with the room (`watch-party.watch`), a copy of another length
 asks first on the page's decision card, [Don't play] [Play anyway] as in the player, where Play anyway accepts the
-copy and the room's choice opens it, and no copy looks again
+copy and, for a guest, the room's choice opens it, and no copy looks again
 ("· Search again"); while the copy plays here, or is looked for, the row is inert. A copy of another length says
 why in the page's sentence, which a row's detail cannot hold in every language. People lists everyone in join
 order with a star in the host's icon column (`Icon::Star`, the page and the panel) and a status that stays put; a joining person takes no focus. The host's OK on another person
@@ -346,7 +347,7 @@ The player asks the room's questions on its one decision card, the repair confir
 raised by `AskWatch`, which never asks on the first view it sees, and held back while a repair question is up.
 The host's Back or Stop, while others watch the room's playback with them (`PartyView::leaving_stops_others`),
 asks "Stop for everyone?" first: Keep watching is seated, Leave exits. A new mismatch asks Don't play or Play
-anyway; Play anyway accepts the copy, which opens as the room's choice (A guest's rules).
+anyway; Play anyway accepts the copy, which opens for a guest as the room's choice (A guest's rules).
 The view says `Watching` only while the attached player plays the chosen copy (`here_of` compares the
 references), so a player still on the room's last media reads `Away`. Watch with the room over a player stops it
 (`exit_player`) and its wait outlasts the old player's exit (`MenuPlayAwait::outlasting_player`), within the same

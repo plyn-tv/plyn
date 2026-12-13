@@ -1228,7 +1228,9 @@ mod room_player {
             assert_eq!(following(&mut party, 1100, &mut player), [FollowEffect::Open]);
             new_epoch(&mut party, "null");
             party.pump_with(1200, &mut player);
-            assert_eq!(following(&mut party, 1300, &mut player), [], "still loading");
+            for tick in [1300, 1350] {
+                assert_eq!(following(&mut party, tick, &mut player), [], "still loading");
+            }
             let mut player = FakePlayer::on("m1", shows);
             let exits = following(&mut party, 1400, &mut player);
             assert_eq!(exits == [FollowEffect::Exit], closes, "{shows}: {exits:?}");

@@ -880,6 +880,13 @@ fn begin_product_frame(app: &mut App) -> Frame {
 
 /// Current transport/marker facts before the dispatcher's input/Tick, refreshed again for draw.
 fn publish_player_model(app: &mut App) {
+    let model = player_model(app);
+    super::bridge::send_player_message(&mut app.pages, plx_screens::registry::AppMsg::PlayerModel(model));
+    let policy = super::bridge::player_hud_policy(&app.pages);
+    super::bridge::send_player_message(&mut app.pages, plx_screens::registry::AppMsg::PlayerHudPolicy(policy));
+}
+
+fn player_model(app: &mut App) -> plx_appkit::player_hud::model::HudModel {
     let bridge = app.runtime.bridge(&mut app.bridge);
     super::playback::publish_live_banner(&mut app.player.session, bridge.livetv_view().channels);
     let mut model = hud_model(&app.player.session, bridge.metadata_view(),
@@ -890,9 +897,7 @@ fn publish_player_model(app: &mut App) {
         bridge.wall(), bridge.room_allows());
     model.marker_prefs = bridge.marker_preferences();
     model.covered = app.pages.surface_up();
-    super::bridge::send_player_message(&mut app.pages, plx_screens::registry::AppMsg::PlayerModel(model));
-    let policy = super::bridge::player_hud_policy(&app.pages);
-    super::bridge::send_player_message(&mut app.pages, plx_screens::registry::AppMsg::PlayerHudPolicy(policy));
+    model
 }
 
 /// **The `Rig`-delegated privileged primitives** (spec §15.2, D4). `Bridge`'s `Rig` impl
@@ -13617,12 +13622,35 @@ pub(in crate::app) mod lifecycle_regression_tests {
                 rig.app.runtime.watch_party.driver = crate::app::watch_party::WatchParty::guest_for_test("everyone");
             }
             let both = Controls { previous: !guest, next: !guest };
-            let room = rig.app.runtime.bridge(&mut rig.app.bridge).room_allows();
-            let model = super::hud_model(&rig.app.player.session, rig.app.runtime.metadata_view(), true, false, None, room);
-            assert_eq!(model.controls, both, "guest: {guest}");
+            assert_eq!(super::player_model(&mut rig.app).controls, both, "guest: {guest}");
+            assert!(super::begin_product_frame(&mut rig.app).ctrl == ControlSlot::Discs(both), "guest: {guest}");
             let mut fr = super::Frame::begin(&rig.app.player.session, rig.app.runtime.metadata_view());
             crate::app::content::content_requests(&mut rig.app, &mut fr);
             assert!(fr.ctrl == ControlSlot::Discs(both), "guest: {guest}");
+        }
+    }
+
+    #[test]
+    fn a_room_s_guest_is_offered_skip_credits_where_up_next_would_be() {
+        use plx_appkit::player_hud::ControlSlot;
+        for guest in [false, true] {
+            let _serial = plx_base::testlock::serial();
+            let Some(mut rig) = Rig::new() else {
+                eprintln!("SKIPPED a_room_s_guest_is_offered_skip_credits_where_up_next_would_be: \
+                    lifecycle fixture worker thread could not be spawned");
+                return;
+            };
+            let _mode = NextEpisodeGuard::set(plx_media::route::NextEpisodeMode::Countdown);
+            playing_inside_final_credits(&mut rig);
+            if guest {
+                rig.app.runtime.watch_party.driver = crate::app::watch_party::WatchParty::guest_for_test("everyone");
+            }
+            let ctrl = super::begin_product_frame(&mut rig.app).ctrl;
+            if guest {
+                assert!(matches!(ctrl, ControlSlot::Skip(p) if p.kind == plx_data::metadata::MarkerKind::Credits));
+            } else {
+                assert!(matches!(ctrl, ControlSlot::UpNext(_)));
+            }
         }
     }
 

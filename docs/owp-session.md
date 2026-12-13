@@ -245,10 +245,10 @@ not opened, the loop runs Watch with the room (`watch_with_room`) in place of wh
 player already on that copy is not opened again, a reconnect in the same epoch opens nothing, and a choice whose
 copy fails to open is spent all the same, so it is not asked for again; the page's Watch with the room stays for a
 guest who left the player. Nothing opens while the app is away; the return opens a choice made meanwhile. A new
-epoch without media (`clearMedia`) closes the player when it is on the copy the guest last opened
-(`exit_player`). The empty choice of a new epoch with media, such as the host's next episode, closes nothing, and
-the new copy opens once it is chosen. The host never opens the room's choice. `RoomFollow`
-(`app/watch_party_follow.rs`) keeps the epoch and the reference it opened, and is stepped at the top of every
+epoch without media (`clearMedia`) closes the player when it is on the room's choice of the epoch before, opened
+by the loop or already playing (`exit_player`). The empty choice of a new epoch with media, such as the host's next
+episode, closes nothing, and the new copy opens once it is chosen. The host never opens the room's choice.
+`RoomFollow` (`app/watch_party_follow.rs`) keeps the epoch and its choice, and is stepped at the top of every
 pump, before a changed file detaches the player.
 
 A guest's auto-advance, Up Next and Previous/Next are off, and the HUD does not offer them. Skip Intro and

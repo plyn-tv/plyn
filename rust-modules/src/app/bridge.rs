@@ -3898,8 +3898,8 @@ impl Bridge<'_> {
         self.watch_party.leave(now);
     }
 
-    pub(crate) fn watch_party_seat(&self) -> super::watch_party::Seat {
-        self.watch_party.seat()
+    pub(crate) fn room_allows(&self) -> plx_appkit::player_hud::RoomAllows {
+        super::playback::room_allows(self.watch_party.seat())
     }
 
     pub(crate) fn seated_profile_title(&self) -> Option<&str> {

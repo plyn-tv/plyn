@@ -778,6 +778,7 @@ fn hud_model(
     viewer_paused: bool,
     live_clock_and_lane: bool,
     wall: Option<plx_ui::fmt::Wall>,
+    room: plx_appkit::player_hud::RoomAllows,
 ) -> plx_appkit::player_hud::model::HudModel {
     let position_ns = plx_media::player::playpos_ns(ps);
     let playpos_ns = position_ns.unwrap_or(0);
@@ -832,7 +833,7 @@ fn hud_model(
         sub_position: plx_media::route::subtitle_position(),
         sub_tone: plx_media::player::subtitle_tone(),
         sub_sel: plx_media::player::desired_sub_idx(),
-        controls: plx_appkit::player_hud::Controls::now(ps),
+        controls: plx_appkit::player_hud::Controls::now(ps, room),
         chapters: !is_live && plx_appkit::chapters_panel::has_chapters(meta),
         detail: !is_live && plx_appkit::info_panel::detail_rk(meta).is_some(),
         skip_secs: u32::try_from(plx_media::route::skip_interval().ns() / 1_000_000_000).unwrap_or(10),
@@ -874,7 +875,7 @@ fn begin_product_frame(app: &mut App) -> Frame {
     let bridge = app.runtime.bridge(&mut app.bridge);
     let mut frame = Frame::begin(&app.player.session, bridge.metadata_view());
     frame.ctrl = plx_appkit::player_hud::slot_with_preferences(&app.player.session,
-        bridge.metadata_view(), bridge.marker_preferences());
+        bridge.metadata_view(), bridge.marker_preferences(), bridge.room_allows());
     frame
 }
 
@@ -887,7 +888,7 @@ fn publish_player_model(app: &mut App) {
         matches!(app.rec, super::recorder::Recplay::Off) && !bridge.is_controlled_replay()
             // a HUD with no finish-time lane draws no estimate, so none is projected for it
             && app.hud.as_ref().is_some_and(|hud| hud.compiled.declares_end_time()),
-        bridge.wall());
+        bridge.wall(), bridge.room_allows());
     model.marker_prefs = bridge.marker_preferences();
     model.covered = app.pages.surface_up();
     super::bridge::send_player_message(&mut app.pages, plx_screens::registry::AppMsg::PlayerModel(model));
@@ -7656,7 +7657,8 @@ pub(in crate::app) mod lifecycle_regression_tests {
         // A projected attempt alone does not install a common backend runner.
         // Supply the viewer goal explicitly, opposite to the idle physical mailbox.
         let wall = plx_ui::fmt::Wall::from_secs(1_795_640_400, 3_600);
-        let mut model = hud_model(&app.player.session, app.runtime.metadata_view(), true, false, Some(wall));
+        let mut model = hud_model(&app.player.session, app.runtime.metadata_view(), true, false, Some(wall),
+            plx_appkit::player_hud::RoomAllows::ALL);
         model.marker_prefs = app.runtime.bridge(&mut app.bridge).marker_preferences();
         model.covered = app.pages.surface_up();
         // restore before grading: a failed assertion must not leak a scrub target into the next test
@@ -13560,7 +13562,7 @@ pub(in crate::app) mod lifecycle_regression_tests {
             return;
         };
         playing_season_episode_at(&mut rig, "2", 30_000);
-        let controls = plx_appkit::player_hud::Controls::now(&rig.app.player.session);
+        let controls = plx_appkit::player_hud::Controls::now(&rig.app.player.session, plx_appkit::player_hud::RoomAllows::ALL);
         assert!(controls.previous, "a FRESH play of E2 has E1 before it: {:?}", rig.requests.lock().unwrap());
         assert!(controls.next, "and E3 after it");
         let globals = SeekGlobals::set(&mut rig.app, 30_000_000_000, 60_000_000_000);
@@ -13587,7 +13589,7 @@ pub(in crate::app) mod lifecycle_regression_tests {
             return;
         };
         playing_season_episode_at(&mut rig, "1", 30_000);
-        let controls = plx_appkit::player_hud::Controls::now(&rig.app.player.session);
+        let controls = plx_appkit::player_hud::Controls::now(&rig.app.player.session, plx_appkit::player_hud::RoomAllows::ALL);
         assert!(!controls.previous, "nothing before the first episode: {:?}", rig.requests.lock().unwrap());
         assert!(controls.next, "E2 follows");
         assert!(!controls.enabled(plx_appkit::player_hud::BTN_PREVIOUS), "the disc has no focus stop");
@@ -13599,6 +13601,30 @@ pub(in crate::app) mod lifecycle_regression_tests {
         assert!(!plx_media::route::play_pending(), "no episode before E1 to request");
         assert_eq!(globals.seek_to(), -1, "and it is not a restart either");
         assert!(stop_reports(&rig, "1").is_empty(), "E1 plays on: {:?}", rig.requests.lock().unwrap());
+    }
+
+    #[test]
+    fn a_room_s_guest_is_offered_neither_previous_nor_next() {
+        use plx_appkit::player_hud::{ControlSlot, Controls};
+        for guest in [false, true] {
+            let _serial = plx_base::testlock::serial();
+            let Some(mut rig) = Rig::serving_with(|request: &str| season_body(request)) else {
+                eprintln!("SKIPPED a_room_s_guest_is_offered_neither_previous_nor_next: \
+                    lifecycle fixture worker thread could not be spawned");
+                return;
+            };
+            playing_season_episode_at(&mut rig, "2", 30_000);
+            if guest {
+                rig.app.runtime.watch_party.driver = crate::app::watch_party::WatchParty::guest_for_test("everyone");
+            }
+            let both = Controls { previous: !guest, next: !guest };
+            let room = rig.app.runtime.bridge(&mut rig.app.bridge).room_allows();
+            let model = super::hud_model(&rig.app.player.session, rig.app.runtime.metadata_view(), true, false, None, room);
+            assert_eq!(model.controls, both, "guest: {guest}");
+            let mut fr = super::Frame::begin(&rig.app.player.session, rig.app.runtime.metadata_view());
+            crate::app::content::content_requests(&mut rig.app, &mut fr);
+            assert!(fr.ctrl == ControlSlot::Discs(both), "guest: {guest}");
+        }
     }
 
     /// **Next still steps forward, and the episode it leaves reports where it was.** The same E2 at

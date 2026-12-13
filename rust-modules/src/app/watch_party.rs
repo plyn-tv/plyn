@@ -596,6 +596,7 @@ impl WatchParty {
                     on_chosen: self.follow.chosen().is_some_and(on),
                     choice,
                     guest: matches!(seat, Seat::Guest { .. }),
+                    showing: file.is_some(),
                 }
             }
             None => FollowEvent::Outside,

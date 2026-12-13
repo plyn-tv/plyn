@@ -1220,6 +1220,23 @@ mod room_player {
     }
 
     #[test]
+    fn a_clear_while_the_opened_copy_loads_closes_it_once_it_shows() {
+        for (shows, closes) in [("11", true), ("12", false)] {
+            let mut party = rig(Some(BASE));
+            guest_with_choice(&mut party, 1000);
+            let mut player = away();
+            assert_eq!(following(&mut party, 1100, &mut player), [FollowEffect::Open]);
+            new_epoch(&mut party, "null");
+            party.pump_with(1200, &mut player);
+            assert_eq!(following(&mut party, 1300, &mut player), [], "still loading");
+            let mut player = FakePlayer::on("m1", shows);
+            let exits = following(&mut party, 1400, &mut player);
+            assert_eq!(exits == [FollowEffect::Exit], closes, "{shows}: {exits:?}");
+            assert_eq!(following(&mut party, 1500, &mut player), [], "{shows}: once");
+        }
+    }
+
+    #[test]
     fn a_new_episode_opens_once_its_copy_is_chosen_and_closes_nothing() {
         let mut party = rig(Some(BASE));
         guest_with_choice(&mut party, 1000);

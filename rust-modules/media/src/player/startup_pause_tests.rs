@@ -34,8 +34,10 @@ fn a_pause_during_the_first_load_primes_one_frame_and_ends_paused(mut rig: Rig, 
     assert!(!loaded(&mut rig), "{what}: PRECONDITION: the Load has not completed");
     assert!(!FEED_TX.paused.load(Acquire), "{what}: PRECONDITION: a playing viewer's first play holds no pause");
 
+    reset_volume_probe_for_test();
     assert!(press(&mut rig, true), "{what}: the Pause is accepted");
     assert_eq!(rig.pa.backend_viewer_paused(), Some(true), "{what}: PRECONDITION: the startup took the Pause");
+    assert_eq!(verb_order_for_test(), Vec::<String>::new(), "{what}: no native verb while the Load is in flight");
 
     assert!(frames_while(&mut rig, |r| !loaded(r)), "{what}: the Load never completed");
     FEED_SHARED.frames.store(0, Relaxed);
@@ -89,6 +91,12 @@ fn a_pause_during_the_first_load_of_a_transcode_primes_one_frame_and_ends_paused
 fn a_pause_during_the_first_load_of_an_hls_transcode_primes_one_frame_and_ends_paused() {
     a_pause_during_the_first_load_primes_one_frame_and_ends_paused(
         cold_start_rig(20, FlightRig::start_hls), "HLS transcode");
+}
+
+#[test]
+fn a_pause_during_the_first_load_of_a_direct_play_primes_one_frame_and_ends_paused() {
+    a_pause_during_the_first_load_primes_one_frame_and_ends_paused(
+        cold_start_rig(20, FlightRig::start_direct), "direct play");
 }
 
 fn a_pause_and_a_play_during_the_first_load_play_the_film(mut rig: Rig, what: &str) {

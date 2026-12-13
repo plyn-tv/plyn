@@ -240,8 +240,21 @@ whether the player page is up):
 
 ## A guest's rules
 
-A guest's auto-advance, Up Next and Previous/Next are off. Skip Intro and AutoSkip seek through the room only
-when the guest may control it, and are off otherwise.
+A guest opens the room's choice once per epoch (SDK.md §16.7): when `state.choice` takes a reference the epoch has
+not opened, the loop runs Watch with the room (`watch_with_room`) in place of whatever the guest is watching. A
+player already on that copy is not opened again, a reconnect in the same epoch opens nothing, and a choice whose
+copy fails to open is spent all the same, so it is not asked for again; the page's Watch with the room stays for a
+guest who left the player. Nothing opens while the app is away; the return opens a choice made meanwhile. A new
+epoch without media (`clearMedia`) closes the player when it is on the copy the guest last opened
+(`exit_player`). The empty choice of a new epoch with media, such as the host's next episode, closes nothing, and
+the new copy opens once it is chosen. The host never opens the room's choice. `RoomFollow`
+(`app/watch_party_follow.rs`) keeps the epoch and the reference it opened, and is stepped at the top of every
+pump, before a changed file detaches the player.
+
+A guest's auto-advance, Up Next and Previous/Next are off, and the HUD does not offer them. Skip Intro and
+AutoSkip seek through the room only when the guest may control it, and are off otherwise, on the HUD too. One
+answer from the seat (`playback::room_allows`) gives both the refusals and the HUD's `RoomAllows`, which
+`Controls::now` and `slot_with_preferences` take.
 
 ## Background, return and profile
 
@@ -306,8 +319,8 @@ the code at `DISPLAY`, then Role (Host or Guest) and Status, Connected behind th
 Reconnecting… behind the amber one (`PRESENCE_WAIT`). Now playing is one row: the room's title, and under it the
 year, where the viewer stands and the room's position ("2010 · Your copy is ready · 7:56"). The row is its own
 action, its glyph saying which: a ready copy plays with the room (`watch-party.watch`), a copy of another length
-asks first on the page's decision card, [Don't play] [Play anyway] as in the player, where Play anyway opens the
-copy once the room has taken it, and no copy looks again
+asks first on the page's decision card, [Don't play] [Play anyway] as in the player, where Play anyway accepts the
+copy and the room's choice opens it, and no copy looks again
 ("· Search again"); while the copy plays here, or is looked for, the row is inert. A copy of another length says
 why in the page's sentence, which a row's detail cannot hold in every language. People lists everyone in join
 order with a star in the host's icon column (`Icon::Star`, the page and the panel) and a status that stays put; a joining person takes no focus. The host's OK on another person
@@ -333,7 +346,7 @@ The player asks the room's questions on its one decision card, the repair confir
 raised by `AskWatch`, which never asks on the first view it sees, and held back while a repair question is up.
 The host's Back or Stop, while others watch the room's playback with them (`PartyView::leaving_stops_others`),
 asks "Stop for everyone?" first: Keep watching is seated, Leave exits. A new mismatch asks Don't play or Play
-anyway; Play anyway accepts the copy and opens it as Watch with the room does once the view says it is chosen.
+anyway; Play anyway accepts the copy, which opens as the room's choice (A guest's rules).
 The view says `Watching` only while the attached player plays the chosen copy (`here_of` compares the
 references), so a player still on the room's last media reads `Away`. Watch with the room over a player stops it
 (`exit_player`) and its wait outlasts the old player's exit (`MenuPlayAwait::outlasting_player`), within the same
@@ -388,5 +401,6 @@ lines name only the command's verb.
 adapter's commands) and `Matching` (the resolve, probe and cancellation lifecycle of SDK.md §9). `Party`
 decides when matching starts and applies its result to the player. `Relays` is registered on its own.
 `CommandTracker` (`app/watch_party_tracker.rs`) is registered for the application's one room command in
-flight per player, and `SeekLanding` (`app/watch_party_seek.rs`) for a room seek's landing and its miss.
+flight per player, `SeekLanding` (`app/watch_party_seek.rs`) for a room seek's landing and its miss, and
+`RoomFollow` (`app/watch_party_follow.rs`) for the choice a guest opens and the cleared media that closes it.
 Each machine's `transition` does every write.

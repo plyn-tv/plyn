@@ -20,9 +20,10 @@
 //! 64 KiB slot outside [`CYCLE_BUDGET`]'s accounting, and a reload that then fails would be
 //! observed as an admitted-Load failure, arming the process-wide breaker and ending trailer
 //! autoplay for every later item in the session. [`seek`] closes both halves of that hazard rather
-//! than routing around it: [`Machine::admit_seek`] counts the reload against [`CYCLE_BUDGET`] the
-//! moment `reload_at` actually issues it (mirroring [`admit`](Machine::admit)'s own timing), and
-//! [`Machine::fail_admitted`] does not arm the breaker for a failure that lands after this
+//! than routing around it: [`PreviewInput::AdmitSeek`] on [`PreviewMachine`] counts the reload
+//! against [`CYCLE_BUDGET`] the moment `reload_at` actually issues it (mirroring
+//! [`PreviewInput::Admit`]'s own timing), and [`PreviewInput::FailAdmitted`] does not arm the
+//! breaker for a failure that lands after this
 //! session's first picture — a seek that goes wrong inside a trailer that already proved it plays
 //! is a LOCAL failure (this preview stops, [`view`] goes back to [`View::STILL`], and
 //! `screens::detail`'s own `!view.picture` rule falls the page back out of full-trailer mode),

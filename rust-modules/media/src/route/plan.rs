@@ -1,6 +1,6 @@
 //! The PURE half of the route split (spec §9, §15.2): functions of their arguments alone, plus
 //! the plain data types they need. Nothing here reads a `static mut`, touches [`super::decision`]'s
-//! `SESSION`/`PLAYER_CONTROL`/`PLAY_SLOT`/`ENCODER_CLEANUP`/`SCROBBLE_JOIN`/`TIMELINE_STOP_FENCE`/
+//! `SESSION`/`PLAYER_CONTROL`/`PLAY_MAILBOX`/`ENCODER_CLEANUP`/`SCROBBLE_JOIN`/`TIMELINE_STOP_FENCE`/
 //! `QUALITY`, or calls `task::spawn*` — that is what makes [`build_stream`] safe to run on the
 //! resolve worker. (One bounded wait is the exception that is not named here: a handoff's queue
 //! re-read, [`build_stream`]'s `queue.refreshed` on its `beside` leg, waits up to 1.5 s through
@@ -904,8 +904,9 @@ pub(super) enum Fallback {
     Retry,
 }
 
-/// **Pure: did the server honour the enhanced ask?** `Retry` when it refused outright
-/// ([`refusal`]), or when the audio came back `copy` despite the params — an old or
+/// **Pure: did the server honour the enhanced ask?** `Retry` when the server answered `2000`
+/// ([`DECISION_UNPLAYABLE`]; other refusals such as `2007` [`DECISION_STREAM_LIMIT`] stay `Keep`),
+/// or when the audio came back `copy` despite the params — an old or
 /// non-conforming PMS that dropped them silently, which would otherwise play the non-enhanced
 /// audio one container down while claiming the enhancement. An unreachable decision (`None`) is
 /// `Keep`: the same "no answer is not a refusal" rule every other transcode start follows, and

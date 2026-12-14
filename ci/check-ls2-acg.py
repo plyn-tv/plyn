@@ -115,45 +115,104 @@ COMMUNITY_ONLY_METHODS: frozenset[str] = frozenset({
 
 LUNA_URI_RE = re.compile(r'"(?:luna|palm)://([^"]+)"')
 TEST_MOD_RE = re.compile(r"^\s*#\[cfg\(\s*(?:test\s*\)|all\(\s*test\b)")
+URI_METHOD_FN_RE = re.compile(r"pub\s+fn\s+method\s*\(\s*&self\s*\)\s*->\s*&'static\s+str\s*\{(.*?)\n\s*\}", re.S)
+URI_METHOD_ARM_RE = re.compile(r"=>\s*\"([A-Za-z0-9_/-]+)\"")
+
+
+def _strip_comments_from_line(line: str, in_block_comment: bool) -> tuple[str, bool]:
+    """Strip C/Rust block and line comments from one line without eating strings."""
+    s = line
+    if in_block_comment:
+        end = s.find("*/")
+        if end == -1:
+            return "", True
+        s = s[end + 2:]
+        in_block_comment = False
+    while "/*" in s:
+        start = s.find("/*")
+        end = s.find("*/", start + 2)
+        if end == -1:
+            s = s[:start]
+            in_block_comment = True
+            break
+        s = s[:start] + s[end + 2:]
+    code: list[str] = []
+    in_str = False
+    j = 0
+    while j < len(s):
+        ch = s[j]
+        if ch == '"' and (j == 0 or s[j - 1] != "\\"):
+            in_str = not in_str
+        if not in_str and s[j:j + 2] == "//":
+            break
+        code.append(ch)
+        j += 1
+    return "".join(code), in_block_comment
+
+
+def _brace_delta(code_line: str) -> tuple[int, bool]:
+    """Return (net_brace_delta, saw_open_brace) ignoring braces inside string/char literals."""
+    delta = 0
+    saw_open = False
+    in_str = False
+    j = 0
+    while j < len(code_line):
+        ch = code_line[j]
+        if ch == '"' and (j == 0 or code_line[j - 1] != "\\"):
+            in_str = not in_str
+        elif not in_str:
+            if ch == "{":
+                delta += 1
+                saw_open = True
+            elif ch == "}":
+                delta -= 1
+        j += 1
+    return delta, saw_open
 
 
 def _strip_comments_and_tests(text: str) -> str:
-    """Keep only non-test, non-comment source lines (stopping at `#[cfg(test)] mod ...`)."""
+    """Keep only non-test, non-comment source lines (skipping only each `#[cfg(test)] mod ...` block)."""
     out: list[str] = []
     in_block_comment = False
+    skip_test_mod = False
+    seen_open_brace = False
+    brace_depth = 0
     lines = text.splitlines()
     for i, line in enumerate(lines):
-        if TEST_MOD_RE.match(line) and i + 1 < len(lines) and re.match(r"^\s*(?:pub\s+)?mod\s+", lines[i + 1]):
-            break
-        s = line
-        if in_block_comment:
-            end = s.find("*/")
-            if end == -1:
+        code, in_block_comment = _strip_comments_from_line(line, in_block_comment)
+        if not skip_test_mod:
+            if TEST_MOD_RE.match(line) and i + 1 < len(lines) and re.match(r"^\s*(?:pub\s+)?mod\s+", lines[i + 1]):
+                skip_test_mod = True
+                seen_open_brace = False
+                brace_depth = 0
                 continue
-            s = s[end + 2:]
-            in_block_comment = False
-        while "/*" in s:
-            start = s.find("/*")
-            end = s.find("*/", start + 2)
-            if end == -1:
-                s = s[:start]
-                in_block_comment = True
-                break
-            s = s[:start] + s[end + 2:]
-        # Strip line comments outside string literals (simple, sufficient for Rust/C).
-        code = []
-        in_str = False
-        j = 0
-        while j < len(s):
-            ch = s[j]
-            if ch == '"' and (j == 0 or s[j - 1] != "\\"):
-                in_str = not in_str
-            if not in_str and s[j:j + 2] == "//":
-                break
-            code.append(ch)
-            j += 1
-        out.append("".join(code))
+            out.append(code)
+            continue
+
+        # Inside a `#[cfg(test)] mod ...` declaration/body: skip only until it ends.
+        delta, saw_open = _brace_delta(code)
+        if not seen_open_brace:
+            if saw_open:
+                seen_open_brace = True
+                brace_depth = delta
+                if brace_depth <= 0:
+                    skip_test_mod = False
+            elif ";" in code:
+                skip_test_mod = False
+        else:
+            brace_depth += delta
+            if brace_depth <= 0:
+                skip_test_mod = False
     return "\n".join(out)
+
+
+def parse_uri_protocol_methods(text: str) -> list[str]:
+    """Extract the `com.webos.media/<method>` names from `UriCall::method()`."""
+    body = _strip_comments_and_tests(text)
+    m = URI_METHOD_FN_RE.search(body)
+    if not m:
+        return []
+    return URI_METHOD_ARM_RE.findall(m.group(1))
 
 
 def scan_source_uris(root: Path) -> list[tuple[str, str]]:
@@ -183,9 +242,24 @@ def check_repo(root: Path = ROOT, store_acg: list[str] | None = None) -> list[st
     non_public = sorted(g for g in acg if g not in WEBOS26_PUBLIC_GROUPS)
     if non_public:
         errors.append(f"STORE_ACG contains non-public webOS 26 groups: {non_public}")
+    missing_lib = sorted(g for g in LIBRARY_REQUIRED_GROUPS if g not in acg)
+    if missing_lib:
+        errors.append(f"STORE_ACG is missing required platform-library groups: {missing_lib}")
 
     used_groups: set[str] = set(LIBRARY_REQUIRED_GROUPS)
-    for rel, target in scan_source_uris(root):
+    uris = scan_source_uris(root)
+    # Expand `luna://com.webos.media/{method}` from `play-uri/src/uri_protocol.rs` so every
+    # dynamically dispatched media method is graded against the permission tables.
+    uri_proto = root / "rust-modules/play-uri/src/uri_protocol.rs"
+    if uri_proto.is_file():
+        methods = parse_uri_protocol_methods(uri_proto.read_text(encoding="utf-8", errors="ignore"))
+        if not methods:
+            errors.append("rust-modules/play-uri/src/uri_protocol.rs: failed to parse UriCall::method() entries")
+        else:
+            for method in methods:
+                uris.append(("rust-modules/play-uri/src/uri_protocol.rs", f"com.webos.media/{method}"))
+
+    for rel, target in uris:
         if target in DYNAMIC_ALLOWED or target in DEFAULT_PERMISSION_METHODS:
             continue
         if target in METHOD_TO_PUBLIC_GROUP:

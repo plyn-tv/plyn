@@ -161,6 +161,7 @@ where
             (Some(i), Some((_, members))) if i >= STRIP_BASE =>
                 FocusKey { entry: self.entry,
                     elem: members.iter().find(|m| m.elem == want.elem)
+                        .or_else(|| self.strip_selected.and_then(|key| members.iter().find(|m| m.elem == key)))
                         .or_else(|| self.strip_fallback.and_then(|key| members.iter().find(|m| m.elem == key)))
                         .unwrap_or(&members[0]).elem },
             _ => self.page.reconcile(want, cx),

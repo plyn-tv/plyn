@@ -122,24 +122,49 @@ fn a_pointer_click_on_the_button_beside_an_unfurled_chip_opens_the_watch_party_p
     assert_eq!(crate::app::bridge::overlay_word(&w.d), Some("watch-party"));
 }
 
+fn leave_the_room(w: &mut World) {
+    let mut bridge = w.bridge.bridge();
+    bridge.watch_party.leave(2000);
+    bridge.watch_party.pump(2000);
+    bridge.publish_watch_party(2000);
+}
+
 #[test]
-fn a_room_that_ends_under_the_focused_button_leaves_the_focus_on_the_bar() {
-    let mut w = World::home_grid("route-room-ends", 3, 5);
-    enter_a_room(&mut w);
-    w.settle(2);
-    walk_to_the_chip(&mut w);
-    w.press(Key::Right);
-    assert_eq!(w.elem(), Some(TAB_KEY_ROOM), "premise: the button holds focus");
-    {
-        let mut bridge = w.bridge.bridge();
-        bridge.watch_party.leave(2000);
-        bridge.watch_party.pump(2000);
-        bridge.publish_watch_party(2000);
+fn a_room_that_ends_under_the_focused_button_leaves_the_focus_on_the_pages_own_pill() {
+    let worlds: [(&str, fn() -> World, u32); 2] = [
+        ("home", || World::home_grid("route-room-ends-home", 3, 5), plx_ui::widgets::TAB_KEY_HOME),
+        ("library", || World::movies_library("route-room-ends-library", false), plx_ui::widgets::TAB_KEY_MOVIES),
+    ];
+    for (name, world, own) in worlds {
+        for through_the_page in [false, true] {
+            let mut w = world();
+            enter_a_room(&mut w);
+            w.settle(2);
+            walk_to_the_chip(&mut w);
+            w.press(Key::Right);
+            assert_eq!(w.elem(), Some(TAB_KEY_ROOM), "{name}: premise: the button holds focus");
+            if through_the_page {
+                w.press(Key::Ok);
+                w.settle(40);
+                assert!(crate::app::bridge::settings_up(&w.d), "{name}: premise: on the Watch Party page");
+                leave_the_room(&mut w);
+                w.press(Key::Back);
+                w.settle(40);
+                assert!(!crate::app::bridge::settings_up(&w.d), "{name}: premise: back on the page");
+            } else {
+                leave_the_room(&mut w);
+                w.settle(4);
+            }
+            assert_eq!(w.elem(), Some(own), "{name}, through the page {through_the_page}: the focus falls to the page's own pill");
+            let mut walked = Vec::new();
+            while w.elem() != Some(TAB_KEY_CHIP) && walked.len() < 8 {
+                w.press(Key::Left);
+                walked.extend(w.elem());
+            }
+            assert_eq!(w.elem(), Some(TAB_KEY_CHIP), "{name}: Left still reaches the chip: {walked:?}");
+            assert!(!walked.contains(&TAB_KEY_ROOM), "{name}: no stop is left where the button was: {walked:?}");
+        }
     }
-    w.settle(4);
-    assert_eq!(w.elem(), Some(plx_ui::widgets::TAB_KEY_HOME), "the focus falls to the page's own pill, still on the bar");
-    w.press(Key::Left);
-    assert_eq!(w.elem(), Some(TAB_KEY_CHIP), "no stop is left where the button was");
 }
 
 #[test]

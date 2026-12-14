@@ -3632,7 +3632,8 @@ pub(super) fn execute_loop_command(
             }
             plx_screens::registry::LoopReq::OpenExtension(kind) => {
                 super::bridge::dismiss_surfaces(pages);
-                App::open_extension_screen_on(pages, kind, false, false);
+                let modal = with_active_extension_loop(|ext, _| ext.is_modal_screen(kind));
+                App::open_extension_screen_on(pages, kind, false, modal);
             }
             plx_screens::registry::LoopReq::Extension(act) => {
                 with_active_extension_loop(|_, ext_actions| {

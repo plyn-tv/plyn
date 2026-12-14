@@ -105,20 +105,25 @@ pub(crate) fn is_started(ps: &plx_media::route::PlaybackSession) -> Option<bool>
 // exists inside the run loop's body is a decision no host test can reach. The loop still owns every
 // VALUE — `route` is a local, the trail is a local.
 
+enum MoreTarget<'a> {
+    Pages(&'a mut plx_ui::dispatch::Dispatcher<super::bridge::AppHost>),
+    #[cfg(any(test, feature = "devtriggers"))]
+    Present(&'a mut plx_machine::present::Present),
+}
+
 /// Perform what the `…` popover reported. Shared by the OK key and the pointer click, so
 /// the two paths can never come to disagree about what a row does.
 #[cfg(all(test, feature = "sim", feature = "play-feed"))]
 pub(crate) fn apply_more_action(ps: &mut plx_media::route::PlaybackSession, pa: &mut plx_media::player::adapter::PlayerAdapter, bridge: &mut super::bridge::Bridge, a: plx_appkit::more_menu::Action, present: &mut plx_machine::present::Present) {
-    apply_more_action_with_pages(ps, pa, bridge, None, a, present);
+    apply_more_action_with_pages(ps, pa, bridge, MoreTarget::Present(present), a);
 }
 
 fn apply_more_action_with_pages(
     ps: &mut plx_media::route::PlaybackSession,
     pa: &mut plx_media::player::adapter::PlayerAdapter,
     bridge: &mut super::bridge::Bridge,
-    pages: Option<&mut plx_ui::dispatch::Dispatcher<super::bridge::AppHost>>,
+    target: MoreTarget<'_>,
     a: plx_appkit::more_menu::Action,
-    present: &mut plx_machine::present::Present,
 ) {
     match a {
         plx_appkit::more_menu::Action::ToggleStats => crate::app::diagnostics::toggle(),
@@ -126,7 +131,7 @@ fn apply_more_action_with_pages(
         // running stream. Not deferred either: `route::set_quality` re-asks the routing question
         // for the playback on screen and reloads only when the answer changed.
         plx_appkit::more_menu::Action::SetQuality(q) => {
-            apply_quality_with_pages(ps, pa, bridge, pages, q, present);
+            apply_quality_with_pages(ps, pa, bridge, target, q);
         }
         plx_appkit::more_menu::Action::SetSpeed(r) if bridge.watch_party_takes_presses() => {
             if super::watch_party_player::applies_rate(ps, r) {
@@ -165,16 +170,15 @@ pub(super) fn apply_quality(
     quality: plx_media::route::Quality,
     present: &mut plx_machine::present::Present,
 ) -> bool {
-    apply_quality_with_pages(ps, pa, bridge, None, quality, present)
+    apply_quality_with_pages(ps, pa, bridge, MoreTarget::Present(present), quality)
 }
 
 fn apply_quality_with_pages(
     ps: &mut plx_media::route::PlaybackSession,
     pa: &mut plx_media::player::adapter::PlayerAdapter,
     bridge: &mut super::bridge::Bridge,
-    pages: Option<&mut plx_ui::dispatch::Dispatcher<super::bridge::AppHost>>,
+    mut target: MoreTarget<'_>,
     quality: plx_media::route::Quality,
-    present: &mut plx_machine::present::Present,
 ) -> bool {
     if plx_media::player::server_stop_applies(ps) {
         return false;
@@ -190,8 +194,29 @@ fn apply_quality_with_pages(
     if failed {
         // A rung on a failure is a recovery, through the one door: the viewer's choice is taken (`true`) whether or
         // not the retry could start, and refused (`false`) only where the failure does not offer a rung.
-        match perform_recovery_with_pages(ps, pa, bridge.metadata_mut(), pages, plx_media::player::Recovery::PickQuality(quality), || {}) {
-            Recovered::Started => present.note_in_scope(plx_machine::present::Scope::Page, plx_machine::present::PresentEvent::Damage(plx_machine::present::Provenance::Input)),
+        let recovered = match &mut target {
+            MoreTarget::Pages(pages) => perform_recovery_with_pages(
+                ps, pa, bridge.metadata_mut(), Some(pages),
+                plx_media::player::Recovery::PickQuality(quality), || {},
+            ),
+            #[cfg(any(test, feature = "devtriggers"))]
+            MoreTarget::Present(_) => perform_recovery_with_pages(
+                ps, pa, bridge.metadata_mut(), None,
+                plx_media::player::Recovery::PickQuality(quality), || {},
+            ),
+        };
+        match recovered {
+            Recovered::Started => {
+                let present = match target {
+                    MoreTarget::Pages(pages) => &mut pages.present,
+                    #[cfg(any(test, feature = "devtriggers"))]
+                    MoreTarget::Present(present) => present,
+                };
+                present.note_in_scope(
+                    plx_machine::present::Scope::Page,
+                    plx_machine::present::PresentEvent::Damage(plx_machine::present::Provenance::Input),
+                );
+            }
             Recovered::Kept => {}
             Recovered::Refused => return false,
         }
@@ -1328,10 +1353,7 @@ pub(crate) fn player_requests(
                 }
             }
             PlayerReq::More(action) => {
-                let present = &mut pages.present as *mut plx_machine::present::Present;
-                // SAFETY: `apply_more_action_with_pages` uses `pages` only before `present` on error quality recovery,
-                // or `present` directly when updating damage.
-                apply_more_action_with_pages(&mut player.session, pa, bridge, Some(pages), action, unsafe { &mut *present });
+                apply_more_action_with_pages(&mut player.session, pa, bridge, MoreTarget::Pages(pages), action);
             }
             PlayerReq::CommitTrack(commit) => {
                 commit_track(&mut player.session, pa, bridge.metadata_mut(), commit);
@@ -2187,9 +2209,15 @@ pub(crate) unsafe fn key_play(
     if matches!(activation, ForegroundActivation::Launched) {
         // **A suspended session keeps its ORIGIN, and now it keeps its ENTRY too.** The lifecycle
         // arm used to force the route to Home, which retired the player entry and the page under
-        // it; a park moves no page at all, so the only thing left to do here is put the player
-        // back on top if something else took it — which, while the tree is parked, nothing does.
-        super::bridge::show_page(pages, AppArg::Player);
+        // it; a park moves no page at all. If an extension gate replaced `AppArg::Player` while
+        // the session was parked (`was_off_player`), re-enter through `enter_player` so `Origin`
+        // and the HUD seed are restored instead of leaving `origin == None`.
+        if was_off_player {
+            enter_player(pages, bridge, Origin::Here, None);
+            bridge.seed_player_hud(plx_screens::player::input::HUD_LINGER_MS);
+        } else {
+            super::bridge::show_page(pages, AppArg::Player);
+        }
     } else if matches!(activation, ForegroundActivation::Ordinary) {
         if was_off_player {
             if plx_media::player::start_playback(ps, pa) {

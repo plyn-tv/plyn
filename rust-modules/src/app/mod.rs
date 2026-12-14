@@ -144,6 +144,12 @@ pub trait ProductExtension: Send + 'static {
     fn is_modal_screen(&self, _kind: u32) -> bool {
         false
     }
+    /// Called on the frame thread inside `FrameScope` strictly ahead of `SessionCmd::EraseLocal`
+    /// when the user confirms *Delete all local data*. Implementations MUST remain non-blocking
+    /// on the frame thread: clear in-memory state and sign any deactivation synchronously, and
+    /// dispatch blocking DB8/keymanager/file wipes onto `plx_base::storage_worker` so FIFO
+    /// ordering ahead of `SessionAdapter::begin_erase` is preserved without tripping
+    /// `assert_may_block`.
     fn before_wipe(&mut self);
 }
 

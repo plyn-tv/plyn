@@ -458,7 +458,11 @@ impl<H: AppLike> Focusable<H> for AccountMenuScreen {
     // One row per action, named by it (`change_profile`, `sign_in`, ...), in the table's order.
     fn a11y(&self, elem: &u32, _: &Cx<'_, H>) -> Option<A11y<'_>> {
         let id = self.menu.id_of(*elem)?;
-        Some(A11y::new(A11yPath::new().name(id.a11y()?), Role::Row).with_label(label(*id)))
+        let row_label = match id {
+            Action::Extension(_) => self.extension_watch.as_ref().map_or("", |ext| ext.label.as_str()),
+            _ => label(*id),
+        };
+        Some(A11y::new(A11yPath::new().name(id.a11y()?), Role::Row).with_label(row_label))
     }
     fn a11y_elems(&self, g: GroupId, _: &Cx<'_, H>, out: &mut Vec<u32>) {
         if g == GroupId(0) {

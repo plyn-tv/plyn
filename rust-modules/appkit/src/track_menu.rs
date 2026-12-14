@@ -66,10 +66,10 @@
 //! reason ([`track_rows::SubtitleRoute::memory_note`], `route::cur_memory_note`), absent everywhere else.
 //!
 //! **Style is a drill-in, and the Subtitles tab is a page stack** (`docs/player-submenus.md`). The
-//! Style row is a [`RowKind::Nav`] onto [`TrackPage::Style`], whose Size, Position, Color and Font rows
+//! Style row is a [`RowKind::Nav`] onto [`TrackPage::Style`], whose field rows ([`StyleField::ALL`])
 //! each read out their current value and push a picker page ([`TrackPage::Picker`]) of
 //! [`RowKind::Choice`] rows with the current rung checked: the named sizes, the three named positions,
-//! the colours and the fonts. A size or position set on Settings' subtitle style page that is none of
+//! the colours, the fonts, the edges and the backgrounds. A size or position set on Settings' subtitle style page that is none of
 //! the named ones is one more rung, its px, checked. Under them the Style editor row (a
 //! [`RowKind::Button`], [`TrackOk::OpenStyle`]) hands the viewer to that page, for a value between the
 //! rungs and the aspect-ratio previews. A push remembers the opener's id and the
@@ -81,8 +81,8 @@
 //! open ([`TrackOk::Commit`]'s `keep_open`), so a run of picks is felt at once.
 //!
 //! **What Style can reach depends on the active renderer** ([`SubRenderer`]): only the client's
-//! plain-text caption follows Size, Position and Font, so under an image (PGS/VobSub) or native ASS/SSA
-//! subtitle those three rows are dim, focusable and inert, with a separate note each. Color stays
+//! plain-text caption follows every style row but Color, so under an image (PGS/VobSub) or native ASS/SSA
+//! subtitle those rows are dim, focusable and inert, with a separate note each. Color stays
 //! pickable under every renderer: a gray tints any of them (the bitmap tint,
 //! `player_hud::subtitle_tint`); Yellow is the colour of a synthesized text header and of the
 //! client's own drawn text, and in an authored ASS/SSA script it replaces the pure-white primary of

@@ -64,7 +64,7 @@ scans its fonts (`ass_set_fonts`) only on its first load; a replaced track keeps
 and does not extract its own `[Fonts]` section again, and a font added after the load is opened
 alone at the next frame (libass's `ass_update_embedded_fonts`), so `font_scans` stays 1. The engine uses the replace for two
 cases: sliding the window of a long sidecar script, and a restyle (a Text-origin source whose
-synthesized header or script changed with the viewer's text size, position or font; a newly picked
+synthesized header or script changed with a Subtitle style pick it carries (`TextStyle::generation`); a newly picked
 face is handed to the renderer and every face it holds stays): the track is replaced, the held events are appended again and the line spacing of the new header's size
 is set. Any other change of source either re-feeds the
 same renderer (the same embedded source with the same header and fonts) or opens a new one. A
@@ -300,7 +300,9 @@ drawn by a private caption renderer and now go through libass, with these delibe
   covers, instead of the CJK default's missing-glyph boxes.
 
 Unchanged by design: the text size and the 48 px line pitch, the bottom baseline at every position and
-size, the lift of bottom-anchored cues clear of the transport (200 px), the Timing capsule's position,
+size and the lift of bottom-anchored cues clear of the transport (200 px) when there is no Background box (a box stands a caption
+at the lowest positions on its padding, `TextStyle::bottom_margin_v`, and with the transport up its box ends where an unboxed
+caption's line box would, `TextStyle::box_lift`), the Timing capsule's position,
 newest-wins for overlapping cues of the same alignment, the outline (the Edge setting's default), tone (white and the grays) and the timing offset. Authored ASS is never
 lifted with the transport showing. Not done: dictionary line breaking for Thai, Lao, Khmer and Myanmar
 (they break at spaces, as before), stacking of overlapping cues, and WebVTT cue settings other than

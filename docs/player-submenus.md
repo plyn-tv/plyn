@@ -30,7 +30,7 @@ where every caption setting is stepped in a list panel over sample pictures.
   chevron): OK closes the panel, pauses the playback (the page covers the picture) and opens Settings'
   **Subtitle style** page (`TrackOk::OpenStyle`; `screens::player::overlay` asks the loop for
   `SettingsPage::SubtitleStyle`). **A font that lacks the playing subtitle's letters says so**
-  (`text_style::falls_back`, from the subtitle's language): under the Style page's rows as a wrapped
+  (`text_style::falls_back`, from the subtitle's language): under the Style page's Font row as a wrapped
   note ("This font has no Arabic letters, so they are shown in Noto."), and under each such font in the
   Font picker ("No Arabic letters, shown in Noto"). libass draws those letters in the bundled Noto faces,
   so picking the font changes nothing for them. Inter's and Arimo's letters are known from their shipped
@@ -71,7 +71,7 @@ where every caption setting is stepped in a list panel over sample pictures.
   conservative 30 Mbit/s Part ceiling where nothing was measured): the side reader
   (`plx_play_feed::side_reader`) reads the track from the film's own Part beside the stream, and a pick, a switch
   or Off changes nothing about the stream itself.
-- Per active renderer: image -> Size, Position and Font disabled ("Image subtitles keep their
+- Per active renderer: image -> Size, Position, Font, Edge and Background disabled ("Image subtitles keep their
   look; gray only dims."); native ASS/SSA -> the same ("Styled subtitles keep
   ..."). Color stays pickable under every renderer: a gray tints any renderer's pixels
   (`player_hud::subtitle_tint`); Yellow reaches a synthesized text track and the client's own drawn

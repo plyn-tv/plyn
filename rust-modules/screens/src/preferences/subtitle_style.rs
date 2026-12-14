@@ -491,6 +491,20 @@ impl SubtitleStylePage {
             .then(|| plx_os::i18n::msg::widgets_tracks_style_font_fallback(plx_plex::plex::languages::label(code)))
     }
 
+    /// The picks the sample is drawn in. The font is the face as the subtitles draw it
+    /// (`text_style::drawn_font`): Inter where the set's own face is unread, as libass then draws, so
+    /// the sample's box is sized for the face the player shows, not for the one picked.
+    fn sample_picks(&self) -> plx_appkit::player_hud::SamplePicks {
+        plx_appkit::player_hud::SamplePicks {
+            size: self.size,
+            position: self.position,
+            tone: self.tone,
+            font: plx_media::player::text_style::drawn_font(self.font, self.inputs.system_face),
+            edge: self.edge,
+            background: self.background,
+        }
+    }
+
     fn value(&self, field: Field) -> String {
         match field {
             Field::Position => plx_appkit::track_menu::subtitle_gap_label(self.position),
@@ -685,14 +699,7 @@ impl Screen<InnerHost> for SubtitleStylePage {
                 None => p.ambient(picture, 1.0, theme::SUBTITLE_SAMPLE_GROUND.map(|c| [c[0], c[1], c[2]]), false),
             },
         }
-        let picks = plx_appkit::player_hud::SamplePicks {
-            size: self.size,
-            position: self.position,
-            tone: self.tone,
-            font: self.font,
-            edge: self.edge,
-            background: self.background,
-        };
+        let picks = self.sample_picks();
         plx_appkit::player_hud::draw_caption_sample(p, plx_os::i18n::msg::settings_subtitle_style_sample(), &picks, f.cx.measure);
         // the panel over the picture: its glass, its header, its rows and their stops
         self.menu.draw(f, self.entry);
@@ -1144,6 +1151,27 @@ pub(super) mod tests {
             // the host's reading of a face that draws Latin, Greek and Cyrillic only
             page.inputs.system_face = Some(plx_media::player::text_style::Drawn { scripts: 0, cjk: false });
             assert_eq!(page.font_note(), said.then(|| note.clone()), "{code:?}: the set's face as read");
+        }
+    }
+
+    /// The sample is drawn in the face the subtitles draw, so its box is sized for the face libass draws
+    /// (#657): the set's own face while it has been read, Inter while it has not; a bundled face either way.
+    #[test]
+    fn the_sample_draws_the_face_the_subtitles_draw() {
+        use plx_media::player::text_style::Drawn;
+        let mut page = page();
+        page.font = SubtitleFont::LgDisplay;
+        page.background = SubtitleBackground::Solid;
+        page.inputs.system_face = None;
+        let unread = page.sample_picks();
+        assert_eq!(unread.font, SubtitleFont::Inter, "the set's face unread: libass draws Inter");
+        assert_eq!(unread.background, SubtitleBackground::Solid, "every other pick is the page's own");
+        page.inputs.system_face = Some(Drawn { scripts: 0, cjk: false });
+        assert_eq!(page.sample_picks().font, SubtitleFont::LgDisplay, "the set's face as read");
+        for system_face in [None, Some(Drawn { scripts: 0, cjk: false })] {
+            page.inputs.system_face = system_face;
+            page.font = SubtitleFont::Arimo;
+            assert_eq!(page.sample_picks().font, SubtitleFont::Arimo, "{system_face:?}: a bundled face draws itself");
         }
     }
 

@@ -29,7 +29,7 @@ bundled Noto faces (`docs/ass-subtitles.md`). What LG Display draws is read from
 boot, so a set sold with other letters in it is judged by its own file; when the file cannot be read nothing
 is said. **Edge** is what is drawn around the letters: None, Outline (a 2 px dark outline, the default and the
 look of every earlier build), Thick outline (4 px), Drop shadow (a dark shadow 3 px down and to the right, no
-outline) or Outline + shadow; the widths and the shadow's offset grow with the size. **Background** is Off (the
+outline) or Outline + shadow; the widths and the shadow's offset are the same at every size. **Background** is Off (the
 default), Translucent (a black box at 60% behind the caption) or Solid (an opaque black box). The box is libass's
 `BorderStyle=4`: one box per cue around all of its lines, padded by a quarter of the Medium size (9 px at
 Medium, scaled with the size, never narrower than the outline). libass spends the style's Shadow on that padding,

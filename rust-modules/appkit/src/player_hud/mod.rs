@@ -131,6 +131,8 @@ pub struct SamplePicks {
     pub position: plx_plex::plex::session::SubtitlePosition,
     /// The colour pick itself: the sample tints a grey at draw time, as the player does.
     pub tone: plx_plex::plex::session::SubtitleTone,
+    /// The face as the subtitles draw it ([`text_style::drawn_font`]), which the caller resolves from the
+    /// set's face reading: the box is sized for it, as libass sizes its box for the face it draws.
     pub font: plx_plex::plex::session::SubtitleFont,
     pub edge: plx_plex::plex::session::SubtitleEdge,
     pub background: plx_plex::plex::session::SubtitleBackground,

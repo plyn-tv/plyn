@@ -246,9 +246,6 @@ pub struct FontFace {
     pub files: FaceFiles,
     /// `(usWinAscent + usWinDescent) / unitsPerEm` of the face libass draws.
     pub win_em: f64,
-    /// `usWinAscent / unitsPerEm` of that face: how far above a line's baseline libass's line box,
-    /// and so a [`CaptionBox`], begins.
-    pub win_ascent_em: f64,
     /// `sCapHeight / unitsPerEm` of that face.
     pub cap_em: f64,
     /// What a face the package ships maps (read from its file by
@@ -264,7 +261,6 @@ pub const INTER_CAP_EM: f64 = 1490.0 / 2048.0;
 // head tables; `text_style::tests::subtitle_face_metrics_match_the_shipped_files` reads the file.
 /// Arimo Bold (Arial's metrics): upm 2048, win 2136 + 797, cap height 1409.
 pub const ARIMO_WIN_EM: f64 = (2136.0 + 797.0) / 2048.0;
-pub const ARIMO_WIN_ASCENT_EM: f64 = 2136.0 / 2048.0;
 pub const ARIMO_CAP_EM: f64 = 1409.0 / 2048.0;
 
 impl FontFace {
@@ -276,7 +272,6 @@ impl FontFace {
                 bold: false,
                 files: FaceFiles::Builtin,
                 win_em: INTER_BOLD_WIN_EM,
-                win_ascent_em: INTER_BOLD_WIN_ASCENT_EM,
                 cap_em: INTER_CAP_EM,
                 // the Noto faces were cut for exactly what Inter lacks
                 drawn: Some(Drawn::named(&[], false)),
@@ -292,7 +287,6 @@ impl FontFace {
                 bold: false,
                 files: FaceFiles::System("/usr/share/fonts/LG_Display-Regular.ttf"),
                 win_em: 1170.0 / 1000.0,
-                win_ascent_em: 950.0 / 1000.0,
                 cap_em: 711.0 / 1000.0,
                 drawn: None,
             },
@@ -301,7 +295,6 @@ impl FontFace {
                 bold: true,
                 files: FaceFiles::Bundled(&["subfont-arimo-bold.ttf"]),
                 win_em: ARIMO_WIN_EM,
-                win_ascent_em: ARIMO_WIN_ASCENT_EM,
                 cap_em: ARIMO_CAP_EM,
                 drawn: Some(Drawn::named(&["Hebrew"], false)),
             },
@@ -1115,8 +1108,6 @@ mod tests {
             let upm = u16_at(&b, table(&b, b"head") + 18) as f64;
             let os2 = table(&b, b"OS/2");
             let win = (u16_at(&b, os2 + 74) + u16_at(&b, os2 + 76)) as f64 / upm;
-            let ascent = u16_at(&b, os2 + 74) as f64 / upm;
-            assert!((ascent - face.win_ascent_em).abs() < 1e-9, "{font:?} win ascent {ascent} vs {}", face.win_ascent_em);
             let cap = u16_at(&b, os2 + 88) as f64 / upm;
             assert!((win - face.win_em).abs() < 1e-9, "{font:?} win {win} vs {}", face.win_em);
             assert!((cap - face.cap_em).abs() < 1e-9, "{font:?} cap {cap} vs {}", face.cap_em);

@@ -3275,6 +3275,11 @@ impl Bridge<'_> {
         self.retained.chrome.clock_read()
     }
 
+    pub(crate) fn bar_room(&self, pages: &plx_ui::dispatch::Dispatcher<AppHost>) -> Option<usize> {
+        pages.bar_presented(Rig::navigation_presentation(self, &pages.nav))?;
+        self.retained.chrome.read(0.0, 0.0).room.map(|room| room.count)
+    }
+
     /// The wall time of the clock reading last published ([`Self::publish_clock`]; `None` without a
     /// reading or without the zone's offset), for the app code that derives from it outside any
     /// screen's views (the HUD model's projected finish time).

@@ -425,7 +425,9 @@ mod tests {
         let dir = std::env::var_os("PLX_FFMPEG_DIR")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../pkg"));
-        if !dir.join("libavcodec-plx.63.dylib").exists() {
+        if !dir.join("libavcodec-plx.63.dylib").exists()
+            && !dir.join("libavcodec-plx.so.63").exists()
+        {
             return;
         }
         let _lock = plx_base::testlock::serial();

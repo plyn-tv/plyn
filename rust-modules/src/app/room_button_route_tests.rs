@@ -123,6 +123,26 @@ fn a_pointer_click_on_the_button_beside_an_unfurled_chip_opens_the_watch_party_p
 }
 
 #[test]
+fn a_room_that_ends_under_the_focused_button_leaves_the_focus_on_the_bar() {
+    let mut w = World::home_grid("route-room-ends", 3, 5);
+    enter_a_room(&mut w);
+    w.settle(2);
+    walk_to_the_chip(&mut w);
+    w.press(Key::Right);
+    assert_eq!(w.elem(), Some(TAB_KEY_ROOM), "premise: the button holds focus");
+    {
+        let mut bridge = w.bridge.bridge();
+        bridge.watch_party.leave(2000);
+        bridge.watch_party.pump(2000);
+        bridge.publish_watch_party(2000);
+    }
+    w.settle(4);
+    assert_eq!(w.elem(), Some(plx_ui::widgets::TAB_KEY_HOME), "the focus falls to the page's own pill, still on the bar");
+    w.press(Key::Left);
+    assert_eq!(w.elem(), Some(TAB_KEY_CHIP), "no stop is left where the button was");
+}
+
+#[test]
 fn outside_a_room_right_from_the_chip_is_the_first_pill() {
     let mut w = World::home_grid("route-room-outside", 3, 5);
     walk_to_the_chip(&mut w);

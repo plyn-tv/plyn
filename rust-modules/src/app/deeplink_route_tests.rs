@@ -436,6 +436,32 @@ fn a_play_landing_behind_a_preview_that_never_returns_gives_up() {
     });
 }
 
+/// A Play link's version is checked once: while the landing waits behind a preview, the frames it
+/// waits through do not check and log the version again.
+#[test]
+#[cfg(feature = "play-feed")] // drives the Feed engine's preview
+fn a_play_landing_behind_a_preview_checks_its_version_once() {
+    use plx_media::player::preview;
+    plx_base::eventlog::with_private_log(|| {
+        let mut rig = Rig::new(AppArg::Home);
+        let _reset = PreviewReset;
+        hold_a_preview(&mut rig);
+        plx_os::tv::launch::offer(&format!(
+            r#"{{"event":"launch","parameters":{{"plex":{{"ratingKey":"{KNOWN}","action":"play","media":501}}}}}}"#));
+        rig.until_loaded();
+        assert!(rig.wait.is_some(), "premise: the landing waits behind the preview");
+        preview::hold_load_for_test(false);
+        rig.frames(10);
+        assert!(plx_media::route::play_pending(), "the Play never started once the engine was free");
+        let log = std::fs::read_to_string(plx_base::eventlog::events_log()).unwrap_or_default();
+        let line = format!("deeplink: version 501 of rk={KNOWN} names no choice: it has one version, the default plays");
+        assert_eq!(log.matches(&line).count(), 1, "log was: {log}");
+        plx_media::route::cancel_play(&mut rig.ps);
+        assert!(plx_media::route::wait_resolve_workers_for_test(std::time::Duration::from_secs(5)));
+        plx_plex::plex::reset_servers_for_test();
+    });
+}
+
 #[test]
 fn companion_link_dismisses_non_consent_modals_and_never_dismisses_first_run_consent() {
     let mut rig = Rig::new(AppArg::Home);

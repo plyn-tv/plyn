@@ -42,6 +42,7 @@
 //! version; no public version key or anonymous permission for one is evidenced.
 use plx_os::tv::device::{Hardware, Info, NyxFile, Platform, WebosDetail};
 
+#[cfg(not(feature = "hosted-entry"))]
 pub mod jail_repair;
 pub mod caps;
 pub mod toast;
@@ -447,7 +448,9 @@ pub fn go_home() {
     let forced = plx_base::devtrig::read("gohome");
     let forced = forced.as_deref().map(str::trim).unwrap_or("");
     let mode = match forced {
-        "sam" | "minimize" | "probe" => forced,
+        "sam" | "minimize" => forced,
+        #[cfg(feature = "devtriggers")]
+        "probe" => forced,
         _ => "auto",
     };
     // The FIRST line of every root press, and the one that makes the rest of them readable: which
@@ -456,11 +459,20 @@ pub fn go_home() {
     plx_base::eventlog::log(&format!("gohome: request mode={mode}"));
     if mode == "minimize" { minimize(); return; }
     if HOME_PENDING.swap(true, std::sync::atomic::Ordering::AcqRel) { return; }
+    #[cfg(feature = "devtriggers")]
     let probe = mode == "probe";
+    #[cfg(not(feature = "devtriggers"))]
+    let probe = false;
     let sam_only = mode == "sam";
     if !plx_base::task::spawn_small("platform home", move || {
+        #[cfg(feature = "devtriggers")]
         if probe { ls2_probe(); }
         else if !launch_home() {
+            if sam_only { plx_base::eventlog::log("gohome: no fallback — the trigger forced SAM only"); }
+            else { HOME_MINIMIZE.store(true, std::sync::atomic::Ordering::Release); }
+        }
+        #[cfg(not(feature = "devtriggers"))]
+        if !launch_home() {
             if sam_only { plx_base::eventlog::log("gohome: no fallback — the trigger forced SAM only"); }
             else { HOME_MINIMIZE.store(true, std::sync::atomic::Ordering::Release); }
         }
@@ -498,12 +510,12 @@ fn launch_home() -> bool {
 #[cfg(test)]
 fn minimize() {}
 
-#[cfg(test)]
+#[cfg(all(test, feature = "devtriggers"))]
 fn ls2_probe() {
     plx_base::eventlog::log("gohome: no LS2 bus off-device — nothing to probe");
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), feature = "devtriggers"))]
 fn ls2_probe() {
     ls2::probe();
 }
@@ -818,6 +830,7 @@ pub mod ls2 {
     extern "C" {
         fn LSErrorInit(error: *mut LSError) -> bool;
         fn LSErrorFree(error: *mut LSError);
+        #[cfg(feature = "devtriggers")]
         fn LSRegisterApplicationService(
             name: *const c_char,
             app_id: *const c_char,
@@ -888,6 +901,7 @@ pub mod ls2 {
 
     /// The app id as a C string, for [`probe`]'s app-service shapes — `register` itself passes
     /// no name at all (module doc).
+    #[cfg(feature = "devtriggers")]
     fn app_id_cstring() -> Result<CString, RegisterFail> {
         CString::new(plx_base::paths::app_id()).map_err(|_| RegisterFail::Setup {
             stage: "app-id",
@@ -1185,6 +1199,7 @@ pub mod ls2 {
     /// its answer is the table in the module doc and decided [`register`]'s shape, and it runs
     /// jailed as the app, under the app's uid and exe path, the only place the hub's answer means
     /// anything. Kept so the next firmware can be asked the same question in one root press.
+    #[cfg(feature = "devtriggers")]
     pub(super) fn probe() {
         let app_id = match app_id_cstring() {
             Ok(n) => n,

@@ -35,7 +35,10 @@ static SERVICES: plx_os::tv::Services = plx_os::tv::Services {
     identity: plx_os::tv::IdentityHooks {
         probe_device: crate::webos::probe,
         start_capability_probe: crate::webos::caps::start_probe,
+        #[cfg(not(feature = "hosted-entry"))]
         repair_native_video: Some(crate::webos::jail_repair::execute),
+        #[cfg(feature = "hosted-entry")]
+        repair_native_video: None,
         packet_probe: None,
         device_files: crate::webos::DEVICE_FILES,
         system_locale: crate::webos::system_locale,

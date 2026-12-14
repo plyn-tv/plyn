@@ -584,6 +584,8 @@ pub(crate) unsafe fn activate_card(
                         play_queue_id: None,
                         is_companion: false,
                         stay_on_miss: false,
+                        version: None,
+                        version_from_link: false,
                     })
                 }) {
                     return;
@@ -675,6 +677,33 @@ pub(crate) unsafe fn menu_play_tick(
 ) {
     let mut ignored = None;
     menu_play_tick_with(ps, pa, pages, bridge, menu_play_await, &mut ignored, now);
+}
+
+/// A launch link's version (`media`), held to the item that landed as `expect`: an id it does not
+/// list, or any id on an item without a choice of versions, names nothing and the default plays,
+/// so a wrong id is never remembered as this profile's choice; the event log says which. A version
+/// from elsewhere (a Watch Party room's, `from_link` false) passes as it is.
+pub(crate) fn link_version_kept(
+    bridge: &super::bridge::Bridge,
+    expect: &str,
+    version: Option<plx_plex::plex::MediaId>,
+    from_link: bool,
+) -> Option<plx_plex::plex::MediaId> {
+    if !from_link {
+        return version;
+    }
+    version.filter(|&media| {
+        // (the item offers a choice, the id is one of its versions), read in one expression so
+        // the metadata view's borrow ends with it.
+        let (choice, listed) = bridge.metadata_view().current()
+            .and_then(|d| d.versions_known(expect))
+            .map_or((false, false), |versions| (true, versions.iter().any(|v| v.id == media)));
+        if !listed {
+            let why = if choice { "is not one of its versions" } else { "names no choice: it has one version" };
+            plx_base::eventlog::log(&format!("deeplink: version {} of rk={expect} {why}, the default plays", media.0));
+        }
+        listed
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -770,6 +799,8 @@ pub(crate) unsafe fn menu_play_tick_with(
                 play_queue_id,
                 is_companion,
                 stay_on_miss,
+                version,
+                version_from_link,
             })
         }) {
             *menu_play_await = None;
@@ -810,23 +841,7 @@ pub(crate) unsafe fn menu_play_tick_with(
         super::bridge::open_detail(pages, bridge, sid, expect, None, None);
         return;
     }
-    // A version a launch link named (`media`) is held to the item that landed: an id it does not
-    // list, or any id on an item without a choice of versions, names nothing and the default
-    // plays, so a wrong id is never remembered as this profile's choice.
-    let version = if !version_from_link { version } else {
-        version.filter(|&media| {
-            // (item offers a choice, the id is one of its versions), read in one expression so
-            // the metadata view's borrow ends with it.
-            let (choice, listed) = bridge.metadata_view().current()
-                .and_then(|d| d.versions_known(expect))
-                .map_or((false, false), |versions| (true, versions.iter().any(|v| v.id == media)));
-            if !listed {
-                let why = if choice { "is not one of its versions" } else { "names no choice: it has one version" };
-                plx_base::eventlog::log(&format!("deeplink: version {} of rk={expect} {why}, the default plays", media.0));
-            }
-            listed
-        })
-    };
+    let version = link_version_kept(bridge, expect, version, version_from_link);
     if open {
         *menu_play_await = None;
         if plx_plex::plex::is_ephemeral_server(sid) {
@@ -873,6 +888,8 @@ pub(crate) unsafe fn menu_play_tick_with(
             play_queue_id,
             is_companion,
             stay_on_miss,
+            version,
+            version_from_link,
         })
     }) {
         *menu_play_await = None;

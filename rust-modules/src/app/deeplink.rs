@@ -885,6 +885,8 @@ pub(crate) fn perform_with_driver(
                     play_queue_id: arm.play_queue_id,
                     is_companion: arm.from_companion,
                     stay_on_miss: true,
+                    version: arm.version,
+                    version_from_link: arm.version.is_some(),
                 })
             })
         {

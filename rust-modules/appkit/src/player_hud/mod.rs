@@ -166,7 +166,8 @@ impl SamplePicks {
 ///
 /// A face other than Inter is drawn through the text facade (`plx_gfx::caption_run`) from the very file
 /// the subtitles use, at the em that gives Inter Bold's cap height at this size (the libass style's own
-/// rule, `text_style::font_size_for`), on Inter's baseline. A face whose file is missing (LG Display off
+/// rule, `text_style::font_size_for`), on the baseline libass gives that face in the line box: Inter's, raised
+/// by [`text_style::baseline_rise`] (Arimo's stands higher, LG Display's lower). A face whose file is missing (LG Display off
 /// the television) draws Inter, as the subtitles then do, and so does a sample holding a letter the face
 /// does not map (`caption_run` reads its cmap), where libass would fall back to Inter for that letter. A recording
 /// walk (the Settings push's prewarm, `Screen::draw_warm`) submits nothing, so it does no face work: it records Inter's
@@ -181,6 +182,7 @@ pub fn draw_caption_sample(p: Painter, text: &str, picks: &SamplePicks, measure:
     let raise = (style.bottom_margin_v() - text_style::bottom_margin_v(picks.position)) as f32;
     let baseline = SUB_BASE_Y - position_lift(picks.position) - raise;
     let lay = caption_layout(lines.len(), scale, baseline, SCR_H);
+    let rise = text_style::baseline_rise(scale, picks.font);
     let runs = sample_face_file(picks.font).filter(|_| !p.is_recording()).and_then(|path| {
         let face = text_style::FontFace::of(picks.font);
         let px = (lay.face as f64 * text_style::INTER_CAP_EM / face.cap_em).round() as i32;
@@ -199,7 +201,7 @@ pub fn draw_caption_sample(p: Painter, text: &str, picks: &SamplePicks, measure:
     let stamp = |dx: f32, dy: f32, color: [f32; 4]| match &runs {
         Some(runs) => {
             for (i, run) in runs.iter().enumerate() {
-                let base = lay.line_top(i) + CAPTION_TEXT_INSET + (text_style::INTER_BOLD_HHEA_ASCENT_EM * lay.face as f32).ceil();
+                let base = lay.line_top(i) + CAPTION_TEXT_INSET + (text_style::INTER_BOLD_HHEA_ASCENT_EM * lay.face as f32).ceil() - rise;
                 let r = Rect::new(((SCR_W - run.w as f32) * 0.5).round(), base - run.ascent as f32, run.w as f32, run.h as f32);
                 p.tex_premultiplied(run.tex, Rect::new(r.x + dx, r.y + dy, r.w, r.h), color);
             }

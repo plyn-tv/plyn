@@ -1943,6 +1943,40 @@ fn native_a_boxed_caption_covers_the_rows_the_style_page_draws() {
     }
 }
 
+/// **Each face's letters stand where the style page's sample stands them** (#657): libass sets a line's
+/// baseline its face's win descent above the line box's bottom, so in the same box (a background box
+/// moves no letter) Arimo's letters stand higher than Inter's by [`text_style::baseline_rise`], the lift
+/// the sample gives them. LG Display is the television's own file, absent here (it falls back to
+/// Inter); its rise is the same formula over the metrics measured on the set.
+#[test]
+#[ignore = "requires the pinned native host libass artifact and packaged fonts"]
+fn native_each_face_stands_on_the_baseline_the_style_page_draws_it_on() {
+    use plx_plex::plex::session::{SubtitleEdge, SubtitleFont};
+    let _guard = plx_base::testlock::serial();
+    for size in [SubtitleSize::Medium, SubtitleSize::Huge] {
+        let bottom_of = |font: SubtitleFont| {
+            let style = TextStyle { size, position: SubtitlePosition::LOW, font, edge: SubtitleEdge::None, ..TextStyle::default() };
+            crate::route::restore_subtitle_size(size);
+            crate::route::restore_subtitle_position(SubtitlePosition::LOW);
+            crate::route::restore_subtitle_font(font);
+            let source = text_source(next_source_id(), 1, &style, &[(0, 60_000, "Default", "HHHH")]);
+            let ink = ink(&text_render(&mut Engine::default(), &source, 500).rects);
+            assert_eq!(ink.bands.len(), 1, "{size:?} {font:?}: one line of capitals: {:?}", ink.bands);
+            (ink.bands[0].1, style.scale())
+        };
+        let (inter, scale) = bottom_of(SubtitleFont::Inter);
+        let (arimo, _) = bottom_of(SubtitleFont::Arimo);
+        crate::route::restore_subtitle_font(SubtitleFont::Inter);
+        let rise = text_style::baseline_rise(scale, SubtitleFont::Arimo);
+        assert!(rise > 2.0, "{size:?}: Arimo's deeper descent stands it higher: {rise}");
+        assert!(
+            ((inter - arimo) as f32 - rise).abs() <= 1.0,
+            "{size:?}: libass stands Arimo's capitals {} px above Inter's, the page {rise}",
+            inter - arimo
+        );
+    }
+}
+
 /// The worker publishes the classes beside the frame, and `published_aligns` reads them back for
 /// that frame only, for a Text-origin source only.
 #[test]

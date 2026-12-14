@@ -76,7 +76,8 @@ pub const SUB_BASE_Y: f32 = SCR_H - BOTTOM_GAP;
 /// needs: the top of the control row (`controls_top_y`), the ceiling a lifted caption is held
 /// under (`ceil_y`, clear of the row's top by [`CAPTION_INK_CLEARANCE`]), the fixed distance a
 /// text caption moves up while the HUD is up (`lift`, `SUB_BASE_Y - ceil_y`, the same at every
-/// Position and size: plan §2.4) and, while a player section is open, how much further a caption
+/// Position and size: plan §2.4; a boxed caption also rises by its box's padding, [`TextStyle::box_lift`])
+/// and, while a player section is open, how much further a caption
 /// has risen to clear it (`rise`). It is a value the layout reports, never a global: the readers
 /// (`caption_geometry_for`, `hud_lift`, `today_baseline`, the libass lift) take it as an argument.
 ///
@@ -246,6 +247,10 @@ pub struct FontFace {
     pub files: FaceFiles,
     /// `(usWinAscent + usWinDescent) / unitsPerEm` of the face libass draws.
     pub win_em: f64,
+    /// `usWinDescent / unitsPerEm` of that face: libass sets a line's baseline this many ems above the
+    /// bottom of its line box (`ass_font_get_asc_desc`), so each face stands at its own height in the box
+    /// ([`baseline_rise`]).
+    pub win_descent_em: f64,
     /// `sCapHeight / unitsPerEm` of that face.
     pub cap_em: f64,
     /// What a face the package ships maps (read from its file by
@@ -261,6 +266,7 @@ pub const INTER_CAP_EM: f64 = 1490.0 / 2048.0;
 // head tables; `text_style::tests::subtitle_face_metrics_match_the_shipped_files` reads the file.
 /// Arimo Bold (Arial's metrics): upm 2048, win 2136 + 797, cap height 1409.
 pub const ARIMO_WIN_EM: f64 = (2136.0 + 797.0) / 2048.0;
+pub const ARIMO_WIN_DESCENT_EM: f64 = 797.0 / 2048.0;
 pub const ARIMO_CAP_EM: f64 = 1409.0 / 2048.0;
 
 impl FontFace {
@@ -272,6 +278,7 @@ impl FontFace {
                 bold: false,
                 files: FaceFiles::Builtin,
                 win_em: INTER_BOLD_WIN_EM,
+                win_descent_em: INTER_BOLD_WIN_DESCENT_EM,
                 cap_em: INTER_CAP_EM,
                 // the Noto faces were cut for exactly what Inter lacks
                 drawn: Some(Drawn::named(&[], false)),
@@ -287,6 +294,7 @@ impl FontFace {
                 bold: false,
                 files: FaceFiles::System("/usr/share/fonts/LG_Display-Regular.ttf"),
                 win_em: 1170.0 / 1000.0,
+                win_descent_em: 220.0 / 1000.0,
                 cap_em: 711.0 / 1000.0,
                 drawn: None,
             },
@@ -295,6 +303,7 @@ impl FontFace {
                 bold: true,
                 files: FaceFiles::Bundled(&["subfont-arimo-bold.ttf"]),
                 win_em: ARIMO_WIN_EM,
+                win_descent_em: ARIMO_WIN_DESCENT_EM,
                 cap_em: ARIMO_CAP_EM,
                 drawn: Some(Drawn::named(&["Hebrew"], false)),
             },
@@ -307,6 +316,18 @@ impl FontFace {
 pub fn font_size_for(scale: f32, font: SubtitleFont) -> f64 {
     let face = FontFace::of(font);
     CAPTION_FACE as f64 * scale as f64 * (INTER_CAP_EM / face.cap_em) * face.win_em
+}
+
+/// **How much higher libass sets `font`'s baseline than Inter Bold's** in the same line box, in canvas px
+/// (negative: lower). A bottom-aligned line box ends where the style's margin puts it whatever the face,
+/// and libass stands the baseline the face's win descent above that (`ass_font_get_asc_desc`), at the em
+/// that gives Inter Bold's cap height ([`font_size_for`]): Arimo's deeper descent stands it higher, LG
+/// Display's shallower one lower. The subtitle style page's sample lifts a face's letters by it, so they sit
+/// in the box where libass draws them (#657).
+pub fn baseline_rise(scale: f32, font: SubtitleFont) -> f32 {
+    let face = FontFace::of(font);
+    let em = CAPTION_FACE as f64 * scale as f64;
+    (em * (INTER_CAP_EM / face.cap_em) * face.win_descent_em - em * INTER_BOLD_WIN_DESCENT_EM) as f32
 }
 
 /// [`line_spacing`] for the face of `font`: the pitch stays `CAPTION_LINE_PITCH * scale`.
@@ -1090,6 +1111,20 @@ mod tests {
         assert!((top - top2 - CAPTION_LINE_PITCH).abs() < 1e-3, "a second line adds one pitch");
     }
 
+    /// Each face's baseline stands its own win descent above the line box's bottom, as libass sets it:
+    /// Inter's is the reference, Arimo's (797/2048 at a larger em) stands about 3 px higher at Medium,
+    /// LG Display's (220/1000) about 3.5 px lower, and the difference grows with the size (#657).
+    #[test]
+    fn each_face_stands_at_its_own_height_in_the_line_box() {
+        use plx_plex::plex::session::SubtitleFont;
+        assert_eq!(baseline_rise(1.0, SubtitleFont::Inter), 0.0);
+        let arimo = baseline_rise(1.0, SubtitleFont::Arimo);
+        let lg = baseline_rise(1.0, SubtitleFont::LgDisplay);
+        assert!((arimo - 3.2).abs() < 0.1, "Arimo stands higher: {arimo}");
+        assert!((lg + 3.5).abs() < 0.1, "LG Display stands lower: {lg}");
+        assert!((baseline_rise(1.8, SubtitleFont::Arimo) - 1.8 * arimo).abs() < 1e-3, "it scales with the size");
+    }
+
     /// The metrics each shipped alternative face is sized by are the ones its file carries.
     #[test]
     fn subtitle_face_metrics_match_the_shipped_files() {
@@ -1108,6 +1143,8 @@ mod tests {
             let upm = u16_at(&b, table(&b, b"head") + 18) as f64;
             let os2 = table(&b, b"OS/2");
             let win = (u16_at(&b, os2 + 74) + u16_at(&b, os2 + 76)) as f64 / upm;
+            let descent = u16_at(&b, os2 + 76) as f64 / upm;
+            assert!((descent - face.win_descent_em).abs() < 1e-9, "{font:?} win descent {descent} vs {}", face.win_descent_em);
             let cap = u16_at(&b, os2 + 88) as f64 / upm;
             assert!((win - face.win_em).abs() < 1e-9, "{font:?} win {win} vs {}", face.win_em);
             assert!((cap - face.cap_em).abs() < 1e-9, "{font:?} cap {cap} vs {}", face.cap_em);

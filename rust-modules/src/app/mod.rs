@@ -511,12 +511,11 @@ unsafe fn run_and_shutdown(app: &mut App) -> Exit {
     // `app.glass.sources` is intentionally not cleared at exit: `App` is leaked (`app/exit.rs`),
     // desktop's `SDL_Quit` / Tizen's EGL destroy / webOS's process end release the GL context's
     // objects, and touching GL during teardown on webOS would overlap LG's `callback_forceQuit`.
-    // On `SdlQuit::FirmwareOnClose` (LG webOS), stop playback without joining the audio worker's
-    // `SDL_CloseAudioDevice` / `SDL_QuitSubSystem(AUDIO)` so it cannot overlap `callback_forceQuit`.
+    // On `SdlQuit::FirmwareOnClose` (LG webOS), leave theme-music audio teardown to process exit:
+    // even `stop_immediate()` would wake the audio worker to call `SDL_CloseAudioDevice` /
+    // `SDL_QuitSubSystem(AUDIO)`, which can race LG's 1000 ms `callback_forceQuit` `SDL_Quit`.
     if app.platform.shell.sdl().quit == plx_shell_sdl::SdlQuit::App {
         app.theme_music.shutdown();
-    } else {
-        app.theme_music.stop_immediate();
     }
     app.runtime.bridge(&mut app.bridge).watch_party_leave_for_exit(exit_ms, || {
         std::thread::sleep(std::time::Duration::from_millis(

@@ -1,0 +1,131 @@
+use super::*;
+use super::test_support::World;
+use plx_ui::widgets::{TAB_KEY_CHIP, TAB_KEY_ROOM};
+
+fn enter_a_room(w: &mut World) {
+    let mut bridge = w.bridge.bridge();
+    *bridge.watch_party = crate::app::watch_party::WatchParty::in_room_for_test();
+    assert!(bridge.publish_watch_party(1000), "premise: the room is published");
+}
+
+fn drawn_in_the_room_band(w: &mut World, text: &str) -> Vec<plx_ui::draw_census::Run> {
+    let band = plx_ui::widgets::room_button::ROOM_CAP_MAX;
+    w.drawn().runs.into_iter()
+        .filter(|run| run.text == text && run.at.x >= band.x && run.at.x < band.x + band.w && run.at.y < band.y + band.h)
+        .collect()
+}
+
+fn step_the_bar(w: &mut World) {
+    let mut glass = plx_ui::frame::glass::GlassPlan::new();
+    for _ in 0..40 {
+        w.bridge.bridge().update_home_chrome(&mut w.d, &mut glass, 0.016);
+    }
+}
+
+fn walk_to_the_chip(w: &mut World) {
+    for _ in 0..14 {
+        if w.elem() == Some(TAB_KEY_CHIP) { break; }
+        w.press(if w.on_nav() { Key::Left } else { Key::Up });
+    }
+    assert_eq!(w.elem(), Some(TAB_KEY_CHIP), "premise: the chip holds focus");
+}
+
+#[test]
+fn in_a_room_the_button_after_the_chip_opens_the_watch_party_page_by_keys() {
+    let worlds: [(&str, fn() -> World); 5] = [
+        ("home", || World::home_grid("route-room-home", 3, 5)),
+        ("search", || World::search_results("route-room-search", |_| Vec::new())),
+        ("library", || World::movies_library("route-room-library", false)),
+        ("recommended", || World::recommended("route-room-recommended")),
+        ("watchlist", || World::watchlist("route-room-watchlist")),
+    ];
+    for (name, world) in worlds {
+        let mut w = world();
+        enter_a_room(&mut w);
+        w.settle(2);
+        let page = w.d.nav.top_page().map(|e| e.id);
+        let label = plx_os::i18n::msg::watch_party_people(2);
+        let plate = drawn_in_the_room_band(&mut w, "2");
+        assert_eq!(plate.len(), 1, "{name}: the bar draws the room of two's count, got {plate:?}");
+        assert_eq!(plate[0].size, plx_ui::widgets::room_button::COUNT_SIZE, "{name}: on the plate");
+        assert!(drawn_in_the_room_band(&mut w, &label).is_empty(), "{name}: the label waits for focus");
+        walk_to_the_chip(&mut w);
+        w.press(Key::Right);
+        assert_eq!(w.elem(), Some(TAB_KEY_ROOM), "{name}: Right from the chip is the room button");
+        step_the_bar(&mut w);
+        let named = drawn_in_the_room_band(&mut w, &label);
+        assert_eq!(named.len(), 1, "{name}: focus unfurls the button to {label:?}");
+        assert!(named[0].ink[3] > 0.99, "{name}: fully in, at {}", named[0].ink[3]);
+        assert!(drawn_in_the_room_band(&mut w, "2").is_empty(), "{name}: the label takes the plate's place");
+        assert!(!crate::app::bridge::settings_up(&w.d), "{name}: focus alone opens nothing");
+        w.press(Key::Ok);
+        w.settle(40);
+        assert!(crate::app::bridge::settings_up(&w.d), "{name}: OK presents Settings");
+        assert_eq!(crate::app::bridge::overlay_word(&w.d), Some("watch-party"), "{name}: on the Watch Party page");
+        assert_eq!(w.d.nav.top_page().map(|e| e.id), page, "{name}: over the page, not in place of it");
+    }
+}
+
+#[test]
+fn the_bar_carries_the_room_button_only_while_the_party_is_in_a_room() {
+    let _serial = plx_base::testlock::serial();
+    let mut owner = crate::app::runtime_owners::Harness::new(|| 0);
+    let mut bridge = owner.bridge();
+    let room_count = |bridge: &Bridge<'_>| bridge.retained.chrome.read(0.0, 0.0).room.map(|room| room.count);
+    bridge.publish_watch_party(1000);
+    assert_eq!(room_count(&bridge), None, "outside a room the bar has no room button");
+    *bridge.watch_party = crate::app::watch_party::WatchParty::in_room_for_test();
+    bridge.publish_watch_party(1000);
+    let people = bridge.retained.screen_inputs.watch_party.people_in_room();
+    assert!(people.is_some(), "premise: the published view is in a room");
+    assert_eq!(room_count(&bridge), people, "the button counts the room the view shows");
+    bridge.watch_party.leave(2000);
+    bridge.watch_party.pump(2000);
+    bridge.publish_watch_party(2000);
+    assert_eq!(bridge.retained.screen_inputs.watch_party.people_in_room(), None, "premise: the room is left");
+    assert_eq!(room_count(&bridge), None, "leaving takes the button away");
+}
+
+#[test]
+fn a_pointer_click_on_the_button_beside_an_unfurled_chip_opens_the_watch_party_page() {
+    use plx_plex::plex::session;
+    struct Restore(std::sync::Arc<session::CurrentProfile>);
+    impl Drop for Restore {
+        fn drop(&mut self) { session::publish_profile_for_test(self.0.user.clone(), self.0.generation); }
+    }
+    let mut w = World::home_grid("route-room-pointer", 3, 5);
+    let _restore = Restore(session::current_snapshot());
+    session::publish_profile_for_test(Some(session::UserRef { uuid: "u-room-pointer".into(), title: "Sam".into(), ..Default::default() }),
+        session::current_gen().wrapping_add(1));
+    enter_a_room(&mut w);
+    w.settle(4);
+    walk_to_the_chip(&mut w);
+    step_the_bar(&mut w);
+    let (chip_expand, name_w) = {
+        let bridge = w.bridge.bridge();
+        (bridge.retained.strip.chip_expand_pos(), bridge.retained.chrome.read(0.0, 0.0).profile.name_w)
+    };
+    assert!(chip_expand > 0.99 && name_w > 0.0, "premise: the focused chip unfurls its name ({chip_expand}, {name_w})");
+    let drawn = plx_ui::widgets::room_button::room_cap(plx_ui::widgets::chip_cap(chip_expand, name_w), 0.0, 0.0);
+    assert!(drawn.x > plx_ui::widgets::room_button::ROOM_CAP_REST.x, "premise: the name pushes the button right");
+    let plate: Vec<_> = w.drawn().runs.into_iter()
+        .filter(|run| run.text == "2" && run.size == plx_ui::widgets::room_button::COUNT_SIZE && run.at.y < drawn.y + drawn.h)
+        .collect();
+    assert_eq!(plate.len(), 1, "the count, once: {plate:?}");
+    let disc = plx_ui::widgets::room_button::count_plate(drawn, plx_ui::widgets::room_button::COUNT_PLATE_H);
+    assert!((plate[0].at.x + plate[0].at.w * 0.5 - disc.cx()).abs() < 0.5,
+        "the count rides the button the name pushed: {:?} against {disc:?}", plate[0].at);
+    w.present_bar();
+    w.click(drawn.cx(), drawn.cy());
+    w.settle(40);
+    assert!(crate::app::bridge::settings_up(&w.d), "the click lands on the button where it is drawn");
+    assert_eq!(crate::app::bridge::overlay_word(&w.d), Some("watch-party"));
+}
+
+#[test]
+fn outside_a_room_right_from_the_chip_is_the_first_pill() {
+    let mut w = World::home_grid("route-room-outside", 3, 5);
+    walk_to_the_chip(&mut w);
+    w.press(Key::Right);
+    assert_eq!(w.elem(), Some(plx_ui::widgets::TAB_KEY_HOME));
+}

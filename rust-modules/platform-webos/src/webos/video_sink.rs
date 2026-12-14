@@ -270,6 +270,12 @@ impl plx_os::tv::sink::DisplaySink for StarfishSink {
     }
     #[inline]
     unsafe fn destroy_window(&self, _: &MainThread) {
+        if !should_destroy_exported_window(plx_base::task::watchdog::crash_phase()) {
+            plx_base::eventlog::log(
+                "vp: destroy_window skipped during teardown; the process end releases the exported window",
+            );
+            return;
+        }
         sys::vp_destroy_window()
     }
 
@@ -329,5 +335,26 @@ impl plx_os::tv::sink::DisplaySink for StarfishSink {
     #[inline]
     unsafe fn plane_resume(&self, _: &MainThread) {
         sys::acb_resume()
+    }
+}
+
+/// Exported-window destruction calls `SDL_webOSDestroyExportedWindow` (`wl_proxy_marshal` /
+/// `wl_proxy_destroy` on SDL's Wayland display). Once the process is in teardown, LG's
+/// `callback_forceQuit` timer may already be tearing down SDL on `SDLTimer`, so skip it and let
+/// process exit release the compositor object.
+fn should_destroy_exported_window(phase: plx_base::task::watchdog::CrashPhase) -> bool {
+    phase == plx_base::task::watchdog::CrashPhase::Running
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_destroy_exported_window;
+    use plx_base::task::watchdog::CrashPhase;
+
+    #[test]
+    fn exported_window_destroy_runs_only_while_running() {
+        assert!(should_destroy_exported_window(CrashPhase::Running));
+        assert!(!should_destroy_exported_window(CrashPhase::Shutdown));
+        assert!(!should_destroy_exported_window(CrashPhase::Exiting));
     }
 }

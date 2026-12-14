@@ -1269,7 +1269,7 @@ Ecore names to `remote_token_key` pairs".
     supersampled copy to the window. They draw (`plx_gfx`, the decoded picture), so they stay in the application and the desktop's
     `FrameSeam` states them beside the pacer it owns. It retires with the simulator's picture (`adapters::hostsim`) at W11a;
     `FrameSeam`, `Pacer` and `Present` themselves do not retire;
-  - `WindowPlan`, `InitSteps`, `SdlFlavor` and `GlProfile` (W8c-2, no `cfg`): the platform's window ask and the SDL values `InitHooks`
+  - `WindowPlan`, `InitSteps`, `SdlFlavor`, `GlProfile` and `SdlQuit` (W8c-2 / `SdlQuit` added for LG `callback_forceQuit` teardown safety, no `cfg`): the platform's window ask and the SDL values `InitHooks`
     carries. They stay with the SDL helpers (no retirement at W11a);
   - `sdl_init`, `sdl_open` and `InitHooks`, which the webOS crate's `port.rs` and the desktop crate's `src/lib.rs` call. `sdl_open` stays in the
     application crate: `impl Surface for plx_shell_sdl::Window` can live only there (the orphan rule).

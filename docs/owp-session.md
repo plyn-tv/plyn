@@ -178,7 +178,9 @@ runtimes a fixture library (`WatchPartyAdapter::live_with_shelf`) and a player t
    prefixes the IDs imply, then `/hubs/search` by title verified by ID, then the folded title with a year at
    most one apart; an episode through every copy of its show, by season and episode number.
 3. Each playable version is a candidate, referenced `machine:ratingKey:mediaId`, with its length, total size
-   and one-part file name. A candidate without a length asks for a probe, which reads the item again.
+   and one-part file name. A candidate without a length asks for a probe, which reads the item again. The
+   resolution also names each version's part ids (`Resolution::parts`), which tell the player's file apart
+   from another version of the same item.
 
 No candidate while a server did not answer is an error, not "absent". IDs from a received descriptor are
 checked (`CatalogIds::from_untrusted`) before they reach a request.
@@ -197,9 +199,11 @@ read, never written.
 `WatchParty::pump_with` reads the player each iteration (`LivePlayer`, from the session, the adapter and
 whether the player page is up):
 
-- It attaches when the file on screen is the copy of `state.choice`, or the host's shared file, and detaches
-  when that file closes or the room ends; the end of the room also forgets the shared file. Live TV,
-  previews and music never attach.
+- It attaches when the file on screen is the copy of `state.choice`, its version included, or the host's
+  shared file, and detaches when that file closes or the room ends; the end of the room also forgets the
+  shared file. Another version of the chosen item is neither attached nor taken for the choice (SDK.md §10.2:
+  the attached ref is the open file's). A reference the last resolution did not name, such as the host's own,
+  is matched by server and ratingKey. Live TV, previews and music never attach.
 - A room command runs through the player's own doors (the transport pause, `request_seek`,
   `set_play_rate`), never through the keys. `CommandTracker` answers `CommandDone` when the reads confirm it,
   or after 10 s (`COMMAND_LIMIT_MS`, as Plezy's `landingTimeout`): a seek and a speed change are full

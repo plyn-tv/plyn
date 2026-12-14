@@ -99,6 +99,7 @@ pub(crate) struct WatchParty {
     unanswerable: usize,
     cancelled_searches: BTreeSet<u64>,
     cancelled_probes: BTreeSet<u64>,
+    version_parts: BTreeMap<String, Vec<i64>>,
     tracker: CommandTracker,
     commands: Vec<(u64, u64, PlayerAction)>,
     attached: Option<Attached>,
@@ -150,6 +151,7 @@ impl WatchParty {
             unanswerable: 0,
             cancelled_searches: BTreeSet::new(),
             cancelled_probes: BTreeSet::new(),
+            version_parts: BTreeMap::new(),
             tracker: CommandTracker::new(),
             commands: Vec::new(),
             attached: None,
@@ -379,7 +381,7 @@ impl WatchParty {
             duration_ms: Some(888_000),
             ..plx_owp::matching::Candidate::default()
         };
-        let resolution = copies::Resolution { answer: Ok(vec![candidate]), via: Some(copies::Via::Guid), unanswered: 0 };
+        let resolution = copies::Resolution { answer: Ok(vec![candidate]), via: Some(copies::Via::Guid), unanswered: 0, parts: Vec::new() };
         party.adapter.fixture_mut().arrive(Arrival::Resolved { key: search, resolution });
         party.take_outcomes();
         party
@@ -562,7 +564,7 @@ impl WatchParty {
         }
         if self.attached.is_none() && !self.suspended {
             if let (Some(file), Some(reference)) = (file, self.wanted_reference()) {
-                if file.is(&reference) {
+                if self.plays(&file, &reference) {
                     self.players += 1;
                     let id = self.players;
                     self.attached = Some(Attached { player: id, file, reference: reference.clone() });
@@ -582,8 +584,12 @@ impl WatchParty {
         }
     }
 
+    fn plays(&self, file: &PlayingFile, reference: &str) -> bool {
+        file.is(reference) && self.version_parts.get(reference).is_none_or(|parts| parts.contains(&file.part_id))
+    }
+
     fn follow_room(&mut self, seat: Seat, file: Option<&PlayingFile>) {
-        let on = |reference: &str| file.is_some_and(|file| file.is(reference));
+        let on = |reference: &str| file.is_some_and(|file| self.plays(file, reference));
         let state = self.party.as_ref().map(Party::state);
         let event = match state.and_then(|state| Some((state, state.room.as_ref()?))) {
             Some((state, room)) => {
@@ -782,6 +788,7 @@ impl WatchParty {
                     return None;
                 }
                 plx_base::eventlog::log(&copies::resolve_line(search, &resolution));
+                self.version_parts = resolution.parts.into_iter().collect();
                 Some(PartyInput::Resolved { at, search, answer: resolution.answer })
             }
             Arrival::Probed { key: (generation, probe), duration_ms } => {

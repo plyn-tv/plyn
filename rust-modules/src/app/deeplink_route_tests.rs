@@ -40,10 +40,15 @@ struct Rig {
 impl Rig {
     /// Signed in to the loopback server, with `root` mounted as the stack's root.
     fn new(root: AppArg) -> Rig {
+        Rig::serving(root, one_movie)
+    }
+
+    /// [`Rig::new`] against a loopback server that answers with `respond`.
+    fn serving(root: AppArg, respond: fn(&str) -> (&'static str, String)) -> Rig {
         let guard = plx_base::testlock::serial();
         assert!(plx_net::net::global_init() && plx_net::net::available() && plx_net::net::threaded_tls_ready());
         let mt = unsafe { plx_base::task::MainThread::assume() };
-        let pms = Pms::serve(one_movie);
+        let pms = Pms::serve(respond);
         let _ = plx_os::tv::launch::take_all();
         plx_plex::plex::reset_servers_for_test();
         let sid = plx_plex::plex::register_for_test("deeplink", "127.0.0.1", pms.port, "t", "c-deeplink");
@@ -170,6 +175,67 @@ fn a_key_the_server_does_not_know_leaves_home_in_place() {
     plx_os::tv::launch::offer(&payload("999"));
     rig.run();
     assert!(rig.stack() == vec![AppArg::Home], "Home alone stays");
+    plx_plex::plex::reset_servers_for_test();
+}
+
+/// `KNOWN` in two versions, `Media.id` 501 (4K) and 502 (1080p); every other path is a 404.
+fn two_versions(path: &str) -> (&'static str, String) {
+    if path == format!("/library/metadata/{KNOWN}") {
+        ("200 OK", format!(r#"{{"MediaContainer":{{"size":1,"Metadata":[
+            {{"ratingKey":"{KNOWN}","type":"movie","title":"Film","duration":5400000,"Media":[
+              {{"id":501,"videoResolution":"4k","width":3840,"height":2160,"Part":[{{"id":601,"key":"/library/parts/601/file.mkv"}}]}},
+              {{"id":502,"videoResolution":"1080","width":1920,"height":1080,"Part":[{{"id":602,"key":"/library/parts/602/file.mkv"}}]}}
+            ]}}]}}}}"#))
+    } else {
+        ("404 Not Found", String::new())
+    }
+}
+
+fn open_version_payload(media: &str) -> String {
+    format!(r#"{{"event":"launch","parameters":{{"plex":{{"ratingKey":"{KNOWN}","action":"open","media":{media}}}}}}}"#)
+}
+
+/// A seated profile with an empty, seeded version memory: what a signed-in television has.
+fn seat_version_memory() -> plx_plex::plex::session::TempSession {
+    use plx_plex::plex::session::{Session, VersionChoiceEntry};
+    let session = plx_plex::plex::session::TempSession::new("deeplink-version");
+    session.seated("", "acct");
+    plx_media::route::seed_memory_for_test::<VersionChoiceEntry>(&Session {
+        client_id: "cid-1".into(), account_token: "acct".into(), ..Default::default() });
+    session
+}
+
+/// **A link that names a version makes it the item's chosen one** (`media`, `open`): the page
+/// opens as before, and its Play and Resume start the named file, as after Select Version.
+#[test]
+fn an_open_link_naming_a_version_chooses_it_for_the_page() {
+    let mut rig = Rig::serving(AppArg::Home, two_versions);
+    let _session = seat_version_memory();
+    let sid = rig.sid;
+    assert_eq!(plx_media::route::chosen_version(sid, KNOWN), None);
+
+    plx_os::tv::launch::offer(&open_version_payload(r#""502""#));
+    rig.run();
+    assert!(rig.stack() == vec![AppArg::Home, AppArg::Content(ContentArg::Detail { sid, rk: KNOWN.into() })]);
+    assert_eq!(plx_media::route::chosen_version(sid, KNOWN), Some(plx_plex::plex::MediaId(502)));
+
+    plx_media::route::unseed_memory_for_test::<plx_plex::plex::session::VersionChoiceEntry>();
+    plx_plex::plex::reset_servers_for_test();
+}
+
+/// An id the item does not list is not remembered: the page opens and the default version stays.
+#[test]
+fn an_open_link_naming_a_version_the_item_lacks_chooses_nothing() {
+    let mut rig = Rig::serving(AppArg::Home, two_versions);
+    let _session = seat_version_memory();
+    let sid = rig.sid;
+
+    plx_os::tv::launch::offer(&open_version_payload("777"));
+    rig.run();
+    assert!(rig.stack() == vec![AppArg::Home, AppArg::Content(ContentArg::Detail { sid, rk: KNOWN.into() })]);
+    assert_eq!(plx_media::route::chosen_version(sid, KNOWN), None);
+
+    plx_media::route::unseed_memory_for_test::<plx_plex::plex::session::VersionChoiceEntry>();
     plx_plex::plex::reset_servers_for_test();
 }
 

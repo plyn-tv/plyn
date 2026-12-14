@@ -762,6 +762,7 @@ fn transient_deeplink_gates_before_registration_and_drains_by_registering_and_fe
             offset_ns: Some(12_000),
             play_queue_id: Some(777),
             from_companion: true,
+            version: None,
         }),
         ..Default::default()
     };

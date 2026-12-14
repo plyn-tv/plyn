@@ -796,11 +796,28 @@ pub(crate) unsafe fn menu_play_tick_with(
         super::bridge::open_detail(pages, bridge, sid, expect, None, None);
         return;
     }
+    // A version named from outside (a launch link's `media`) is held to the item that landed: an
+    // id it does not list, or an item with a single version, names nothing and the default plays,
+    // so a wrong id is never remembered as this profile's choice.
+    let version = version.filter(|&media| {
+        let listed = bridge.metadata_view().current()
+            .and_then(|d| d.versions_known(expect))
+            .is_some_and(|versions| versions.iter().any(|v| v.id == media));
+        if !listed {
+            plx_base::eventlog::log(&format!(
+                "deeplink: version {} is not one of rk={expect}'s, the default plays", media.0));
+        }
+        listed
+    });
     if open {
         *menu_play_await = None;
         if plx_plex::plex::is_ephemeral_server(sid) {
             super::playback::retire_ephemeral_if_live(sid);
         } else {
+            // Chosen, not played: the page's Play and Resume start it, as after Select Version.
+            if let Some(media) = version {
+                plx_media::route::choose_version(plx_media::route::item_sid(sid), expect, media);
+            }
             super::bridge::open_detail(pages, bridge, sid, expect, None, None);
         }
         return;

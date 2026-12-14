@@ -16,7 +16,11 @@ luna://com.webos.applicationManager/launch
 | `ratingKey` | required | The item, as a string or a number; digits only. |
 | `server` | optional | The server's `machineIdentifier`. Without it, the signed-in current server. |
 | `action` | optional | `open` (the default) lands on the item's detail page; `play` starts it where Resume would. Anything else is `open`. |
+| `media` | optional | The version, PMS's `Media.id` (`/library/metadata/{ratingKey}` lists them under `Media[]`), as a string or a number; digits only. `play` starts that version. `open` makes it the profile's chosen version for the item, exactly as Select Version does, so the page's Play and Resume start it. |
 
+- A `media` the item does not list, a `media` on an item with a single version, and a malformed
+  `media` are all ignored: the default version plays, nothing is remembered, and an id the item
+  lacks writes `deeplink: version N is not one of rk=…'s, the default plays` to the event log.
 - Unknown keys are ignored. A launch with no `plex` object is an ordinary launch, unchanged.
 - The page opens with Home alone underneath it, so BACK returns to Home.
 - A key the server does not know, a server that never appears, or a malformed `plex` object

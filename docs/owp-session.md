@@ -374,6 +374,17 @@ person makes them host), and gives the host Let everyone control, Lock room and,
 cross, a guest Leave room. Create with the notice due, and Make host, close the panel and ask on the
 player's card (`PlayerReq::AskRoom`, delivered as `AppMsg::PlayerAskRoom`).
 
+In a room the shared top bar carries a room button right of the profile chip (`widgets::room_button`,
+`TAB_KEY_ROOM`, `nav.room`), on every page that wears the bar; outside one Watch Party stays in the account menu
+(GLinnik21 on #1090, and his notes on the boards). The button is the chip's capsule and glass, `BAND_AIR` after
+it, with Material Icons' `group` glyph and no disc behind it. From two people the head count stands on a rimless
+`ACCENT` plate on the capsule's top edge, the safe frame's line, 4 px past its right side. Focused, the button
+unfurls like the chip to the account row's words ("3 in room") and the plate gives way to them; the label shows
+whole or not at all, within the budget the chip's name has (`chip_name_budget` counts the button in a room). OK
+opens `SettingsPage::WatchParty` (`registry::room_press`). `publish_watch_party` sets it from
+`PartyView::people_in_room`, in the Room and Reconnecting phases. The strip keeps clear of the button's rest in
+and out of a room (`TAB_CHIP_CLEAR`, so `TAB_VIEW_MAX` is 1344), so a room does not move it.
+
 The pieces the pages share with the rest of the app sit in `plx_ui`: `error_flash`, the wrong-PIN blink the
 profile pad already had (1.4 s, four lit halves, `DANGER` dimmed to 0.16 between them), now read by the pad and
 the room code alike; `code_boxes`, the six boxes of a room code in two threes around a dash, the caret's box

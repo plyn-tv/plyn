@@ -3770,26 +3770,50 @@ impl Focusable<AppHost> for ExtensionScreenAdapter {
     ) -> FocusKey<u32> {
         self.inner.seat(group, placed)
     }
+    fn a11y(&self, key: &u32, _: &Cx<'_, AppHost>) -> Option<plx_ui::a11y::A11y<'_>> {
+        self.inner.a11y(*key)
+    }
+    fn a11y_elems(
+        &self,
+        g: plx_machine::machine::GroupId,
+        _: &Cx<'_, AppHost>,
+        out: &mut Vec<u32>,
+    ) {
+        self.inner.a11y_elems(g, out);
+    }
+    fn a11y_find(&self, path: &plx_ui::a11y::A11yPath, cx: &Cx<'_, AppHost>) -> Option<u32> {
+        self.inner
+            .a11y_find(path)
+            .or_else(|| plx_ui::a11y::default_walk(self, path, cx))
+    }
 }
 
 impl plx_ui::screen::Screen<AppHost> for ExtensionScreenAdapter {
     fn name(&self) -> &'static str { self.inner.name() }
+    fn a11y_ns(&self) -> &'static str { self.inner.a11y_ns() }
     fn state(&self) -> &dyn plx_machine::machine::LogicalState { self.inner.state() }
     fn crumb(&self, _: &Cx<'_, AppHost>) -> Option<std::borrow::Cow<'_, str>> { None }
     fn prepare(&mut self, _: &mut Budget, _: &Cx<'_, AppHost>) {}
     fn draw(&mut self, f: &mut plx_ui::screen::DrawFrame<'_, '_, AppHost>) {
         let mut painter = f.painter;
         let mut out_stops = Vec::new();
+        let mut request_frame = false;
         let focused = f.cx.focus.current.filter(|k| k.entry == self.entry).map(|k| k.elem);
         self.inner.draw(super::ExtensionDrawArgs {
             painter: &mut painter,
             measure: f.cx.measure,
+            nav: f.route_navigation(),
+            is_visible_pass: f.is_visible_pass(),
+            request_frame: &mut request_frame,
             page_alpha: f.page_alpha,
             focused,
             press: f.press,
             now_ms: f.cx.tick.ms,
             out_stops: &mut out_stops,
         });
+        if request_frame {
+            f.request_frame();
+        }
         for stop in out_stops {
             f.stop(f.painter, stop);
         }

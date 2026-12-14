@@ -1466,12 +1466,6 @@ fn root_form_with_extension(inputs: &RootInputs, extension_row: Option<&crate::r
             RowKind::Nav(SettingsPage::Legal),
             Action::Door,
             Row::new(plx_os::i18n::msg::settings_legal_title()).chevron(true),
-        )
-        .item(
-            RootId::About,
-            RowKind::Nav(SettingsPage::About),
-            Action::Door,
-            Row::new(plx_os::i18n::msg::settings_about_title()).chevron(true),
         );
     if let Some(ext) = extension_row {
         let mut row = Row::new(&ext.label).chevron(true);
@@ -1485,6 +1479,12 @@ fn root_form_with_extension(inputs: &RootInputs, extension_row: Option<&crate::r
             row,
         );
     }
+    support = support.item(
+        RootId::About,
+        RowKind::Nav(SettingsPage::About),
+        Action::Door,
+        Row::new(plx_os::i18n::msg::settings_about_title()).chevron(true),
+    );
     Form::new()
         .section(libraries)
         .section(playback)

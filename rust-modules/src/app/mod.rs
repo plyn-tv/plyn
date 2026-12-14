@@ -89,6 +89,9 @@ pub enum ExtensionInput<'a> {
 pub struct ExtensionDrawArgs<'a> {
     pub painter: &'a mut plx_ui::Painter,
     pub measure: &'a dyn plx_machine::machine::Measure,
+    pub nav: plx_ui::screen::NavPresentation,
+    pub is_visible_pass: bool,
+    pub request_frame: &'a mut bool,
     pub page_alpha: f32,
     pub focused: Option<u32>,
     pub press: plx_machine::machine::PressRead<u32>,
@@ -117,6 +120,10 @@ pub trait ExtensionScreen: Send + 'static {
     fn place(&self, elem: u32, at: plx_ui::screen::At) -> Option<plx_ui::screen::Placed>;
     fn reconcile(&self, want: plx_machine::machine::FocusKey<u32>) -> plx_machine::machine::FocusKey<u32>;
     fn seat(&self, group: plx_machine::machine::GroupId, placed: plx_ui::screen::Placed) -> plx_machine::machine::FocusKey<u32>;
+    fn a11y_ns(&self) -> &'static str { self.name() }
+    fn a11y(&self, _elem: u32) -> Option<plx_ui::a11y::A11y<'_>> { None }
+    fn a11y_elems(&self, _group: plx_machine::machine::GroupId, _out: &mut Vec<u32>) {}
+    fn a11y_find(&self, _path: &plx_ui::a11y::A11yPath) -> Option<u32> { None }
     fn draw(&mut self, args: ExtensionDrawArgs<'_>);
 }
 
@@ -132,6 +139,11 @@ pub trait ProductExtension: Send + 'static {
         kind: u32,
         entry: plx_machine::machine::EntryId,
     ) -> Option<Box<dyn ExtensionScreen>>;
+    /// Whether `kind` should be presented as a modal sheet over the current page (freezing it for
+    /// frosted overlays such as `DecisionAlert`) rather than pushed as a full-screen page.
+    fn is_modal_screen(&self, _kind: u32) -> bool {
+        false
+    }
     fn before_wipe(&mut self);
 }
 

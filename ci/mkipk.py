@@ -64,6 +64,8 @@ names from its long-name table, not part of `ar`. 60 bytes of header per member 
 than depending on any particular archiver's conventions, and it drops the cross-`ar` requirement
 from packaging, so `make ipk` no longer needs the NDK.
 """
+from __future__ import annotations
+
 import gzip
 import io
 import json

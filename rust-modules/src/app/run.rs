@@ -3607,7 +3607,7 @@ pub(super) fn execute_loop_command(
             }
             plx_screens::registry::LoopReq::OpenExtension(kind) => {
                 super::bridge::dismiss_surfaces(pages);
-                App::open_extension_screen_on(pages, kind, false);
+                App::open_extension_screen_on(pages, kind, false, false);
             }
             plx_screens::registry::LoopReq::Extension(act) => {
                 with_active_extension_loop(|_, ext_actions| {
@@ -3739,7 +3739,8 @@ pub(crate) fn admit_door_play_with_replace(
             if !is_preview {
                 unsafe { *gate.pending_play.as_mut() = park(); }
                 let replace = replace_player && matches!(pages.top_arg(), Some(AppArg::Player));
-                App::open_extension_screen_on(pages, kind, replace);
+                let modal = unsafe { gate.ext.as_ref().is_modal_screen(kind) };
+                App::open_extension_screen_on(pages, kind, replace, modal);
             }
             false
         }
@@ -3748,8 +3749,26 @@ pub(crate) fn admit_door_play_with_replace(
     allowed
 }
 
-fn unwind_extension_screens(pages: &mut plx_ui::dispatch::Dispatcher<super::bridge::AppHost>) -> bool {
+fn has_extension_modal(pages: &plx_ui::dispatch::Dispatcher<super::bridge::AppHost>) -> bool {
+    pages.nav.modals.surfaces.iter().any(|s| {
+        s.phase != plx_ui::containers::modal::Phase::Hidden
+            && matches!(s.entry.arg, AppArg::Extension(_))
+    })
+}
+
+fn unwind_extension_screens(
+    pages: &mut plx_ui::dispatch::Dispatcher<super::bridge::AppHost>,
+    instant: bool,
+) -> bool {
     let mut unwound = false;
+    if has_extension_modal(pages) {
+        if instant {
+            super::bridge::dismiss_surfaces_now(pages);
+        } else {
+            super::bridge::dismiss_surfaces(pages);
+        }
+        unwound = true;
+    }
     if pages
         .nav
         .tabs
@@ -3788,15 +3807,34 @@ impl App {
 
     #[allow(dead_code)]
     pub(crate) fn open_extension_screen(&mut self, kind: u32, replace: bool) {
-        Self::open_extension_screen_on(&mut self.pages, kind, replace);
+        let modal = self.extension.is_modal_screen(kind);
+        Self::open_extension_screen_on(&mut self.pages, kind, replace, modal);
     }
 
     pub(crate) fn open_extension_screen_on(
         pages: &mut plx_ui::dispatch::Dispatcher<super::bridge::AppHost>,
         kind: u32,
         replace: bool,
+        modal: bool,
     ) {
         let arg = AppArg::Extension(kind);
+        if modal && !replace && pages.nav.top_page().is_some() {
+            let already_up = pages.nav.modals.surfaces.iter().any(|s| {
+                s.phase != plx_ui::containers::modal::Phase::Hidden
+                    && matches!(s.entry.arg, AppArg::Extension(k) if k == kind)
+            });
+            if !already_up {
+                pages.nav.next_style = plx_ui::containers::modal::Style::Sheet;
+                pages.request(
+                    plx_machine::machine::MachineId::Nav,
+                    plx_machine::machine::NavOp::Present(arg),
+                );
+            }
+            return;
+        }
+        if has_extension_modal(pages) {
+            super::bridge::dismiss_surfaces_now(pages);
+        }
         if replace && pages.nav.top_page().is_some() {
             super::bridge::nav_replace(pages, arg);
         } else if pages.nav.top_page().is_none() {
@@ -3818,13 +3856,14 @@ impl App {
         for act in actions {
             match act {
                 plx_screens::registry::ExtensionAction::OpenScreen { kind, replace } => {
-                    Self::open_extension_screen_on(&mut self.pages, kind, replace);
+                    let modal = self.extension.is_modal_screen(kind);
+                    Self::open_extension_screen_on(&mut self.pages, kind, replace, modal);
                 }
                 plx_screens::registry::ExtensionAction::CloseScreen => {
-                    unwind_extension_screens(&mut self.pages);
+                    unwind_extension_screens(&mut self.pages, false);
                 }
                 plx_screens::registry::ExtensionAction::ResumePendingPlay => {
-                    unwind_extension_screens(&mut self.pages);
+                    unwind_extension_screens(&mut self.pages, true);
                     if matches!(self.pages.top_arg(), Some(AppArg::Extension(_)))
                         || self.pages.nav.tabs.stack.transition.in_flight()
                     {

@@ -295,10 +295,12 @@ fn lift_dys(
     // below Low sits under Low, so it ends at Low's limit) and, while a section is open, by the rise
     // that clears it, unless the group's own top would then cross the safe area (it overlaps the
     // section instead, at its own size). The one shared delta is the same for every region that moves.
+    // A boxed caption also rises by its box's padding below the line box (`TextStyle::box_lift`), so the
+    // box ends where an unboxed caption's line box would.
     let position = style.position;
     let height = (moving_bottom(regions, dys).unwrap_or(top) - top) as f32;
-    let rise = HudBand::clear_rise(band.rise_for(position), band.rest_limit(position), height);
-    let lift = (band.lift_for(position) + rise).min(top.max(0) as f32);
+    let rise = HudBand::clear_rise(band.rise_for(position), band.rest_limit(position) - style.box_lift(), height);
+    let lift = (band.lift_for(position) + style.box_lift() + rise).min(top.max(0) as f32);
     for dy in dys.iter_mut().filter(|d| **d != 0.0) {
         *dy = -lift;
     }

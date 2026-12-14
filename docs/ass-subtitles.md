@@ -23,14 +23,16 @@ Subtitles menu's Color page reads to dim the colours that would do nothing.
 
 Embedded TEXT tracks (SubRip, WebVTT, mov_text, SAMI and the other text codecs) render through the same
 libass worker. They have no header in the file, so `player::ass_source` synthesizes one
-(`player::text_ass::header`) from the viewer's size, position and colour picks and keeps each cue as it arrived;
+(`player::text_ass::header`) from the viewer's size, position, colour, edge and background picks and keeps each cue as it arrived;
 `player::text_ass::convert` turns the cue's text into an ASS event body in the track's dialect (italic,
 bold, underline, colour and `{\an}` placement honoured, everything else shown as plain text; a SubRip
 `<font color>` that is plain white is the file's default ink spelled out, so it is dropped and the viewer's colour pick applies). Such a
 source has `Origin::Text`: it renders into the full 1920x1080 logical screen, not the video viewport,
-and the screen lifts its bottom-anchored cues clear of the transport. A change of the size, position, font or colour
-pick (a gray tone is a draw-time tint, so only a colour counts) re-synthesizes the header of the selected track lazily (the revision bumps once; the renderer swaps
-the track in place). The track's events are a newest-wins view of the cues: a cue's end is clipped to
+and the screen lifts its bottom-anchored cues clear of the transport. A change of the size, position, font, colour,
+edge or background pick (a gray tone is a draw-time tint, so only a colour counts) re-synthesizes the header of the selected track lazily (the revision bumps once; the renderer swaps
+the track in place). The edge pick is the style's Outline and Shadow, and a background pick makes the style a
+`BorderStyle=4` box in its BackColour, padded through its Shadow field (`text_style::CaptionEdges`, which the
+Subtitle style page's sample reads too; `docs/playback-settings.md`). The track's events are a newest-wins view of the cues: a cue's end is clipped to
 the start of the next cue of the same alignment class, so an overlap never leaves the old text up beside
 the new one. External SRT/VTT files take the same road: `player::sidecar` charset-decodes the file,
 `text_ass::script_from_srt`/`script_from_vtt` convert it to one script (WebVTT `line:0` puts a cue at the
@@ -299,7 +301,7 @@ drawn by a private caption renderer and now go through libass, with these delibe
 
 Unchanged by design: the text size and the 48 px line pitch, the bottom baseline at every position and
 size, the lift of bottom-anchored cues clear of the transport (200 px), the Timing capsule's position,
-newest-wins for overlapping cues of the same alignment, the outline, tone (white and the grays) and the timing offset. Authored ASS is never
+newest-wins for overlapping cues of the same alignment, the outline (the Edge setting's default), tone (white and the grays) and the timing offset. Authored ASS is never
 lifted with the transport showing. Not done: dictionary line breaking for Thai, Lao, Khmer and Myanmar
 (they break at spaces, as before), stacking of overlapping cues, and WebVTT cue settings other than
 `line:0` on a sidecar file.

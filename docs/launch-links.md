@@ -19,8 +19,9 @@ luna://com.webos.applicationManager/launch
 | `media` | optional | The version, PMS's `Media.id` (`/library/metadata/{ratingKey}` lists them under `Media[]`), as a string or a number; digits only. `play` starts that version. `open` makes it the profile's chosen version for the item, exactly as Select Version does, so the page's Play and Resume start it. |
 
 - A `media` the item does not list, a `media` on an item with a single version, and a malformed
-  `media` are all ignored: the default version plays, nothing is remembered, and an id the item
-  lacks writes `deeplink: version N is not one of rk=…'s, the default plays` to the event log.
+  `media` are all ignored: the default version plays and nothing is remembered. The event log
+  says which of the first two it was: `deeplink: version N of rk=… is not one of its versions, the
+  default plays`, or `… names no choice: it has one version, …`.
 - Unknown keys are ignored. A launch with no `plex` object is an ordinary launch, unchanged.
 - The page opens with Home alone underneath it, so BACK returns to Home.
 - A key the server does not know, a server that never appears, or a malformed `plex` object

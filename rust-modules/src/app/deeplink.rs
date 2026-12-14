@@ -932,7 +932,7 @@ pub(crate) fn perform_with_driver(
                 now,
             )
             .with_companion(arm.from_companion)
-            .with_version(arm.version),
+            .with_link_version(arm.version),
         );
     }
 }

@@ -223,20 +223,72 @@ fn an_open_link_naming_a_version_chooses_it_for_the_page() {
     plx_plex::plex::reset_servers_for_test();
 }
 
-/// An id the item does not list is not remembered: the page opens and the default version stays.
+/// An id the item does not list is not remembered: the page opens, the default version stays,
+/// and the event log says the id is not one of the item's versions.
 #[test]
 fn an_open_link_naming_a_version_the_item_lacks_chooses_nothing() {
-    let mut rig = Rig::serving(AppArg::Home, two_versions);
-    let _session = seat_version_memory();
-    let sid = rig.sid;
+    plx_base::eventlog::with_private_log(|| {
+        let mut rig = Rig::serving(AppArg::Home, two_versions);
+        let _session = seat_version_memory();
+        let sid = rig.sid;
 
-    plx_os::tv::launch::offer(&open_version_payload("777"));
-    rig.run();
-    assert!(rig.stack() == vec![AppArg::Home, AppArg::Content(ContentArg::Detail { sid, rk: KNOWN.into() })]);
-    assert_eq!(plx_media::route::chosen_version(sid, KNOWN), None);
+        plx_os::tv::launch::offer(&open_version_payload("777"));
+        rig.run();
+        assert!(rig.stack() == vec![AppArg::Home, AppArg::Content(ContentArg::Detail { sid, rk: KNOWN.into() })]);
+        assert_eq!(plx_media::route::chosen_version(sid, KNOWN), None);
+        let log = std::fs::read_to_string(plx_base::eventlog::events_log()).unwrap_or_default();
+        assert!(log.contains(&format!("deeplink: version 777 of rk={KNOWN} is not one of its versions, the default plays")),
+            "log was: {log}");
 
-    plx_media::route::unseed_memory_for_test::<plx_plex::plex::session::VersionChoiceEntry>();
-    plx_plex::plex::reset_servers_for_test();
+        plx_media::route::unseed_memory_for_test::<plx_plex::plex::session::VersionChoiceEntry>();
+        plx_plex::plex::reset_servers_for_test();
+    });
+}
+
+/// An item with no choice of versions: the id names nothing, and the log says so rather than
+/// calling it a wrong id (it may well be the item's only file).
+#[test]
+fn a_link_naming_a_version_of_an_item_without_a_choice_says_so() {
+    plx_base::eventlog::with_private_log(|| {
+        let mut rig = Rig::new(AppArg::Home);
+        let _session = seat_version_memory();
+        let sid = rig.sid;
+
+        plx_os::tv::launch::offer(&open_version_payload("501"));
+        rig.run();
+        assert!(rig.stack() == vec![AppArg::Home, AppArg::Content(ContentArg::Detail { sid, rk: KNOWN.into() })]);
+        assert_eq!(plx_media::route::chosen_version(sid, KNOWN), None);
+        let log = std::fs::read_to_string(plx_base::eventlog::events_log()).unwrap_or_default();
+        assert!(log.contains(&format!("deeplink: version 501 of rk={KNOWN} names no choice: it has one version, the default plays")),
+            "log was: {log}");
+        assert!(!log.contains("is not one of its versions"), "log was: {log}");
+
+        plx_media::route::unseed_memory_for_test::<plx_plex::plex::session::VersionChoiceEntry>();
+        plx_plex::plex::reset_servers_for_test();
+    });
+}
+
+/// A version that did not come from a link (a Watch Party room's, `with_version`) is not held to
+/// the item, logged as a link's, or remembered: only a link's `media` is checked and chosen.
+#[test]
+fn a_version_from_elsewhere_is_not_checked_as_a_links() {
+    plx_base::eventlog::with_private_log(|| {
+        let mut rig = Rig::new(AppArg::Home);
+        let _session = seat_version_memory();
+        let sid = rig.sid;
+
+        rig.bridge.bridge().metadata_run(plx_data::stores::metadata::MetadataCmd::RequestDetail { sid, rk: KNOWN.into() });
+        rig.wait = Some(input::MenuPlayAwait::for_external_launch(sid, KNOWN.into(), true, None, None, true, 0)
+            .with_version(Some(plx_plex::plex::MediaId(501))));
+        rig.run();
+        assert!(rig.stack() == vec![AppArg::Home, AppArg::Content(ContentArg::Detail { sid, rk: KNOWN.into() })]);
+        assert_eq!(plx_media::route::chosen_version(sid, KNOWN), None);
+        let log = std::fs::read_to_string(plx_base::eventlog::events_log()).unwrap_or_default();
+        assert!(!log.contains("deeplink: version"), "log was: {log}");
+
+        plx_media::route::unseed_memory_for_test::<plx_plex::plex::session::VersionChoiceEntry>();
+        plx_plex::plex::reset_servers_for_test();
+    });
 }
 
 /// Sign-in is never interrupted and no longer drops the link: it stays pending, and the stack is

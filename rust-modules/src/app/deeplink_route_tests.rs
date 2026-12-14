@@ -452,13 +452,16 @@ fn a_play_landing_behind_a_preview_checks_its_version_once() {
         assert!(rig.wait.is_some(), "premise: the landing waits behind the preview");
         preview::hold_load_for_test(false);
         rig.frames(10);
-        assert!(plx_media::route::play_pending(), "the Play never started once the engine was free");
-        let log = std::fs::read_to_string(plx_base::eventlog::events_log()).unwrap_or_default();
-        let line = format!("deeplink: version 501 of rk={KNOWN} names no choice: it has one version, the default plays");
-        assert_eq!(log.matches(&line).count(), 1, "log was: {log}");
+        let played = plx_media::route::play_pending();
+        // Cleaned up before asserting: a Play left pending is process-wide, and would fail the
+        // preview tests that run after this one.
         plx_media::route::cancel_play(&mut rig.ps);
         assert!(plx_media::route::wait_resolve_workers_for_test(std::time::Duration::from_secs(5)));
         plx_plex::plex::reset_servers_for_test();
+        assert!(played, "the Play never started once the engine was free");
+        let log = std::fs::read_to_string(plx_base::eventlog::events_log()).unwrap_or_default();
+        let line = format!("deeplink: version 501 of rk={KNOWN} names no choice: it has one version, the default plays");
+        assert_eq!(log.matches(&line).count(), 1, "log was: {log}");
     });
 }
 

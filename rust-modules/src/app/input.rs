@@ -896,6 +896,12 @@ pub(crate) unsafe fn menu_play_tick_with(
         return;
     }
     if !play_door_open(ps, pa, pages, bridge, menu_play_await, (sid, expect, stay_on_miss), expired) {
+        // The wait goes on with the version already checked, so the frames it waits through do
+        // not check and log it again.
+        if let Some(armed) = menu_play_await.as_mut() {
+            armed.version = version;
+            armed.version_from_link = false;
+        }
         return;
     }
     *menu_play_await = None;

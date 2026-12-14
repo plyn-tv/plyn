@@ -1348,10 +1348,17 @@ endif
 # and in `.claude/hooks/outbound-guard.py`'s PRIVATE_FILES — it carries a live credential.
 LAB_FILES   = $(if $(LAB),pkg/lab.json,)
 STORE_FILES = $(if $(filter 1,$(STORE)),pkg/plyn-roots.pem,)
+# The alternative subtitle typeface (the Font choice of the player's Style page and of Settings > Audio &
+# Subtitles > Subtitle style), SIL OFL 1.1, with its licence. `media::player::text_style::FontFace` names it.
+SUBTITLE_FONTS = pkg/subfont-arimo-bold.ttf pkg/OFL-subtitle-fonts.txt
+# The Subtitle style page's sample scenes (Day, Night, Dusk; 1920x1080 JPEG), read from the install
+# directory by the image source (`tex::BUNDLED_PREFIX`).
+SUBTITLE_SCENES = pkg/subscene-day.jpg pkg/subscene-night.jpg pkg/subscene-dusk.jpg
 APP_FILES = pkg/plxnative $(SENTRY_HANDLER) $(APPINFO) $(ICONS) pkg/splash.png \
             pkg/appfont.ttf pkg/appfont-bold.ttf pkg/appfont-cjk.ttf pkg/appfont-emoji.ttf pkg/OFL.txt \
             pkg/appfont-arabic.ttf pkg/appfont-arabic-bold.ttf pkg/appfont-hebrew.ttf pkg/appfont-hebrew-bold.ttf \
             pkg/le-roots.pem $(STORE_FILES) \
+            $(SUBTITLE_SCENES) $(SUBTITLE_FONTS) \
             THIRD-PARTY-NOTICES.md LICENSING.md \
             $(LAB_FILES) \
             $(FFMPEG_STAGED) $(LIBASS_STAGED)
@@ -2638,6 +2645,9 @@ check-ass: $(LIBASS_HOST_STAGED)
 	# The same library's UI text surface (ABI 4): Arabic and Hebrew runs, gfx/src/rtl.rs.
 	cd rust-modules && CARGO_INCREMENTAL=0 PLXNATIVE_APP_DIR="$(CURDIR)/pkg" PATH="$$HOME/.cargo/bin:$$PATH" \
 	  cargo +$(RUST_TOOLCHAIN) test --lib -p plx_gfx rtl:: -- --include-ignored
+	# The subtitle style page's face preview runs, through the same surface (gfx/src/caption_run.rs).
+	cd rust-modules && CARGO_INCREMENTAL=0 PLXNATIVE_APP_DIR="$(CURDIR)/pkg" PATH="$$HOME/.cargo/bin:$$PATH" \
+	  cargo +$(RUST_TOOLCHAIN) test --lib -p plx_gfx caption_run:: -- --include-ignored
 
 $(FFMPEG_HOST_INC)/libavformat/avformat.h: ci/build-ffmpeg.sh ci/deps.py ci/dependencies.json
 	HOST=1 ./ci/build-ffmpeg.sh

@@ -40,7 +40,7 @@ pub struct ScreenInputs {
     pub session: Arc<Session>,
     pub settled: bool,
     pub visible_generation: u64,
-    /// Advances only when the host publishes different screen-visible facts.
+    /// Advances only when the host publishes different screen-visible facts, except `watch_party`, which pages read each tick.
     pub revision: u64,
     pub profile: Arc<CurrentProfile>,
     pub current_server: ServerId,
@@ -60,6 +60,12 @@ pub struct ScreenInputs {
     pub allow_preview: bool,
     /// Optional host-extension row to display in Account menu and Settings root.
     pub extension_menu_row: Option<crate::registry::ExtensionMenuRow>,
+    /// What the television's own subtitle face draws, as the app read it at boot
+    /// (`plx_media::player::text_style::system_face_letters`): what the subtitle style page and the
+    /// player's Style menu say of LG Display. `None` on a host, a controlled one and before the read, and
+    /// then nothing is said of that face.
+    pub system_face: Option<plx_media::player::text_style::Drawn>,
+    pub watch_party: Arc<plx_appkit::watch_party::PartyView>,
 }
 impl Default for ScreenInputs {
     fn default() -> Self {
@@ -68,7 +74,8 @@ impl Default for ScreenInputs {
             current_server: ServerId::UNSET, servers: Default::default(), deletable: Default::default(), grants: Arc::new(GrantInputs::default()),
             grant_generation: 0, resolution_offered: false, backends: plx_media::route::BackendSet::FEED, runtime_policy: RuntimePolicy::default(), preferences: None,
             install_language: Default::default(), running_language: Default::default(), player_presentation: Default::default(),
-            allow_preview: true, extension_menu_row: None }
+            allow_preview: true, extension_menu_row: None,
+            system_face: None, watch_party: Default::default() }
     }
 }
 /// **Did a setting a page draws from move since the page last held it?** Settings changes a
@@ -111,6 +118,7 @@ impl ScreenInputs {
             && self.backends == other.backends
             && self.allow_preview == other.allow_preview
             && self.extension_menu_row == other.extension_menu_row
+            && self.system_face == other.system_face
             && self.grant_generation == other.grant_generation
             && self.profile.generation == other.profile.generation
             && self.profile.stamp == other.profile.stamp
@@ -155,6 +163,8 @@ pub(crate) fn capture_fixture() -> ScreenInputs {
         backends: plx_media::route::BackendSet::FEED,
         allow_preview: true,
         extension_menu_row: None,
+        system_face: None,
+        watch_party: Default::default(),
         preferences: crate::registry::captions::TEST_UNDER_POSTERS.with(|cell| cell.get()).map(|setting|
             session::ProfilePrefs { under_posters: Some(setting), ..Default::default() }) }
 }
@@ -181,4 +191,18 @@ pub(crate) fn no_driver_fixture() -> &'static ScreenInputs {
 #[cfg(test)]
 pub(crate) fn publication_fixture() -> &'static ScreenInputs {
     Box::leak(Box::new(capture_fixture()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_room_event_is_not_a_fact_the_settings_pages_rebuild_on() {
+        let quiet = ScreenInputs::default();
+        let party = plx_appkit::watch_party::PartyView { code: "K7M-Q2X".to_owned(), ..Default::default() };
+        let room = ScreenInputs { watch_party: Arc::new(party), ..ScreenInputs::default() };
+        assert_eq!(quiet.session_key(), room.session_key());
+        assert!(quiet.same_facts(&room), "Preferences and the pickers rebuild, and snap their scroll, on same_facts");
+    }
 }

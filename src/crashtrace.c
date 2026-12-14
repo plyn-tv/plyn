@@ -567,10 +567,13 @@ void plx_exit_record(int status, unsigned long caller) {
         for (;;) pause();
     /* On LG webOS, `callback_RegistNativeApp` arms a 1000 ms `SDLTimer` (`callback_forceQuit`)
      * that calls `exit(1)` on webOS 4.x/5.x. When the app is already in its own teardown
-     * (`PLX_PHASE_SHUTDOWN`), park that non-main caller up to `plx_foreign_exit_park_ms` so the
-     * main thread finishes `exit_native`, `drain_scrobble` and `_exit(0)` cleanly. If teardown
+     * (`PLX_PHASE_SHUTDOWN`) or in `exit_now`'s pre-`_exit` flushes (`PLX_PHASE_EXITING` with
+     * `exiting == 0`), park that non-main caller up to `plx_foreign_exit_park_ms` so the main
+     * thread finishes `exit_native`, `drain_scrobble`, flushes and `_exit(0)` cleanly. If teardown
      * outlives the deadline, fall through to the full `*** EXIT` record and `exit_group`. */
-    if (__atomic_load_n(&plx_crash_phase, __ATOMIC_ACQUIRE) == PLX_PHASE_SHUTDOWN &&
+    unsigned int phase = __atomic_load_n(&plx_crash_phase, __ATOMIC_ACQUIRE);
+    if ((phase == PLX_PHASE_SHUTDOWN ||
+         (phase == PLX_PHASE_EXITING && !__atomic_load_n(&exiting, __ATOMIC_ACQUIRE))) &&
         (unsigned long)syscall(SYS_gettid) != (unsigned long)getpid()) {
         unsigned int park_ms = __atomic_load_n(&plx_foreign_exit_park_ms, __ATOMIC_RELAXED);
         if (event_fd >= 0) {
@@ -619,7 +622,7 @@ void plx_exit_record(int status, unsigned long caller) {
     if (__atomic_exchange_n(&exiting, 1, __ATOMIC_SEQ_CST)) end_process(status);
     /* Rust's `exit_now` does the same before it flushes, so a fault in these last instructions
      * is labelled the way the other ways out of the process label it (`CrashPhase::Exiting`). */
-    __atomic_store_n(&plx_crash_phase, PLX_PHASE_EXITING, __ATOMIC_RELAXED);
+    __atomic_store_n(&plx_crash_phase, PLX_PHASE_EXITING, __ATOMIC_RELEASE);
 
     /* Before `plx_crash_install` there is no sink (both descriptors are -1, so `s_write` would be a
      * no-op) and so no record: skip the formatting and the maps scan and just end. Either sink is

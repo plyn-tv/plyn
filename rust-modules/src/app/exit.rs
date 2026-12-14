@@ -59,7 +59,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 /// Whether the application gave back every native resource it held before it returned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Release {
-    /// The teardown ran to its end and released the window and the GL context.
+    /// The teardown ran to its end and called `Surface::quit` (releasing the window and GL context
+    /// on platforms that own their teardown, or leaving `SDL_Quit` to the platform's close handler
+    /// on `SdlQuit::FirmwareOnClose`).
     Complete,
     /// Something is still held: a native worker is inside firmware, or the boot refused before any
     /// teardown ran. Nothing may be released under it, and a host treats process exit as the

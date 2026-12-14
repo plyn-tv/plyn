@@ -223,7 +223,7 @@ fn an_open_link_naming_a_version_chooses_it_for_the_page() {
     plx_plex::plex::reset_servers_for_test();
 }
 
-/// An id the item does not list is not remembered: the page opens, the default version stays,
+/// An id the item does not list is not remembered: the page opens, no version is chosen,
 /// and the event log says the id is not one of the item's versions.
 #[test]
 fn an_open_link_naming_a_version_the_item_lacks_chooses_nothing() {
@@ -237,7 +237,7 @@ fn an_open_link_naming_a_version_the_item_lacks_chooses_nothing() {
         assert!(rig.stack() == vec![AppArg::Home, AppArg::Content(ContentArg::Detail { sid, rk: KNOWN.into() })]);
         assert_eq!(plx_media::route::chosen_version(sid, KNOWN), None);
         let log = std::fs::read_to_string(plx_base::eventlog::events_log()).unwrap_or_default();
-        assert!(log.contains(&format!("deeplink: version 777 of rk={KNOWN} is not one of its versions, the default plays")),
+        assert!(log.contains(&format!("deeplink: version 777 of rk={KNOWN} is not one of its versions, ignored")),
             "log was: {log}");
 
         plx_media::route::unseed_memory_for_test::<plx_plex::plex::session::VersionChoiceEntry>();
@@ -259,7 +259,7 @@ fn a_link_naming_a_version_of_an_item_without_a_choice_says_so() {
         assert!(rig.stack() == vec![AppArg::Home, AppArg::Content(ContentArg::Detail { sid, rk: KNOWN.into() })]);
         assert_eq!(plx_media::route::chosen_version(sid, KNOWN), None);
         let log = std::fs::read_to_string(plx_base::eventlog::events_log()).unwrap_or_default();
-        assert!(log.contains(&format!("deeplink: version 501 of rk={KNOWN} names no choice: it has one version, the default plays")),
+        assert!(log.contains(&format!("deeplink: version 501 of rk={KNOWN} names no choice: it offers none, ignored")),
             "log was: {log}");
         assert!(!log.contains("is not one of its versions"), "log was: {log}");
 
@@ -460,7 +460,7 @@ fn a_play_landing_behind_a_preview_checks_its_version_once() {
         plx_plex::plex::reset_servers_for_test();
         assert!(played, "the Play never started once the engine was free");
         let log = std::fs::read_to_string(plx_base::eventlog::events_log()).unwrap_or_default();
-        let line = format!("deeplink: version 501 of rk={KNOWN} names no choice: it has one version, the default plays");
+        let line = format!("deeplink: version 501 of rk={KNOWN} names no choice: it offers none, ignored");
         assert_eq!(log.matches(&line).count(), 1, "log was: {log}");
     });
 }

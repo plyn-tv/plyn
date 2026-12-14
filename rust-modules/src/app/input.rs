@@ -680,9 +680,10 @@ pub(crate) unsafe fn menu_play_tick(
 }
 
 /// A launch link's version (`media`), held to the item that landed as `expect`: an id it does not
-/// list, or any id on an item without a choice of versions, names nothing and the default plays,
-/// so a wrong id is never remembered as this profile's choice; the event log says which. A version
-/// from elsewhere (a Watch Party room's, `from_link` false) passes as it is.
+/// list, or any id on an item without a choice of versions, names nothing and is dropped (the item
+/// starts as its Play would), so a wrong id is never remembered as this profile's choice; the event
+/// log says which. A version from elsewhere (a Watch Party room's, `from_link` false) passes as it
+/// is.
 pub(crate) fn link_version_kept(
     bridge: &super::bridge::Bridge,
     expect: &str,
@@ -699,8 +700,8 @@ pub(crate) fn link_version_kept(
             .and_then(|d| d.versions_known(expect))
             .map_or((false, false), |versions| (true, versions.iter().any(|v| v.id == media)));
         if !listed {
-            let why = if choice { "is not one of its versions" } else { "names no choice: it has one version" };
-            plx_base::eventlog::log(&format!("deeplink: version {} of rk={expect} {why}, the default plays", media.0));
+            let why = if choice { "is not one of its versions" } else { "names no choice: it offers none" };
+            plx_base::eventlog::log(&format!("deeplink: version {} of rk={expect} {why}, ignored", media.0));
         }
         listed
     })

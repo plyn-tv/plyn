@@ -12,9 +12,10 @@
 //! - `action` (optional): `open` (the default) lands on the item's detail page; `play` starts it
 //!   where Resume would. Anything else is `open`.
 //! - `media` (optional): the version to use, PMS's `Media.id` (a string or a number, digits only).
-//!   `play` starts that version; `open` makes it this profile's chosen version for the item, as
-//!   Select Version does, so the page's Play and Resume start it. An id the item does not have, an
-//!   item with one version, or a malformed value is ignored: the default version plays.
+//!   `play` starts that version, which (as any play of a named version does) makes it this
+//!   profile's chosen version for the item; `open` only chooses it, as Select Version does. Either
+//!   way the page's Play and Resume start it from then on. An id the item does not have, an item
+//!   with no choice of versions, or a malformed value is ignored: the item starts as its Play would.
 //! - Companion remote-control launches (`Link::for_companion_play`) additionally carry optional
 //!   `offset_ns` (explicit start/resume override), `play_queue_id` (server PlayQueue adoption),
 //!   `preflight` (`TransientPreflight` for an unknown server reachable over HTTPS `/identity`
@@ -1020,7 +1021,7 @@ mod tests {
         assert_eq!(p(r#"{"ratingKey":"9","action":"play","media":"502"}"#), with(Some(502)));
         assert_eq!(p(r#"{"ratingKey":"9","action":"play","media":502}"#), with(Some(502)));
         assert_eq!(p(r#"{"ratingKey":"9","action":"play","media":" 7 "}"#), with(Some(7)));
-        // A malformed version is not a malformed link: the default version plays.
+        // A malformed version is not a malformed link: the version is ignored.
         for bad in [r#""""#, r#""5a""#, r#""+5""#, "0", "-3", "1.5", r#""99999999999999999999""#, "null", "[1]"] {
             assert_eq!(p(&format!(r#"{{"ratingKey":"9","action":"play","media":{bad}}}"#)), with(None), "{bad}");
         }

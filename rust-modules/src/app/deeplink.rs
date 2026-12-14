@@ -216,7 +216,7 @@ pub(crate) fn parse(raw: &str) -> Parsed {
 }
 
 /// A link's `media`: a positive whole number, written as a number or as a string of digits.
-/// Anything else names no version, and the item's default plays.
+/// Anything else names no version: the item starts as its Play would.
 fn media_id(v: &serde_json::Value) -> Option<plx_plex::plex::MediaId> {
     let id = match v {
         serde_json::Value::String(s) => {

@@ -86,13 +86,11 @@ STORE_ID = "tv.plyn.webos"
 STORE_TITLE = "Plyn"
 STORE_DESCRIPTION = "Native client for Plex"
 STORE_ACG = [
-    "database.operation",
-    "securitykey.operation",
-    "deviceinfo.query",
     "application.launcher",
-    "audio.query",
+    "database.operation",
+    "deviceinfo.query",
     "displaypanel.query",
-    "network.query",
+    "securitykey.operation",
     "settings.query",
     "systemconfig.query",
 ]

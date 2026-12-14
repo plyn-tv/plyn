@@ -254,10 +254,6 @@ RELEASE_LEGITIMATE_TRIGGER_NAMES = {
     # C shim's private logs; `plxnative-diag.log` is the storage worker's group-readable snapshot.
     "plxnative-events.log", "plxnative-crash.log", "plxnative-stderr.log",
     "plxnative-diag.log",
-    # The remote-key FIFO (`remote.rs`) is a shipped PRODUCTION feature, not a dev trigger, even
-    # though `DIAG` also lists it (so that its presence does not suppress the who's-watching
-    # picker the way an actual trigger file would).
-    "plxnative-remote",
     # `ui/rec.rs:65`'s erasure list — a STABLE/nightly install deletes these leftovers from a
     # devtriggers install that shared the same system `/tmp` (AGENTS.md: `/tmp` is shared across
     # installs in both jail profiles). Deleting a name is not carrying its trigger surface.
@@ -1447,6 +1443,21 @@ if binary.exists():
         check(not store_hits,
               f"the {PACKAGED_ID} binary carries zero store symbols"
               + (f" (found {', '.join(store_hits)})" if store_hits else ""))
+    # Internal-only LS2 probe (`com.webos.applicationManager/getForegroundAppInfo`) is gated on
+    # `devtriggers`; assert it is absent from every RELEASE / unattended build.
+    RELEASE_FORBIDDEN_LS2 = (b"getForegroundAppInfo",)
+    if BUILD == "release" or IS_STABLE or IS_NIGHTLY or IS_STORE:
+        ls2_hits = [s.decode() for s in RELEASE_FORBIDDEN_LS2 if s in blob]
+        check(not ls2_hits,
+              f"the {PACKAGED_ID} binary carries no dev-only LS2 probe URIs"
+              + (f" (found {', '.join(ls2_hits)})" if ls2_hits else ""))
+    # Store builds (`tv.plyn.webos`) must not carry Homebrew Channel / root jailer repair surfaces.
+    STORE_FORBIDDEN_STRINGS = (b"org.webosbrew", b"/usr/bin/jailer")
+    if IS_STORE:
+        hbc_hits = [s.decode() for s in STORE_FORBIDDEN_STRINGS if s in blob]
+        check(not hbc_hits,
+              f"the {PACKAGED_ID} store binary carries zero Homebrew/root repair strings"
+              + (f" (found {', '.join(hbc_hits)})" if hbc_hits else ""))
     if BUILD == "release":
         check(not dev_hits, "the packaged binary is a RELEASE build (no dev triggers compiled in)"
                             + (f" (found {', '.join(dev_hits)})" if dev_hits else ""))

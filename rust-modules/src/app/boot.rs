@@ -1365,7 +1365,10 @@ pub(crate) unsafe fn construct(
     // deferred press's liveness beat, and nothing else since phase 12).
     let modal_repeat = RepeatGate::IDLE;
     let marker_tried = false; // dev: the /tmp/plxnative-marker jump has been resolved
-    let player = plx_media::player::machine::Player::new();
+    let mut player = plx_media::player::machine::Player::new();
+    if !plx_os::tv::native_video::repair_supported() {
+        player.repair = plx_media::player::machine::RepairAttempt::unavailable();
+    }
     // The token stops being an argument here and becomes a field. `PlayerAdapter::new` CONSUMES
     // it, so the adapter is the only thing in the process that holds one, and a `&mut` to it is
     // what every native-session call now asks for. See `player::adapter`.

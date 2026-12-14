@@ -4611,6 +4611,7 @@ pub fn art_wash_split(r: Rect, art: Rect) -> Option<(Rect, [Option<Rect>; 4])> {
 #[path = "widgets_channel_tile.rs"]
 pub mod channel_tile;
 
+/// The Watch Party room button beside the profile chip, drawn only while the party is in a room.
 #[path = "widgets_room_button.rs"]
 pub mod room_button;
 

@@ -1,3 +1,9 @@
+//! **The Watch Party room button**, beside the profile chip while the party is in a room. The app
+//! supplies what it shows ([`RoomRead`], through `ChromeSnapshot::set_room`); its unfurl is
+//! [`StripRender`](super::StripRender)'s `room_expand`, stepped beside the chip's off the same
+//! [`TopFocus`](super::TopFocus). At rest it is the group glyph with the head count on a plate at its
+//! top-right corner, from two people up; focused, "N in room" unfurls in the plate's place.
+
 use std::ffi::CStr;
 use std::os::raw::c_int;
 

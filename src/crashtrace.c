@@ -50,6 +50,8 @@
 extern volatile unsigned int plx_crash_phase;
 /* CLOCK_MONOTONIC at install, for the record's uptime. -1 until `plx_crash_install` ran. */
 static volatile long install_mono_secs = -1;
+/* How long a non-main foreign `exit()` parks while `plx_crash_phase == PLX_PHASE_SHUTDOWN`. */
+volatile unsigned int plx_foreign_exit_park_ms = 10000;
 
 /* ---------------------------------------------------------------------------------------------
  * The tracer proper.
@@ -559,6 +561,57 @@ static void end_process(int status) {
 }
 
 void plx_exit_record(int status, unsigned long caller) {
+#if defined(__linux__)
+    /* Never interleave with a fatal crash record already in flight on another thread. */
+    if (crashing)
+        for (;;) pause();
+    /* On LG webOS, `callback_RegistNativeApp` arms a 1000 ms `SDLTimer` (`callback_forceQuit`)
+     * that calls `exit(1)` on webOS 4.x/5.x. When the app is already in its own teardown
+     * (`PLX_PHASE_SHUTDOWN`), park that non-main caller up to `plx_foreign_exit_park_ms` so the
+     * main thread finishes `exit_native`, `drain_scrobble` and `_exit(0)` cleanly. If teardown
+     * outlives the deadline, fall through to the full `*** EXIT` record and `exit_group`. */
+    if (__atomic_load_n(&plx_crash_phase, __ATOMIC_ACQUIRE) == PLX_PHASE_SHUTDOWN &&
+        (unsigned long)syscall(SYS_gettid) != (unsigned long)getpid()) {
+        unsigned int park_ms = __atomic_load_n(&plx_foreign_exit_park_ms, __ATOMIC_RELAXED);
+        if (event_fd >= 0) {
+            char tname[16] = {0};
+            prctl(PR_GET_NAME, (unsigned long)tname, 0, 0, 0);
+            char line[256];
+            struct plx_sbuf b = { line, 0, sizeof line };
+            plx_s_str(&b, "\n*** EXIT deferred status=");
+            if (status < 0) plx_s_ch(&b, '-');
+            plx_s_dec(&b, status < 0 ? 0UL - (unsigned long)(long)status : (unsigned long)status);
+            plx_s_str(&b, " caller=");
+            plx_s_hex(&b, caller);
+            plx_s_str(&b, " thread=");
+            size_t k = 0;
+            for (; tname[k] && k < 15; k++) {
+                char c = tname[k];
+                int ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                         (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-';
+                plx_s_ch(&b, ok ? c : '?');
+            }
+            if (k == 0) plx_s_ch(&b, '?');
+            plx_s_str(&b, " (teardown running)\n");
+            s_write(event_fd, line, b.n);
+        }
+        struct timespec ts;
+        if (park_ms > 0 && clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+            ts.tv_sec += (time_t)(park_ms / 1000u);
+            ts.tv_nsec += (long)(park_ms % 1000u) * 1000000L;
+            if (ts.tv_nsec >= 1000000000L) {
+                ts.tv_sec += 1;
+                ts.tv_nsec -= 1000000000L;
+            }
+            for (;;) {
+                long r = syscall(SYS_clock_nanosleep, CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL);
+                if (crashing)
+                    for (;;) pause();
+                if (r == 0 || errno != EINTR) break;
+            }
+        }
+    }
+#endif
     /* The first caller owns the record and the static buffers. Any other, a second thread's exit
      * or this thread's own exit re-entered from a signal handler that interrupted the record, ends
      * at once: it never waits (waiting on the first would deadlock the re-entered case), and the

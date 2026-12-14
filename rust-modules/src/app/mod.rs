@@ -501,17 +501,23 @@ unsafe fn run_and_shutdown(app: &mut App) -> Exit {
     let bridge = app.runtime.bridge(&mut app.bridge);
     let failed = finish_recording(&mut app.rec, bridge.landgate())
         || bridge.controlled_failure().is_some();
-    // `app.glass.sources` is intentionally not cleared at exit: `App` is leaked (`app/exit.rs`),
-    // desktop's `SDL_Quit` / Tizen's EGL destroy / webOS's process end release the GL context's
-    // objects, and touching GL during teardown on webOS would overlap LG's `callback_forceQuit`.
-    app.theme_music.shutdown();
-    // Take ONE SDL tick snapshot before the first step that can wait (`watch_party_leave_for_exit`):
-    // LG's `callback_forceQuit` zeroes SDL's `ticks_started` unsynchronised during `SDL_Quit_REAL`,
-    // so after this point teardown advances ticks from `plx_base::clock::vclock_ms` and sleeps with
-    // `std::thread::sleep`.
+    // Take ONE SDL tick snapshot before any teardown step that can wait (`theme_music.shutdown`,
+    // `watch_party_leave_for_exit`): LG's `callback_forceQuit` zeroes SDL's `ticks_started`
+    // unsynchronised during `SDL_Quit_REAL`, so after this point teardown advances ticks from
+    // `plx_base::clock::vclock_ms` and sleeps with `std::thread::sleep`.
     let base_tick = clock::now();
     let base_vclock = plx_base::clock::vclock_ms();
     let exit_ms = || base_tick.wrapping_add(plx_base::clock::vclock_ms().wrapping_sub(base_vclock));
+    // `app.glass.sources` is intentionally not cleared at exit: `App` is leaked (`app/exit.rs`),
+    // desktop's `SDL_Quit` / Tizen's EGL destroy / webOS's process end release the GL context's
+    // objects, and touching GL during teardown on webOS would overlap LG's `callback_forceQuit`.
+    // On `SdlQuit::FirmwareOnClose` (LG webOS), stop playback without joining the audio worker's
+    // `SDL_CloseAudioDevice` / `SDL_QuitSubSystem(AUDIO)` so it cannot overlap `callback_forceQuit`.
+    if app.platform.shell.sdl().quit == plx_shell_sdl::SdlQuit::App {
+        app.theme_music.shutdown();
+    } else {
+        app.theme_music.stop_immediate();
+    }
     app.runtime.bridge(&mut app.bridge).watch_party_leave_for_exit(exit_ms, || {
         std::thread::sleep(std::time::Duration::from_millis(
             u64::from(plx_machine::motion::report::IDLE_POLL_MS),

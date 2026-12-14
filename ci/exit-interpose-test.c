@@ -111,8 +111,13 @@ static void run_child_with_mode(const char *library, int event_fd, int crash_fd,
         _exit(98);
     }
     if (mode == 1) {
-        /* Give the foreign thread time to hit `exit(7)` and park, then finish main teardown. */
-        usleep(150000);
+        /* Wait until the foreign thread has written its deferred line to `event_fd` (bounded 5 s),
+         * then finish main teardown with `_exit(0)` instead of relying on a fixed sleep. */
+        struct stat st;
+        for (int i = 0; i < 1000; i++) {
+            if (fstat(event_fd, &st) == 0 && st.st_size > 0) break;
+            usleep(5000);
+        }
         const char marker[] = "MAIN_TEARDOWN_DONE\n";
         ssize_t ignored = write(event_fd, marker, sizeof(marker) - 1);
         (void)ignored;

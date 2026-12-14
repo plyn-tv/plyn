@@ -540,7 +540,7 @@ something.
   evidence: the C1's `kisscurl-koli` limits Opus to stereo, and records that Vorbis is refused; a row
   may also declare the Dolby Vision splitter IDR-first (`jhericurl-jervisbay`, webOS 5.5.0-19), which
   takes no audio away and is not skipped by `nativeaudiowide`),
-  minus the refusals this install learned. Auto's own stereo ceiling for Opus
+  minus the refusals this launch learned. Auto's own stereo ceiling for Opus
   (`OPUS_AUTO_MAX_CHANNELS`) stays as it is; the rows add a ceiling Force Direct Play also holds
   (`Caps::forced_feeds_audio_track`). FLAC, ALAC and LPCM (and DTS when app-decoded under `AppLossy`) are not native: the app decodes them and feeds PCM
   (`ff_pcm.rs`, `devcaps::APP_DECODED`), so a PCM or non-1x speed Load never publishes `native_audio::fed()` or raises the NAMED refusal below
@@ -561,7 +561,7 @@ something.
   unmeasured row is measured. A row is DECODED IN THE APP only where it is in force
   (`Caps::app_decodes_lossy_track`, the one answer): the trigger puts every lossy row in force (even where the set has the
   decoder); otherwise Force Direct Play has no native path for the track on a set without a DTS row (webOS 10+, or a refusal
-  the install learned) AND the track has at most two channels, or the recovery rung below put the codec in force (`Caps::with_app_lossy_for`).
+  learned in this launch) AND the track has at most two channels, or the recovery rung below put the codec in force (`Caps::with_app_lossy_for`).
   **The app never mixes a source of more than two channels down to stereo by default** (owner decision 2026-10-28;
   D1(b) and D2 as amended). `devcaps::app_decode_mixes_down(channels)` (channels outside 1..=2, so an unknown
   width counts too) is the ONE predicate, `Caps::app_may_mix_down` its gate, and both the planner and the recovery
@@ -703,7 +703,7 @@ something.
   transcode, and a resolve-time `PlayVerdict::Server` refusal, are not covered;
   (7) the read-out.
   The facet and both-facets rungs together are bounded by `MAX_RECOVERY_FLIGHTS` (2) per request, the facet rung runs once, and the
-  rollback is not counted. A facet `start` already lacks (`start.without(facet) == start`: a stored
+  rollback is not counted. A facet `start` already lacks (`start.without(facet) == start`: a learned
   refusal that `devcaps::start_caps` took out of `start`) narrows nothing and gets no flight, so a
   conversion that is still refused cannot loop; a refused conversion dispatch goes on to the next rung
   too (HLS for a cold Auto Original, else for a source of at most two channels the app decode and then the manual encode when earned, for a surround source the manual encode when earned and then the app decode, else the read-out), and a refused rollback is terminal. The viewer

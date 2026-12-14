@@ -2293,6 +2293,7 @@ mod flight_tests {
         /// A playing transcode `rig-1` on a loopback server whose `/decision` takes `delay`, and
         /// an Engine streaming it.
         pub(super) fn new(delay_ms: u64) -> Rig {
+            plx_plex::plex::session::clear_learned_audio_refusals();
             let mut ps = crate::route::PlaybackSession::IDLE;
             let flight = FlightRig::start(&mut ps, Duration::from_millis(delay_ms));
             Rig::on(ps, flight)
@@ -2421,6 +2422,7 @@ mod flight_tests {
             FEED_TX.reset();
             plx_play_feed::native_audio::reset();
             plx_play_feed::side_reader::set_active_for_test(false);
+            plx_plex::plex::session::clear_learned_audio_refusals();
             crate::route::reset_player_control_for_test(crate::route::idle_session_for_test());
         }
     }

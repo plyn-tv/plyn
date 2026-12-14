@@ -11583,8 +11583,8 @@ fn playback_preview_with_capability<'d>(
     let mode = direct_play_mode();
     // The facts row is a read-out of what the device would do NOW, with no attempt behind it, so it
     // is a start edge of its own: the value a play started this moment would begin on (the boot
-    // snapshot less the install's stored refusals), read once here and passed down to every gate it
-    // asks. With no stored row in force it is the boot `Arc` itself: one `peek()`, no clone.
+    // snapshot less this launch's in-memory learned refusals), read once here and passed down to
+    // every gate it asks. With no learned row in force it is the boot `Arc` itself, with no clone.
     let caps = plx_os::devcaps::start_caps(&plx_plex::plex::session::applied_audio_refusals());
     let dv_mode = dolby_vision_mode();
     let dv_probed = capability.unwrap_or_else(plx_os::devcaps::dv::capability);

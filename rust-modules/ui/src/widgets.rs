@@ -3313,8 +3313,6 @@ pub fn profile_chip_with(p: Painter, data: ProfileChipRead<'_>, chip_expand: f32
     profile_chip_on(p, data, chip_expand, bar_material, None);
 }
 
-/// [`profile_chip_with`] on a chosen ground for its capsule: `stand` is what the chip is lifted over
-/// ([`lift_profile_chip`]), `None` the live tab-strip glass.
 fn band_capsule(p: Painter, cap: Rect, bar_material: Option<plx_gfx::gfx::GlassFace>, stand: Option<LiftGround>) {
     if !glass_capsule(p, cap, 1.0, bar_material, stand) {
         p.rect_sheened(
@@ -3330,6 +3328,8 @@ fn band_label_alpha(e: f32) -> f32 {
     ((e - 0.55) / 0.45).clamp(0.0, 1.0)
 }
 
+/// [`profile_chip_with`] on a chosen ground for its capsule: `stand` is what the chip is lifted over
+/// ([`lift_profile_chip`]), `None` the live tab-strip glass.
 fn profile_chip_on(
     p: Painter,
     data: ProfileChipRead<'_>,

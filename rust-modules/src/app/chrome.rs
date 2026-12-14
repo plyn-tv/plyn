@@ -281,7 +281,7 @@ impl ChromeSnapshot {
         out.push(StripMember::new(widgets::TAB_KEY_CHIP, widgets::CHIP_FRAME));
         if self.room.is_some() {
             let chip = widgets::chip_cap(chip_expand.clamp(0.0, 1.0), self.name_w);
-            out.push(StripMember::new(widgets::TAB_KEY_ROOM, room_button::room_cap(chip, 0.0, 0.0)));
+            out.push(StripMember::new(widgets::TAB_KEY_ROOM, room_button::room_frame(chip)));
         }
         widgets::tab_members(&self.widths, &self.keys, selected, self.focus(focus), scroll, out);
     }
@@ -648,11 +648,11 @@ mod tests {
         let mut expected = vec![widgets::TAB_KEY_CHIP, widgets::TAB_KEY_ROOM];
         expected.extend(&outside[1..]);
         assert_eq!(inside.iter().map(|m| m.elem).collect::<Vec<_>>(), expected);
-        assert_eq!(inside[1].drawn, room_button::ROOM_CAP_REST);
+        assert_eq!(inside[1].drawn, room_button::room_frame(widgets::chip_cap(0.0, 0.0)));
         assert_eq!(snapshot.focus(at(widgets::TAB_KEY_ROOM)), TopFocus::Room);
         let unfurled = elems(&snapshot, 1.0);
         let chip = widgets::chip_cap(1.0, snapshot.name_w);
-        assert_eq!(unfurled[1].drawn, room_button::room_cap(chip, 0.0, 0.0), "the button rides right of the unfurled chip");
+        assert_eq!(unfurled[1].drawn, room_button::room_frame(chip), "the button rides right of the unfurled chip");
         assert!(unfurled[1].drawn.x > inside[1].drawn.x);
         assert!(snapshot.set_room(Some(4), measure), "someone came in");
         assert!(snapshot.set_room(None, measure), "leaving is a change");

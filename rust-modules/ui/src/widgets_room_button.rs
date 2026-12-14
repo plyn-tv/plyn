@@ -27,6 +27,11 @@ pub const fn room_cap(chip: Rect, e: f32, label_w: f32) -> Rect {
     Rect::new(chip.x + chip.w + BAND_AIR, chip.y, band_cap_w(e, label_w), BAND_CAP_CLOSED)
 }
 
+pub const fn room_frame(chip: Rect) -> Rect {
+    let cap = room_cap(chip, 0.0, 0.0);
+    Rect::new(cap.x + TAB_TRACK_PAD, cap.y + TAB_TRACK_PAD, CHIP_D, CHIP_D)
+}
+
 pub fn count_plate_w(count_w: f32) -> f32 {
     (count_w + 2.0 * COUNT_PLATE_PAD).max(COUNT_PLATE_H)
 }
@@ -47,7 +52,7 @@ pub fn draw(p: Painter, room: RoomRead<'_>, chip: Rect, room_expand: f32, bar_ma
     let e = room_expand.clamp(0.0, 1.0);
     let cap = room_cap(chip, e, room.label_w);
     band_capsule(p, cap, bar_material, None);
-    let glyph = Rect::new(cap.x + TAB_TRACK_PAD, cap.y + TAB_TRACK_PAD, CHIP_D, CHIP_D).inset(GLYPH_INSET);
+    let glyph = room_frame(chip).inset(GLYPH_INSET);
     crate::icons::draw(p, crate::icons::Icon::Group, glyph, theme::TEXT_PRIMARY);
     let label_a = if room.label_w > 0.0 { band_label_alpha(e) } else { 0.0 };
     if label_a > 0.004 {
@@ -93,6 +98,11 @@ mod tests {
         assert_eq!(room_cap(chip, 1.0, 0.0), ROOM_CAP_REST, "no label, nothing to unfurl for");
         let named = chip_cap(1.0, 200.0);
         assert_eq!(room_cap(named, 0.0, 0.0).x, named.x + named.w + BAND_AIR, "it rides right of the unfurled chip");
+        let frame = room_frame(chip);
+        let avatar = crate::widgets::CHIP_FRAME;
+        assert_eq!((frame.y, frame.w, frame.h), (avatar.y, avatar.w, avatar.h), "its stop is a disc like the chip's");
+        assert_eq!((frame.cx(), frame.cy()), (ROOM_CAP_REST.cx(), ROOM_CAP_REST.cy()));
+        assert_eq!(room_frame(named).x, room_cap(named, 0.0, 0.0).x + TAB_TRACK_PAD);
     }
 
     #[test]

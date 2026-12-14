@@ -3053,7 +3053,7 @@ const K_CHIP: f32 = 300.0;
 /// **What in the shared top bar holds the remote.** The bar is ONE control across Home, the Library
 /// and Search, and it has three kinds of stop — the chip at the margin, the room button beside it
 /// in a Watch Party room, and a pill of the centred strip — so a screen answers with one value
-/// instead of with booleans that could all say yes. [`StripRender::update`] takes it, which is what makes every screen animate both stops
+/// instead of with booleans that could all say yes. [`StripRender::update`] takes it, which is what makes every screen animate every stop
 /// by construction (the same argument that put the strip's scroll and its capsules there).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TopFocus {
@@ -7180,7 +7180,8 @@ pub const TOP_BAR_BOTTOM: f32 = TOP_BAR_Y + TAB_PILL_H + TAB_TRACK_PAD; // 130
 /// context margin, exactly as the season tabs use their advance.
 const TAB_GAP: f32 = 16.0;
 /// How wide the pill strip may grow before it starts scrolling. The row stays CENTERED, but it
-/// must never reach the profile chip (a focus stop of its own at `MARGIN_X`) NOR the bar's clock
+/// must never reach the profile chip (a focus stop of its own at `MARGIN_X`) or the room button's
+/// rest after it, which it clears in and out of a room so a room never moves it, NOR the bar's clock
 /// at the other end, so the viewport is the screen less a symmetric clearing margin (the wider of
 /// the two ends' needs, [`TAB_SIDE_CLEAR`]), less the track's own inset on both ends. The
 /// track stays glass while the pills scroll inside it ([`tab_glass_on`]): the width never decides
@@ -7204,9 +7205,10 @@ pub const TOP_BAR_CLOCK_SIZE: c_int = theme::size::BODY;
 /// language that words it longest, Spanish and Catalan "12:00 p. m." (U+202F around the "p. m."),
 /// measured at 146 with the shipped `appfont.ttf` across all 13 shipped languages (English 129,
 /// Portuguese 141; a 24-hour face is 80). Digits share one advance, so the hour and minute never
-/// change it. The strip's viewport is solved against this ([`TAB_CLOCK_CLEAR`]): the face is never
+/// change it. The strip's viewport keeps clear of this ([`TAB_CLOCK_CLEAR`]): the face is never
 /// elided and never left out. A face measured wider than this in a future language moves this
-/// constant and, with it, where the strip starts to scroll.
+/// constant and, once the clock's end is the wider one ([`TAB_SIDE_CLEAR`]), where the strip starts
+/// to scroll.
 pub const TOP_BAR_CLOCK_MAX_W: f32 = 146.0;
 
 /// **The clock's layout box** for a face `w` wide: its right edge on [`TOP_BAR_CLOCK_RIGHT`] and its
@@ -8053,7 +8055,9 @@ pub const CHIP_CAP_MAX: Rect = chip_cap(1.0, CHIP_NAME_MAX);
 /// **How wide a profile name the bar leaves room for — the one function that keeps the unfurled
 /// chip and the track apart.** `track_w` is the strip's track ([`tab_track_w`]), centred on the
 /// screen, so its left edge is `(SCR_W - track_w) / 2`; the capsule's right edge, [`chip_cap`] at
-/// full unfurl, is the closed circle's plus the name's gap, the name and the tail. The budget is the
+/// full unfurl, is the closed circle's plus the name's gap, the name and the tail. In a Watch Party
+/// room (`in_room`) the room button rides after the chip, so its rest
+/// ([`room_button::ROOM_CAP_REST`]) stands in for the closed circle. The budget is the
 /// name width that leaves [`BAND_AIR`] between the two, capped at [`CHIP_NAME_MAX`] — and `0` when
 /// that room is under [`CHIP_NAME_MIN`], where the chip shows no name and its capsule stays the
 /// closed circle (see [`chip_cap`]).
@@ -8063,7 +8067,7 @@ pub const CHIP_CAP_MAX: Rect = chip_cap(1.0, CHIP_NAME_MAX);
 /// flat capsule: the owner's Belarusian strip (679 px once the Watchlist mark joined the bar) lost
 /// the glass for 7 px. The bar gains entries and its labels vary by language, so its width must
 /// never decide its material, and the clearance moved to the one party whose width is user data
-/// anyway. A 679 px track leaves 394.5 px of room, so the shipped bar keeps the whole 320; the
+/// anyway. Outside a room, a 679 px track leaves 394.5 px of room, so the shipped bar keeps the whole 320; the
 /// budget bites once the room falls under `CHIP_NAME_MAX`, past an 828 px track, and is `0` under
 /// `CHIP_NAME_MIN`, past 1300 px, both short of [`TAB_VIEW_MAX`]: one more pill wider than 133 px
 /// on today's widest strip is already in that range, so a change to the strip can shorten the

@@ -146,4 +146,41 @@ mod tests {
         let run = capture_runs(|| draw(Painter::recording(), ROOM, chip_cap(0.0, 0.0), 1.0, None)).remove(0);
         assert_eq!((run.size, run.bold, run.at.x), (LABEL_SIZE, true, ROOM_CAP_REST.x + TAB_TRACK_PAD + CHIP_D + CHIP_NAME_GAP));
     }
+
+    #[test]
+    fn the_unfurl_asks_for_a_frame_while_it_moves_and_none_once_it_lands() {
+        use crate::widgets::{StripRender, TabFace, TabLabels, TopFocus};
+        use plx_machine::motion::report;
+        let _serial = plx_base::testlock::serial();
+        let dt = 1.0 / 60.0;
+        let faces = [TabFace::Label("Home".into()), TabFace::Label("Movies".into())];
+        let labels = TabLabels { generation: 1, faces: &faces };
+        let run = |strip: &mut StripRender, focus: TopFocus, target: f32| {
+            let (mut moving, mut quiet_at) = (0, None);
+            for frame in 0..600 {
+                report::frame_begin(dt);
+                strip.update(labels, 0, focus, dt);
+                if report::page_moving() {
+                    assert_eq!(frame, moving, "frame {frame}: a frame asked for after the bar had gone quiet");
+                    moving += 1;
+                } else if quiet_at.is_none() {
+                    quiet_at = Some(strip.room_expand_pos());
+                }
+            }
+            let quiet_at = quiet_at.expect("the bar goes quiet");
+            assert!((quiet_at - target).abs() < 0.01, "it went quiet at {quiet_at}, short of {target}");
+            moving
+        };
+        let mut strip = StripRender::new();
+        for _ in 0..600 {
+            report::frame_begin(dt);
+            strip.update(labels, 0, TopFocus::Away, dt);
+        }
+        assert_eq!(run(&mut strip, TopFocus::Away, 0.0), 0, "premise: a settled bar asks for nothing");
+        let opening = run(&mut strip, TopFocus::Room, 1.0);
+        assert!(opening > 5, "the unfurl asked for {opening} frames");
+        assert_eq!(run(&mut strip, TopFocus::Room, 1.0), 0, "an unfurled button held in focus asks for nothing");
+        let folding = run(&mut strip, TopFocus::Away, 0.0);
+        assert!(folding > 5, "the fold asked for {folding} frames");
+    }
 }

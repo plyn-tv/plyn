@@ -2001,7 +2001,8 @@ impl Bridge<'_> {
         }
         let labels = self.retained.chrome.labels();
         let chrome_focus = self.retained.chrome.focus(focus);
-        self.retained.strip.room_waiting(self.retained.chrome.room_waiting());
+        let bar_shown = d.bar_presented(self.navigation_presentation(&d.nav)).is_some();
+        self.retained.strip.room_waiting(bar_shown && self.retained.chrome.room_waiting());
         self.retained.strip.update(labels, selected, chrome_focus, dt);
         glass.step_tab_band(dt);
         self.publish_strip(d, selected);

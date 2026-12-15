@@ -110,6 +110,31 @@ fn a_room_that_drops_draws_its_count_in_the_amber_plates_ink_and_the_bar_runs_th
 }
 
 #[test]
+fn a_reconnecting_rooms_fade_rests_while_the_library_has_tucked_the_bar_away() {
+    let mut w = World::movies_library("route-room-tucked", true);
+    enter_a_room(&mut w);
+    {
+        let mut bridge = w.bridge.bridge();
+        bridge.watch_party.drop_connection_for_test(1500);
+        assert!(bridge.publish_watch_party(1500), "the drop is published");
+    }
+    let age = |w: &mut World| w.bridge.bridge().retained.strip.room_wait_age();
+    step_the_bar(&mut w);
+    assert!(age(&mut w) > 0.0, "premise: the shown bar runs the fade");
+    w.climb_into_header();
+    for _ in 0..3 { w.press(Key::Down); }
+    w.frames(60);
+    assert!(w.tuck() > 0.99, "premise: the grid's rows have tucked the bar (tuck {})", w.tuck());
+    step_the_bar(&mut w);
+    assert_eq!(age(&mut w), 0.0, "a bar nobody sees runs no fade and asks for no frame");
+    for _ in 0..4 { w.press(Key::Up); }
+    w.frames(60);
+    assert!(w.tuck() < 0.01, "premise: the bar is back (tuck {})", w.tuck());
+    step_the_bar(&mut w);
+    assert!(age(&mut w) > 0.0, "the bar back, the fade runs again");
+}
+
+#[test]
 fn a_pointer_click_on_the_button_beside_an_unfurled_chip_opens_the_watch_party_page() {
     use plx_plex::plex::session;
     struct Restore(std::sync::Arc<session::CurrentProfile>);

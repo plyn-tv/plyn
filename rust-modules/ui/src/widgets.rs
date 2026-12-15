@@ -7332,6 +7332,7 @@ pub struct StripRender {
     /// while Home was the only screen the chip could be focused on.
     chip_expand: crate::Spring,
     room_expand: crate::Spring,
+    room_wait: Option<f32>,
     /// A running tab pulse (see [`TAB_PULSE_S`]): the pill's index in the captured faces and how
     /// long it has run. Time-driven rather than a spring on purpose: it is a one-shot ornament
     /// that must start and end at exactly rest, and it asks for its frames as motion
@@ -7419,8 +7420,21 @@ impl StripRender {
             top_strip: TabStrip::new(),
             chip_expand: crate::Spring::at(0.0),
             room_expand: crate::Spring::at(0.0),
+            room_wait: None,
             pulse: None,
         }
+    }
+
+    pub fn room_waiting(&mut self, waiting: bool) {
+        if !waiting {
+            self.room_wait = None;
+        } else if self.room_wait.is_none() {
+            self.room_wait = Some(0.0);
+        }
+    }
+
+    pub fn room_wait_age(&self) -> f32 {
+        self.room_wait.unwrap_or(0.0)
     }
 
     /// Start a pulse on pill `idx` (a restart if one is running). The application asks for it
@@ -8390,6 +8404,15 @@ impl StripRender {
                 pulse.age = pulse.age + dt; // the strip's own step, as its springs take
                 if pulse.age < TAB_PULSE_S {
                     self.pulse = Some(pulse);
+                    plx_machine::motion::report::note_motion();
+                }
+            });
+        }
+        if let Some(age) = self.room_wait.as_mut() {
+            plx_machine::motion::report::decorative(|| match plx_machine::motion::held_clock_ms() {
+                Some(held) => *age = (held as f32 / 1000.0) % room_button::WAIT_PULSE_S,
+                None => {
+                    *age = (*age + dt) % room_button::WAIT_PULSE_S;
                     plx_machine::motion::report::note_motion();
                 }
             });

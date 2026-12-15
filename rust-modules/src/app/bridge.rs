@@ -1829,7 +1829,9 @@ impl Bridge<'_> {
         next.name = self.seated_profile_title().and_then(super::watch_party_ui::party_name).unwrap_or_default();
         next.notice_due = !self.watch_party_notice_accepted();
         next.offered = self.retained.screen_inputs.settled && plx_net::net::threaded_tls_ready();
-        self.retained.chrome.set_room(next.people_in_room(), &self.retained.measure);
+        let waiting = next.phase == plx_appkit::watch_party::Phase::Reconnecting;
+        let room = next.people_in_room().map(|count| super::chrome::BarRoom { count, waiting });
+        self.retained.chrome.set_room(room, &self.retained.measure);
         if *self.retained.screen_inputs.watch_party == next { return false; }
         self.retained.screen_inputs.watch_party = std::sync::Arc::new(next);
         true
@@ -1983,6 +1985,7 @@ impl Bridge<'_> {
         }
         let labels = self.retained.chrome.labels();
         let chrome_focus = self.retained.chrome.focus(focus);
+        self.retained.strip.room_waiting(self.retained.chrome.room_waiting());
         self.retained.strip.update(labels, selected, chrome_focus, dt);
         glass.step_tab_band(dt);
         self.publish_strip(d, selected);
@@ -3275,9 +3278,9 @@ impl Bridge<'_> {
         self.retained.chrome.clock_read()
     }
 
-    pub(crate) fn bar_room(&self, pages: &plx_ui::dispatch::Dispatcher<AppHost>) -> Option<usize> {
+    pub(crate) fn bar_room(&self, pages: &plx_ui::dispatch::Dispatcher<AppHost>) -> Option<super::chrome::BarRoom> {
         pages.bar_presented(Rig::navigation_presentation(self, &pages.nav))?;
-        self.retained.chrome.read(0.0, 0.0).room.map(|room| room.count)
+        self.retained.chrome.room()
     }
 
     /// The wall time of the clock reading last published ([`Self::publish_clock`]; `None` without a
@@ -3710,7 +3713,7 @@ impl Rig<AppHost> for Bridge<'_> {
         if let Some(clock) = chrome.clock { plx_ui::widgets::draw_top_bar_clock(p, clock); }
         if let Some(room) = chrome.room {
             let chip = plx_ui::widgets::chip_cap(chrome.chip_expand.clamp(0.0, 1.0), chrome.profile.name_w);
-            plx_ui::widgets::room_button::draw(p, room, chip, chrome.room_expand, glass.tab_face());
+            plx_ui::widgets::room_button::draw(p, room, chip, chrome.room_expand, self.retained.strip.room_wait_age(), glass.tab_face());
         }
         // The chip a morphing menu consumed (`lifted`) is the lift's alone: left out here, it is not
         // under the dim and not in the host snapshot the panel's rim refracts.

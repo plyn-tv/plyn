@@ -95,8 +95,14 @@ pub(crate) struct ChromeSnapshot {
     room: Option<RoomFace>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BarRoom {
+    pub(crate) count: usize,
+    pub(crate) waiting: bool,
+}
+
 struct RoomFace {
-    count: usize,
+    room: BarRoom,
     count_text: std::ffi::CString,
     count_w: f32,
     label: std::ffi::CString,
@@ -189,26 +195,35 @@ impl ChromeSnapshot {
         }
     }
 
-    pub(crate) fn set_room(&mut self, count: Option<usize>, measure: &dyn Measure) -> bool {
-        if self.room.as_ref().map(|room| room.count) == count { return false; }
-        self.room = count.map(|count| {
-            let count_text = std::ffi::CString::new(count.to_string()).unwrap_or_default();
+    pub(crate) fn set_room(&mut self, room: Option<BarRoom>, measure: &dyn Measure) -> bool {
+        if self.room() == room { return false; }
+        self.room = room.map(|room| {
+            let count_text = std::ffi::CString::new(room.count.to_string()).unwrap_or_default();
             let count_w = measure.width(&count_text, room_button::COUNT_SIZE, true);
-            let label = std::ffi::CString::new(plx_os::i18n::msg::watch_party_people(count as i64)).unwrap_or_default();
+            let label = std::ffi::CString::new(plx_os::i18n::msg::watch_party_people(room.count as i64)).unwrap_or_default();
             let label_full_w = measure.width(&label, room_button::LABEL_SIZE, true);
-            RoomFace { count, count_text, count_w, label, label_full_w, label_w: 0.0 }
+            RoomFace { room, count_text, count_w, label, label_full_w, label_w: 0.0 }
         });
         self.elide_chip_name(measure);
         true
     }
 
+    pub(crate) fn room(&self) -> Option<BarRoom> {
+        self.room.as_ref().map(|face| face.room)
+    }
+
+    pub(crate) fn room_waiting(&self) -> bool {
+        self.room().is_some_and(|room| room.waiting)
+    }
+
     fn room_read(&self) -> Option<RoomRead<'_>> {
-        self.room.as_ref().map(|room| RoomRead {
-            count: room.count,
-            count_text: &room.count_text,
-            count_w: room.count_w,
-            label: &room.label,
-            label_w: room.label_w,
+        self.room.as_ref().map(|face| RoomRead {
+            count: face.room.count,
+            count_text: &face.count_text,
+            count_w: face.count_w,
+            label: &face.label,
+            label_w: face.label_w,
+            waiting: face.room.waiting,
         })
     }
 
@@ -635,6 +650,29 @@ mod tests {
         members
     }
 
+    fn people(count: usize) -> Option<BarRoom> {
+        Some(BarRoom { count, waiting: false })
+    }
+
+    #[test]
+    fn a_room_that_starts_or_stops_reconnecting_is_a_change_and_reads_as_waiting() {
+        let measure = &plx_ui::fixture::FixtureMeasure;
+        let mut snapshot = bar();
+        snapshot.set_room(people(3), measure);
+        assert!(!snapshot.room_waiting() && !snapshot.room_read().unwrap().waiting, "premise: connected");
+        let waiting = Some(BarRoom { count: 3, waiting: true });
+        assert!(snapshot.set_room(waiting, measure), "the room dropping is a change");
+        assert!(!snapshot.set_room(waiting, measure), "still reconnecting is none");
+        assert!(snapshot.room_waiting());
+        let room = snapshot.room_read().unwrap();
+        assert!(room.waiting);
+        assert_eq!((room.count, room.count_text.to_str().unwrap()), (3, "3"), "the last count stays");
+        assert!(snapshot.set_room(people(3), measure), "the room coming back is a change");
+        assert!(!snapshot.room_waiting());
+        snapshot.set_room(None, measure);
+        assert!(!snapshot.room_waiting(), "outside a room nothing waits");
+    }
+
     #[test]
     fn the_room_button_is_a_stop_between_the_chip_and_the_strip_only_in_a_room() {
         let measure = &plx_ui::fixture::FixtureMeasure;
@@ -642,8 +680,8 @@ mod tests {
         let outside: Vec<u32> = elems(&snapshot, 0.0).iter().map(|m| m.elem).collect();
         let at = |elem| Some(FocusKey { entry: EntryId(1), elem });
         assert_eq!(snapshot.focus(at(widgets::TAB_KEY_ROOM)), TopFocus::Away);
-        assert!(snapshot.set_room(Some(3), measure), "entering a room is a change");
-        assert!(!snapshot.set_room(Some(3), measure), "the same count again is none");
+        assert!(snapshot.set_room(people(3), measure), "entering a room is a change");
+        assert!(!snapshot.set_room(people(3), measure), "the same count again is none");
         let inside = elems(&snapshot, 0.0);
         let mut expected = vec![widgets::TAB_KEY_CHIP, widgets::TAB_KEY_ROOM];
         expected.extend(&outside[1..]);
@@ -654,7 +692,7 @@ mod tests {
         let chip = widgets::chip_cap(1.0, snapshot.name_w);
         assert_eq!(unfurled[1].drawn, room_button::room_frame(chip), "the button rides right of the unfurled chip");
         assert!(unfurled[1].drawn.x > inside[1].drawn.x);
-        assert!(snapshot.set_room(Some(4), measure), "someone came in");
+        assert!(snapshot.set_room(people(4), measure), "someone came in");
         assert!(snapshot.set_room(None, measure), "leaving is a change");
         assert_eq!(elems(&snapshot, 0.0).iter().map(|m| m.elem).collect::<Vec<_>>(), outside);
         assert!(snapshot.room_read().is_none());
@@ -664,7 +702,7 @@ mod tests {
     fn a_room_reads_its_count_and_the_menu_rows_words() {
         let measure = &plx_ui::fixture::FixtureMeasure;
         let mut snapshot = bar();
-        snapshot.set_room(Some(12), measure);
+        snapshot.set_room(people(12), measure);
         let room = snapshot.room_read().expect("in a room");
         assert_eq!(room.count, 12);
         assert_eq!(room.count_text.to_str().unwrap(), "12");
@@ -687,7 +725,7 @@ mod tests {
         snapshot.refresh(measure, directory.view(), true);
         let track = widgets::tab_track_w(&snapshot.widths);
         let outside = snapshot.name_w;
-        snapshot.set_room(Some(3), measure);
+        snapshot.set_room(people(3), measure);
         let budget = widgets::chip_name_budget(track, true);
         assert!(snapshot.name_w <= budget && snapshot.name_w < outside, "name {} against {budget}, {outside} outside", snapshot.name_w);
         snapshot.set_room(None, measure);
@@ -695,7 +733,7 @@ mod tests {
 
         snapshot.tabs_generation = None;
         snapshot.refresh(&Wide, directory.view(), true);
-        snapshot.set_room(Some(3), &Wide);
+        snapshot.set_room(people(3), &Wide);
         assert_eq!(widgets::chip_name_budget(widgets::tab_track_w(&snapshot.widths), true), 0.0);
         let room = snapshot.room_read().unwrap();
         assert_eq!(room.label_w, 0.0, "a label the bar has no room for is not shown");

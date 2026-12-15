@@ -2,7 +2,9 @@
 //! supplies what it shows ([`RoomRead`], through `ChromeSnapshot::set_room`); its unfurl is
 //! [`StripRender`](super::StripRender)'s `room_expand`, stepped beside the chip's off the same
 //! [`TopFocus`](super::TopFocus). At rest it is the group glyph with the head count on a plate at its
-//! top-right corner, from two people up; focused, "N in room" unfurls in the plate's place.
+//! top-right corner, from two people up; focused, "N in room" unfurls in the plate's place. While the
+//! room reconnects the plate is amber and fades down to [`WAIT_PULSE_MIN_A`] and back every
+//! [`WAIT_PULSE_S`], on the strip's `room_wait` clock.
 
 use std::ffi::CStr;
 use std::os::raw::c_int;
@@ -17,6 +19,7 @@ pub struct RoomRead<'a> {
     pub count_w: f32,
     pub label: &'a CStr,
     pub label_w: f32,
+    pub waiting: bool,
 }
 
 pub const LABEL_SIZE: c_int = theme::size::BODY;
@@ -25,6 +28,17 @@ pub const COUNT_PLATE_H: f32 = 28.0;
 const COUNT_PLATE_PAD: f32 = 7.0;
 const COUNT_PLATE_OUT: f32 = 4.0;
 const GLYPH_INSET: f32 = 14.0;
+pub const WAIT_PULSE_S: f32 = 1.6;
+pub const WAIT_PULSE_MIN_A: f32 = 0.6;
+
+pub fn wait_pulse_alpha(age: f32) -> f32 {
+    let swing = 0.5 + 0.5 * (std::f32::consts::TAU * age / WAIT_PULSE_S).cos();
+    WAIT_PULSE_MIN_A + (1.0 - WAIT_PULSE_MIN_A) * swing
+}
+
+fn plate_colors(waiting: bool) -> ([f32; 4], [f32; 4]) {
+    if waiting { (theme::PRESENCE_WAIT, theme::INK_ON_RESUME) } else { (theme::ACCENT, theme::ACCENT_INK) }
+}
 
 pub const ROOM_CAP_REST: Rect = room_cap(chip_cap(0.0, 0.0), 0.0, 0.0);
 pub const ROOM_CAP_MAX: Rect = room_cap(chip_cap(0.0, 0.0), 1.0, CHIP_NAME_MAX);
@@ -54,7 +68,7 @@ pub fn label_w_within(label_w: f32, budget: f32) -> f32 {
     if label_w <= budget { label_w } else { 0.0 }
 }
 
-pub fn draw(p: Painter, room: RoomRead<'_>, chip: Rect, room_expand: f32, bar_material: Option<plx_gfx::gfx::GlassFace>) {
+pub fn draw(p: Painter, room: RoomRead<'_>, chip: Rect, room_expand: f32, wait_age: f32, bar_material: Option<plx_gfx::gfx::GlassFace>) {
     let e = room_expand.clamp(0.0, 1.0);
     let cap = room_cap(chip, e, room.label_w);
     band_capsule(p, cap, bar_material, None);
@@ -73,13 +87,14 @@ pub fn draw(p: Painter, room: RoomRead<'_>, chip: Rect, room_expand: f32, bar_ma
             1,
         );
     }
-    let plate_a = 1.0 - label_a;
+    let plate_a = (1.0 - label_a) * if room.waiting { wait_pulse_alpha(wait_age) } else { 1.0 };
     if shows_count(room.count) && plate_a > 0.004 {
         let plate = count_plate(cap, count_plate_w(room.count_w));
         let plated = p.alpha(plate_a);
-        plated.rrect(plate, plate.h * 0.5, plate.h * 0.5, theme::ACCENT);
+        let (fill, ink) = plate_colors(room.waiting);
+        plated.rrect(plate, plate.h * 0.5, plate.h * 0.5, fill);
         let ty = plx_gfx::text::text_vcenter_y(COUNT_SIZE, 1, plate.cy());
-        plated.text(room.count_text.as_ptr(), plate.cx(), ty, COUNT_SIZE, theme::ACCENT_INK, 1, 1);
+        plated.text(room.count_text.as_ptr(), plate.cx(), ty, COUNT_SIZE, ink, 1, 1);
     }
 }
 
@@ -88,10 +103,10 @@ mod tests {
     use super::*;
     use crate::draw_census::{capture_rrects, capture_runs};
 
-    const ROOM: RoomRead<'static> = RoomRead { count: 3, count_text: c"3", count_w: 11.0, label: c"3 in room", label_w: 120.0 };
+    const ROOM: RoomRead<'static> = RoomRead { count: 3, count_text: c"3", count_w: 11.0, label: c"3 in room", label_w: 120.0, waiting: false };
 
     fn texts(room: RoomRead<'_>, e: f32) -> Vec<String> {
-        capture_runs(|| draw(Painter::recording(), room, chip_cap(0.0, 0.0), e, None)).into_iter().map(|run| run.text).collect()
+        capture_runs(|| draw(Painter::recording(), room, chip_cap(0.0, 0.0), e, 0.0, None)).into_iter().map(|run| run.text).collect()
     }
 
     #[test]
@@ -127,7 +142,7 @@ mod tests {
 
     #[test]
     fn the_glyph_is_the_group_mark_where_the_chip_draws_its_avatar() {
-        let glyphs = crate::draw_census::capture_icons(|| draw(Painter::recording(), ROOM, chip_cap(0.0, 0.0), 0.0, None));
+        let glyphs = crate::draw_census::capture_icons(|| draw(Painter::recording(), ROOM, chip_cap(0.0, 0.0), 0.0, 0.0, None));
         let disc = Rect::new(ROOM_CAP_REST.x + TAB_TRACK_PAD, ROOM_CAP_REST.y + TAB_TRACK_PAD, CHIP_D, CHIP_D);
         assert_eq!(glyphs, [(crate::icons::Icon::Group, disc.inset(GLYPH_INSET))]);
     }
@@ -145,12 +160,100 @@ mod tests {
         assert_eq!(texts(ROOM, 1.0), ["3 in room"]);
         assert_eq!(texts(RoomRead { count: 1, ..ROOM }, 0.0), Vec::<String>::new(), "alone: no count");
         assert_eq!(texts(RoomRead { label_w: 0.0, ..ROOM }, 1.0), ["3"], "no room for the label: the count stays");
-        let rest = capture_rrects(|| draw(Painter::recording(), ROOM, chip_cap(0.0, 0.0), 0.0, None));
+        let rest = capture_rrects(|| draw(Painter::recording(), ROOM, chip_cap(0.0, 0.0), 0.0, 0.0, None));
         let plate = count_plate(ROOM_CAP_REST, count_plate_w(ROOM.count_w));
         let fill = rest.iter().find(|fill| fill.rect == plate).expect("the plate");
         assert_eq!(fill.col, theme::ACCENT);
-        let run = capture_runs(|| draw(Painter::recording(), ROOM, chip_cap(0.0, 0.0), 1.0, None)).remove(0);
+        let run = capture_runs(|| draw(Painter::recording(), ROOM, chip_cap(0.0, 0.0), 1.0, 0.0, None)).remove(0);
         assert_eq!((run.size, run.bold, run.at.x), (LABEL_SIZE, true, ROOM_CAP_REST.x + TAB_TRACK_PAD + CHIP_D + CHIP_NAME_GAP));
+    }
+
+    #[test]
+    fn while_the_room_reconnects_the_plate_is_amber_and_fades_to_its_floor_and_back() {
+        let waiting = RoomRead { waiting: true, ..ROOM };
+        let plate = count_plate(ROOM_CAP_REST, count_plate_w(ROOM.count_w));
+        let plate_at = |room: RoomRead<'static>, age: f32| {
+            let fills = capture_rrects(|| draw(Painter::recording(), room, chip_cap(0.0, 0.0), 0.0, age, None));
+            fills.into_iter().find(|fill| fill.rect == plate).expect("the plate").col
+        };
+        let count_at = |room: RoomRead<'static>, age: f32| {
+            capture_runs(|| draw(Painter::recording(), room, chip_cap(0.0, 0.0), 0.0, age, None)).remove(0).ink
+        };
+        let faded = |col: [f32; 4], a: f32| [col[0], col[1], col[2], col[3] * a];
+        let close = |got: [f32; 4], want: [f32; 4]| got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-5);
+        assert!(close(plate_at(waiting, 0.0), theme::PRESENCE_WAIT), "{:?}", plate_at(waiting, 0.0));
+        assert!(close(count_at(waiting, 0.0), theme::INK_ON_RESUME), "{:?}", count_at(waiting, 0.0));
+        let half = WAIT_PULSE_S * 0.5;
+        assert!(close(plate_at(waiting, half), faded(theme::PRESENCE_WAIT, WAIT_PULSE_MIN_A)), "{:?}", plate_at(waiting, half));
+        assert!(close(count_at(waiting, half), faded(theme::INK_ON_RESUME, WAIT_PULSE_MIN_A)), "the count fades with its plate");
+        assert!(close(plate_at(waiting, WAIT_PULSE_S), theme::PRESENCE_WAIT), "one beat is one period");
+        assert_eq!(plate_at(ROOM, half), theme::ACCENT, "a connected room ignores the clock");
+        assert_eq!(count_at(ROOM, half), theme::ACCENT_INK);
+        let alphas: Vec<f32> = (0..=160).map(|i| wait_pulse_alpha(WAIT_PULSE_S * i as f32 / 160.0)).collect();
+        assert!(alphas.iter().all(|a| (WAIT_PULSE_MIN_A - 1e-6..=1.0 + 1e-6).contains(a)), "{alphas:?}");
+        assert!(alphas.windows(2).take(80).all(|w| w[1] <= w[0]), "down for the first half of the beat");
+        assert!(alphas.windows(2).skip(80).all(|w| w[1] >= w[0]), "up for the second");
+    }
+
+    #[test]
+    fn the_reconnect_fade_asks_for_every_frame_while_the_room_waits_and_none_once_it_is_back() {
+        use crate::widgets::{StripRender, TabFace, TabLabels, TopFocus};
+        use plx_machine::motion::report;
+        let _serial = plx_base::testlock::serial();
+        let dt = 1.0 / 60.0;
+        let faces = [TabFace::Label("Home".into())];
+        let labels = TabLabels { generation: 1, faces: &faces };
+        let frame = |strip: &mut StripRender| {
+            report::frame_begin(dt);
+            strip.update(labels, 0, TopFocus::Away, dt);
+            (report::page_moving(), report::page_layout_moving())
+        };
+        let mut strip = StripRender::new();
+        for _ in 0..600 {
+            frame(&mut strip);
+        }
+        assert_eq!(frame(&mut strip), (false, false), "premise: a settled bar asks for nothing");
+        strip.room_waiting(true);
+        let mut lowest = 1.0f32;
+        for i in 0..300 {
+            assert_eq!(frame(&mut strip), (true, false), "frame {i}: the fade asks for the next frame and moves no layout");
+            let age = strip.room_wait_age();
+            assert!((0.0..WAIT_PULSE_S).contains(&age), "frame {i}: age {age}");
+            lowest = lowest.min(wait_pulse_alpha(age));
+        }
+        assert!(lowest < WAIT_PULSE_MIN_A + 0.01, "five seconds reach the bottom of the fade: {lowest}");
+        let age = strip.room_wait_age();
+        strip.room_waiting(true);
+        assert_eq!(strip.room_wait_age(), age, "still waiting does not restart the beat");
+        strip.room_waiting(false);
+        assert_eq!(strip.room_wait_age(), 0.0);
+        assert_eq!(frame(&mut strip), (false, false), "the room is back: no frame asked for");
+    }
+
+    #[cfg(feature = "devtriggers")]
+    #[test]
+    fn under_the_screenshot_pipelines_held_clocks_the_fade_stands_still_and_asks_for_nothing() {
+        use crate::widgets::{StripRender, TabFace, TabLabels, TopFocus};
+        use plx_machine::motion::report;
+        let _serial = plx_base::testlock::serial();
+        let dt = 1.0 / 60.0;
+        let faces = [TabFace::Label("Home".into())];
+        let labels = TabLabels { generation: 1, faces: &faces };
+        let mut strip = StripRender::new();
+        for _ in 0..600 {
+            report::frame_begin(dt);
+            strip.update(labels, 0, TopFocus::Away, dt);
+        }
+        strip.room_waiting(true);
+        plx_machine::motion::hold_phase_clocks(Some(800));
+        let mut asked = Vec::new();
+        for _ in 0..30 {
+            report::frame_begin(dt);
+            strip.update(labels, 0, TopFocus::Away, dt);
+            asked.push((report::page_moving(), strip.room_wait_age()));
+        }
+        plx_machine::motion::hold_phase_clocks(None);
+        assert!(asked.iter().all(|&(moving, age)| !moving && (age - 0.8).abs() < 1e-6), "{asked:?}");
     }
 
     #[test]

@@ -7000,7 +7000,7 @@ pub(in crate::app) mod lifecycle_regression_tests {
         assert_eq!(app.pages.present.damage_epoch(), first, "outside a room: no damage");
         app.runtime.watch_party.driver = crate::app::watch_party::WatchParty::in_room_for_test();
         pump(&mut app, 1000);
-        assert_eq!(app.runtime.bridge(&mut app.bridge).bar_room(&app.pages), Some(2), "premise: Home's bar shows the room of two");
+        assert_eq!(app.runtime.bridge(&mut app.bridge).bar_room(&app.pages).map(|room| room.count), Some(2), "premise: Home's bar shows the room of two");
         let entered = app.pages.present.damage_epoch();
         assert!(entered > first, "entering a room: one frame owed");
         pump(&mut app, 1500);
@@ -7009,6 +7009,25 @@ pub(in crate::app) mod lifecycle_regression_tests {
         pump(&mut app, 2000);
         assert_eq!(app.runtime.bridge(&mut app.bridge).bar_room(&app.pages), None, "premise: the room is left");
         assert!(app.pages.present.damage_epoch() > entered, "leaving: one frame owed");
+    }
+
+    #[test]
+    fn a_room_that_drops_owes_the_settled_bar_one_frame() {
+        use crate::app::chrome::BarRoom;
+        let _serial = plx_base::testlock::serial();
+        let mut app = app();
+        super::super::bridge::nav_root(&mut app.pages, AppArg::Home);
+        for i in 0..40 { frame(&mut app, i * 16); }
+        let pump = |app: &mut App, now: u32| super::super::watch_party_ui::pump(app, now);
+        let shown = |app: &mut App| app.runtime.bridge(&mut app.bridge).bar_room(&app.pages);
+        app.runtime.watch_party.driver = crate::app::watch_party::WatchParty::in_room_for_test();
+        pump(&mut app, 1000);
+        assert_eq!(shown(&mut app), Some(BarRoom { count: 2, waiting: false }), "premise: Home's bar shows the room of two");
+        let connected = app.pages.present.damage_epoch();
+        app.runtime.watch_party.driver.drop_connection_for_test(1500);
+        pump(&mut app, 1500);
+        assert_eq!(shown(&mut app), Some(BarRoom { count: 2, waiting: true }), "the dropped room keeps its count and waits");
+        assert!(app.pages.present.damage_epoch() > connected, "the drop owes the settled bar a frame");
     }
 
     /// **The dev fps counter and the bar's clock do not collide.** The counter's right digit ends

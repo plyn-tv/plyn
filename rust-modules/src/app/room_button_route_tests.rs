@@ -87,6 +87,29 @@ fn the_bar_carries_the_room_button_only_while_the_party_is_in_a_room() {
 }
 
 #[test]
+fn a_room_that_drops_draws_its_count_in_the_amber_plates_ink_and_the_bar_runs_the_fade() {
+    let mut w = World::home_grid("route-room-drop", 3, 5);
+    enter_a_room(&mut w);
+    w.settle(2);
+    let rgb = |w: &mut World| {
+        let plate = drawn_in_the_room_band(w, "2");
+        assert_eq!(plate.len(), 1, "the count, once: {plate:?}");
+        [plate[0].ink[0], plate[0].ink[1], plate[0].ink[2]]
+    };
+    let close = |got: [f32; 3], want: [f32; 4]| got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-4);
+    assert!(close(rgb(&mut w), plx_ui::theme::ACCENT_INK), "premise: a connected room's count");
+    {
+        let mut bridge = w.bridge.bridge();
+        bridge.watch_party.drop_connection_for_test(1500);
+        assert!(bridge.publish_watch_party(1500), "the drop is published");
+        assert_eq!(bridge.retained.strip.room_wait_age(), 0.0, "premise: no frame has run the fade yet");
+    }
+    step_the_bar(&mut w);
+    assert!(w.bridge.bridge().retained.strip.room_wait_age() > 0.0, "the bar's frames run the fade");
+    assert!(close(rgb(&mut w), plx_ui::theme::INK_ON_RESUME), "the count is drawn in the amber plate's ink");
+}
+
+#[test]
 fn a_pointer_click_on_the_button_beside_an_unfurled_chip_opens_the_watch_party_page() {
     use plx_plex::plex::session;
     struct Restore(std::sync::Arc<session::CurrentProfile>);

@@ -382,8 +382,13 @@ it, with Material Icons' `group` glyph and no disc behind it. From two people th
 unfurls like the chip to the account row's words ("3 in room") and the plate gives way to them; the label shows
 whole or not at all, within the budget the chip's name has (`chip_name_budget` counts the button in a room). OK
 opens `SettingsPage::WatchParty` (`registry::room_press`). `publish_watch_party` sets it from
-`PartyView::people_in_room`, in the Room and Reconnecting phases; a room that starts, changes its count or
-ends owes a still bar one frame, as the clock's minute does (`watch_party_ui::pump`). The strip keeps clear of the button's rest in
+`PartyView::people_in_room`, in the Room and Reconnecting phases (`chrome::BarRoom`); a room that starts, changes
+its count, drops, comes back or ends owes a still bar one frame, as the clock's minute does (`watch_party_ui::pump`).
+While the room reconnects the plate is `PRESENCE_WAIT`, the amber of the page's "Reconnecting…", with the count
+in `INK_ON_RESUME`, and plate and count fade together to `WAIT_PULSE_MIN_A` (0.6) and back every `WAIT_PULSE_S`
+(1.6 s; GLinnik21 on #1733). The fade's clock is the strip's (`StripRender::room_waiting`), stepped only while a
+page wearing the bar is drawn; it asks for every frame as decorative motion and stands still under the
+screenshot pipeline's held clocks. The strip keeps clear of the button's rest in
 and out of a room (`TAB_CHIP_CLEAR`, so `TAB_VIEW_MAX` is 1344), so a room does not move it.
 
 The pieces the pages share with the rest of the app sit in `plx_ui`: `error_flash`, the wrong-PIN blink the

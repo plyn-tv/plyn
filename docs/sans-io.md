@@ -155,7 +155,7 @@ and the lines are compared to the tree as an exact multiset.
 | Rule | A site is | Key |
 |---|---|---|
 | `workers` | a production call that starts a worker in a machine: `task::spawn(`, `spawn_small(`, `spawn_small_keeping(`, `spawn_small_or_inline(`, `spawn_sized(`, `spawn_off_frame(`, `spawn_off_frame_keeping(`, `storage_worker::submit(`, `submit_retained(`, the command worker's `.submit_ticket(` | `<path>::<enclosing fn>::<spelling>` |
-| `globals` | a production read of a process-global registry in a machine: `client_for`, `current_server`, `current_snapshot`, `keypin::revision`, `keypin::blocked_for`, `session::peek`, `grant::offers`, the session cache's `session::peek_settled` and `session::current_gen`, the server registry's roster readers (`server_ids`, `server_roster_gen`, `server_facts_gen`, `server_probe_result`), the controlled-run switch `tape::active`, the subtitle registries' colour-pick readers (`sidecar::takes_colour`, `sidecar::selected`, `ass_source::takes_colour`, `ass_source::selected`: no site; the Subtitles menu reads the fact from the session's readout), the player's pause readers (`transport::viewer_paused`, `preview::paused`: each takes the session but also reads process-global state, the claim hold's slot and the preview machine's phase; `transport::paused` reads only the session's readout and is no longer a spelling), the device's capability answer (`devcaps::caps`, and the zero-argument `is_dp_audio` / `is_dp_audio_track` that used to read it), and `player::TX` in the player's lifecycle (at zero) | `<path>::<enclosing fn>::<spelling>` |
+| `globals` | a production read of a process-global registry in a machine: `client_for`, `current_server`, `current_snapshot`, `keypin::revision`, `keypin::blocked_for`, `session::peek`, `grant::offers`, the session cache's `session::peek_settled` and `session::current_gen`, the server registry's roster readers (`server_ids`, `server_roster_gen`, `server_facts_gen`, `server_probe_result`), the controlled-run switch `tape::active`, the subtitle registries' colour-pick readers (`sidecar::takes_colour`, `sidecar::selected`, `ass_source::takes_colour`, `ass_source::selected`: no site; the Subtitles menu reads the fact from the session's readout), the player's pause readers (`transport::viewer_paused`, `preview::paused`: each takes the session but also reads process-global state, the claim hold's slot and the preview machine's phase; `transport::paused` reads only the session's readout and is no longer a spelling), the device's capability answer (`devcaps::caps`, and the zero-argument `is_dp_audio` / `is_dp_audio_track` that used to read it), the television subtitle face's boot reading (`text_style::system_face_letters`: no site; the subtitle style page and the Style menu take it from `ScreenInputs::system_face`), and `player::TX` in the player's lifecycle (at zero) | `<path>::<enclosing fn>::<spelling>` |
 | `forks` | a production test/production fork whose predicate reads `test` or `feature = "test-support"`: a `#[cfg(..)]` attribute that a production build can satisfy (`not(test)`, `not(any(test, feature = "test-support"))`, `all(target_os = .., not(test))`, ...), or an inline `cfg!(..)` of any value | `<path>::<item name>`, or `<path>::<enclosing fn>` for a statement or an inline `cfg!`, or `<path>::<struct>` for a field |
 | `fxlanes` | an `AppFx::<Variant>` arm of `Bridge::app_effect` that does not push `Fx::Deliver(`: one site for each variant on its head, and one for an arm that names no variant (`other => ..`, `_ => ..`) | `<path>::AppFx::<Variant>`, or `<path>::AppFx::_` |
 
@@ -371,8 +371,11 @@ tunable lineup and the current grid. When a shown airing ends, only the grid is 
 one read per source in flight and a per-DVR retry hold-off on grid failure. A partial discovery
 retry never blocks an expired known guide. The last good lineup and airings
 survive a failed refresh. Home borrows an extra shelf from the store's cached channel tiles; the
-Home hubs fetch contains no Live TV read. The strip's availability is the same store's nonempty
-lineup. This lane is `Direct`, not taped: there is no Live TV controlled-record schema.
+Home hubs fetch contains no Live TV read. The strip's availability reads `LiveTvView::presence_channels()`
+(backed by `LiveTvPresence`: Frame-0 `CachedServerCatalog` seed, partial discovery, or confirmed
+lineup) under the Feed backend together with the Browse directory's `live_tv_pinned()` — unpinning
+Live TV in Favorite libraries hides the pill even while channels or seeded presence exist. This
+lane is `Direct`, not taped: there is no Live TV controlled-record schema.
 
 The Metadata store's detail request (`request_detail`) was the first to stop starting its own
 worker. Its three ledger lines are gone and the shape is the one the other `data/` stores copy.
@@ -509,8 +512,9 @@ worker start and the `client_for` read inside that worker are gone too. The hous
   leaves (`StoreJob::ViewWrite`), and `reconcile_pump` drains `RECONCILE_FILLS`
   (`[ViewState, ViewReconcile]`) because an end-of-stream fan-out it queues starts the next write.
   Draining inside each pump, not at the frame's end, keeps every store's
-  admissions in the tape where they were: the frame pumps Person, then Collection, then Live TV, then reconciles
-  the Detail page. A caller that holds only the store (`describe_movie` gets a `&mut MetadataStore`, and the
+  admissions in the tape where they were: `bridge::frame_ingest` pumps Live TV ahead of
+  `browse_discover_pump` and `capture_views` inside `step()`, while `update()` pumps Person,
+  then Collection, then reconciles the Detail page. A caller that holds only the store (`describe_movie` gets a `&mut MetadataStore`, and the
   menu-play wait's season press in `input.rs` runs `LoadSeason` on the bare store)
   drains with `Bridge::start_store_jobs` the moment its call returns. A new store joins by implementing its
   own outbox and adding it to `Stores::take_jobs_of` and `Stores::has_jobs_of` AND to the `*_FILLS`
@@ -827,7 +831,8 @@ worker start and the `client_for` read inside that worker are gone too. The hous
     and the controlled arm drains inside the arm to admit. `app/browse_discovery_drain_tests.rs`
     fails when an entry's drain is removed, and `app/adapters/stores.rs` has a test for each branch
     of the runner's start.
-- **The pins' session input.** `resolve_pins_from` (through `append_sections_with` and `record::apply_to`),
+- **The pins' session input.** `resolve_pins_from` (through `reconcile_sections_with`,
+  `sync_roster_owned`'s Frame-0 catalog seed, `record::apply_to`, and test-only `append_sections_with`),
   `pin_record_for`, `record_pins_from` (through `apply_pins_from`) and `onboard::asks_for_sources` read no
   registry: each is handed the `&Session` the app read. This is the second consumer of the pattern Search's
   household scope began (`Bridge::household_ids`, the Bridge reads, the store takes the value), and of the

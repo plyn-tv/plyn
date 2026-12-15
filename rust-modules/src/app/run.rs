@@ -186,6 +186,16 @@ impl plx_ui::dispatch::FrameRuntime<AppHost> for ProductFrameRuntime<'_> {
             app.pages.emit(plx_machine::machine::MachineId::Input,
                 plx_machine::machine::Fx::App(plx_screens::registry::AppFx::Preferences(command)));
         }
+        // **A seated profile's plex.tv grants are asked for when it is seated, not when a page that shows them opens.**
+        // Settings > Playback lists Skip intro / Skip credits from them, and the read used to start only when that page
+        // did: the rows came in a second after the page, under the viewer's hand. The effect is the one the page
+        // pushes (`EnsureMarkerAccess`), so admission, the answer fence and the TTL are the same; it is a no-op while a
+        // read is in flight or fresh, and for a profile with nothing to ask for.
+        if app.runtime.bridge(&mut app.bridge).marker_preferences().needs_refresh {
+            app.pages.emit(plx_machine::machine::MachineId::Input,
+                plx_machine::machine::Fx::App(plx_screens::registry::AppFx::Preferences(
+                    plx_screens::registry::PreferenceCmd::EnsureMarkerAccess)));
+        }
     }
     fn ingest(&mut self) {
         unsafe { ingest(self.app, &mut self.fr); }
@@ -253,7 +263,11 @@ impl plx_ui::dispatch::FrameRuntime<AppHost> for ProductFrameRuntime<'_> {
         // The container runs its frame: the pending navigation's commit (at `PageDip`'s floor),
         // then the owned screens' inputs, ticks, timers and effects. `app/bridge.rs` is the seam.
         let App { runtime, bridge: retained, rec, player, adapters, menu_play_await,
-            repause_at, refresh_hubs, ptr, boot_initial, pages, inputs, running, .. } = &mut *app;
+            repause_at, refresh_hubs, ptr, boot_initial, theme_music, pages, inputs, running,
+            extension, pending_ext_actions, pending_extension_play, .. } = &mut *app;
+        if boot_initial.is_none() {
+            extension.tick(fr.now, pending_ext_actions);
+        }
         let mut bridge = runtime.bridge(retained);
         let supplied = match rec.replay_results(|id| bridge.recorded_client(id)) {
             Ok(results) => results,
@@ -272,7 +286,7 @@ impl plx_ui::dispatch::FrameRuntime<AppHost> for ProductFrameRuntime<'_> {
             adapters, menu_play_await,
             playback: &mut super::playback::LivePlaybackResources,
             repause_at, refresh_hubs, ptr,
-            rec, boot_initial };
+            rec, boot_initial, theme_music };
         let (_word, tree_report) = if let Some(results) = supplied {
             let mut stores = std::collections::BTreeSet::new();
             for (address, _) in &results {
@@ -283,13 +297,13 @@ impl plx_ui::dispatch::FrameRuntime<AppHost> for ProductFrameRuntime<'_> {
             for ord in stores {
                 bridge.landgate().landed(plx_machine::machine::StoreOrd(ord));
             }
-            super::bridge::frame_with_command_results(pages, &mut bridge, &mut command_resources, tick,
+            super::bridge::frame_with_command_results_ext(pages, &mut bridge, &mut command_resources, tick,
                 std::mem::take(inputs), || {
                     // One consumed batch per supported store, exactly as the live suppliers
                     // stamp it. No mailbox is polled and no worker is needed for these facts.
                     results
-                }, &mut plx_ui::dispatch::NoTap)
-        } else { super::bridge::frame_with_commands(
+                }, &mut plx_ui::dispatch::NoTap, &mut **extension, pending_ext_actions, pending_extension_play)
+        } else { super::bridge::frame_with_commands_ext(
             pages,
             &mut bridge,
             &mut command_resources,
@@ -299,7 +313,16 @@ impl plx_ui::dispatch::FrameRuntime<AppHost> for ProductFrameRuntime<'_> {
             },
             std::mem::take(inputs),
             &mut plx_ui::dispatch::NoTap,
+            &mut **extension,
+            pending_ext_actions,
+            pending_extension_play,
         ) };
+        drop(bridge);
+        app.drain_extension_actions(fr.now);
+        let mut bridge = app.runtime.bridge(&mut app.bridge);
+        let pages = &mut app.pages;
+        let rec = &mut app.rec;
+        let running = &mut app.running;
         if first_controlled_frame { plx_base::eventlog::log(&format!("bootstrap: post-dispatch alpha={} flight={}",
             pages.nav.tabs.stack.transition.page_alpha(), pages.nav.tabs.stack.transition.in_flight())); }
         rec.resource_requests(bridge.take_resource_requests());
@@ -416,6 +439,16 @@ fn clock_and_press(app: &mut App, fr: &mut Frame) {
             plx_machine::machine::Delivery::Screen(plx_ui::screen::ScreenEvent::App(
                 plx_screens::registry::AppMsg::PlaybackTrace(status)))));
     }
+    if let Some((to, target, result)) = app.runtime.bridge(&mut app.bridge).media_delete_poll() {
+        app.pages.emit(to, plx_machine::machine::Fx::Deliver(to,
+            plx_machine::machine::Delivery::Screen(plx_ui::screen::ScreenEvent::App(
+                plx_screens::registry::AppMsg::MediaDelete(Some(result))))));
+        if result == plx_plex::plex::DeleteResult::Deleted {
+            super::content::media_deleted(app, &target);
+            app.reread.resume();
+        }
+    }
+    super::watch_party_ui::pump(app, fr.now);
     if app.boot_initial.is_some() && app.prev == 0 {
         plx_base::eventlog::log(&format!("bootstrap: first-loop tree={:016x} now={}", app.pages.state_hash(), fr.now));
     }
@@ -595,14 +628,16 @@ fn publish_resources(app: &mut App, fr: &mut Frame) {
     // IO has finished publishing owner inputs. Complete the same turn before any
     // admission, prewarm or drawing; the POST budget and single nav commit are retained.
     if let Some(mut report) = fr.tree_report.take() {
-        super::bridge::finish_product_turn(&mut app.pages, &mut app.runtime.bridge(&mut app.bridge),
+        super::bridge::finish_product_turn_ext(&mut app.pages, &mut app.runtime.bridge(&mut app.bridge),
             &mut super::content::CommandResources { player: &mut app.player,
                 adapters: &mut app.adapters, menu_play_await: &mut app.menu_play_await,
                 playback: &mut super::playback::LivePlaybackResources,
                 repause_at: &mut app.repause_at, refresh_hubs: &mut app.refresh_hubs,
-                ptr: &mut app.ptr, rec: &mut app.rec, boot_initial: &mut app.boot_initial },
-            fr.now, &mut report);
+                ptr: &mut app.ptr, rec: &mut app.rec, boot_initial: &mut app.boot_initial,
+                theme_music: &mut app.theme_music },
+            fr.now, &mut report, &mut *app.extension, &mut app.pending_ext_actions, &mut app.pending_extension_play);
         fr.underlay_moving |= report.underlay_moving;
+        app.drain_extension_actions(fr.now);
     }
     // ---- the player page's CLOCK-DRIVEN motion report (spec §8.3, §9) ----
     //
@@ -756,6 +791,7 @@ fn hud_model(
     viewer_paused: bool,
     live_clock_and_lane: bool,
     wall: Option<plx_ui::fmt::Wall>,
+    room: plx_appkit::player_hud::RoomAllows,
 ) -> plx_appkit::player_hud::model::HudModel {
     let position_ns = plx_media::player::playpos_ns(ps);
     let playpos_ns = position_ns.unwrap_or(0);
@@ -810,7 +846,7 @@ fn hud_model(
         sub_position: plx_media::route::subtitle_position(),
         sub_tone: plx_media::player::subtitle_tone(),
         sub_sel: plx_media::player::desired_sub_idx(),
-        controls: plx_appkit::player_hud::Controls::now(ps),
+        controls: plx_appkit::player_hud::Controls::now(ps, room),
         chapters: !is_live && plx_appkit::chapters_panel::has_chapters(meta),
         detail: !is_live && plx_appkit::info_panel::detail_rk(meta).is_some(),
         skip_secs: u32::try_from(plx_media::route::skip_interval().ns() / 1_000_000_000).unwrap_or(10),
@@ -827,6 +863,12 @@ fn publish_product_frame(app: &mut App, was_player: bool) {
     // diagnostics panel after this phase): whatever ran earlier in the frame, this is the one that cannot be skipped.
     super::player_presentation::capture_failure(app);
     if app.runtime.bridge(&mut app.bridge).publish_player_presentation(&app.player.session) {
+        app.note_presentation_damage(plx_machine::present::Provenance::Lifecycle);
+    }
+    if app.runtime.bridge(&mut app.bridge).publish_extension_inputs(
+        app.extension.allow_preview(),
+        app.extension.menu_row(),
+    ) {
         app.note_presentation_damage(plx_machine::present::Provenance::Lifecycle);
     }
     let clock_was_shown = app.runtime.bridge(&mut app.bridge).bar_clock(&app.pages).is_some();
@@ -852,12 +894,19 @@ fn begin_product_frame(app: &mut App) -> Frame {
     let bridge = app.runtime.bridge(&mut app.bridge);
     let mut frame = Frame::begin(&app.player.session, bridge.metadata_view());
     frame.ctrl = plx_appkit::player_hud::slot_with_preferences(&app.player.session,
-        bridge.metadata_view(), bridge.marker_preferences());
+        bridge.metadata_view(), bridge.marker_preferences(), bridge.room_allows());
     frame
 }
 
 /// Current transport/marker facts before the dispatcher's input/Tick, refreshed again for draw.
 fn publish_player_model(app: &mut App) {
+    let model = player_model(app);
+    super::bridge::send_player_message(&mut app.pages, plx_screens::registry::AppMsg::PlayerModel(model));
+    let policy = super::bridge::player_hud_policy(&app.pages);
+    super::bridge::send_player_message(&mut app.pages, plx_screens::registry::AppMsg::PlayerHudPolicy(policy));
+}
+
+fn player_model(app: &mut App) -> plx_appkit::player_hud::model::HudModel {
     let bridge = app.runtime.bridge(&mut app.bridge);
     super::playback::publish_live_banner(&mut app.player.session, bridge.livetv_view().channels);
     let mut model = hud_model(&app.player.session, bridge.metadata_view(),
@@ -865,12 +914,10 @@ fn publish_player_model(app: &mut App) {
         matches!(app.rec, super::recorder::Recplay::Off) && !bridge.is_controlled_replay()
             // a HUD with no finish-time lane draws no estimate, so none is projected for it
             && app.hud.as_ref().is_some_and(|hud| hud.compiled.declares_end_time()),
-        bridge.wall());
+        bridge.wall(), bridge.room_allows());
     model.marker_prefs = bridge.marker_preferences();
     model.covered = app.pages.surface_up();
-    super::bridge::send_player_message(&mut app.pages, plx_screens::registry::AppMsg::PlayerModel(model));
-    let policy = super::bridge::player_hud_policy(&app.pages);
-    super::bridge::send_player_message(&mut app.pages, plx_screens::registry::AppMsg::PlayerHudPolicy(policy));
+    model
 }
 
 /// **The `Rig`-delegated privileged primitives** (spec §15.2, D4). `Bridge`'s `Rig` impl
@@ -1316,6 +1363,7 @@ unsafe fn host_background(app: &mut App, fr: &mut Frame, edge: Lifecycle, playin
     // launch's. The second edge (`DID`) finds an empty visit and emits nothing; the return to
     // the foreground starts a fresh visit of the same screen.
     end_route_visit(app, false);
+    app.runtime.bridge(&mut app.bridge).watch_party_background(clock::now());
     app.instr.set_suspended(true);
     log(&format!(
         "LIFECYCLE: background (playing={})",
@@ -1361,6 +1409,14 @@ unsafe fn host_background(app: &mut App, fr: &mut Frame, edge: Lifecycle, playin
     // The notification feed is a live socket the OS will not keep: cancel it at the first edge
     // that says the screen is going (idempotent on the second), reopened by DID foreground.
     app.runtime.bridge(&mut app.bridge).notify_suspend();
+    let policy = companion_policy(app);
+    if app
+        .runtime
+        .bridge(&mut app.bridge)
+        .companion_sync_policy(fr.now, policy.0, policy.1, false)
+    {
+        cancel_pending_companion_launches(app);
+    }
     // Revoke our borrowed SDL proxies before another frame can use them while backgrounded.
     // SDL owns their lifetime; foreground must query its current window again.
     release_borrowed_window(|| app.platform.shell.release_surface());
@@ -1368,6 +1424,7 @@ unsafe fn host_background(app: &mut App, fr: &mut Frame, edge: Lifecycle, playin
     // off its page (`content::halt_preview_off_its_page`). A Load that has not returned is
     // left Abandoning, and a preview session is never parked for the foreground reload —
     // that reload would bring the trailer back as ordinary playback.
+    app.theme_music.stop_immediate();
     super::content::halt_preview_now(&mut app.player.session, &mut app.adapters.player);
     if plx_media::route::is_live(&app.player.session) {
         log("livetv: background ends the channel");
@@ -1452,10 +1509,15 @@ unsafe fn host_foreground(app: &mut App, edge: Lifecycle, playing: bool,
         app.note_presentation_damage(plx_machine::present::Provenance::Lifecycle);
         // A decoder-release park is claimed by this edge like any other park.
         app.decoder_parked = false;
+        if let Some(resume_ns) = app.runtime.bridge(&mut app.bridge).watch_party_foreground(clock::now()) {
+            let _ = app.player.lifecycle.step(&ForegroundEvent::Rejoin { resume_ns }, &mut Vec::new());
+        }
         let activation = did_foreground_with_link(app);
         if matches!(activation, ForegroundActivation::Launched) {
             finish_foreground_launch(app);
-        } else if app.player.lifecycle.claimable_clock().is_some() {
+        } else if app.player.lifecycle.claimable_clock().is_some()
+            && app.pending_extension_play.is_none()
+        {
             // The Load was refused: on a plaintext-granted server the grant `network_changed`
             // just withdrew is re-proven a moment later, after this claim. Claim again then.
             app.foreground_retry = Some((plx_plex::plex::grant::revision(), FOREGROUND_RETRIES));
@@ -1551,7 +1613,7 @@ unsafe fn ingest_key(app: &mut App, press: KeyPress) {
             // `Edge::Repeat` as `press.note_alive`, so a swallowed beat is a hold that
             // looks like a lost key-up and springs back without activating.
             let ok = is_ok(sym);
-            if ok || app.modal_repeat.ready(tree_tick.ms) {
+            if ok || admit_held_repeat(&mut app.modal_repeat, &app.pages, tree_tick.ms) {
                 app.inputs.push(super::bridge::key_input(sym, wcode, state, tree_tick, plx_machine::machine::Source::Sdl));
             }
             return;
@@ -1732,9 +1794,13 @@ unsafe fn ingest_key(app: &mut App, press: KeyPress) {
         // `a_mounted_player_page_owns_input_so_the_ladder_never_sees_ok`), so `tree_owns_key`
         // above took the key; the row's press is the engine's, `PlayerScreen::row_pressed`.
         // The arm stays, empty, so OK keeps its place in front of the arms below.
+    } else if matches!(key, Key::Pause | Key::Play | Key::PlayPause)
+        && super::playback::room_takes_transport(app, match key { Key::Play => Some(true), Key::Pause => Some(false), _ => None })
+    {
     } else if matches!(key, Key::Pause) {
         key_pause(&mut app.player.session, &mut app.adapters.player, app.last_input, &mut app.pages);
     } else if matches!(key, Key::Play) {
+        let _gate = ExtensionGateGuard::enter(&mut *app.extension, &mut app.pending_extension_play);
         key_play(&mut app.player.session,
             &mut app.adapters.player,
             app.last_input,
@@ -1750,6 +1816,7 @@ unsafe fn ingest_key(app: &mut App, press: KeyPress) {
         // playback, which is the right answer for a PLAYPAUSE press on a card.
         if viewer_paused_for(&app.player.session, &app.adapters.player)
             || super::bridge::player(&app.pages).is_none() {
+            let _gate = ExtensionGateGuard::enter(&mut *app.extension, &mut app.pending_extension_play);
             key_play(&mut app.player.session,
                 &mut app.adapters.player,
                 app.last_input,
@@ -2147,7 +2214,8 @@ fn park_on_decoder_release(app: &mut App) {
     if plx_media::route::preview_request(&app.player.session) {
         // A trailer is never parked (an app switch ends it too): restoring it would bring the
         // trailer back as ordinary playback.
-        super::content::halt_preview_now(&mut app.player.session, &mut app.adapters.player);
+        app.theme_music.stop_immediate();
+    super::content::halt_preview_now(&mut app.player.session, &mut app.adapters.player);
         return;
     }
     if !app.adapters.player.is_live() || app.player.lifecycle.awaiting_load() {
@@ -2228,6 +2296,21 @@ fn claim_press_after_decoder_release(app: &mut App, press: WakePress) -> bool {
 /// Claim the parked session's foreground Load with `input` and, when it launches, mount the
 /// player ([`finish_foreground_launch`]). `true` when the Load launched.
 fn claim_parked_foreground(app: &mut App, input: ForegroundInput) -> bool {
+    if !matches!(
+        input,
+        ForegroundInput::DidForegroundSuperseded | ForegroundInput::Superseded(_)
+    ) && app.player.lifecycle.claimable_clock().is_some()
+    {
+        let _ext_gate =
+            ExtensionGateGuard::enter(&mut *app.extension, &mut app.pending_extension_play);
+        if !admit_door_play(&mut app.pages, false, clock::now(), || {
+            Some(super::PendingExtensionPlay::ResumeKeyPlay)
+        }) {
+            app.foreground_retry = None;
+            app.note_presentation_damage(plx_machine::present::Provenance::Lifecycle);
+            return false;
+        }
+    }
     let activation = drive_foreground(
         &mut app.player.lifecycle,
         &mut app.player.session,
@@ -2282,11 +2365,27 @@ fn retry_refused_foreground(app: &mut App) {
 fn did_foreground_with_link(app: &mut App) -> ForegroundActivation {
     let now = clock::now();
     let stands = link_session_stands(app);
-    let (event, env) = super::deeplink::link_inputs(
-        &app.pages, app.window_activity.allow_present(true), stands, now);
-    let out = app.deeplink.step(event, &env);
-    let input = if out.leaves_playback {
+    let (outs, leaves_playback) = super::deeplink::step_with_driver(
+        &app.pages,
+        &mut app.deeplink,
+        Some(&mut app.deeplink_preflight),
+        app.window_activity.allow_present(true),
+        stands,
+        now,
+    );
+    let input = if leaves_playback {
         ForegroundInput::DidForegroundSuperseded
+    } else if app.player.lifecycle.claimable_clock().is_some() {
+        let _ext_gate =
+            ExtensionGateGuard::enter(&mut *app.extension, &mut app.pending_extension_play);
+        if admit_door_play(&mut app.pages, false, now, || {
+            Some(super::PendingExtensionPlay::ResumeKeyPlay)
+        }) {
+            ForegroundInput::DidForeground
+        } else {
+            app.foreground_retry = None;
+            ForegroundInput::DidForegroundSuperseded
+        }
     } else {
         ForegroundInput::DidForeground
     };
@@ -2299,7 +2398,13 @@ fn did_foreground_with_link(app: &mut App) -> ForegroundActivation {
             repause_at: &mut app.repause_at,
         },
     );
-    super::deeplink::perform(out, &mut app.pages, &mut app.menu_play_await, now);
+    super::deeplink::perform_all(
+        outs,
+        &mut app.pages,
+        &mut app.menu_play_await,
+        Some(&mut app.deeplink_preflight),
+        now,
+    );
     activation
 }
 
@@ -2487,13 +2592,16 @@ pub(crate) unsafe fn playback_tick(app: &mut App, fr: &mut Frame) {
         // the player (back to the detail page or home, whichever is behind), instead of freezing
         // on the last frame.
         if playback_may_run(app) && super::bridge::player(&app.pages).is_some() && plx_media::player::ended(&app.player.session) == Some(true) {
-            let handed_off_to_up_next = finish_playback(&mut app.player,
-                &mut app.adapters.player,
-                &mut app.repause_at,
-                &mut app.refresh_hubs,
-                &mut app.pages,
-                &mut app.runtime.bridge(&mut app.bridge),
-            );
+            let handed_off_to_up_next = {
+                let _gate = ExtensionGateGuard::enter(&mut *app.extension, &mut app.pending_extension_play);
+                finish_playback(&mut app.player,
+                    &mut app.adapters.player,
+                    &mut app.repause_at,
+                    &mut app.refresh_hubs,
+                    &mut app.pages,
+                    &mut app.runtime.bridge(&mut app.bridge),
+                )
+            };
             // dev: REPLAY AFTER COMPLETION (#46) — `crate::dev::scenarios::maybe_replay_after_eos`.
             // `finish_playback`'s return, not `app.route()`: `exit_player`'s `PopTo` only PARKS
             // the navigation (applied at the next commit), so the route still reads `Player` here
@@ -2515,10 +2623,12 @@ pub(crate) unsafe fn playback_tick(app: &mut App, fr: &mut Frame) {
             // The same end with no player page to leave: nothing else would ever stop this
             // engine, and its reporter would keep posting the final position forever.
             log("EOS: stopping an off-route engine nothing owns");
+            let prior = super::playback::snapshot_session_sids(&app.player.session);
             app.player.session.finish_metric_request(
                 plx_media::player::attempt_metrics::RequestOutcome::Ended);
             app.adapters.player.sync_request_metrics(&mut app.player.session);
             plx_media::player::stop_playback(&mut app.player.session, &mut app.adapters.player);
+            super::playback::retire_outgoing_ephemerals(prior, None);
         }
         // Up Next countdown elapsed → start the queued episode on its own. Beside the EOS
         // handoff so the whole auto-advance chain reads in one place.
@@ -2526,12 +2636,16 @@ pub(crate) unsafe fn playback_tick(app: &mut App, fr: &mut Frame) {
             && matches!(fr.ctrl, plx_appkit::player_hud::ControlSlot::UpNext(_))
             && super::bridge::player(&app.pages).is_some_and(|p| p.up_next.expired(fr.now))
         {
-            if !play_up_next(&mut app.player.session,
-                &mut app.adapters.player,
-                HUD_LINGER_MS,
-                &mut app.pages,
-                &mut app.runtime.bridge(&mut app.bridge),
-            ) {
+            let played = {
+                let _gate = ExtensionGateGuard::enter(&mut *app.extension, &mut app.pending_extension_play);
+                play_up_next(&mut app.player.session,
+                    &mut app.adapters.player,
+                    HUD_LINGER_MS,
+                    &mut app.pages,
+                    &mut app.runtime.bridge(&mut app.bridge),
+                )
+            };
+            if !played {
                 super::bridge::send_player_message(&mut app.pages,
                     plx_screens::registry::AppMsg::PlayerCancelNext { decline: false });
             }
@@ -2736,6 +2850,8 @@ pub(crate) unsafe fn land_results(app: &mut App, fr: &mut Frame) {
         // dev: /tmp/plxnative-holdbench — `crate::dev::scenarios::hold_bench_tick`.
         crate::dev::scenarios::hold_bench_tick(app, fr.now);
 
+        pump_companion(app, fr);
+
         // ---- the page cross-fade's commit frame ------------------------------------------
         // Stepped UNCONDITIONALLY, never per-route: a fader only one screen advances is a fader
         // parked at alpha 0 the moment that screen is not the one mounted. Placed AFTER every
@@ -2743,6 +2859,638 @@ pub(crate) unsafe fn land_results(app: &mut App, fr: &mut Frame) {
         // superseded request is visible as `route != req.from`, and BEFORE the per-route
         // `update(dt)` below so the incoming screen steps its springs on the same frame it first
         // draws — otherwise its first drawn frame is one update stale.
+}
+
+fn companion_policy(app: &App) -> (bool, bool, bool) {
+    let remote_control_on =
+        plx_media::route::remote_control() == plx_plex::plex::session::RemoteControl::On;
+    let session_ready = app.runtime.session_ready()
+        && app.boot_initial.is_none()
+        && !matches!(app.rec, super::recorder::Recplay::Replaying(_));
+    let foreground = app.window_activity.allow_present(true);
+    (remote_control_on, session_ready, foreground)
+}
+
+fn companion_identity() -> super::companion::CompanionIdentity {
+    super::companion::CompanionIdentity {
+        client_id: plx_plex::plex::session::peek().client_id.clone(),
+        device_name: plx_plex::plex::identity::device_name().to_owned(),
+        product: plx_plex::plex::identity::PRODUCT.to_owned(),
+        version: plx_plex::plex::identity::version().to_owned(),
+        platform: plx_plex::plex::identity::platform().to_owned(),
+        platform_version: plx_plex::plex::identity::platform_version().to_owned(),
+        http_port: 0,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cancel_pending_companion_parts(
+    deeplink: &mut super::deeplink::DeepLink,
+    deeplink_preflight: &mut super::adapters::deeplink_preflight::DeeplinkPreflightDriver,
+    menu_play_await: &mut Option<super::input::MenuPlayAwait>,
+    companion_resolve_gen: &mut Option<u32>,
+    player: &mut plx_media::player::machine::Player,
+    pa: &mut plx_media::player::adapter::PlayerAdapter,
+    repause_at: &mut i64,
+    refresh_hubs: &mut bool,
+    pages: &mut plx_ui::dispatch::Dispatcher<AppHost>,
+) {
+    deeplink.cancel_companion();
+    deeplink_preflight.clear_companion_links();
+    if menu_play_await
+        .as_ref()
+        .is_some_and(super::input::MenuPlayAwait::is_companion)
+    {
+        super::input::retire_menu_play_await(menu_play_await);
+    }
+    if let Some(comp_gen) = companion_resolve_gen.take() {
+        if plx_media::route::resolve_gen() == comp_gen
+            && plx_media::route::is_resolving_unstarted(&player.session)
+        {
+            plx_media::route::cancel_play(&mut player.session);
+            if super::bridge::player(pages).is_some() {
+                super::playback::exit_player(player, pa, repause_at, refresh_hubs, pages);
+            }
+        }
+    }
+}
+
+fn cancel_pending_companion_launches(app: &mut App) {
+    cancel_pending_companion_parts(
+        &mut app.deeplink,
+        &mut app.deeplink_preflight,
+        &mut app.menu_play_await,
+        &mut app.companion_resolve_gen,
+        &mut app.player,
+        &mut app.adapters.player,
+        &mut app.repause_at,
+        &mut app.refresh_hubs,
+        &mut app.pages,
+    );
+}
+
+fn companion_is_seated(st: plx_media::player::PlaybackState) -> bool {
+    matches!(
+        st,
+        plx_media::player::PlaybackState::Buffering
+            | plx_media::player::PlaybackState::Paused
+            | plx_media::player::PlaybackState::Seeking
+            | plx_media::player::PlaybackState::Playing
+    )
+}
+
+unsafe fn pump_companion(app: &mut App, fr: &Frame) {
+    if !plx_media::route::play_pending() {
+        app.companion_resolve_gen = None;
+    }
+    let policy = companion_policy(app);
+    if policy.1 {
+        app.runtime
+            .bridge(&mut app.bridge)
+            .companion_set_identity(fr.now, companion_identity());
+    }
+    let timeline = super::companion::TimelineState::from(
+        &plx_media::route::external_player_readout(&app.player.session),
+    );
+    let out = app.runtime.bridge(&mut app.bridge).companion_pump(
+        fr.now,
+        policy.0,
+        policy.1,
+        policy.2,
+        Some(timeline),
+    );
+    if !out.active {
+        cancel_pending_companion_launches(app);
+    }
+    if let Some((source_sid, pq_id, version, rows)) = out.pq_update {
+        plx_media::route::apply_refreshed_queue(
+            &mut app.player.session,
+            source_sid,
+            &pq_id,
+            version,
+            rows,
+        );
+    }
+    if !out.effects.is_empty() {
+        execute_companion_effects(app, fr, out.effects);
+    }
+}
+
+fn companion_nav_home(
+    player: &mut plx_media::player::machine::Player,
+    pa: &mut plx_media::player::adapter::PlayerAdapter,
+    repause_at: &mut i64,
+    refresh_hubs: &mut bool,
+    pages: &mut plx_ui::dispatch::Dispatcher<AppHost>,
+) -> Option<bool> {
+    if pages.surface_up()
+        || !matches!(
+            pages.nav.tabs.stack.entries.first().map(|e| &e.arg),
+            Some(AppArg::Home)
+        )
+    {
+        return None;
+    }
+    let mut stopped_playback = false;
+    let st = plx_media::player::state(&player.session);
+    if super::bridge::player(pages).is_some() {
+        super::playback::exit_player(player, pa, repause_at, refresh_hubs, pages);
+        stopped_playback = true;
+    } else if st != plx_media::player::PlaybackState::Idle || plx_media::route::play_pending() {
+        super::playback::stop_player_resources(player, pa, repause_at, pages);
+        stopped_playback = true;
+    }
+    super::bridge::nav_select_tab(pages, AppArg::Home);
+    Some(stopped_playback)
+}
+
+unsafe fn execute_companion_effects(
+    app: &mut App,
+    fr: &Frame,
+    effects: Vec<super::companion::CompanionEffect>,
+) {
+    use super::companion::{
+        CompanionEffect, MirrorCommand, NavAction, PlayMediaCommand, PlaybackCommand, TextCommand,
+        TransientServerSpec,
+    };
+    let mut mutated = false;
+    for effect in effects {
+        match effect {
+            CompanionEffect::StartListeners
+            | CompanionEffect::StopListeners
+            | CompanionEffect::HttpReply { .. }
+            | CompanionEffect::SendGdmMulticast { .. }
+            | CompanionEffect::SendGdmUnicast { .. }
+            | CompanionEffect::PostSubscriberTimeline { .. }
+            | CompanionEffect::ProxyReply { .. }
+            | CompanionEffect::PostProxyTimeline { .. } => {}
+            CompanionEffect::PlayMedia(PlayMediaCommand {
+                machine_id,
+                rk,
+                offset_ns,
+                play_queue_id,
+                transient,
+            }) => {
+                let preflight = transient.map(
+                    |TransientServerSpec {
+                         machine_id,
+                         origin,
+                         token,
+                         pin,
+                     }| super::deeplink::TransientPreflight {
+                        machine_id,
+                        origin,
+                        token,
+                        pin,
+                    },
+                );
+                let is_transient = preflight.is_some();
+                plx_base::eventlog::log(&format!(
+                    "companion: playMedia rk={rk} pq={play_queue_id:?} transient={is_transient}"
+                ));
+                if let Some(link) = super::deeplink::Link::for_companion_play(
+                    machine_id,
+                    rk,
+                    offset_ns,
+                    play_queue_id,
+                    preflight,
+                    true,
+                ) {
+                    app.deeplink_preflight.enqueue_external_link(link);
+                }
+            }
+            CompanionEffect::MirrorDetails(MirrorCommand { machine_id, rk }) => {
+                if let Some(link) = super::deeplink::Link::for_companion_open(machine_id, rk) {
+                    app.deeplink_preflight.enqueue_external_link(link);
+                }
+            }
+            CompanionEffect::Playback(cmd) => {
+                let player_mounted = super::bridge::player(&app.pages).is_some();
+                let st = plx_media::player::state(&app.player.session);
+                let is_live = plx_media::route::is_live(&app.player.session);
+                match cmd {
+                    PlaybackCommand::Play => {
+                        if player_mounted
+                            && companion_is_seated(st)
+                            && super::playback::apply_transport(
+                                &mut app.player.session,
+                                &mut app.adapters.player,
+                                Some(true),
+                                fr.now,
+                                &mut app.pages,
+                            )
+                        {
+                            mutated = true;
+                        }
+                    }
+                    PlaybackCommand::Pause => {
+                        if player_mounted
+                            && companion_is_seated(st)
+                            && super::playback::apply_transport(
+                                &mut app.player.session,
+                                &mut app.adapters.player,
+                                Some(false),
+                                fr.now,
+                                &mut app.pages,
+                            )
+                        {
+                            mutated = true;
+                        }
+                    }
+                    PlaybackCommand::Stop => {
+                        cancel_pending_companion_launches(app);
+                        if player_mounted {
+                            super::playback::exit_player(
+                                &mut app.player,
+                                &mut app.adapters.player,
+                                &mut app.repause_at,
+                                &mut app.refresh_hubs,
+                                &mut app.pages,
+                            );
+                            mutated = true;
+                        } else if st != plx_media::player::PlaybackState::Idle
+                            || plx_media::route::play_pending()
+                        {
+                            super::playback::stop_player_resources(
+                                &mut app.player,
+                                &mut app.adapters.player,
+                                &mut app.repause_at,
+                                &mut app.pages,
+                            );
+                            mutated = true;
+                        }
+                    }
+                    PlaybackCommand::SeekTo { offset_ms } => {
+                        if player_mounted && companion_is_seated(st) && !is_live {
+                            let ns = offset_ms.max(0).saturating_mul(1_000_000);
+                            super::playback::commit_seek(
+                                &mut app.player.session,
+                                &mut app.adapters.player,
+                                ns,
+                            );
+                            super::bridge::send_player_message(
+                                &mut app.pages,
+                                plx_screens::registry::AppMsg::PlayerExtendHud {
+                                    now: fr.now,
+                                    duration_ms: HUD_LINGER_MS,
+                                },
+                            );
+                            mutated = true;
+                        }
+                    }
+                    PlaybackCommand::SkipNext => {
+                        if player_mounted && companion_is_seated(st) && !is_live {
+                            let _ext_gate = ExtensionGateGuard::enter(
+                                &mut *app.extension,
+                                &mut app.pending_extension_play,
+                            );
+                            super::playback::perform_hud_command(
+                                plx_appkit::player_hud::command::HudCommand::Next,
+                                &mut app.player,
+                                &mut app.adapters.player,
+                                &mut app.repause_at,
+                                fr.now,
+                                &mut app.refresh_hubs,
+                                &mut app.pages,
+                                &mut app.runtime.bridge(&mut app.bridge),
+                            );
+                            mutated = true;
+                        }
+                    }
+                    PlaybackCommand::SkipPrevious => {
+                        if player_mounted && companion_is_seated(st) && !is_live {
+                            let _ext_gate = ExtensionGateGuard::enter(
+                                &mut *app.extension,
+                                &mut app.pending_extension_play,
+                            );
+                            super::playback::perform_hud_command(
+                                plx_appkit::player_hud::command::HudCommand::Previous,
+                                &mut app.player,
+                                &mut app.adapters.player,
+                                &mut app.repause_at,
+                                fr.now,
+                                &mut app.refresh_hubs,
+                                &mut app.pages,
+                                &mut app.runtime.bridge(&mut app.bridge),
+                            );
+                            mutated = true;
+                        }
+                    }
+                    PlaybackCommand::StepForward => {
+                        if player_mounted && companion_is_seated(st) && !is_live {
+                            super::playback::perform_hud_command(
+                                plx_appkit::player_hud::command::HudCommand::Seek(
+                                    plx_appkit::player_hud::command::SeekBy::Setting(
+                                        plx_appkit::player_hud::command::SeekDir::Forward,
+                                    ),
+                                ),
+                                &mut app.player,
+                                &mut app.adapters.player,
+                                &mut app.repause_at,
+                                fr.now,
+                                &mut app.refresh_hubs,
+                                &mut app.pages,
+                                &mut app.runtime.bridge(&mut app.bridge),
+                            );
+                            mutated = true;
+                        }
+                    }
+                    PlaybackCommand::StepBack => {
+                        if player_mounted && companion_is_seated(st) && !is_live {
+                            super::playback::perform_hud_command(
+                                plx_appkit::player_hud::command::HudCommand::Seek(
+                                    plx_appkit::player_hud::command::SeekBy::Setting(
+                                        plx_appkit::player_hud::command::SeekDir::Back,
+                                    ),
+                                ),
+                                &mut app.player,
+                                &mut app.adapters.player,
+                                &mut app.repause_at,
+                                fr.now,
+                                &mut app.refresh_hubs,
+                                &mut app.pages,
+                                &mut app.runtime.bridge(&mut app.bridge),
+                            );
+                            mutated = true;
+                        }
+                    }
+                    PlaybackCommand::SkipTo {
+                        play_queue_item_id,
+                        rating_key,
+                    } => {
+                        if player_mounted && companion_is_seated(st) && !is_live {
+                            if let Some(row) = plx_media::route::queue_row_by_id_or_rk(
+                                &app.player.session,
+                                play_queue_item_id.unwrap_or(0),
+                                rating_key.as_deref().unwrap_or(""),
+                            ) {
+                                let played = {
+                                    let _gate = ExtensionGateGuard::enter(&mut *app.extension, &mut app.pending_extension_play);
+                                    super::playback::play_queue_row(
+                                        &mut app.player.session,
+                                        &mut app.adapters.player,
+                                        row,
+                                        HUD_LINGER_MS,
+                                        &mut app.pages,
+                                        &mut app.runtime.bridge(&mut app.bridge),
+                                    )
+                                };
+                                if played {
+                                    mutated = true;
+                                }
+                            }
+                        }
+                    }
+                    PlaybackCommand::SetStreams {
+                        audio_stream_id,
+                        subtitle_stream_id,
+                    } => {
+                        if player_mounted && companion_is_seated(st) && !is_live {
+                            let commits = app.runtime.metadata_view().playing().and_then(|item| {
+                                let cur_sid = plx_media::route::cur_sid(&app.player.session);
+                                let cur_rk = plx_media::route::cur_rk(&app.player.session);
+                                if !plx_plex::plex::same_item(
+                                    (item.sid, &item.rk),
+                                    (cur_sid, &cur_rk),
+                                ) {
+                                    return None;
+                                }
+                                let audio = audio_stream_id.and_then(|id| {
+                                    plx_appkit::track_menu::TrackCommit::audio_for_stream_id(
+                                        item, id,
+                                    )
+                                });
+                                let subtitle = subtitle_stream_id.and_then(|id| {
+                                    plx_appkit::track_menu::TrackCommit::subtitle_for_stream_id(
+                                        item, id,
+                                    )
+                                });
+                                Some((audio, subtitle))
+                            });
+                            if let Some((audio, subtitle)) = commits {
+                                if super::playback::commit_track_pair(
+                                    &mut app.player.session,
+                                    &mut app.adapters.player,
+                                    app.runtime.metadata_mut(),
+                                    audio,
+                                    subtitle,
+                                ) {
+                                    mutated = true;
+                                }
+                            }
+                        }
+                    }
+                    PlaybackCommand::RefreshPlayQueue { play_queue_id } => {
+                        if play_queue_id > 0
+                            && plx_media::route::pq_id(&app.player.session)
+                                .parse::<i64>()
+                                .ok()
+                                == Some(play_queue_id)
+                        {
+                            let sid = plx_media::route::cur_sid(&app.player.session);
+                            if sid.is_set() {
+                                let pq_id_str = play_queue_id.to_string();
+                                let center = plx_media::route::pq_item_id(&app.player.session)
+                                    .parse::<i64>()
+                                    .unwrap_or(0);
+                                app.runtime
+                                    .bridge(&mut app.bridge)
+                                    .companion_start_pq_refresh(sid, pq_id_str, center);
+                            }
+                        }
+                    }
+                }
+            }
+            CompanionEffect::Navigation(action) => match action {
+                NavAction::MoveUp
+                | NavAction::MoveDown
+                | NavAction::MoveLeft
+                | NavAction::MoveRight
+                | NavAction::Select
+                | NavAction::PageUp
+                | NavAction::PageDown => {
+                    let key_action = match action {
+                        NavAction::MoveUp => plx_ui::consts::Action::Up,
+                        NavAction::MoveDown => plx_ui::consts::Action::Down,
+                        NavAction::MoveLeft => plx_ui::consts::Action::Left,
+                        NavAction::MoveRight => plx_ui::consts::Action::Right,
+                        NavAction::Select => plx_ui::consts::Action::Ok,
+                        NavAction::PageUp => plx_ui::consts::Action::PageUp,
+                        NavAction::PageDown => plx_ui::consts::Action::PageDown,
+                        _ => unreachable!(),
+                    };
+                    let (sym, wcode) = plx_ui::consts::raw_pair(key_action);
+                    let tick = plx_machine::machine::Tick { ms: fr.now, dt_us: 0 };
+                    app.inputs.push(super::bridge::key_input(
+                        sym,
+                        wcode,
+                        1,
+                        tick,
+                        plx_machine::machine::Source::Sdl,
+                    ));
+                    app.inputs.push(super::bridge::key_input(
+                        sym,
+                        wcode,
+                        0,
+                        tick,
+                        plx_machine::machine::Source::Sdl,
+                    ));
+                    app.last_input = fr.now;
+                    app.note_presentation_damage(plx_machine::present::Provenance::Input);
+                }
+                NavAction::Back => {
+                    let root_home = !app.pages.surface_up()
+                        && app.pages.nav.tabs.stack.entries.len() <= 1
+                        && matches!(app.route(), AppArg::Home);
+                    let consent_stage_0 = app
+                        .pages
+                        .nav
+                        .modals
+                        .top()
+                        .is_some_and(|s| matches!(s.entry.arg, AppArg::FirstRunConsent(0)));
+                    if !root_home && !consent_stage_0 {
+                        let (sym, wcode) = plx_ui::consts::raw_pair(plx_ui::consts::Action::Back);
+                        let tick = plx_machine::machine::Tick { ms: fr.now, dt_us: 0 };
+                        app.inputs.push(super::bridge::key_input(
+                            sym,
+                            wcode,
+                            1,
+                            tick,
+                            plx_machine::machine::Source::Sdl,
+                        ));
+                        app.inputs.push(super::bridge::key_input(
+                            sym,
+                            wcode,
+                            0,
+                            tick,
+                            plx_machine::machine::Source::Sdl,
+                        ));
+                        app.last_input = fr.now;
+                        app.note_presentation_damage(plx_machine::present::Provenance::Input);
+                    }
+                }
+                NavAction::Home => {
+                    if let Some(stopped) = companion_nav_home(
+                        &mut app.player,
+                        &mut app.adapters.player,
+                        &mut app.repause_at,
+                        &mut app.refresh_hubs,
+                        &mut app.pages,
+                    ) {
+                        mutated |= stopped;
+                        app.last_input = fr.now;
+                        app.note_presentation_damage(plx_machine::present::Provenance::Input);
+                    }
+                }
+                NavAction::ToggleOsd => {
+                    let player_mounted = super::bridge::player(&app.pages).is_some();
+                    if player_mounted && !app.pages.surface_up() {
+                        super::bridge::send_player_message(
+                            &mut app.pages,
+                            plx_screens::registry::AppMsg::PlayerToggleHud {
+                                now: fr.now,
+                                duration_ms: HUD_LINGER_MS,
+                            },
+                        );
+                        app.last_input = fr.now;
+                        app.note_presentation_damage(plx_machine::present::Provenance::Input);
+                    }
+                }
+                NavAction::ContextMenu => {
+                    let player_mounted = super::bridge::player(&app.pages).is_some();
+                    let st = plx_media::player::state(&app.player.session);
+                    let is_live = plx_media::route::is_live(&app.player.session);
+                    if player_mounted {
+                        if !app.pages.surface_up() && companion_is_seated(st) && !is_live {
+                            super::playback::perform_hud_command(
+                                plx_appkit::player_hud::command::HudCommand::OpenMore(
+                                    plx_appkit::player_hud::command::MorePage::Root,
+                                ),
+                                &mut app.player,
+                                &mut app.adapters.player,
+                                &mut app.repause_at,
+                                fr.now,
+                                &mut app.refresh_hubs,
+                                &mut app.pages,
+                                &mut app.runtime.bridge(&mut app.bridge),
+                            );
+                            app.last_input = fr.now;
+                            app.note_presentation_damage(plx_machine::present::Provenance::Input);
+                        }
+                    } else if !app.pages.surface_up() && matches!(app.route(), AppArg::Home) {
+                        if app.runtime.bridge(&mut app.bridge).request_home_menu(&app.pages) {
+                            app.last_input = fr.now;
+                            app.note_presentation_damage(plx_machine::present::Provenance::Input);
+                        }
+                    }
+                }
+                NavAction::Music => {
+                    log("companion: navigation/music ignored (video-only client)");
+                }
+            },
+            CompanionEffect::TextInput(cmd) => {
+                if super::bridge::text_owner(&app.pages) {
+                    let at = plx_machine::machine::Tick { ms: fr.now, dt_us: 0 };
+                    let source = plx_machine::machine::Source::Sdl;
+                    if super::bridge::search_owns_input(&app.pages)
+                        && !app.pages.system_keyboard_up()
+                    {
+                        app.inputs.push(plx_machine::machine::InputEvent {
+                            at,
+                            source,
+                            kind: plx_machine::machine::InputKind::SystemKeyboard(true),
+                        });
+                    }
+                    match cmd {
+                        TextCommand::SetText { text } => {
+                            app.inputs.push(plx_machine::machine::InputEvent {
+                                at,
+                                source,
+                                kind: plx_machine::machine::InputKind::Text(
+                                    plx_machine::machine::TextEdit::Clear,
+                                ),
+                            });
+                            if !text.is_empty() {
+                                app.inputs.push(plx_machine::machine::InputEvent {
+                                    at,
+                                    source,
+                                    kind: plx_machine::machine::InputKind::Text(
+                                        plx_machine::machine::TextEdit::Commit(std::sync::Arc::from(
+                                            text.as_str(),
+                                        )),
+                                    ),
+                                });
+                            }
+                        }
+                        TextCommand::SendString { text } => {
+                            if !text.is_empty() {
+                                app.inputs.push(plx_machine::machine::InputEvent {
+                                    at,
+                                    source,
+                                    kind: plx_machine::machine::InputKind::Text(
+                                        plx_machine::machine::TextEdit::Commit(std::sync::Arc::from(
+                                            text.as_str(),
+                                        )),
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                    app.last_input = fr.now;
+                    app.note_presentation_damage(plx_machine::present::Provenance::Input);
+                }
+            }
+        }
+    }
+    if mutated {
+        let timeline = super::companion::TimelineState::from(
+            &plx_media::route::external_player_readout(&app.player.session),
+        );
+        app.runtime
+            .bridge(&mut app.bridge)
+            .companion_deliver_readout(fr.now, timeline);
+        app.note_presentation_damage(plx_machine::present::Provenance::Input);
+    }
 }
 
 // (`nav_commit` stood here — 120 lines that ran at `ui::nav`'s fade floor, took the loop's
@@ -2757,15 +3505,27 @@ pub(crate) unsafe fn land_results(app: &mut App, fr: &mut Frame) {
 
 /// Retire the recorder before admitting local erasure to Session. Replay never authorizes it;
 /// the Session's addressed completion performs the final navigation after persistence settles.
+#[allow(dead_code)]
 pub(super) fn request_local_erasure(rec: &mut super::recorder::Recplay,
     bridge: &mut super::bridge::Bridge,
     pages: &mut plx_ui::dispatch::Dispatcher<super::bridge::AppHost>) -> bool {
+    request_local_erasure_with_ext(rec, bridge, pages, &mut super::NoProductExtension)
+}
+
+pub(super) fn request_local_erasure_with_ext(
+    rec: &mut super::recorder::Recplay,
+    bridge: &mut super::bridge::Bridge,
+    pages: &mut plx_ui::dispatch::Dispatcher<super::bridge::AppHost>,
+    ext: &mut dyn super::ProductExtension,
+) -> bool {
     if matches!(rec, super::recorder::Recplay::Replaying(_)) || bridge.is_controlled_replay() {
         rec.refuse("replay cannot authorize local erasure");
         return false;
     }
+    ext.before_wipe();
     let failed = super::finish_recording(rec, bridge.landgate());
     bridge.recording_retired_for_erasure(failed);
+    bridge.watch_party_leave(clock::now());
     delete_all_local_data_and_sign_out(pages);
     true
 }
@@ -2793,9 +3553,12 @@ pub(super) fn reduce_navigation_request(request: plx_screens::registry::LoopReq,
     Ok(())
 }
 
-pub(super) fn execute_loop_command(req: plx_screens::registry::LoopReq,
+#[allow(dead_code)]
+pub(super) fn execute_loop_command(
+    req: plx_screens::registry::LoopReq,
     pages: &mut plx_ui::dispatch::Dispatcher<super::bridge::AppHost>,
-    bridge: &mut super::bridge::Bridge, resources: &mut super::content::CommandResources<'_>,
+    bridge: &mut super::bridge::Bridge,
+    resources: &mut super::content::CommandResources<'_>,
 ) -> plx_machine::machine::AppCommandOutcome {
         use plx_machine::machine::AppCommandOutcome;
         let req = match reduce_navigation_request(req, pages) {
@@ -2803,33 +3566,13 @@ pub(super) fn execute_loop_command(req: plx_screens::registry::LoopReq,
             Err(req) => req,
         };
         match req {
-            // BACK at a root the platform owns. The FIRST consent stage is the fourth such root
-            // and the one the 2026-09-03 rule could not reach until this phase — see the key
-            // ladder's dispatcher arm for why a `Popover` could not tell the two BACKs apart.
             plx_screens::registry::LoopReq::BackAtRoot |
             plx_screens::registry::LoopReq::OnboardBack => unreachable!("root request reduced above"),
-            // Privacy & data → Delete all local data, confirmed. The sweep signs the account out,
-            // so the surface goes with the screen under it: there is no host left for its
-            // dismissal fade to run over, which is what `settings::hide()` used to say by hand.
-            //
-            // **Both halves of that old `settings::hide()` matter, and this arm dropped both for
-            // a while.** `dismiss_surfaces_now` (not the ordinary, spring-driven
-            // `dismiss_surfaces`) is `ModalStack::hide`'s caller — see that function's doc for why
-            // a queued fade is actively wrong here: `delete_all_local_data_and_sign_out` above has
-            // already flipped `app.route` to `Route::Login`, so a Settings surface that took even
-            // one more frame to start fading, let alone the several a spring takes to settle,
-            // would composite its cached snapshot of the now-gone Settings/Home page over the
-            // freshly-mounted sign-in screen. And the confirmed answer's own decision alert
-            // (`screens::consent.rs`'s `DecisionAlert`, nested inside this same surface) DOES
-            // still fade on its own spring — legacy's `close_delete_and_menu(true)` never made
-            // that one instant either, only the popover behind it — so its panel is still
-            // fading over the frozen host snapshot of the Settings page for the length of that
-            // fade. `blur_invalidate()` is the same fix legacy reached for at the same call
-            // site and for the same reason (`consent.rs::close_delete_and_menu`'s comment): it
-            // forces a recapture, so the alert's exit shows whatever is actually on screen now —
-            // the incoming sign-in page — rather than a ghost of the screen the sweep just erased.
             plx_screens::registry::LoopReq::DeleteAllLocalData => {
-                if request_local_erasure(resources.rec, bridge, pages) {
+                resources.theme_music.stop_immediate();
+                if with_active_extension_loop(|ext, _| {
+                    request_local_erasure_with_ext(resources.rec, bridge, pages, ext)
+                }) {
                     *resources.boot_initial = None;
                 } else { return AppCommandOutcome::Refused; }
             }
@@ -2848,6 +3591,8 @@ pub(super) fn execute_loop_command(req: plx_screens::registry::LoopReq,
             // whole of mounting the owned screen it lands on — see
             // `enter_profiles_from_onboard`'s doc.
             plx_screens::registry::LoopReq::AccountChangeProfile => {
+                bridge.watch_party_leave(clock::now());
+                resources.theme_music.stop_immediate();
                 super::bridge::execute_session_command(pages,
                     plx_session::auth::SessionCmd::StartSwitch(plx_session::auth::Picker::ChangeProfile));
                 // **`switch_profile`, not a bare `Root(Profiles)`.** Every page of the outgoing
@@ -2856,10 +3601,14 @@ pub(super) fn execute_loop_command(req: plx_screens::registry::LoopReq,
                 super::bridge::switch_profile(pages);
             }
             plx_screens::registry::LoopReq::AccountSignIn => {
+                bridge.watch_party_leave(clock::now());
+                resources.theme_music.stop_immediate();
                 super::bridge::execute_session_command(pages, plx_session::auth::SessionCmd::StartLogin);
                 super::bridge::nav_root(pages, AppArg::Login);
             }
             plx_screens::registry::LoopReq::AccountSignOut => {
+                bridge.watch_party_leave(clock::now());
+                resources.theme_music.stop_immediate();
                 super::bridge::execute_session_command(pages, plx_session::auth::SessionCmd::SignOut);
                 super::bridge::nav_root(pages, AppArg::Login);
             }
@@ -2873,13 +3622,525 @@ pub(super) fn execute_loop_command(req: plx_screens::registry::LoopReq,
             plx_screens::registry::LoopReq::OpenSettings(page) => {
                 super::bridge::open_settings_at(pages, page);
             }
+            plx_screens::registry::LoopReq::WatchWithRoom => {
+                super::watch_party_ui::watch_with_room(pages, bridge, resources, super::clock::now());
+            }
             // `ps` is threaded rather than read from a global (lane D's lab gate: `player::diag`
             // has taken a `&PlaybackSession` since phase 9, and `lab::request_upload` with it).
             plx_screens::registry::LoopReq::AccountSendDiagnostics => {
                 crate::lab::request_upload("menu", &resources.player.session, &resources.adapters.player);
             }
+            plx_screens::registry::LoopReq::OpenExtension(kind) => {
+                super::bridge::dismiss_surfaces(pages);
+                let modal = with_active_extension_loop(|ext, _| ext.is_modal_screen(kind));
+                App::open_extension_screen_on(pages, kind, false, modal);
+            }
+            plx_screens::registry::LoopReq::Extension(act) => {
+                with_active_extension_loop(|_, ext_actions| {
+                    ext_actions.push(act);
+                });
+            }
         }
         AppCommandOutcome::Completed
+}
+
+#[derive(Clone, Copy)]
+#[allow(dead_code)]
+struct ActiveExtensionGate {
+    ext: std::ptr::NonNull<dyn super::ProductExtension>,
+    pending_play: std::ptr::NonNull<Option<super::PendingExtensionPlay>>,
+    actions: Option<std::ptr::NonNull<Vec<plx_screens::registry::ExtensionAction>>>,
+}
+
+std::thread_local! {
+    static ACTIVE_EXTENSION_GATE: std::cell::Cell<Option<ActiveExtensionGate>> =
+        const { std::cell::Cell::new(None) };
+}
+
+pub(crate) struct ExtensionGateGuard {
+    prev: Option<ActiveExtensionGate>,
+}
+
+impl ExtensionGateGuard {
+    pub(crate) fn enter(
+        ext: &mut dyn super::ProductExtension,
+        pending_play: &mut Option<super::PendingExtensionPlay>,
+    ) -> Self {
+        Self::enter_inner(ext, pending_play, None)
+    }
+
+    pub(crate) fn enter_with_actions(
+        ext: &mut dyn super::ProductExtension,
+        pending_play: &mut Option<super::PendingExtensionPlay>,
+        actions: &mut Vec<plx_screens::registry::ExtensionAction>,
+    ) -> Self {
+        Self::enter_inner(ext, pending_play, Some(std::ptr::NonNull::from(actions)))
+    }
+
+    fn enter_inner(
+        ext: &mut dyn super::ProductExtension,
+        pending_play: &mut Option<super::PendingExtensionPlay>,
+        actions: Option<std::ptr::NonNull<Vec<plx_screens::registry::ExtensionAction>>>,
+    ) -> Self {
+        let next = Some(ActiveExtensionGate {
+            ext: std::ptr::NonNull::from(ext),
+            pending_play: std::ptr::NonNull::from(pending_play),
+            actions,
+        });
+        let prev = ACTIVE_EXTENSION_GATE.with(|cell| cell.replace(next));
+        Self { prev }
+    }
+}
+
+fn with_active_extension_loop<R>(
+    f: impl FnOnce(
+        &mut dyn super::ProductExtension,
+        &mut Vec<plx_screens::registry::ExtensionAction>,
+    ) -> R,
+) -> R {
+    let active = ACTIVE_EXTENSION_GATE.with(|cell| cell.replace(None));
+    match active {
+        Some(mut gate) => {
+            let result = unsafe {
+                let mut fallback_actions = Vec::new();
+                let ext = gate.ext.as_mut();
+                let actions = match gate.actions.as_mut() {
+                    Some(ptr) => ptr.as_mut(),
+                    None => &mut fallback_actions,
+                };
+                f(ext, actions)
+            };
+            ACTIVE_EXTENSION_GATE.with(|cell| cell.set(Some(gate)));
+            result
+        }
+        None => {
+            let mut no_ext = super::NoProductExtension;
+            let mut fallback_actions = Vec::new();
+            f(&mut no_ext, &mut fallback_actions)
+        }
+    }
+}
+
+impl Drop for ExtensionGateGuard {
+    fn drop(&mut self) {
+        ACTIVE_EXTENSION_GATE.with(|cell| cell.set(self.prev));
+    }
+}
+
+/// Gate a playback door against the currently active [`super::ProductExtension`], parking
+/// `park()` into [`App::pending_extension_play`] and opening any gate screen if blocked.
+/// When no extension gate scope is active (e.g. isolated unit tests), admits playback.
+#[allow(dead_code)]
+pub(crate) fn admit_door_play(
+    pages: &mut plx_ui::dispatch::Dispatcher<super::bridge::AppHost>,
+    is_preview: bool,
+    now_ms: u32,
+    park: impl FnOnce() -> Option<super::PendingExtensionPlay>,
+) -> bool {
+    admit_door_play_with_replace(pages, is_preview, now_ms, true, park)
+}
+
+#[allow(dead_code)]
+pub(crate) fn admit_door_play_with_replace(
+    pages: &mut plx_ui::dispatch::Dispatcher<super::bridge::AppHost>,
+    is_preview: bool,
+    now_ms: u32,
+    replace_player: bool,
+    park: impl FnOnce() -> Option<super::PendingExtensionPlay>,
+) -> bool {
+    let active = ACTIVE_EXTENSION_GATE.with(|cell| cell.replace(None));
+    let Some(mut gate) = active else {
+        return true;
+    };
+    let outcome = unsafe { gate.ext.as_mut().admit_play(is_preview, now_ms) };
+    let allowed = match outcome {
+        super::ExtensionGateOutcome::Allow => true,
+        super::ExtensionGateOutcome::DeferForConsent => {
+            if !is_preview {
+                unsafe { *gate.pending_play.as_mut() = park(); }
+            }
+            false
+        }
+        super::ExtensionGateOutcome::BlockOpenScreen(kind) => {
+            if !is_preview {
+                unsafe { *gate.pending_play.as_mut() = park(); }
+                let replace = replace_player && matches!(pages.top_arg(), Some(AppArg::Player));
+                let modal = unsafe { gate.ext.as_ref().is_modal_screen(kind) };
+                App::open_extension_screen_on(pages, kind, replace, modal);
+            }
+            false
+        }
+    };
+    ACTIVE_EXTENSION_GATE.with(|cell| cell.set(Some(gate)));
+    allowed
+}
+
+fn has_extension_modal(pages: &plx_ui::dispatch::Dispatcher<super::bridge::AppHost>) -> bool {
+    pages.nav.modals.surfaces.iter().any(|s| {
+        s.phase != plx_ui::containers::modal::Phase::Hidden
+            && matches!(s.entry.arg, AppArg::Extension(_))
+    })
+}
+
+fn unwind_extension_screens(
+    pages: &mut plx_ui::dispatch::Dispatcher<super::bridge::AppHost>,
+    instant: bool,
+) -> bool {
+    let mut unwound = false;
+    if has_extension_modal(pages) {
+        if instant {
+            super::bridge::dismiss_surfaces_now(pages);
+        } else {
+            super::bridge::dismiss_surfaces(pages);
+        }
+        unwound = true;
+    }
+    if pages
+        .nav
+        .tabs
+        .stack
+        .pending_dest()
+        .is_some_and(|arg| matches!(arg, AppArg::Extension(_)))
+        && super::bridge::nav_cancel(pages)
+    {
+        unwound = true;
+    }
+    if matches!(pages.top_arg(), Some(AppArg::Extension(_))) {
+        let target = pages
+            .nav
+            .tabs
+            .stack
+            .entries
+            .iter()
+            .rev()
+            .find(|e| !matches!(e.arg, AppArg::Extension(_)))
+            .map(|e| e.id);
+        if let Some(entry) = target {
+            super::bridge::nav_pop_to(pages, entry);
+        } else {
+            super::bridge::nav_pop(pages);
+        }
+        unwound = true;
+    }
+    unwound
+}
+
+impl App {
+    #[allow(dead_code)]
+    pub(crate) fn admit_play(&mut self, is_preview: bool, now_ms: u32) -> super::ExtensionGateOutcome {
+        self.extension.admit_play(is_preview, now_ms)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn open_extension_screen(&mut self, kind: u32, replace: bool) {
+        let modal = self.extension.is_modal_screen(kind);
+        Self::open_extension_screen_on(&mut self.pages, kind, replace, modal);
+    }
+
+    pub(crate) fn open_extension_screen_on(
+        pages: &mut plx_ui::dispatch::Dispatcher<super::bridge::AppHost>,
+        kind: u32,
+        replace: bool,
+        modal: bool,
+    ) {
+        let arg = AppArg::Extension(kind);
+        if modal && !replace && pages.nav.top_page().is_some() {
+            let already_up = pages.nav.modals.surfaces.iter().any(|s| {
+                s.phase != plx_ui::containers::modal::Phase::Hidden
+                    && matches!(s.entry.arg, AppArg::Extension(k) if k == kind)
+            });
+            if !already_up {
+                pages.nav.next_style = plx_ui::containers::modal::Style::Sheet;
+                pages.request(
+                    plx_machine::machine::MachineId::Nav,
+                    plx_machine::machine::NavOp::Present(arg),
+                );
+            }
+            return;
+        }
+        if has_extension_modal(pages) {
+            super::bridge::dismiss_surfaces_now(pages);
+        }
+        if replace && pages.nav.top_page().is_some() {
+            super::bridge::nav_replace(pages, arg);
+        } else if pages.nav.top_page().is_none() {
+            super::bridge::nav_root(pages, arg);
+        } else {
+            super::bridge::nav_push(pages, arg);
+        }
+    }
+
+    pub(crate) fn drain_extension_actions(&mut self, now_ms: u32) {
+        if self.extension_resume_pending
+            && !matches!(self.pages.top_arg(), Some(AppArg::Extension(_)))
+            && !self.pages.nav.tabs.stack.transition.in_flight()
+        {
+            self.extension_resume_pending = false;
+            self.drain_pending_extension_play(now_ms);
+        }
+        let actions = std::mem::take(&mut self.pending_ext_actions);
+        for act in actions {
+            match act {
+                plx_screens::registry::ExtensionAction::OpenScreen { kind, replace } => {
+                    let modal = self.extension.is_modal_screen(kind);
+                    Self::open_extension_screen_on(&mut self.pages, kind, replace, modal);
+                }
+                plx_screens::registry::ExtensionAction::CloseScreen => {
+                    unwind_extension_screens(&mut self.pages, false);
+                }
+                plx_screens::registry::ExtensionAction::ResumePendingPlay => {
+                    unwind_extension_screens(&mut self.pages, true);
+                    if matches!(self.pages.top_arg(), Some(AppArg::Extension(_)))
+                        || self.pages.nav.tabs.stack.transition.in_flight()
+                    {
+                        self.extension_resume_pending = true;
+                    } else {
+                        self.extension_resume_pending = false;
+                        self.drain_pending_extension_play(now_ms);
+                    }
+                }
+                plx_screens::registry::ExtensionAction::CancelPendingPlay => {
+                    self.pending_extension_play = None;
+                    self.extension_resume_pending = false;
+                    if self.player.lifecycle.claimable_clock().is_some()
+                        && super::bridge::player(&self.pages).is_none()
+                    {
+                        super::playback::stop_player_resources(
+                            &mut self.player,
+                            &mut self.adapters.player,
+                            &mut self.repause_at,
+                            &mut self.pages,
+                        );
+                        self.repause_at = -1;
+                    }
+                }
+                plx_screens::registry::ExtensionAction::RefreshInputs => {
+                    if self.runtime.bridge(&mut self.bridge).publish_extension_inputs(
+                        self.extension.allow_preview(),
+                        self.extension.menu_row(),
+                    ) {
+                        self.note_presentation_damage(plx_machine::present::Provenance::Lifecycle);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn drain_pending_extension_play(&mut self, now_ms: u32) -> bool {
+        let Some(pending) = self.pending_extension_play.take() else {
+            return false;
+        };
+        let mut bridge = self.runtime.bridge(&mut self.bridge);
+        match pending {
+            super::PendingExtensionPlay::Intent { play, resume_ns, ret, hud_ms } => {
+                if super::content::request_play_intent(&mut self.player.session, bridge.metadata_mut(), &play) {
+                    start_playback(&mut self.player.session, &mut self.adapters.player,
+                        resume_ns, Origin::Here, hud_ms, ret, &mut self.pages, &mut bridge);
+                    return true;
+                }
+            }
+            super::PendingExtensionPlay::CapturedCard { item, from_start, version, ret, hud_ms } => {
+                super::playback::play_item_now_with(
+                    &mut self.player.session,
+                    &mut self.adapters.player,
+                    &item,
+                    from_start,
+                    version,
+                    Origin::Here,
+                    hud_ms,
+                    ret,
+                    &mut self.pages,
+                    &mut bridge,
+                    &mut super::playback::LivePlaybackResources,
+                );
+                return true;
+            }
+            super::PendingExtensionPlay::LoadedEpisode { rk, version } => {
+                let resume_ns = match version {
+                    None => 0,
+                    Some(_) => bridge
+                        .metadata_view()
+                        .current()
+                        .and_then(|d| d.episodes.position(&rk).and_then(|i| d.episodes.get(i)))
+                        .map_or(0, |ep| plx_data::metadata::resume_ns(ep.resume_ms, ep.dur_ms)),
+                };
+                if super::playback::request_loaded_episode(&mut self.player.session, bridge.metadata_mut(), &rk, version) {
+                    start_playback(&mut self.player.session, &mut self.adapters.player,
+                        resume_ns, Origin::Here, HUD_LINGER_MS, None, &mut self.pages, &mut bridge);
+                    return true;
+                }
+            }
+            super::PendingExtensionPlay::ShowSeasonHero {
+                sid,
+                transient,
+                expect,
+                season_index,
+                hud_ms,
+                offset_ns,
+                play_queue_id,
+                is_companion,
+                stay_on_miss,
+            } => {
+                return drain_show_season_hero(
+                    &mut self.player.session,
+                    &mut self.adapters.player,
+                    &mut self.pages,
+                    &mut bridge,
+                    &mut self.menu_play_await,
+                    sid,
+                    transient,
+                    expect,
+                    season_index,
+                    hud_ms,
+                    offset_ns,
+                    play_queue_id,
+                    is_companion,
+                    stay_on_miss,
+                    now_ms,
+                );
+            }
+            super::PendingExtensionPlay::QueueRow { row, hud_ms, set_finished } => {
+                if set_finished {
+                    self.player.session.finished = true;
+                }
+                return super::playback::play_queue_row(
+                    &mut self.player.session,
+                    &mut self.adapters.player,
+                    row,
+                    hud_ms,
+                    &mut self.pages,
+                    &mut bridge,
+                );
+            }
+            super::PendingExtensionPlay::Recovery(recovery) => {
+                return super::playback::perform_recovery(
+                    &mut self.player.session,
+                    &mut self.adapters.player,
+                    bridge.metadata_mut(),
+                    recovery,
+                ) == super::playback::Recovered::Started;
+            }
+            super::PendingExtensionPlay::LiveTune(play) => {
+                super::playback::stop_player_resources(&mut self.player, &mut self.adapters.player, &mut self.repause_at, &mut self.pages);
+                self.repause_at = -1;
+                if super::content::request_play_intent(&mut self.player.session, bridge.metadata_mut(), &play) {
+                    start_playback(&mut self.player.session, &mut self.adapters.player,
+                        0, Origin::Here, HUD_LINGER_MS, None, &mut self.pages, &mut bridge);
+                    return true;
+                }
+            }
+            super::PendingExtensionPlay::ResumeKeyPlay => {
+                unsafe {
+                    super::playback::key_play(
+                        &mut self.player.session,
+                        &mut self.adapters.player,
+                        now_ms,
+                        &mut self.player.lifecycle,
+                        &mut self.repause_at,
+                        &mut self.ptr,
+                        &mut self.pages,
+                        &mut bridge,
+                    );
+                }
+                return true;
+            }
+        }
+        false
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn drain_show_season_hero(
+    ps: &mut plx_media::route::PlaybackSession,
+    pa: &mut plx_media::player::adapter::PlayerAdapter,
+    pages: &mut plx_ui::dispatch::Dispatcher<super::bridge::AppHost>,
+    bridge: &mut super::bridge::Bridge,
+    menu_play_await: &mut Option<super::input::MenuPlayAwait>,
+    sid: plx_plex::plex::ServerId,
+    transient: Option<super::deeplink::TransientPreflight>,
+    expect: String,
+    season_index: Option<i64>,
+    hud_ms: u32,
+    offset_ns: Option<i64>,
+    play_queue_id: Option<i64>,
+    is_companion: bool,
+    stay_on_miss: bool,
+    now_ms: u32,
+) -> bool {
+    let sid = if let Some(target) = transient {
+        let resolved = plx_plex::plex::id_of_machine(&target.machine_id).unwrap_or_else(|| {
+            plx_plex::plex::register_ephemeral_companion(
+                &target.machine_id,
+                &target.origin,
+                &target.token,
+                target.pin.as_ref(),
+            )
+        });
+        if !resolved.is_set() {
+            plx_base::eventlog::log("deeplink: not opened (ephemeral slot budget exhausted)");
+            return false;
+        }
+        resolved
+    } else {
+        sid
+    };
+    if !sid.is_set() {
+        return false;
+    }
+    let cur_matches = bridge.metadata_view().current().is_some_and(|d| {
+        plx_plex::plex::same_item((d.sid, &d.rk), (sid, &expect))
+    });
+    let needs_season_load = season_index.is_some_and(|i| {
+        bridge.metadata_view().current().is_some_and(|d| {
+            d.seasons.iter().position(|s| s.index == i).is_some_and(|idx| idx != d.cur_season)
+        })
+    });
+    if cur_matches && !needs_season_load {
+        if let Some(resume_ns) = super::playback::request_loaded_hero_with(
+            ps,
+            bridge.metadata_mut(),
+            play_queue_id,
+            offset_ns,
+            None,
+        ) {
+            start_playback(ps, pa, resume_ns, Origin::Here, hud_ms, None, pages, bridge);
+            return true;
+        } else if stay_on_miss || is_companion || plx_plex::plex::is_ephemeral_server(sid) {
+            super::playback::retire_ephemeral_if_live(sid);
+        } else {
+            super::bridge::open_detail(pages, bridge, sid, &expect, None, None);
+        }
+        return false;
+    }
+    super::input::retire_menu_play_await(menu_play_await);
+    if !cur_matches {
+        bridge.metadata_run(plx_data::stores::metadata::MetadataCmd::RequestDetail {
+            sid,
+            rk: expect.clone(),
+        });
+    }
+    let await_wait = if stay_on_miss {
+        super::input::MenuPlayAwait::for_external_launch(
+            sid,
+            expect,
+            false,
+            offset_ns,
+            play_queue_id,
+            is_companion,
+            now_ms,
+        )
+        .with_companion(is_companion)
+    } else {
+        super::input::MenuPlayAwait::new(
+            sid,
+            expect,
+            season_index,
+            hud_ms,
+            now_ms,
+        )
+    };
+    *menu_play_await = Some(await_wait);
+    true
 }
 
 /// Focus follows the control row's OCCUPANT, on both edges. Driven by slot identity
@@ -3077,6 +4338,7 @@ pub(crate) unsafe fn update(app: &mut App, fr: &mut Frame) {
                     if plx_media::route::is_preview(&app.player.session)
                         && !plx_media::player::preview::expects_landing()
                     {
+                        let prior = super::playback::snapshot_session_sids(&app.player.session);
                         if let Some(transaction) = plx_media::route::pending_route_start() {
                             let _ = plx_media::route::reject_route_start_preparation(transaction);
                         }
@@ -3085,6 +4347,7 @@ pub(crate) unsafe fn update(app: &mut App, fr: &mut Frame) {
                         app.adapters.player.sync_request_metrics(&mut app.player.session);
                         plx_media::player::stop_playback(&mut app.player.session, &mut app.adapters.player);
                         plx_media::route::clear_preview(&mut app.player.session);
+                        super::playback::retire_outgoing_ephemerals(prior, None);
                         return;
                     }
                     // A transcode with a saved position rebuilds at that offset on a worker (`begin_resume`):
@@ -3135,16 +4398,40 @@ pub(crate) unsafe fn update(app: &mut App, fr: &mut Frame) {
         // from Home while a different page is up by the time the landing (or its settled
         // failure, or the ceiling) says the wait is over. A title the launch asked for
         // (`deeplink`) arms the same wait once Home is up.
+        let policy = companion_policy(app);
+        if app
+            .runtime
+            .bridge(&mut app.bridge)
+            .companion_sync_policy(fr.now, policy.0, policy.1, policy.2)
+        {
+            cancel_pending_companion_launches(app);
+        }
         let stands = link_session_stands(app);
-        super::deeplink::frame(&mut app.pages, &mut app.deeplink, &mut app.menu_play_await,
-            app.window_activity.allow_present(true), stands, fr.now);
+        super::deeplink::frame_with_driver(
+            &mut app.pages,
+            &mut app.deeplink,
+            &mut app.menu_play_await,
+            Some(&mut app.deeplink_preflight),
+            app.window_activity.allow_present(true),
+            stands,
+            fr.now,
+        );
         if app.menu_play_await.is_some() {
             #[cfg(feature = "devtriggers")]
             let api_wait = app.menu_play_await.as_ref().is_some_and(super::input::MenuPlayAwait::is_api);
             #[cfg(feature = "devtriggers")]
             let request_before = app.player.session.metric_request();
-            menu_play_tick(&mut app.player.session, &mut app.adapters.player,
-                &mut app.pages, &mut app.runtime.bridge(&mut app.bridge), &mut app.menu_play_await, fr.now);
+            let _gate = ExtensionGateGuard::enter(&mut *app.extension, &mut app.pending_extension_play);
+            menu_play_tick_with(
+                &mut app.player.session,
+                &mut app.adapters.player,
+                &mut app.pages,
+                &mut app.runtime.bridge(&mut app.bridge),
+                &mut app.menu_play_await,
+                &mut app.companion_resolve_gen,
+                fr.now,
+            );
+            drop(_gate);
             #[cfg(feature = "devtriggers")]
             if api_wait && app.menu_play_await.is_none() {
                 super::api::play_wait_finished(&mut app.api_waiting, request_before, app.player.session.metric_request(),
@@ -3208,7 +4495,6 @@ pub(crate) unsafe fn update(app: &mut App, fr: &mut Frame) {
         super::bridge::execute_endpoint_outcomes(&mut app.pages, upgrades);
         app.runtime.bridge(&mut app.bridge).person_pump();
         app.runtime.bridge(&mut app.bridge).collection_pump();
-        app.runtime.bridge(&mut app.bridge).livetv_pump();
         // …and the Detail pages whose item, season or show it just spoke about: re-read from the
         // server's word, wherever on the stack they are (`content::reconcile_details`).
         let landed = app.runtime.bridge(&mut app.bridge).take_landed_views();
@@ -3221,6 +4507,13 @@ pub(crate) unsafe fn update(app: &mut App, fr: &mut Frame) {
         // mounts. It raises the Metadata store's notice, since a landing that grows
         // the actions row must be drawn without waiting for a keypress.
         app.runtime.bridge(&mut app.bridge).metadata_pump_alt_sources();
+        app.theme_music.tick(
+            &app.pages,
+            app.runtime.metadata_view(),
+            &app.player.session,
+            &app.adapters.player,
+            app.window_activity.allow_present(true),
+        );
 }
 
 /// What a landed play does once its resume is settled: the Load, and the off-route backstop. Reached
@@ -3382,7 +4675,8 @@ pub(crate) unsafe fn draw(app: &mut App, fr: &mut Frame) -> (i32, i32, i32, i32)
                         // Skipped rather than drawn while one of the player's own panels is
                         // up — `More` carries this very panel's own toggle, and the panel's
                         // content routinely spans wide enough to reach any of their bottom-right
-                        // rects. See `bridge::player_diagnostics_visible` (issue #163).
+                        // rects — or any surface stands over the player (the Subtitle style
+                        // page). See `bridge::player_diagnostics_visible` (issue #163).
                         if super::bridge::player_diagnostics_visible(pages) {
                             diagnostics.draw();
                         }
@@ -3926,11 +5220,12 @@ pub(crate) unsafe fn heartbeat(app: &mut App, fr: &mut Frame) {
         }
 }
 
-/// Whether [`shutdown`] quits SDL before the process ends. The executable entry ends the process with
-/// `_exit` (`plx_base::process::exit_now`), never by returning into libc's `exit` (#1115); this is the one
-/// decision left in the teardown, and it is [`release_of`]'s: `SDL_Quit` runs exactly when the
-/// release is `Complete`, so the hosted entry's report cannot say `Complete` where the executable
-/// skipped it.
+/// Whether [`shutdown`] calls `Surface::quit` before the process ends. The executable entry ends the
+/// process with `_exit` (`plx_base::process::exit_now`), never by returning into libc's `exit`
+/// (#1115); this is the one decision left in the teardown, and it is [`release_of`]'s:
+/// `Surface::quit` runs exactly when the release is `Complete`, so the hosted entry's report cannot
+/// say `Complete` where `Surface::quit` was skipped. (On a `SdlQuit::FirmwareOnClose` SDL such as
+/// LG webOS, `Surface::quit` leaves `SDL_Quit` to the platform's close handler.)
 pub(crate) fn quits_sdl(native_exit: plx_media::player::NativeExit) -> bool {
     release_of(native_exit) == Release::Complete
 }
@@ -3943,12 +5238,14 @@ pub(crate) fn end_playback_for_exit(
     ps: &mut plx_media::route::PlaybackSession,
     pa: &mut plx_media::player::adapter::PlayerAdapter,
 ) {
+    let prior = super::playback::snapshot_session_sids(ps);
     ps.finish_metric_request(plx_media::player::attempt_metrics::RequestOutcome::Cancelled);
     pa.sync_request_metrics(ps);
     plx_media::player::report::abandon_pending(ps);
     if pa.playback_needs_teardown(ps) || pa.parked_uri_owes_stop(ps) {
         plx_media::player::stop_playback(ps, pa);
     }
+    super::playback::retire_outgoing_ephemerals(prior, None);
 }
 
 /// Teardown after the loop: abandon the pending report, stop the active backend, wait for the stop
@@ -4094,6 +5391,17 @@ fn controlled_replay(app: &App) -> bool {
     app.boot_initial.is_some() && matches!(&app.rec, super::recorder::Recplay::Replaying(_))
 }
 
+fn admit_held_repeat(
+    gate: &mut RepeatGate,
+    pages: &plx_ui::dispatch::Dispatcher<super::bridge::AppHost>,
+    now: u32,
+) -> bool {
+    match super::bridge::held_step_ms(pages) {
+        Some(ms) => gate.paced(now, ms),
+        None => gate.ready(now),
+    }
+}
+
 /// The same bounded physical-key bookkeeping for controlled recording and supplied replay.
 /// The original source and event timestamp survive; replay does not synthesize a new SDL time.
 unsafe fn controlled_key_input(app: &mut App, event: plx_machine::machine::InputEvent<u32>) {
@@ -4131,7 +5439,7 @@ unsafe fn controlled_key_input(app: &mut App, event: plx_machine::machine::Input
     match edge {
         Edge::Up => on_key_up(sym, &mut app.down_sym),
         Edge::Repeat if sym == app.down_sym => {
-            if !app.modal_repeat.ready(event.at.ms) { return; }
+            if !admit_held_repeat(&mut app.modal_repeat, &app.pages, event.at.ms) { return; }
         }
         _ => {
             app.last_input = event.at.ms;
@@ -4248,9 +5556,11 @@ pub(in crate::app) mod lifecycle_regression_tests {
             last_route_reported: Default::default(),
             ptr: Pointer::IDLE,
             menu_play_await: Default::default(),
+            companion_resolve_gen: None,
             #[cfg(feature = "devtriggers")]
             api_waiting: Default::default(),
             deeplink: Default::default(),
+            deeplink_preflight: Default::default(),
             prev: Default::default(),
             refresh_hubs: Default::default(),
             return_hold: Default::default(),
@@ -4263,6 +5573,7 @@ pub(in crate::app) mod lifecycle_regression_tests {
             frame: platform.shell.frame(),
             t0: Default::default(),
             instr: plx_base::diag::heartbeat::Instruments::new(false, 22.0),
+            theme_music: crate::app::theme_music::ThemeMusicController::stub(),
             scenarios: crate::dev::scenarios::Scenarios {
             #[cfg(feature = "devtriggers")]
             poster_gate: Default::default(),
@@ -4315,6 +5626,7 @@ pub(in crate::app) mod lifecycle_regression_tests {
                 content_boot: Default::default(),
                 play_tried: Default::default(),
                 play_await: Default::default(),
+                play_resume_ns: None,
                 menu_tried: Default::default(),
                 menupick_tried: Default::default(),
                 menupick_target: Default::default(),
@@ -4364,6 +5676,10 @@ pub(in crate::app) mod lifecycle_regression_tests {
             a11y_pending: Default::default(),
             runtime,
             bridge,
+            extension: Box::new(crate::app::NoProductExtension),
+            pending_ext_actions: Vec::new(),
+            pending_extension_play: None,
+            extension_resume_pending: false,
         };
         app.hud = boot_hud(&mut app.runtime.bridge(&mut app.bridge), false);
         plx_media::route::reset_player_control_for_test(&app.player.session);
@@ -5107,6 +6423,110 @@ pub(in crate::app) mod lifecycle_regression_tests {
         }
         assert!(seen[0].iter().any(|(inputs, _)| !inputs.is_empty()), "premise: the page takes the keys");
         assert_eq!(seen[0], seen[1], "a host's key and an SDL key leave the same inputs and the same down slot");
+    }
+
+    /// **Held direction repeats pace a card page (~110 ms) while overlays keep `RepeatGate::STEP_MS`
+    /// (160 ms) and OK repeats stay ungated**, across SDL, hosted `HostEvent::Key`, and
+    /// `controlled_key_input`.
+    #[test]
+    fn held_direction_repeats_pace_card_pages_faster_than_surfaces_and_leave_ok_ungated() {
+        use plx_machine::machine::{Edge, InputEvent, InputKind, Key, Source, Tick};
+        use plx_ui::consts::{Action, raw_pair};
+        let _serial = plx_base::testlock::serial();
+        let repeated_ms = |app: &mut App| -> Vec<u32> {
+            app.inputs.drain(..).map(|e| e.at.ms).collect()
+        };
+
+        for hosted in [false, true] {
+            let mut app = app();
+            super::super::bridge::show_page(&mut app.pages, AppArg::Home);
+            frame(&mut app, 0);
+            let mut fr = Frame::begin(&app.player.session, app.runtime.metadata_view());
+            assert_eq!(
+                super::super::bridge::held_step_ms(&app.pages),
+                Some(plx_screens::registry::CARD_REPEAT_MS),
+                "Home card page declares the fast held-repeat cadence (hosted {hosted})"
+            );
+
+            clock::set_replay(1_000);
+            deliver_key(&mut app, &mut fr, hosted, Action::Right, Edge::Down);
+            app.inputs.clear();
+            for ms in (1_500..=1_950).step_by(50) {
+                clock::set_replay(ms);
+                deliver_key(&mut app, &mut fr, hosted, Action::Right, Edge::Repeat);
+            }
+            assert_eq!(
+                repeated_ms(&mut app),
+                vec![1_500, 1_650, 1_750, 1_850, 1_950],
+                "50 ms repeats on Home pace to ~110 ms (hosted {hosted})"
+            );
+            clock::set_replay(2_000);
+            deliver_key(&mut app, &mut fr, hosted, Action::Right, Edge::Up);
+
+            clock::set_replay(2_100);
+            deliver_key(&mut app, &mut fr, hosted, Action::Ok, Edge::Down);
+            app.inputs.clear();
+            for ms in [2_150, 2_200, 2_250] {
+                clock::set_replay(ms);
+                deliver_key(&mut app, &mut fr, hosted, Action::Ok, Edge::Repeat);
+            }
+            assert_eq!(
+                repeated_ms(&mut app),
+                vec![2_150, 2_200, 2_250],
+                "OK repeats stay ungated so long-press liveness never stalls (hosted {hosted})"
+            );
+            assert_eq!(
+                app.modal_repeat.last,
+                Some(1_940),
+                "ok || short-circuit leaves the repeat gate untouched (hosted {hosted})"
+            );
+            clock::set_replay(2_300);
+            deliver_key(&mut app, &mut fr, hosted, Action::Ok, Edge::Up);
+
+            super::super::bridge::open_settings(&mut app.pages);
+            frame(&mut app, 2_316);
+            assert!(app.pages.surface_up(), "Settings mounts as an overlay surface");
+            assert_eq!(
+                super::super::bridge::held_step_ms(&app.pages),
+                None,
+                "an overlay surface over a card page falls back to the 160 ms default gate (hosted {hosted})"
+            );
+
+            clock::set_replay(3_000);
+            deliver_key(&mut app, &mut fr, hosted, Action::Down, Edge::Down);
+            app.inputs.clear();
+            for ms in (3_500..=3_950).step_by(50) {
+                clock::set_replay(ms);
+                deliver_key(&mut app, &mut fr, hosted, Action::Down, Edge::Repeat);
+            }
+            assert_eq!(
+                repeated_ms(&mut app),
+                vec![3_500, 3_700, 3_900],
+                "50 ms repeats on Settings surface pace to the 160 ms default gate (hosted {hosted})"
+            );
+            clock::set_replay(4_000);
+            deliver_key(&mut app, &mut fr, hosted, Action::Down, Edge::Up);
+        }
+
+        let mut app = app();
+        super::super::bridge::show_page(&mut app.pages, AppArg::Home);
+        frame(&mut app, 0);
+        let (sym, wcode) = raw_pair(Action::Right);
+        let key_ev = |ms: u32, edge: Edge| InputEvent {
+            at: Tick { ms, dt_us: 0 },
+            source: Source::Sdl,
+            kind: InputKind::Key { key: Key::Right, sym, wcode, edge, at_edge: false },
+        };
+        unsafe { controlled_key_input(&mut app, key_ev(1_000, Edge::Down)); }
+        app.inputs.clear();
+        for ms in (1_500..=1_950).step_by(50) {
+            unsafe { controlled_key_input(&mut app, key_ev(ms, Edge::Repeat)); }
+        }
+        assert_eq!(
+            repeated_ms(&mut app),
+            vec![1_500, 1_650, 1_750, 1_850, 1_950],
+            "controlled_key_input shares the same ~110 ms held-repeat pace on Home"
+        );
     }
 
     /// **A press with no action flows on as the pair it was.** An unsupported key (the colour
@@ -6792,7 +8212,7 @@ pub(in crate::app) mod lifecycle_regression_tests {
             (plx_media::route::subtitle_size(), plx_media::route::subtitle_position(), plx_media::player::subtitle_tone());
         plx_media::player::swap_state_for_test(&mut app.player.session, plx_media::player::PlaybackState::Buffering);
         plx_media::route::restore_subtitle_size(SubtitleSize::Large);
-        plx_media::route::restore_subtitle_position(SubtitlePosition::High);
+        plx_media::route::restore_subtitle_position(SubtitlePosition::HIGH);
         plx_media::player::restore_subtitle_tone(SubtitleTone::Charcoal);
         let (tx, shared) = (&plx_media::player::TX, &plx_media::player::SHARED);
         let before = (tx.scrub_ns.load(Relaxed), shared.desired_sub_idx.load(Relaxed));
@@ -6819,7 +8239,8 @@ pub(in crate::app) mod lifecycle_regression_tests {
         // A projected attempt alone does not install a common backend runner.
         // Supply the viewer goal explicitly, opposite to the idle physical mailbox.
         let wall = plx_ui::fmt::Wall::from_secs(1_795_640_400, 3_600);
-        let mut model = hud_model(&app.player.session, app.runtime.metadata_view(), true, false, Some(wall));
+        let mut model = hud_model(&app.player.session, app.runtime.metadata_view(), true, false, Some(wall),
+            plx_appkit::player_hud::RoomAllows::ALL);
         model.marker_prefs = app.runtime.bridge(&mut app.bridge).marker_preferences();
         model.covered = app.pages.surface_up();
         // restore before grading: a failed assertion must not leak a scrub target into the next test
@@ -6838,7 +8259,7 @@ pub(in crate::app) mod lifecycle_regression_tests {
         assert_eq!(model.sub_sel, 3, "desired_sub_idx()");
         assert_eq!(model.bitmap_key, None, "no image cue is stored, so none is active");
         assert_eq!(model.sub_size, SubtitleSize::Large, "subtitle_size()");
-        assert_eq!(model.sub_position, SubtitlePosition::High, "subtitle_position()");
+        assert_eq!(model.sub_position, SubtitlePosition::HIGH, "subtitle_position()");
         assert_eq!(model.sub_tone, SubtitleTone::Charcoal, "subtitle_tone()");
         assert!((model.bitmap_by_key)(1).is_none(), "the lookup is the media function, over an empty store");
     }
@@ -7518,7 +8939,8 @@ pub(in crate::app) mod lifecycle_regression_tests {
                 adapters: &mut app.adapters, menu_play_await: &mut app.menu_play_await,
                 playback: &mut super::playback::LivePlaybackResources,
                 repause_at: &mut app.repause_at, refresh_hubs: &mut app.refresh_hubs,
-                ptr: &mut app.ptr, rec: &mut app.rec, boot_initial: &mut app.boot_initial },
+                ptr: &mut app.ptr, rec: &mut app.rec, boot_initial: &mut app.boot_initial,
+                theme_music: &mut app.theme_music },
             32, &mut report);
         assert_eq!(app.pages.frame_index(), turn, "continuation is not another frame");
         assert!(report.steps_post <= plx_ui::dispatch::MAX_STEPS_POST);
@@ -7591,7 +9013,8 @@ pub(in crate::app) mod lifecycle_regression_tests {
                         adapters: &mut app.adapters, menu_play_await: &mut app.menu_play_await,
                         playback: &mut super::playback::LivePlaybackResources,
                         repause_at: &mut app.repause_at, refresh_hubs: &mut app.refresh_hubs,
-                        ptr: &mut app.ptr, rec: &mut app.rec, boot_initial: &mut app.boot_initial },
+                        ptr: &mut app.ptr, rec: &mut app.rec, boot_initial: &mut app.boot_initial,
+                        theme_music: &mut app.theme_music },
                     now, &mut report, &mut passive);
                 assert_eq!((passive.ticks, passive.focus, passive.states, passive.presents, passive.done), (1,1,1,1,1),
                     "the passive caller survives owned recording and the POST continuation");
@@ -7746,7 +9169,8 @@ pub(in crate::app) mod lifecycle_regression_tests {
                 adapters: &mut app.adapters, menu_play_await: &mut app.menu_play_await,
                 playback: &mut super::playback::LivePlaybackResources,
                 repause_at: &mut app.repause_at, refresh_hubs: &mut app.refresh_hubs,
-                ptr: &mut app.ptr, rec: &mut app.rec, boot_initial: &mut app.boot_initial },
+                ptr: &mut app.ptr, rec: &mut app.rec, boot_initial: &mut app.boot_initial,
+                theme_music: &mut app.theme_music },
             32, &mut report);
         assert_eq!(report.steps_post, plx_ui::dispatch::MAX_STEPS_POST);
         assert_eq!(super::super::bridge::player(&app.pages).unwrap().hud.until,
@@ -8589,6 +10013,9 @@ pub(in crate::app) mod lifecycle_regression_tests {
 
     include!("run_uri_boot_tests.rs");
     include!("run_livetv_tests.rs");
+    mod watch_party_player_rig {
+        include!("watch_party_player_rig_tests.rs");
+    }
 
     // ---- track memory: what the viewer picked on one episode is what the next episode plays -----
 
@@ -9135,6 +10562,57 @@ pub(in crate::app) mod lifecycle_regression_tests {
         assert!(run_until_linked(&mut rig, &mut t), "the link lands");
         settle(&mut rig.app, &mut t);
         assert_eq!(rig.app.player.lifecycle.state(), ForegroundState::Idle);
+    }
+
+    #[test]
+    fn foreground_restore_is_gated_when_extension_blocks() {
+        struct BlockAfterPark;
+        impl crate::app::ProductExtension for BlockAfterPark {
+            fn on_boot(&mut self, _: &plx_os::tv::Services) {}
+            fn tick(&mut self, _: u32, _: &mut Vec<plx_screens::registry::ExtensionAction>) {}
+            fn admit_play(&mut self, _: bool, _: u32) -> crate::app::ExtensionGateOutcome {
+                crate::app::ExtensionGateOutcome::BlockOpenScreen(1)
+            }
+            fn allow_preview(&self) -> bool { true }
+            fn menu_row(&self) -> Option<plx_screens::registry::ExtensionMenuRow> { None }
+            fn mount_screen(&mut self, _: u32, _: plx_machine::machine::EntryId) -> Option<Box<dyn crate::app::ExtensionScreen>> { None }
+            fn before_wipe(&mut self) {}
+        }
+
+        let _serial = plx_base::testlock::serial();
+        let Some(mut rig) = linked_rig("foreground_restore_is_gated_when_extension_blocks") else { return };
+        start_film(&mut rig);
+        let mut fr = Frame::begin(&rig.app.player.session, rig.app.runtime.metadata_view());
+        event(&mut rig.app, &mut fr, 0x103);
+        event(&mut rig.app, &mut fr, 0x104);
+        assert!(rig.app.player.lifecycle.awaiting_load(), "premise: the film is parked");
+
+        // Trial expires while backgrounded: foreground restore must gate via Extension and replace Player.
+        rig.app.extension = Box::new(BlockAfterPark);
+        event(&mut rig.app, &mut fr, 0x105);
+        event(&mut rig.app, &mut fr, 0x106);
+        let mut t = 16;
+        settle(&mut rig.app, &mut t);
+
+        assert!(
+            matches!(rig.app.player.lifecycle.state(), ForegroundState::Suspended { .. }),
+            "blocked foreground must leave parked session unlaunched (state: {:?})",
+            rig.app.player.lifecycle.state()
+        );
+        assert!(rig.app.player.lifecycle.pending_load_attempt().is_none()
+            && !rig.app.player.lifecycle.flight_pending());
+        assert_eq!(rig.app.foreground_retry, None);
+        assert!(matches!(rig.app.pending_extension_play, Some(crate::app::PendingExtensionPlay::ResumeKeyPlay)));
+        assert!(matches!(rig.app.pages.top_arg(), Some(AppArg::Extension(1))));
+        assert!(super::super::bridge::player(&rig.app.pages).is_none());
+
+        // Cancelling the paywall retires the parked foreground session since Player was replaced.
+        rig.app.pending_ext_actions.push(plx_screens::registry::ExtensionAction::CloseScreen);
+        rig.app.pending_ext_actions.push(plx_screens::registry::ExtensionAction::CancelPendingPlay);
+        rig.app.drain_extension_actions(t);
+        settle(&mut rig.app, &mut t);
+        assert_eq!(rig.app.player.lifecycle.state(), ForegroundState::Idle);
+        assert!(rig.app.pending_extension_play.is_none());
     }
 
     #[test]
@@ -12717,7 +14195,7 @@ pub(in crate::app) mod lifecycle_regression_tests {
             return;
         };
         playing_season_episode_at(&mut rig, "2", 30_000);
-        let controls = plx_appkit::player_hud::Controls::now(&rig.app.player.session);
+        let controls = plx_appkit::player_hud::Controls::now(&rig.app.player.session, plx_appkit::player_hud::RoomAllows::ALL);
         assert!(controls.previous, "a FRESH play of E2 has E1 before it: {:?}", rig.requests.lock().unwrap());
         assert!(controls.next, "and E3 after it");
         let globals = SeekGlobals::set(&mut rig.app, 30_000_000_000, 60_000_000_000);
@@ -12744,7 +14222,7 @@ pub(in crate::app) mod lifecycle_regression_tests {
             return;
         };
         playing_season_episode_at(&mut rig, "1", 30_000);
-        let controls = plx_appkit::player_hud::Controls::now(&rig.app.player.session);
+        let controls = plx_appkit::player_hud::Controls::now(&rig.app.player.session, plx_appkit::player_hud::RoomAllows::ALL);
         assert!(!controls.previous, "nothing before the first episode: {:?}", rig.requests.lock().unwrap());
         assert!(controls.next, "E2 follows");
         assert!(!controls.enabled(plx_appkit::player_hud::BTN_PREVIOUS), "the disc has no focus stop");
@@ -12756,6 +14234,53 @@ pub(in crate::app) mod lifecycle_regression_tests {
         assert!(!plx_media::route::play_pending(), "no episode before E1 to request");
         assert_eq!(globals.seek_to(), -1, "and it is not a restart either");
         assert!(stop_reports(&rig, "1").is_empty(), "E1 plays on: {:?}", rig.requests.lock().unwrap());
+    }
+
+    #[test]
+    fn a_room_s_guest_is_offered_neither_previous_nor_next() {
+        use plx_appkit::player_hud::{ControlSlot, Controls};
+        for guest in [false, true] {
+            let _serial = plx_base::testlock::serial();
+            let Some(mut rig) = Rig::serving_with(|request: &str| season_body(request)) else {
+                eprintln!("SKIPPED a_room_s_guest_is_offered_neither_previous_nor_next: \
+                    lifecycle fixture worker thread could not be spawned");
+                return;
+            };
+            playing_season_episode_at(&mut rig, "2", 30_000);
+            if guest {
+                rig.app.runtime.watch_party.driver = crate::app::watch_party::WatchParty::guest_for_test("everyone");
+            }
+            let both = Controls { previous: !guest, next: !guest };
+            assert_eq!(super::player_model(&mut rig.app).controls, both, "guest: {guest}");
+            assert!(super::begin_product_frame(&mut rig.app).ctrl == ControlSlot::Discs(both), "guest: {guest}");
+            let mut fr = super::Frame::begin(&rig.app.player.session, rig.app.runtime.metadata_view());
+            crate::app::content::content_requests(&mut rig.app, &mut fr);
+            assert!(fr.ctrl == ControlSlot::Discs(both), "guest: {guest}");
+        }
+    }
+
+    #[test]
+    fn a_room_s_guest_is_offered_skip_credits_where_up_next_would_be() {
+        use plx_appkit::player_hud::ControlSlot;
+        for guest in [false, true] {
+            let _serial = plx_base::testlock::serial();
+            let Some(mut rig) = Rig::new() else {
+                eprintln!("SKIPPED a_room_s_guest_is_offered_skip_credits_where_up_next_would_be: \
+                    lifecycle fixture worker thread could not be spawned");
+                return;
+            };
+            let _mode = NextEpisodeGuard::set(plx_media::route::NextEpisodeMode::Countdown);
+            playing_inside_final_credits(&mut rig);
+            if guest {
+                rig.app.runtime.watch_party.driver = crate::app::watch_party::WatchParty::guest_for_test("everyone");
+            }
+            let ctrl = super::begin_product_frame(&mut rig.app).ctrl;
+            if guest {
+                assert!(matches!(ctrl, ControlSlot::Skip(p) if p.kind == plx_data::metadata::MarkerKind::Credits));
+            } else {
+                assert!(matches!(ctrl, ControlSlot::UpNext(_)));
+            }
+        }
     }
 
     /// **Next still steps forward, and the episode it leaves reports where it was.** The same E2 at
@@ -12779,6 +14304,58 @@ pub(in crate::app) mod lifecycle_regression_tests {
         let stops = stop_reports(&rig, "2");
         assert_eq!(stops.len(), 1, "{:?}", rig.requests.lock().unwrap());
         assert!(stops[0].contains("time=30000&"), "{}", stops[0]);
+    }
+
+    /// Bench/oscillator ticks and delayed card triggers must not open screens/modals or consume
+    /// their one-shot latches while the boot who's-watching picker (`AppArg::Profiles`) owns the route.
+    #[test]
+    fn bench_modal_osc_and_card_arms_do_not_bypass_or_latch_over_profiles() {
+        use crate::dev::scenarios::{
+            self,
+            bench::{DeepBench, HeroBench, ModalBench, PongTarget, PressBench, PressKind, PushBench},
+        };
+        let _serial = plx_base::testlock::serial();
+        let mut app = app();
+        crate::app::bridge::nav_root_if_unsettled(&mut app.pages, AppArg::Profiles);
+        frame(&mut app, 0);
+        assert!(matches!(app.route(), AppArg::Profiles));
+
+        app.scenarios.dev.modal_osc = true;
+        app.scenarios.settings_tried = true;
+        app.scenarios.push_bench = Some(PushBench::new(2, "42".into()));
+        app.scenarios.modal_bench = Some(ModalBench::new(2, "42".into()));
+        app.scenarios.deep_bench = Some(DeepBench::new(2, "42".into()));
+        app.scenarios.hero_bench = Some(HeroBench::new(2, 1000, PongTarget::Hero));
+        app.scenarios.hold_bench = Some(PressBench::new(2, 1500, PressKind::Hold));
+
+        for now in [0, 5_000, 15_000, 20_000] {
+            scenarios::modal_osc_tick(&mut app, now);
+            scenarios::push_bench_tick(&mut app, now);
+            scenarios::modal_bench_tick(&mut app, now);
+            scenarios::deep_bench_tick(&mut app, now);
+            scenarios::hero_bench_tick(&mut app, now);
+            scenarios::hold_bench_tick(&mut app, now);
+        }
+
+        assert!(matches!(app.route(), AppArg::Profiles));
+        assert!(!crate::app::bridge::settings_up(&app.pages));
+        assert!(!crate::app::bridge::account_menu_up(&app.pages));
+        assert!(!crate::app::bridge::item_menu_up(&app.pages));
+        assert!(app.inputs.is_empty());
+
+        if plx_base::devtrig::ENABLED {
+            plx_base::devtrig::with_private_triggers(|| {
+                plx_base::devtrig::write_test_file("press", "");
+                plx_base::devtrig::write_test_file("itemmenu", "");
+                let mut fr = Frame::begin(&app.player.session, app.runtime.metadata_view());
+                fr.now = 2_500;
+                scenarios::press_arm(&mut app, &mut fr);
+                scenarios::itemmenu_arm(&mut app, &mut fr);
+                assert!(!app.scenarios.press_tried, "press_arm must wait past Profiles");
+                assert!(!app.scenarios.itemmenu_tried, "itemmenu_arm must wait past Profiles");
+                assert!(app.inputs.is_empty());
+            });
+        }
     }
 }
 
@@ -13165,5 +14742,192 @@ mod straighten_wiring_tests {
         // The compositor stand-in sits behind the same bit the pass is handed.
         let guard = "        if app.player.video_plane_bound {\n            (app.frame.present.compose_under)();";
         assert!(src.contains(guard), "the simulator composites on exactly the frames the pass straightened");
+    }
+}
+
+#[cfg(test)]
+mod companion_nav_tests {
+    use super::companion_nav_home;
+    use crate::app::bridge::{self, AppHost};
+    use plx_machine::machine::{MachineId, NavOp, Tick};
+    use plx_screens::registry::AppArg;
+
+    #[test]
+    fn nav_action_home_requires_home_as_stack_root_and_no_surface() {
+        let _serial = plx_base::testlock::serial();
+        let mt = unsafe { plx_base::task::MainThread::assume() };
+        let mut harness = crate::app::runtime_owners::Harness::new(|| 0);
+        let mut pages = plx_ui::dispatch::Dispatcher::<AppHost>::new();
+        pages.nav.tabs.stack.transition = Box::new(plx_ui::containers::transition::Immediate);
+        let mut player = plx_media::player::machine::Player::new();
+        let mut pa = plx_media::player::adapter::PlayerAdapter::new(mt);
+        let mut repause_at = -1i64;
+        let mut refresh_hubs = false;
+
+        // 1. When AppArg::Onboard is the stack root, NavAction::Home is ignored and does not cover it.
+        bridge::nav_root(&mut pages, AppArg::Onboard);
+        bridge::frame(&mut pages, &mut harness.bridge(), Tick { ms: 16, dt_us: 16_000 }, vec![]);
+        assert_eq!(pages.nav.tabs.stack.entries.len(), 1);
+        assert!(matches!(pages.top_arg(), Some(AppArg::Onboard)));
+        assert_eq!(
+            companion_nav_home(&mut player, &mut pa, &mut repause_at, &mut refresh_hubs, &mut pages),
+            None,
+        );
+        bridge::frame(&mut pages, &mut harness.bridge(), Tick { ms: 32, dt_us: 16_000 }, vec![]);
+        assert_eq!(pages.nav.tabs.stack.entries.len(), 1);
+        assert!(matches!(pages.top_arg(), Some(AppArg::Onboard)));
+
+        // 2. When AppArg::Home is the stack root and another tab/page is above it, NavAction::Home unwinds to Home.
+        bridge::nav_root(&mut pages, AppArg::Home);
+        bridge::frame(&mut pages, &mut harness.bridge(), Tick { ms: 48, dt_us: 16_000 }, vec![]);
+        bridge::nav_select_tab(&mut pages, AppArg::Search);
+        bridge::frame(&mut pages, &mut harness.bridge(), Tick { ms: 64, dt_us: 16_000 }, vec![]);
+        assert_eq!(pages.nav.tabs.stack.entries.len(), 2);
+        assert!(matches!(pages.top_arg(), Some(AppArg::Search)));
+        assert_eq!(
+            companion_nav_home(&mut player, &mut pa, &mut repause_at, &mut refresh_hubs, &mut pages),
+            Some(false),
+        );
+        bridge::frame(&mut pages, &mut harness.bridge(), Tick { ms: 80, dt_us: 16_000 }, vec![]);
+        assert_eq!(pages.nav.tabs.stack.entries.len(), 1);
+        assert!(matches!(pages.top_arg(), Some(AppArg::Home)));
+
+        // 3. When a modal surface is up over Home, NavAction::Home is ignored.
+        pages.request(
+            MachineId::Nav,
+            NavOp::Present(AppArg::Settings(plx_screens::family::SettingsPage::Root)),
+        );
+        bridge::frame(&mut pages, &mut harness.bridge(), Tick { ms: 96, dt_us: 16_000 }, vec![]);
+        assert!(pages.surface_up());
+        assert_eq!(
+            companion_nav_home(&mut player, &mut pa, &mut repause_at, &mut refresh_hubs, &mut pages),
+            None,
+        );
+    }
+
+    #[test]
+    fn companion_cancel_pending_launches_handles_unstarted_local_and_started_resolves() {
+        let _serial = plx_base::testlock::serial();
+        let mt = unsafe { plx_base::task::MainThread::assume() };
+        plx_plex::plex::reset_servers_for_test();
+        let sid = plx_plex::plex::register_for_test("comp-cancel", "127.0.0.1", 1, "tok", "cid");
+
+        let mut harness = crate::app::runtime_owners::Harness::new(|| 0);
+        let mut pages = plx_ui::dispatch::Dispatcher::<AppHost>::new();
+        pages.nav.tabs.stack.transition = Box::new(plx_ui::containers::transition::Immediate);
+        bridge::nav_root(&mut pages, AppArg::Home);
+        bridge::frame(&mut pages, &mut harness.bridge(), Tick { ms: 16, dt_us: 16_000 }, vec![]);
+
+        let mut player = plx_media::player::machine::Player::new();
+        let mut pa = plx_media::player::adapter::PlayerAdapter::new(mt);
+        let mut repause_at = -1i64;
+        let mut refresh_hubs = false;
+        let mut deeplink = crate::app::deeplink::DeepLink::default();
+        let mut deeplink_preflight = crate::app::adapters::deeplink_preflight::DeeplinkPreflightDriver::fixture();
+        let mut menu_play_await = None;
+
+        // (a) Active unstarted Companion resolve (matching resolve_gen + is_resolving_unstarted) is cancelled.
+        assert!(plx_media::route::request_play(
+            &mut player.session,
+            harness.metadata_mut(),
+            crate::app::playback::start_caps(),
+            sid,
+            "101",
+            "/library/parts/101/file.mkv",
+            "h264",
+            "aac",
+            "Companion Item",
+            "",
+            None,
+            "",
+        ));
+        assert!(plx_media::route::is_resolving_unstarted(&player.session));
+        let mut companion_resolve_gen = Some(plx_media::route::resolve_gen());
+        super::cancel_pending_companion_parts(
+            &mut deeplink,
+            &mut deeplink_preflight,
+            &mut menu_play_await,
+            &mut companion_resolve_gen,
+            &mut player,
+            &mut pa,
+            &mut repause_at,
+            &mut refresh_hubs,
+            &mut pages,
+        );
+        assert!(!plx_media::route::play_pending(), "matching unstarted Companion resolve must be cancelled");
+        assert_eq!(companion_resolve_gen, None);
+
+        // (b) Local resolve (resolve_gen mismatch) is left untouched.
+        let stale_gen = plx_media::route::resolve_gen();
+        assert!(plx_media::route::request_play(
+            &mut player.session,
+            harness.metadata_mut(),
+            crate::app::playback::start_caps(),
+            sid,
+            "102",
+            "/library/parts/102/file.mkv",
+            "h264",
+            "aac",
+            "Local Item",
+            "",
+            None,
+            "",
+        ));
+        assert_ne!(plx_media::route::resolve_gen(), stale_gen);
+        let mut companion_resolve_gen = Some(stale_gen);
+        super::cancel_pending_companion_parts(
+            &mut deeplink,
+            &mut deeplink_preflight,
+            &mut menu_play_await,
+            &mut companion_resolve_gen,
+            &mut player,
+            &mut pa,
+            &mut repause_at,
+            &mut refresh_hubs,
+            &mut pages,
+        );
+        assert!(plx_media::route::play_pending(), "mismatched local resolve must remain pending");
+        assert_eq!(companion_resolve_gen, None);
+        plx_media::route::cancel_play(&mut player.session);
+
+        // (c) Already-started movie (is_resolving_unstarted == false) is NOT stopped.
+        assert!(plx_media::route::request_play(
+            &mut player.session,
+            harness.metadata_mut(),
+            crate::app::playback::start_caps(),
+            sid,
+            "103",
+            "/library/parts/103/file.mkv",
+            "h264",
+            "aac",
+            "Started Item",
+            "",
+            None,
+            "",
+        ));
+        let started_gen = plx_media::route::resolve_gen();
+        player.session.begin_attempt_view(
+            plx_media::route::RouteStartAttempt::fixture(),
+            plx_media::player::attempt_view::Backend::Uri,
+        );
+        assert!(!plx_media::route::is_resolving_unstarted(&player.session));
+        let mut companion_resolve_gen = Some(started_gen);
+        super::cancel_pending_companion_parts(
+            &mut deeplink,
+            &mut deeplink_preflight,
+            &mut menu_play_await,
+            &mut companion_resolve_gen,
+            &mut player,
+            &mut pa,
+            &mut repause_at,
+            &mut refresh_hubs,
+            &mut pages,
+        );
+        assert_eq!(plx_media::route::resolve_gen(), started_gen, "started attempt must not be cancelled");
+        assert!(player.session.attempt_view().attempt().is_some());
+        assert_eq!(companion_resolve_gen, None);
+
+        plx_media::route::cancel_play(&mut player.session);
+        plx_plex::plex::reset_servers_for_test();
     }
 }

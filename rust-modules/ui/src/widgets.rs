@@ -147,6 +147,14 @@ pub enum Ground {
     /// Everything else that stands on a panel (alerts, About, Tracks, the person bio, the decision
     /// alert): the pre-DS6 ground, the latched underlay field under the frost. Never glass.
     Sheet,
+    /// A panel standing IN a page whose own picture is under it (`ui::menu`'s `Host::Page`: Settings > Subtitle
+    /// style's list beside the sample frame the page draws). There is no host snapshot to freeze, the page IS
+    /// the ground, so it is LIVE glass over the page (`Glass::DYNAMIC_BACKDROP` from the page's own draw, the
+    /// hold hint's path) wearing the panel material's frost (`page_glass_face`). The picture
+    /// under it changes only when the viewer steps a value, so its source is re-taken once a step and costs
+    /// nothing at rest; the rows drawn over it are above it in the walk and never re-source it. With the walk
+    /// refusing glass (no live blur) it is the flat sheet. Only `ui::menu` names it.
+    Page,
 }
 
 /// **A popover panel's GROUND — the page under it, carried into it, WHERE it is.**
@@ -180,7 +188,8 @@ pub enum Ground {
 /// body's fallback, and the host snapshot for its rim) and reads no framebuffer either. Everything described above is the ground of [`Ground::Sheet`]
 /// (alerts, About, Tracks, the person bio, the decision alert) and the FALLBACK ground of a menu
 /// with nothing frozen to stand on. The chrome (the top bar's track, the profile chip's capsule,
-/// the hold hint) is the only live-blur user.
+/// the hold hint) is the only live-blur user, with one panel beside it: [`Ground::Page`], a
+/// list standing in a page over the page's own picture (Settings > Subtitle style), where nothing frozen exists to stand on.
 pub fn panel_ground(
     p: Painter,
     r: Rect,
@@ -209,6 +218,27 @@ pub fn panel_ground_shadowed(
     // fallback when there is nothing frozen to stand on. A sheet never takes this branch.
     if ground == Ground::Menu
         && crate::profile::phase("panel.glass", || crate::popover_glass::draw_shadowed(p, r, settled, radius, field, shadow, morph))
+    {
+        return;
+    }
+    // A page's panel: live glass over the page it stands in, BOTH halves of the panel material (its wider
+    // sample and its frost, `theme::Material`): the live blur has no ceiling the way a menu's frozen frost has
+    // (`theme::FROST_BODY_CEILING`), so the frost the inks are graded against over a white ground is the face.
+    // Only the tint rides the painter's cascade, so the face fades with the page's dip by hand, as the hold
+    // hint's does.
+    if ground == Ground::Page
+        && crate::profile::phase("panel.glass", || {
+            Glass::DYNAMIC_BACKDROP.backdrop(
+                p,
+                r,
+                0.0,
+                radius,
+                [1.0, 1.0, 1.0, 1.0],
+                plx_gfx::gfx::GlassRim::Standing,
+                chip_face(page_glass_face(), p.opacity()),
+                panel_material(),
+            )
+        })
     {
         return;
     }
@@ -258,6 +288,14 @@ fn panel_tint_sweep() -> Option<f32> {
 /// and `/tmp/plxnative-panelfrost=<a>` still overrides the density alone for a finer sweep.
 fn panel_material() -> theme::Material {
     material_sweep().unwrap_or(theme::PANEL_MATERIAL)
+}
+
+/// The face of a [`Ground::Page`] panel's live glass: the frosted sheet's gradient at the panel material's
+/// frost ([`panel_frost`], the pair `underlay_tests` grades the inks against over a white and a black ground)
+/// with the menu glass's rim and lit edge.
+fn page_glass_face() -> plx_gfx::gfx::GlassFace {
+    let (scrim_top, scrim_bot) = panel_frost();
+    plx_gfx::gfx::GlassFace { scrim_top, scrim_bot, ..crate::popover_glass::FROST_FACE }
 }
 
 fn panel_frost() -> ([f32; 4], [f32; 4]) {
@@ -398,11 +436,20 @@ impl Art<'_> {
         Art::Thumb { sid: crate::tex::CONTENT_SOURCE, key: url, res: (1920, 1080) }
     }
 
-    fn motion_identity(&self) -> Option<crate::card_motion::Identity> {
+    /// A picture shipped in the app's own install directory, named by its full key
+    /// ([`crate::tex::BUNDLED_PREFIX`] and the filename). Resolved by the shared image cache from disk.
+    pub fn bundled(key: &str) -> Art<'_> {
+        Art::Thumb { sid: crate::tex::CONTENT_SOURCE, key, res: (1920, 1080) }
+    }
+
+    fn motion_identity_for(&self, resolved: Option<(u16, &str)>) -> Option<crate::card_motion::Identity> {
         use std::hash::{Hash, Hasher};
         let (owner, sid, key, kind) = match self {
             Self::Poster(Some(m)) => (m.owner, m.src, m.thumb, 0u8),
-            Self::Still(Some(m)) => (m.owner, m.src, still_key(m), 1),
+            Self::Still(Some(m)) => {
+                let (srv, path) = resolved.unwrap_or_else(|| (m.src, still_key(m)));
+                (m.owner, srv, path, 1)
+            }
             Self::Thumb { sid, key, .. } => (key.as_ptr() as usize, *sid, *key, 2),
             Self::Person { sid, key, .. } => (key.as_ptr() as usize, *sid, *key, 3),
             Self::Channel { sid, logo, .. } => (logo.as_ptr() as usize, *sid, *logo, 4),
@@ -414,8 +461,8 @@ impl Art<'_> {
     }
 }
 
-/// A display-only cycle of equivalent, content-addressed PNGs. The owner supplies the frames
-/// and Tick time; image requests still use the shared card source. Holds are quiet, hidden
+/// A display-only cycle of equivalent pictures: content-addressed PNGs, or pictures shipped in the app (an
+/// [`Art::bundled`] key names the same art). The owner supplies the frames and Tick time; image requests still use the shared card source. Holds are quiet, hidden
 /// owners pause, and a slow next image never replaces the current picture with a skeleton.
 #[derive(Default)]
 pub struct ArtCycle {
@@ -970,14 +1017,15 @@ pub fn resolve_card_art(p: Painter, rect: Rect, art: &Art<'_>) -> ArtImage {
 /// that fit contains over ([`ArtFit::derive_request`]), and the answer carries it ([`ArtImage::backdrop`]).
 pub fn resolve_card_art_fitted(p: Painter, rect: Rect, art: &Art<'_>, fit: ArtFit) -> ArtImage {
     if p.is_recording() { return ArtImage::NONE; }
-    let admission = art.motion_identity()
+    let req = card_art_request_fitted(art, fit);
+    let admission = art.motion_identity_for(req.as_ref().map(|q| (q.srv, q.path)))
         .map(|id| crate::card_motion::Scope::card(id, p.to_screen(rect).0));
-    let crate::tex::ArtTex { id: tex, w, h, backdrop, ink } = card_art_request_fitted(art, fit)
+    let crate::tex::ArtTex { id: tex, w, h, backdrop, ink } = req
         .map_or(crate::tex::ArtTex::default(), |q| crate::tex::resolve_art_on(q.srv, q.path, q.w, q.h, q.png, q.derive));
     #[cfg(feature = "devtriggers")]
     {
         crate::card_motion_metrics::draw(tex != 0);
-        if let Some(q) = card_art_request_fitted(art, fit) {
+        if let Some(q) = req {
             crate::card_probe::art(q.srv, q.path, q.w, q.h, tex != 0);
         }
     }
@@ -1982,20 +2030,20 @@ pub fn keyline_chip(p: Painter, x: f32, cy: f32, text: &str, col: [f32; 4], meas
 /// its column.
 /// Returns the width drawn, from `r.x` to the last chip's edge.
 pub fn hero_identity(p: Painter, r: Rect, parts: &[&str], resolution: Option<&str>, chips: &[&str], measure: &dyn plx_machine::machine::Measure) -> f32 {
-    identity_row(Some(p), r, parts, resolution, chips, theme::TEXT_SECONDARY, measure)
+    identity_row(Some(p), r, parts, resolution, chips, theme::hero::INK_SECONDARY, measure)
 }
 
 /// The width [`hero_identity`] draws in `r`, asking the same measurements and drawing nothing: the
 /// extent the hero shade stands behind ([`crate::hero_shade::HeroShade::add_ink`]).
 pub fn hero_identity_w(r: Rect, parts: &[&str], resolution: Option<&str>, chips: &[&str], measure: &dyn plx_machine::machine::Measure) -> f32 {
-    identity_row(None, r, parts, resolution, chips, theme::TEXT_SECONDARY, measure)
+    identity_row(None, r, parts, resolution, chips, theme::hero::INK_SECONDARY, measure)
 }
 
 /// Home's metadata band uses brighter reading ink over the hero art and reserves room for the rating.
 pub fn hero_metadata(p: Painter, r: Rect, parts: &[&str], quality: Option<&str>, range: Option<&str>, rating: &str, measure: &dyn plx_machine::machine::Measure) {
     let rating = (!rating.is_empty() && keyline_chip_w(rating, measure) <= r.w * 0.5).then_some(rating);
     let chips: Vec<&str> = range.into_iter().chain(rating).collect();
-    identity_row(Some(p), r, parts, quality, &chips, theme::TEXT_READING, measure);
+    identity_row(Some(p), r, parts, quality, &chips, theme::hero::INK_READING, measure);
 }
 
 /// The one layout of the identity band, painted with `paint` or only measured without it.
@@ -4254,10 +4302,12 @@ impl AmbientWash {
     ///
     /// **The `scrim`** ([`WashScrim`]: a hero's shade over its content rects, a field a ramp cannot
     /// describe) is carried the same way and on the same conditions, evaluated per vertex of the one
-    /// pass. Because a vertex-evaluated field is linear inside a mesh triangle, a ground that carries
-    /// one is cut into cells of at most [`SCRIM_CELL_W`] x [`SCRIM_CELL_H`] (the mesh is 16 x 16 a
-    /// cell), which is what bounds how far the painted field stands from the closed form the
-    /// legibility contract is graded on ([`HeroShade::at`](crate::hero_shade::HeroShade::at)).
+    /// pass. Because a vertex-evaluated field is linear inside a mesh triangle, a scrimmed ground is
+    /// cut into cells of at most [`SCRIM_CELL_W`] x [`SCRIM_CELL_H`] (`480 x 270`), which `gfx`
+    /// draws as `16x16` `GL_TRIANGLE_STRIP` grids for block scrims (or oversized rects) and coarsens
+    /// to `4x12` for reached `EdgeShade` cells or `4x4` for unreached scrim cells (`draw_scrim_layer`
+    /// also uses `1x12` or a 4-vertex `Quad` where `edge_invariance` holds), bounding how far the
+    /// painted field stands from the closed form ([`HeroShade::at`](crate::hero_shade::HeroShade::at)).
     /// Returns whether it took the ramp and the scrim — both or
     /// neither: they ride the same pass under the same conditions — and a caller that gets `false`
     /// with either given draws it over all of this ([`scrim_layer`] for the scrim).
@@ -4446,11 +4496,13 @@ impl WashScrim {
     }
 }
 
-/// The widest and tallest a scrimmed ground draws as ONE mesh (a 16 x 16 grid of triangles):
-/// 480 x 270 is the panel in a 4 x 4. The vertex-evaluated field is linear inside a triangle, so
-/// this is what bounds its distance from the closed form:
-/// `the_painted_field_is_the_closed_form_under_content_and_close_elsewhere` holds the bound for the hero
-/// shade's own field.
+/// The widest and tallest cell (`480 x 270`, the panel in a `4 x 4`) a scrimmed ground is cut into:
+/// `gfx` draws each cell as a `16 x 16` `GL_TRIANGLE_STRIP` grid for block scrims (or oversized
+/// rects) and coarsens to `4 x 12`, `4 x 4`, `1 x 12`, or a 4-vertex `Quad` for `EdgeShade` /
+/// unreached cells. The vertex-evaluated field is linear inside a triangle, so this cut bounds its
+/// distance from the closed form:
+/// `the_painted_field_is_the_closed_form_under_content_and_close_elsewhere` holds the bound for the
+/// block-scrim hero shade's own field.
 pub const SCRIM_CELL_W: f32 = 480.0;
 pub const SCRIM_CELL_H: f32 = 270.0;
 
@@ -9866,7 +9918,7 @@ pub fn rating_group(
     // returns is the drawn width, not a second measurement (the host test compares it with
     // rating_group_w).
     rating_walk(x, caption, cells, measure, |part, span| match part {
-        RatingPart::Caption => text(caption, span.x, base, theme::size::MICRO, theme::TEXT_TERTIARY, 0),
+        RatingPart::Caption => text(caption, span.x, base, theme::size::MICRO, theme::hero::INK_TERTIARY, 0),
         RatingPart::Mark(layers) => {
             // every layer rides the SAME rect, so all of them rasterize at one size from one
             // viewBox and register exactly — see `ui/icons.rs`'s note on the layered marks
@@ -9877,9 +9929,9 @@ pub fn rating_group(
         }
         RatingPart::Value(v) => {
             let ty = plx_gfx::text::text_vcenter_y(theme::size::LABEL, 0, cy);
-            text(v, span.x, ty, theme::size::LABEL, theme::TEXT_PRIMARY, 0);
+            text(v, span.x, ty, theme::size::LABEL, theme::hero::INK_PRIMARY, 0);
         }
-        RatingPart::Suffix(s) => text(s, span.x, base, theme::size::MICRO, theme::TEXT_TERTIARY, 0),
+        RatingPart::Suffix(s) => text(s, span.x, base, theme::size::MICRO, theme::hero::INK_TERTIARY, 0),
     })
 }
 

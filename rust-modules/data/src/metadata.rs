@@ -1363,6 +1363,11 @@ pub struct RelatedTail {
     /// held stay the head and one window.
     #[serde(default, skip_serializing_if = "crate::stores::paging::RowState::is_default")]
     pub row: crate::stores::paging::RowState,
+    /// Monotonic count of landed tail pages (`pump_related_pages`), so `plx_ui::cards::Shelf`'s
+    /// paging state (`CardSource::page_epoch`) settles its flight even on terminal (`more = false`)
+    /// or `offset = 0` landings.
+    #[serde(skip)]
+    pub epoch: u32,
 }
 
 impl RelatedTail {
@@ -1481,14 +1486,22 @@ fn mark_skipped(state: &mut MetadataState, m: Marker) {
 ///
 /// Deliberately narrow: only when a successor EXISTS (a movie's tail must not grow a Skip
 /// Credits pill pointing nowhere), only when the item carries no credits marker AT ALL (a server
-/// that said "credits start at 41:03" must not be second-guessed at 30s-before-end), and only
-/// when the item is long enough that its tail is clearly an ending (> 3x the window, so a short
-/// clip does not spend a third of its runtime offering the next one).
-pub const TAIL_WINDOW_MS: i64 = 30_000;
+/// that said "credits start at 41:03" must not be second-guessed by a guess), and only when the
+/// item is long enough that its tail is clearly an ending ([`TAIL_MIN_DURATION_MS`]).
+///
+/// The window is one Up Next countdown (`appkit::up_next::COUNTDOWN_MS`): the tile comes up with
+/// the countdown running and both end with the item. The server did not say where the credits
+/// start, so a longer guess would cut the end of a show that has none (a short whose last 20 s
+/// are still story).
+pub const TAIL_WINDOW_MS: i64 = 10_000;
+
+/// The shortest item that gets a made-up tail: under a minute and a half an item is a clip, not
+/// an episode with an ending to hand off from.
+pub const TAIL_MIN_DURATION_MS: i64 = 90_000;
 
 /// The pure half of [`MetadataView::synthesized_tail_marker`] — the window geometry alone, host-testable.
 pub fn tail_marker(pos_ms: i64, dur_ms: i64) -> Option<Marker> {
-    if dur_ms < TAIL_WINDOW_MS * 3 {
+    if dur_ms < TAIL_MIN_DURATION_MS {
         return None;
     }
     let start_ms = dur_ms - TAIL_WINDOW_MS;
@@ -1821,6 +1834,10 @@ pub struct Detail {
     pub dovi: Dovi,
     pub art: String,
     pub thumb: String,
+    /// Server-relative theme music path (`grandparentTheme || parentTheme || theme`), or empty
+    /// when neither this item nor its show advertises a theme.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub theme: String,
     /// The item's own `UltraBlurColors` corners (tl, tr, br, bl — the ring order
     /// [`plex::UltraBlurColors::corners`](plx_plex::plex::UltraBlurColors::corners) owns) and whether
     /// the server sent a usable envelope — what keys the detail page's ambient GROUND. It lives on
@@ -2382,7 +2399,7 @@ pub fn set_playing_chapters_for_test(state: &mut MetadataState, chapters: Vec<Ch
 /// A compact descriptor of the item currently *playing*, for the in-player Info card. Unlike
 /// `current()` (which stays on the detail page's show/movie), this always describes the playing
 /// **leaf**: an episode carries the show title + SxEy + episode name + its still; a movie carries the
-/// movie title + landscape art. Set by the play paths — `sync_now_playing()` after a leaf load, or
+/// movie title + poster. Set by the play paths — `sync_now_playing()` after a leaf load, or
 /// explicitly by show-page episode play (where `current()` is still the show).
 #[derive(Clone, Debug)]
 pub struct NowPlaying {
@@ -2408,7 +2425,7 @@ pub struct NowPlaying {
     pub year: i64,
     pub dur_ms: i64,
     pub rating: String,
-    pub thumb: String, // 16:9 still (episode) / landscape art (movie)
+    pub thumb: String, // 16:9 still (episode) / poster (movie)
     pub detail_rk: String, // "Go to Show"/"Go to Movie" target
 }
 fn set_now_playing(state: &mut MetadataState, np: Option<NowPlaying>) {
@@ -2445,10 +2462,10 @@ fn sync_now_playing(state: &mut MetadataState) {
             year: d.year,
             dur_ms: d.dur_ms,
             rating: d.rating.clone(),
-            thumb: if !d.art.is_empty() {
-                d.art.clone()
-            } else {
+            thumb: if !d.thumb.is_empty() {
                 d.thumb.clone()
+            } else {
+                d.art.clone()
             },
             detail_rk: d.rk.clone(),
         }),
@@ -2485,10 +2502,10 @@ pub fn trailer_now_playing(
         year: d.year,
         dur_ms: extra.dur_ms,
         rating: d.rating.clone(),
-        thumb: if !d.art.is_empty() {
-            d.art.clone()
-        } else {
+        thumb: if !d.thumb.is_empty() {
             d.thumb.clone()
+        } else {
+            d.art.clone()
         },
         detail_rk: d.rk.clone(),
     })
@@ -2563,6 +2580,7 @@ fn fetch_detail(client: &'static plx_plex::plex::Client, sid: plx_plex::plex::Se
         dovi: Dovi::default(),
         art: it.art.clone(),
         thumb: it.thumb.clone(),
+        theme: it.effective_theme().to_string(),
         blur: blur.unwrap_or_default(),
         has_blur: blur.is_some(),
         genres: it.genre.iter().map(|t| t.tag.clone()).collect(),
@@ -4989,7 +5007,7 @@ fn carry_related_window(old: &Detail, d: &mut Detail) {
     }
     let t = &mut d.related_tail;
     (t.positions, t.hubs, t.row) = (positions, was.hubs.clone(), was.row.clone());
-    (t.offset, t.end, t.total, t.more) = (was.offset, was.end, was.total, was.more);
+    (t.offset, t.end, t.total, t.more, t.epoch) = (was.offset, was.end, was.total, was.more, was.epoch);
     d.related.extend(cards);
 }
 
@@ -6330,6 +6348,7 @@ pub fn pump_related_pages(state: &mut MetadataState, adapter: &MetadataAdapter) 
         t.positions = rows.iter().map(|(position, _)| *position).collect();
         d.related.extend(rows.into_iter().map(|(_, m)| std::sync::Arc::try_unwrap(m).unwrap_or_else(|m| (*m).clone())));
         (t.offset, t.end, t.total, t.more, t.hubs, t.row) = (info.offset, info.end, info.total, info.more, hubs, state);
+        t.epoch = t.epoch.wrapping_add(1);
         since = since.min(l.stamp);
         changed = true;
     }
@@ -6630,8 +6649,8 @@ mod marker_tests {
 
     /// The Plex-Pass-free tail: a server without credits detection ships no markers, so the last
     /// [`TAIL_WINDOW_MS`] of an episode stands in as the credits segment (final, ending at the
-    /// duration) — the geometry Up Next arms from. Short items never grow one: a 60s clip
-    /// offering "next" for half its runtime is worse than no offer.
+    /// duration) — the geometry Up Next arms from. Items shorter than [`TAIL_MIN_DURATION_MS`] never
+    /// grow one.
     #[test]
     fn the_tail_window_stands_in_for_undetected_credits() {
         let dur = 22 * 60 * 1000; // a 22-minute episode
@@ -6648,12 +6667,16 @@ mod marker_tests {
             "the last frame still offers it"
         );
         assert!(
-            tail_marker(80_000, 89_999).is_none(),
+            tail_marker(TAIL_MIN_DURATION_MS - 2, TAIL_MIN_DURATION_MS - 1).is_none(),
             "short items never grow a tail"
         );
         assert!(
             tail_marker(0, 0).is_none(),
             "no duration published (a transcode mid-probe)"
+        );
+        assert!(
+            tail_marker(TAIL_MIN_DURATION_MS - 1, TAIL_MIN_DURATION_MS).is_some(),
+            "the shortest item that gets one"
         );
     }
 
@@ -7339,6 +7362,44 @@ mod trailer_tests {
         assert_eq!(show.dur_ms, 90_000);
         assert_eq!(show.detail_rk, "show");
         set_current_for_test(&mut state, None);
+    }
+
+    #[test]
+    fn movie_now_playing_prefers_poster_thumb_over_background_art() {
+        let _g = plx_base::testlock::serial();
+        let mut state = MetadataState::default();
+        set_current_for_test(&mut state, Some(Detail {
+            sid: plx_plex::plex::ServerId::UNSET,
+            rk: "movie".into(),
+            kind: "movie".into(),
+            title: "Movie".into(),
+            thumb: "/poster".into(),
+            art: "/background".into(),
+            extras: vec![Extra {
+                rk: "9".into(),
+                title: "Trailer".into(),
+                dur_ms: 90_000,
+                part: "/p".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }));
+        sync_now_playing(&mut state);
+        assert_eq!(state.now.as_ref().map(|n| n.thumb.as_str()), Some("/poster"));
+        let trailer = trailer_now_playing(&state, plx_plex::plex::ServerId::UNSET, "9").unwrap();
+        assert_eq!(trailer.thumb, "/poster");
+
+        set_current_for_test(&mut state, Some(Detail {
+            sid: plx_plex::plex::ServerId::UNSET,
+            rk: "movie".into(),
+            kind: "movie".into(),
+            title: "Movie".into(),
+            thumb: String::new(),
+            art: "/background".into(),
+            ..Default::default()
+        }));
+        sync_now_playing(&mut state);
+        assert_eq!(state.now.as_ref().map(|n| n.thumb.as_str()), Some("/background"));
     }
 }
 

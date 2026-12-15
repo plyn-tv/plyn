@@ -806,7 +806,7 @@ impl<K: Copy + Eq> Stack<K> {
                         crate::hold_hint::HintInput::default()
                     };
                     if let Some(h) = &mut self.hint {
-                        if let Some(event) = h.step(input, t.ms, t.dt(), &mut |ev| fx.note(ev), cx.hold_hint) {
+                        if let Some(event) = h.step(input, t.ms, t.dt(), &mut |ev| fx.note(ev), cx.hold_hint, cx.modal) {
                             fx.push(plx_machine::machine::Fx::HoldHint(event));
                         }
                     }
@@ -1143,7 +1143,10 @@ impl<K: Copy + Eq, P> StackView<'_, K, P> {
                         continue;
                     }
                     let Some(src) = page.cards(f.cx, k) else { continue };
-                    page.draw_heading(k, f, r, sh.heading_lift());
+                    let lift = sh.heading_lift();
+                    if super::heading_visible(p, r.y - lift) {
+                        page.draw_heading(k, f, r, lift);
+                    }
                     sh.draw(f, p, &src, s.frame(page, f.cx, i));
                 }
                 (Kind::Grid { .. }, Body::Grid(g)) => {

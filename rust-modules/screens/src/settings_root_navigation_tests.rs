@@ -591,7 +591,7 @@ fn the_unencrypted_connection_switch_shows_the_grant_and_revokes_it_at_once() {
     let _sess = multi_user_session("root-plaintext-switch");
     plx_plex::plex::reset_servers_for_test();
     plx_plex::plex::grant::reset_for_test();
-    let account = plx_plex::plex::grant::account_key(&plx_plex::plex::session::peek().account_token);
+    let account = plx_plex::plex::session::account_stamp(&plx_plex::plex::session::peek());
     assert!(!account.is_empty(), "the fixture session is signed in");
     let mut saved = plx_plex::plex::session::peek().with_plaintext_choice(&account, "lan-machine", PlaintextChoice::Allowed);
     saved.sources.push(plx_plex::plex::session::SourceRef {
@@ -703,7 +703,7 @@ fn turning_an_unencrypted_connection_on_asks_the_shared_question_first() {
 fn inputs_for(signed_in: bool) -> RootInputs {
     RootInputs {
         trace: plx_os::playback_trace::Status::Off,
-        signed_in, multi_user: true, library_count: 3, auto_sign_in: false, trailer_autoplay: true, resolution: UiResolution::Auto, resolution_offered: true,
+        signed_in, multi_user: true, library_count: 3, auto_sign_in: false, detail_autoplay: plx_plex::plex::session::DetailAutoplay::Trailers, resolution: UiResolution::Auto, resolution_offered: true,
         language: plx_os::i18n::Preference::System,
         under_posters: plx_plex::plex::session::UnderPosters::DEFAULT, plaintext: Vec::new(),
         library_order: plx_os::i18n::msg::library_order_value_server().to_string(),
@@ -879,7 +879,7 @@ fn a_rebuild_keeps_the_row_by_id_and_a_vanished_row_falls_to_its_neighbour() {
 
     for (from, lands) in [
         (RootId::AudioSubtitles, RootId::Language),
-        (RootId::TrailerAutoplay, RootId::Privacy),
+        (RootId::DetailAutoplay, RootId::Privacy),
         (RootId::Favourites, RootId::Playback),
         (RootId::About, RootId::About),
     ] {
@@ -1110,6 +1110,19 @@ pub(crate) fn first_run_consent_conforms() -> plx_ui::a11y::Namespaces {
 /// One page of the Settings family mounted as its surface mounts it (`RouteSurface` rooted at `page`,
 /// the Mount event delivered) and run through the id conformance; the namespace is the page's own.
 /// The coverage table calls this for every `SettingsPage` arm.
+/// **The player's Style opens the Subtitle style page as its surface's only page.** The request names
+/// `SettingsPage::SubtitleStyle`, whose boot trail is root → Audio & Subtitles → the page, and the inner
+/// stack keeps only the newest request (`SettingsPage::boot_trail`): the page stands alone, so its save or
+/// BACK closes the surface and returns to the paused player instead of to the Audio & Subtitles page.
+#[test]
+fn the_subtitle_style_page_stands_alone_on_its_surface() {
+    let _g = plx_base::testlock::serial();
+    let _sess = scratch_session("subtitle-style-alone");
+    let mut s = RouteSurface::new(EntryId(0), InstanceId(0), Family::Settings, SettingsPage::SubtitleStyle);
+    step(&mut s, ScreenEvent::Mount, None);
+    assert_eq!(s.inner.depth(), 1, "one page on the surface: a pop dismisses it");
+}
+
 pub(crate) fn settings_page_conforms(page: SettingsPage) -> plx_ui::a11y::Namespaces {
     let _g = plx_base::testlock::serial();
     let _sess = scratch_session("a11y-pages");

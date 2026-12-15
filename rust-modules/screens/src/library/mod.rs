@@ -1554,7 +1554,7 @@ impl LibraryScreen {
                     // frame (its window moved with the step) must hold keys before it draws.
                     if self.owns_listing() { self.project_grid(cx); }
                     let hint = self.hint_input(cx);
-                    if let Some(event) = self.hold_hint.step(hint, tick.ms, dt, &mut |ev| fx.note(ev), cx.hold_hint) {
+                    if let Some(event) = self.hold_hint.step(hint, tick.ms, dt, &mut |ev| fx.note(ev), cx.hold_hint, cx.modal) {
                         fx.push(Fx::HoldHint(event));
                     }
                     let arrival = if self.initial && self.layout.first().is_some() { self.arrival_group() } else { None };
@@ -1800,6 +1800,7 @@ impl<H: LibraryLike> Screen<H> for LibraryScreen {
         LibraryScreen::redraw_focused::<H>(self, f, focus)
     }
     fn glides(&self) -> bool { true }
+    fn held_step_ms(&self) -> Option<u32> { Some(crate::registry::CARD_REPEAT_MS) }
     fn name(&self) -> &'static str { "library" }
     fn chrome_tuck(&self) -> f32 { self.handoff.tuck() }
     fn state(&self) -> &dyn LogicalState { self }

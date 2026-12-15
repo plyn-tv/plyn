@@ -264,7 +264,7 @@ pub fn slot_with_preferences(ps: &plx_media::route::PlaybackSession, meta: plx_d
     // The data layer does not read the player: the playhead is sampled here, once, and handed in.
     let head = plx_data::metadata::Playhead {
         playing: plx_media::player::is_playing(ps),
-        pos_ns: plx_media::player::observed_position_ns(ps).unwrap_or(0),
+        pos_ns: plx_media::player::observed_position_ns(ps),
         dur_ns: plx_media::player::observed_duration_ns(ps).unwrap_or(0),
     };
     // Server marker first; the synthesized tail only exists where credits DETECTION does not
@@ -620,6 +620,11 @@ impl FailureReadout {
             use plx_os::tv::native_video::State;
             match repair_status {
                 State::Idle => {}
+                State::Unavailable => {
+                    // Platform has no repair hook (e.g. Store build or non-webOS): keep the
+                    // factual sandbox readout and omit the Homebrew/root repair note.
+                    e.detail = std::borrow::Cow::Borrowed("");
+                }
                 State::Running => {
                     e.readout = plx_os::i18n::msg::widgets_repair_running();
                     e.detail = plx_os::i18n::msg::widgets_repair_wait().into();

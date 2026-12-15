@@ -289,6 +289,7 @@ const FS_FIELD: &CStr = glsl_dithered!("shaders/fs_field.frag");
 const FS_FIELD_PANEL: &CStr = glsl_dithered!("shaders/fs_field_panel.frag");
 const VS_STILL: &CStr = glsl!("shaders/vs_img.vert", "#define PLX_STILL_GROUND\n");
 const FS_STILL: &CStr = glsl_lean!("shaders/fs_img.frag", "#define PLX_STILL_GROUND\n");
+const VS_ROTATED: &CStr = glsl!("shaders/vs_img.vert", "#define PLX_ROTATED\n");
 /// The FOCUSED-tile specialization: the lit-glass edge + risen shadow, in their own program rather
 /// than a branch every plain IPROG draw paid for (when this was measured, that was every resting
 /// card, glyph, blur reduction, `field_kick` and `FrameCache` quad; the square-cornered ones among
@@ -1192,6 +1193,8 @@ struct ImageUniforms {
 static mut DISSOLVE_IMAGE: Option<(c_uint, ImageUniforms, c_int)> = None;
 static mut DISSOLVE_PLAIN: Option<(c_uint, ImageUniforms, c_int)> = None;
 static mut DISSOLVE_TRIED: bool = false;
+static mut ROTATED_IMAGE: Option<(c_uint, ImageUniforms, c_int)> = None;
+static mut ROTATED_TRIED: bool = false;
 /// Optional focused-card specialization with a contained picture ([`FS_INSET`], over [`VS_FOCUS`]):
 /// the program, its uniforms and its `u_inset` location. Linked at init beside [`FOCUS_IMAGE`], never
 /// on the first focused draw (that is mid-animation); `None` when it did not link, and the caller
@@ -3867,7 +3870,7 @@ fn draw_tex_core(
 ) {
     draw_tex_core_in(
         class, tex, qx, qy, qw, qh, uv, radius, tint, rimw, rimcol, chw, chh, shinv, shcol, focus, dy,
-        image, CardCut::None,
+        image, CardCut::None, None,
     );
 }
 
@@ -3912,8 +3915,10 @@ fn draw_tex_core_in(
     dy: f32,
     image: Option<(c_uint, ImageUniforms)>,
     card: CardCut,
+    cull_bounds: Option<[f32; 4]>,
 ) {
-    if tex == 0 || culled(qx, qy, qw, qh) || gate(class, qx, qy, qw, qh) {
+    let bounds = cull_bounds.unwrap_or([qx, qy, qw, qh]);
+    if tex == 0 || culled(bounds[0], bounds[1], bounds[2], bounds[3]) || gate(class, bounds[0], bounds[1], bounds[2], bounds[3]) {
         return;
     }
     unsafe {
@@ -3990,7 +3995,7 @@ fn draw_tex_core_in(
             },
         };
         let Some(boxes) = boxes else {
-            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4, straighten::Extent::Quad(quad));
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4, straighten::Extent::Quad(bounds));
             return;
         };
         let plan = if focus_split {
@@ -4268,6 +4273,7 @@ fn draw_tex_impl(
         dy,
         image,
         card,
+        None,
     );
 }
 
@@ -4336,6 +4342,82 @@ pub fn draw_tex_premultiplied(tex: c_uint, x: f32, y: f32, w: f32, h: f32, tint:
     let tint = premultiplied_tint(tint);
     let _blend = PremultipliedBlend::enter();
     draw_tex_uv(tex, UV_FULL, x, y, w, h, 0.0, tint.as_ptr());
+}
+
+/// Axis-aligned bounding box of `(x, y, w, h)` after rotating around its center by `angle_rad`.
+fn rotated_bounds(x: f32, y: f32, w: f32, h: f32, angle_rad: f32) -> [f32; 4] {
+    let c = angle_rad.cos().abs();
+    let s = angle_rad.sin().abs();
+    let bw = w * c + h * s;
+    let bh = w * s + h * c;
+    let cx = x + w * 0.5;
+    let cy = y + h * 0.5;
+    [cx - bw * 0.5, cy - bh * 0.5, bw, bh]
+}
+
+/// Draw a rounded-corner textured card rotated around its center by `angle_rad` (radians,
+/// screen-space clockwise positive, so `-14°` tilts counter-clockwise like CSS `rotate(-14deg)`).
+/// Uses a lazily linked `VS_ROTATED` + `FS_IMG` program so ordinary card programs stay untouched.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_tex_rotated(
+    tex: c_uint,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    angle_rad: f32,
+    radius: f32,
+    tint: [f32; 4],
+) {
+    if tex == 0 {
+        return;
+    }
+    unsafe {
+        if !ROTATED_TRIED {
+            ROTATED_TRIED = true;
+            ROTATED_IMAGE = link_optional_program(VS_ROTATED.as_ptr(), FS_IMG.as_ptr()).map(|program| {
+                let loc = |name: &CStr| glGetUniformLocation(program, name.as_ptr());
+                let uniforms = ImageUniforms {
+                    rect: loc(c"u_trect"), tint: loc(c"u_tint"), uvrect: loc(c"u_uvrect"),
+                    card: loc(c"u_card"), rimw: loc(c"u_rimw"), rimcol: loc(c"u_rimcol"),
+                    shinv: loc(c"u_shinv"), shcol: loc(c"u_shcol"), focus: loc(c"u_focus"),
+                };
+                use_prog(program);
+                glUniform2f(loc(c"u_tscreen"), SCR_W, SCR_H);
+                glUniform1i(loc(c"u_tex"), 0);
+                (program, uniforms, loc(c"u_rot"))
+            });
+        }
+        let Some((program, uniforms, rot_loc)) = std::ptr::addr_of!(ROTATED_IMAGE).read() else {
+            draw_tex(tex, x, y, w, h, radius, tint.as_ptr());
+            return;
+        };
+        let bounds = rotated_bounds(x, y, w, h, angle_rad);
+        use_prog(program);
+        glUniform2f(rot_loc, angle_rad.cos(), angle_rad.sin());
+        draw_tex_core_in(
+            Class::Image,
+            tex,
+            x,
+            y,
+            w,
+            h,
+            UV_FULL,
+            radius,
+            tint.as_ptr(),
+            0.0,
+            NO_RIM.as_ptr(),
+            w * 0.5,
+            h * 0.5,
+            0.0,
+            NO_RIM.as_ptr(),
+            0.0,
+            0.0,
+            Some((program, uniforms)),
+            CardCut::None,
+            Some(bounds),
+        );
+    }
 }
 
 /// Two equally sized images through the ordinary card compositor. One coverage/opacity
@@ -11918,7 +12000,7 @@ mod tests {
         };
         let draw = body("fn draw_tex_core_in(");
         let (gate, whole, interior) = (
-            draw.find("gate(class, qx, qy, qw, qh)").expect("the ledger's gate"),
+            draw.find("gate(class, bounds[0], bounds[1], bounds[2], bounds[3])").expect("the ledger's gate"),
             draw.find("plain_texture_program(plain, image.is_some(), radius)").expect("the whole-draw choice"),
             draw.find("interior_plain_program(plain_unmasked, image.is_some())").expect("the interior piece's choice"),
         );
@@ -14609,5 +14691,20 @@ mod fault_tests {
         assert!(!body.contains(concat!("link_", "program(")), "a required program linked from the frame");
         assert_eq!(body.matches(concat!("link_optional_", "program(")).count(), 4,
             "the blur, the glass, the frost and the settled-frost programs are all optional");
+    }
+
+    #[test]
+    fn rotated_bounds_keeps_tilted_card_corners_visible_to_culling() {
+        // Card sits just to the left of x = 200 (unrotated right edge = 195), tilted 45°.
+        // Its rotated half-width is (100 + 200) * sqrt(2)/2 / 2 ≈ 106.07, so its right edge
+        // reaches ~251 and overlaps a region starting at x = 200.
+        let [rx, ry, rw, rh] = rotated_bounds(95.0, 100.0, 100.0, 200.0, std::f32::consts::FRAC_PI_4);
+        assert!(rx < 95.0, "rotated left edge expands past unrotated left edge");
+        assert!(rx + rw > 200.0, "rotated right corner crosses into x >= 200");
+        assert!(ry < 100.0 && ry + rh > 300.0, "rotated vertical bounds expand too");
+
+        // Zero rotation preserves the original rectangle exactly.
+        let zero = rotated_bounds(10.0, 20.0, 100.0, 200.0, 0.0);
+        assert_eq!(zero, [10.0, 20.0, 100.0, 200.0]);
     }
 }

@@ -12000,7 +12000,7 @@ mod tests {
         };
         let draw = body("fn draw_tex_core_in(");
         let (gate, whole, interior) = (
-            draw.find("gate(class, qx, qy, qw, qh)").expect("the ledger's gate"),
+            draw.find("gate(class, bounds[0], bounds[1], bounds[2], bounds[3])").expect("the ledger's gate"),
             draw.find("plain_texture_program(plain, image.is_some(), radius)").expect("the whole-draw choice"),
             draw.find("interior_plain_program(plain_unmasked, image.is_some())").expect("the interior piece's choice"),
         );

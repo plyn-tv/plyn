@@ -32,7 +32,8 @@ pub const WAIT_PULSE_S: f32 = 1.6;
 pub const WAIT_PULSE_MIN_A: f32 = 0.6;
 
 pub fn wait_pulse_alpha(age: f32) -> f32 {
-    let swing = 0.5 + 0.5 * (std::f32::consts::TAU * age / WAIT_PULSE_S).cos();
+    let (_, cos) = plx_machine::motion::sin_cos(std::f32::consts::TAU * age / WAIT_PULSE_S);
+    let swing = 0.5 + 0.5 * cos;
     WAIT_PULSE_MIN_A + (1.0 - WAIT_PULSE_MIN_A) * swing
 }
 

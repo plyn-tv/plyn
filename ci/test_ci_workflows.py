@@ -509,6 +509,7 @@ class MacosSimulatorGate(unittest.TestCase):
             "src/ass.c",
             "rust-modules/platform-desktop/src/lib.rs",
             "rust-modules/build_support/host_link.rs",
+            "rust-modules/rust-toolchain.toml",
             "rust-modules/Cargo.lock",
             "rust-modules/screens/Cargo.toml",
             "rust-modules/base/src/dynlib.rs",

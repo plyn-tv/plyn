@@ -37,10 +37,11 @@ src/ass_text.c
 src/ass_internal.h
 include/ass.h
 
-# Desktop platform crate, host link build support, build scripts, and Cargo manifests/lock
+# Desktop platform crate, host link build support, build scripts, toolchain pin, and Cargo manifests/lock
 rust-modules/platform-desktop/**
 rust-modules/build_support/**
 rust-modules/**/build.rs
+rust-modules/rust-toolchain.toml
 rust-modules/Cargo.toml
 rust-modules/Cargo.lock
 rust-modules/**/Cargo.toml

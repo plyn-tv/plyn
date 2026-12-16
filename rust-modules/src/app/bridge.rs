@@ -2002,7 +2002,10 @@ impl Bridge<'_> {
         let labels = self.retained.chrome.labels();
         let chrome_focus = self.retained.chrome.focus(focus);
         let bar_shown = d.bar_presented(self.navigation_presentation(&d.nav)).is_some();
-        self.retained.strip.room_waiting(bar_shown && self.retained.chrome.room_waiting());
+        let plate_shown = self.retained.chrome
+            .read(self.retained.strip.chip_expand_pos(), self.retained.strip.room_expand_pos())
+            .room.is_some_and(|room| plx_ui::widgets::room_button::plate_shows(&room, self.retained.strip.room_expand_pos()));
+        self.retained.strip.room_waiting(bar_shown && plate_shown && self.retained.chrome.room_waiting());
         self.retained.strip.update(labels, selected, chrome_focus, dt);
         glass.step_tab_band(dt);
         self.publish_strip(d, selected);

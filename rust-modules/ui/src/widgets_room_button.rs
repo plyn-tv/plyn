@@ -4,7 +4,8 @@
 //! [`TopFocus`](super::TopFocus). At rest it is the group glyph with the head count on a plate at its
 //! top-right corner, from two people up; focused, "N in room" unfurls in the plate's place. While the
 //! room reconnects the plate is amber and fades down to [`WAIT_PULSE_MIN_A`] and back every
-//! [`WAIT_PULSE_S`], on the strip's `room_wait` clock.
+//! [`WAIT_PULSE_S`], on the strip's `room_wait` clock, which runs only while the plate shows
+//! ([`plate_shows`]).
 
 use std::ffi::CStr;
 use std::os::raw::c_int;
@@ -69,13 +70,25 @@ pub fn label_w_within(label_w: f32, budget: f32) -> f32 {
     if label_w <= budget { label_w } else { 0.0 }
 }
 
+fn label_alpha(room: &RoomRead<'_>, room_expand: f32) -> f32 {
+    if room.label_w > 0.0 { band_label_alpha(room_expand.clamp(0.0, 1.0)) } else { 0.0 }
+}
+
+pub fn plate_alpha(room: &RoomRead<'_>, room_expand: f32) -> f32 {
+    if shows_count(room.count) { 1.0 - label_alpha(room, room_expand) } else { 0.0 }
+}
+
+pub fn plate_shows(room: &RoomRead<'_>, room_expand: f32) -> bool {
+    plate_alpha(room, room_expand) > 0.004
+}
+
 pub fn draw(p: Painter, room: RoomRead<'_>, chip: Rect, room_expand: f32, wait_age: f32, bar_material: Option<plx_gfx::gfx::GlassFace>) {
     let e = room_expand.clamp(0.0, 1.0);
     let cap = room_cap(chip, e, room.label_w);
     band_capsule(p, cap, bar_material, None);
     let glyph = room_frame(chip).inset(GLYPH_INSET);
     crate::icons::draw(p, crate::icons::Icon::Group, glyph, theme::TEXT_PRIMARY);
-    let label_a = if room.label_w > 0.0 { band_label_alpha(e) } else { 0.0 };
+    let label_a = label_alpha(&room, e);
     if label_a > 0.004 {
         let ty = plx_gfx::text::text_vcenter_y(LABEL_SIZE, 1, cap.cy());
         p.alpha(label_a).text(
@@ -88,8 +101,8 @@ pub fn draw(p: Painter, room: RoomRead<'_>, chip: Rect, room_expand: f32, wait_a
             1,
         );
     }
-    let plate_a = (1.0 - label_a) * if room.waiting { wait_pulse_alpha(wait_age) } else { 1.0 };
-    if shows_count(room.count) && plate_a > 0.004 {
+    if plate_shows(&room, e) {
+        let plate_a = plate_alpha(&room, e) * if room.waiting { wait_pulse_alpha(wait_age) } else { 1.0 };
         let plate = count_plate(cap, count_plate_w(room.count_w));
         let plated = p.alpha(plate_a);
         let (fill, ink) = plate_colors(room.waiting);
@@ -292,5 +305,20 @@ mod tests {
         assert_eq!(run(&mut strip, TopFocus::Room, 1.0), 0, "an unfurled button held in focus asks for nothing");
         let folding = run(&mut strip, TopFocus::Away, 0.0);
         assert!(folding > 5, "the fold asked for {folding} frames");
+    }
+
+    #[test]
+    fn the_plate_shows_from_two_people_until_the_label_has_taken_its_place() {
+        assert!(plate_shows(&ROOM, 0.0) && plate_alpha(&ROOM, 0.0) == 1.0);
+        assert!(!plate_shows(&ROOM, 1.0), "the label has taken its place");
+        assert!(!plate_shows(&RoomRead { count: 1, ..ROOM }, 0.0), "alone: no plate");
+        assert!(plate_shows(&RoomRead { label_w: 0.0, ..ROOM }, 1.0), "no room for the label: the plate stays");
+        let plate = count_plate(ROOM_CAP_REST, count_plate_w(ROOM.count_w));
+        for i in 0..=40 {
+            let e = i as f32 / 40.0;
+            let drawn = capture_rrects(|| draw(Painter::recording(), ROOM, chip_cap(0.0, 0.0), e, 0.0, None))
+                .iter().any(|fill| fill.rect == plate);
+            assert_eq!(drawn, plate_shows(&ROOM, e), "unfurl {e}: the plate is drawn exactly while it shows");
+        }
     }
 }

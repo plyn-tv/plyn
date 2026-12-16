@@ -388,8 +388,9 @@ clock's minute it also retakes the page a menu has frozen, so the bar under an o
 While the room reconnects the plate is `PRESENCE_WAIT`, the amber of the page's "Reconnecting…", with the count
 in `INK_ON_RESUME`, and plate and count fade together to `WAIT_PULSE_MIN_A` (0.6) and back every `WAIT_PULSE_S`
 (1.6 s; GLinnik21 on #1733). The fade's clock is the strip's (`StripRender::room_waiting`), stepped only while a
-page wearing the bar is drawn and the bar shows (`bar_presented`: a Library that has tucked it away runs no fade
-and asks for no frame); it asks for every frame as decorative motion and stands still under the screenshot
+page wearing the bar is drawn, the bar shows (`bar_presented`: a Library that has tucked it away runs no fade
+and asks for no frame) and the plate does (`room_button::plate_shows`: not under the unfurled label, not for one
+person); it asks for every frame as decorative motion and stands still under the screenshot
 pipeline's held clocks. The strip keeps clear of the button's rest in
 and out of a room (`TAB_CHIP_CLEAR`, so `TAB_VIEW_MAX` is 1344), so a room does not move it.
 

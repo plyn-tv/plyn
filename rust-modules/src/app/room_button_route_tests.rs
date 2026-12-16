@@ -135,6 +135,37 @@ fn a_reconnecting_rooms_fade_rests_while_the_library_has_tucked_the_bar_away() {
 }
 
 #[test]
+fn a_reconnecting_rooms_fade_rests_while_the_label_covers_its_plate_or_one_person_has_none() {
+    let mut w = World::home_grid("route-room-plate-hidden", 3, 5);
+    enter_a_room(&mut w);
+    w.settle(2);
+    {
+        let mut bridge = w.bridge.bridge();
+        bridge.watch_party.drop_connection_for_test(1500);
+        assert!(bridge.publish_watch_party(1500), "the drop is published");
+    }
+    let age = |w: &mut World| w.bridge.bridge().retained.strip.room_wait_age();
+    step_the_bar(&mut w);
+    assert!(age(&mut w) > 0.0, "premise: the plate runs the fade");
+    walk_to_the_chip(&mut w);
+    w.press(Key::Right);
+    assert_eq!(w.elem(), Some(TAB_KEY_ROOM), "premise: the button holds focus");
+    step_the_bar(&mut w);
+    assert!(w.bridge.bridge().retained.strip.room_expand_pos() > 0.99, "premise: the label has taken the plate's place");
+    assert_eq!(age(&mut w), 0.0, "no plate under the label: no fade and no frame");
+    w.press(Key::Left);
+    step_the_bar(&mut w);
+    assert!(age(&mut w) > 0.0, "the plate back, the fade runs again");
+    {
+        let bridge = w.bridge.bridge();
+        let alone = Some(crate::app::chrome::BarRoom { count: 1, waiting: true });
+        assert!(bridge.retained.chrome.set_room(alone, &bridge.retained.measure), "premise: one person left in the reconnecting room");
+    }
+    step_the_bar(&mut w);
+    assert_eq!(age(&mut w), 0.0, "one person has no plate: no fade and no frame");
+}
+
+#[test]
 fn a_pointer_click_on_the_button_beside_an_unfurled_chip_opens_the_watch_party_page() {
     use plx_plex::plex::session;
     struct Restore(std::sync::Arc<session::CurrentProfile>);

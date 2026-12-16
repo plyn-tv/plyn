@@ -123,9 +123,7 @@ pub(crate) fn pump(app: &mut super::App, now: u32) {
     let room_shown = app.runtime.bridge(&mut app.bridge).bar_room(&app.pages);
     let following = app.runtime.bridge(&mut app.bridge).watch_party_pump(now, &mut app.player.session, &mut app.adapters.player, in_player);
     if app.runtime.bridge(&mut app.bridge).bar_room(&app.pages) != room_shown {
-        let scope = app.pages.input_scope();
-        app.pages.present.note_in_scope(scope,
-            plx_machine::present::PresentEvent::Damage(plx_machine::present::Provenance::Lifecycle));
+        app.note_presentation_damage(plx_machine::present::Provenance::Lifecycle);
     }
     follow_room(app, following, now);
 }

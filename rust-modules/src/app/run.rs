@@ -7607,6 +7607,24 @@ pub(in crate::app) mod lifecycle_regression_tests {
         assert!(app.pages.present.damage_epoch() > connected, "the drop owes the settled bar a frame");
     }
 
+    #[test]
+    fn a_room_change_under_an_open_menu_retakes_the_page_the_menu_froze() {
+        use crate::app::chrome::BarRoom;
+        let _serial = plx_base::testlock::serial();
+        let mut app = app();
+        super::super::bridge::nav_root(&mut app.pages, AppArg::Home);
+        for i in 0..40 { frame(&mut app, i * 16); }
+        super::super::bridge::open_account_menu(&mut app.pages);
+        for i in 40..80 { frame(&mut app, i * 16); }
+        assert_eq!(app.pages.input_scope(), plx_machine::present::Scope::Surface, "premise: the menu holds input");
+        let page = app.pages.present.page_damage_epoch();
+        app.runtime.watch_party.driver = crate::app::watch_party::WatchParty::in_room_for_test();
+        super::super::watch_party_ui::pump(&mut app, 1300);
+        assert_eq!(app.runtime.bridge(&mut app.bridge).bar_room(&app.pages), Some(BarRoom { count: 2, waiting: false }),
+            "premise: the bar under the menu shows the room");
+        assert!(app.pages.present.page_damage_epoch() > page, "the page under the menu is drawn again with its room");
+    }
+
     /// **The dev fps counter and the bar's clock do not collide.** The counter's right digit ends
     /// where the clock does (the margin, 1824); with a clock on the bar it steps left of the clock by
     /// at least the bar's own 16 px rung, whatever the face's width, and with none it has not moved.

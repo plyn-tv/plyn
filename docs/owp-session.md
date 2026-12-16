@@ -383,7 +383,8 @@ unfurls like the chip to the account row's words ("3 in room") and the plate giv
 whole or not at all, within the budget the chip's name has (`chip_name_budget` counts the button in a room). OK
 opens `SettingsPage::WatchParty` (`registry::room_press`). `publish_watch_party` sets it from
 `PartyView::people_in_room`, in the Room and Reconnecting phases (`chrome::BarRoom`); a room that starts, changes
-its count, drops, comes back or ends owes a still bar one frame, as the clock's minute does (`watch_party_ui::pump`).
+its count, drops, comes back or ends owes the page one frame (`watch_party_ui::pump`), as page damage: unlike the
+clock's minute it also retakes the page a menu has frozen, so the bar under an open menu shows the room as it is.
 While the room reconnects the plate is `PRESENCE_WAIT`, the amber of the page's "Reconnecting…", with the count
 in `INK_ON_RESUME`, and plate and count fade together to `WAIT_PULSE_MIN_A` (0.6) and back every `WAIT_PULSE_S`
 (1.6 s; GLinnik21 on #1733). The fade's clock is the strip's (`StripRender::room_waiting`), stepped only while a

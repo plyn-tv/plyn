@@ -1145,7 +1145,7 @@ fn choose_audio_index(
             native[i]
                 .codec
                 .as_deref()
-                .is_some_and(|nc| canonical_audio_codec(nc) == want)
+                .map_or(true, |nc| canonical_audio_codec(nc) == want)
         });
         if candidates.is_empty() {
             return Err(format!("no sourceInfo audio track matches codec {codec:?}"));
@@ -1155,7 +1155,7 @@ fn choose_audio_index(
         && channels > 0
         && candidates.iter().any(|&i| native[i].channels.is_some())
     {
-        candidates.retain(|&i| native[i].channels == Some(channels));
+        candidates.retain(|&i| native[i].channels.map_or(true, |ch| ch == channels));
         if candidates.is_empty() {
             return Err(format!(
                 "no sourceInfo audio track matches channels={channels}"
@@ -3656,6 +3656,26 @@ mod tests {
 
         // Untagged PMS stream ("und") falls back to codec + channels.
         assert_eq!(choose_audio_index(6, 0, "und", "eac3", 6, &tracks), Ok(1));
+
+        // Missing native codec/channels stay possible matches rather than letting a sibling win.
+        let missing_codec = vec![
+            SourceAudioTrack { language: Some("eng".into()), codec: None, channels: Some(2), sample_rate: None },
+            SourceAudioTrack { language: Some("eng".into()), codec: Some("aac".into()), channels: Some(2), sample_rate: None },
+        ];
+        assert!(choose_audio_index(7, 0, "eng", "aac", 2, &missing_codec).is_err());
+
+        let missing_channels = vec![
+            SourceAudioTrack { language: Some("eng".into()), codec: Some("aac".into()), channels: None, sample_rate: None },
+            SourceAudioTrack { language: Some("eng".into()), codec: Some("aac".into()), channels: Some(6), sample_rate: None },
+        ];
+        assert!(choose_audio_index(8, 0, "eng", "aac", 6, &missing_channels).is_err());
+
+        // A sibling ruled out by a known non-matching codec still leaves the single possible track.
+        let ruled_out_sibling = vec![
+            SourceAudioTrack { language: Some("eng".into()), codec: None, channels: Some(2), sample_rate: None },
+            SourceAudioTrack { language: Some("eng".into()), codec: Some("ac3".into()), channels: Some(6), sample_rate: None },
+        ];
+        assert_eq!(choose_audio_index(9, 0, "eng", "aac", 2, &ruled_out_sibling), Ok(0));
     }
 
     #[test]

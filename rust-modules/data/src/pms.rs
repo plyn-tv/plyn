@@ -1838,7 +1838,13 @@ fn natural_order(srcs: &[Src], pins: &[(ServerId, i64, bool)]) -> Vec<(usize, us
     for (i, source) in srcs.iter().enumerate() {
         let Some(build) = &source.last else { continue };
         for (j, shelf) in build.shelves.iter().enumerate() {
-            if shelf.released() || shelf.items.iter().any(|m| item_pinned(pins, m)) { order.push((i, j)); }
+            let visible = if shelf.released() {
+                shelf.library.resolve(&shelf.hub_id, &shelf.key)
+                    .is_none_or(|sec| section_pinned(pins, source.sid, sec))
+            } else {
+                shelf.items.iter().any(|m| item_pinned(pins, m))
+            };
+            if visible { order.push((i, j)); }
         }
     }
     order
@@ -2427,12 +2433,16 @@ struct Projection<'a> {
     /// Cards the hero pool may still take from Recently Added rows the ring would give up; the
     /// pool is built from the refresh's rows before the ring is applied.
     hero_left: usize,
+    /// `(hub_identifier, key)` pairs already seen across all windows of this projection, so
+    /// duplicate hubs in an unpaged response or fallback read are dropped without inflating `counts`.
+    seen_hubs: std::collections::HashSet<(String, String)>,
 }
 
 impl<'a> Projection<'a> {
     fn new(sid: ServerId, held: Option<&'a [(String, String)]>) -> Self {
         Self { sid, out: SourceBuild::default(), counts: Default::default(), titled: Vec::new(), held,
-            fresh_left: HOLD_ROWS.saturating_sub(held.map_or(0, <[_]>::len)), hero_left: HERO_MAX }
+            fresh_left: HOLD_ROWS.saturating_sub(held.map_or(0, <[_]>::len)), hero_left: HERO_MAX,
+            seen_hubs: Default::default() }
     }
 
     /// Whether a freshly parsed row keeps its cards.
@@ -2453,9 +2463,14 @@ impl<'a> Projection<'a> {
 
     /// One run of the hub list, in list order.
     fn take(&mut self, hubs: &[plx_plex::plex::Hub]) {
-        for hub in hubs { *self.counts.entry(hub.hub_identifier.clone()).or_insert(0) += 1; }
         let mut window = Vec::new();
         for hub in hubs {
+            if (!hub.hub_identifier.is_empty() || !hub.key.is_empty())
+                && !self.seen_hubs.insert((hub.hub_identifier.clone(), hub.key.clone()))
+            {
+                continue;
+            }
+            *self.counts.entry(hub.hub_identifier.clone()).or_insert(0) += 1;
             if hub.kind != "mixed" && !listable(&hub.kind) {
                 continue;
             }
@@ -3439,17 +3454,21 @@ pub fn registry_keys_for_test() -> ClientKeys {
 /// library the section table has not enumerated yet, both pass. The pin is a decision about
 /// libraries we know about, and the alternative — hiding what we cannot classify — empties Home on
 /// the frame it boots, which is the same mistake [`feeds_home`] documents one level up.
-pub(crate) fn item_pinned(pins: &[(ServerId, i64, bool)], m: &PmsMovie) -> bool {
-    if m.sec == 0 {
+fn section_pinned(pins: &[(ServerId, i64, bool)], sid: ServerId, sec: i64) -> bool {
+    if sec == 0 {
         return true; // the server said nothing about this row's library
     }
     match pins
         .iter()
-        .find(|(sid, key, _)| *sid == m.sid && *key == m.sec)
+        .find(|(s, key, _)| *s == sid && *key == sec)
     {
         Some((_, _, pinned)) => *pinned,
         None => true, // not enumerated yet
     }
+}
+
+pub(crate) fn item_pinned(pins: &[(ServerId, i64, bool)], m: &PmsMovie) -> bool {
+    section_pinned(pins, m.sid, m.sec)
 }
 
 /// The two server sets [`feeds_home`] takes, folded out of the retained directory's favourite

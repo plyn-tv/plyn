@@ -6,7 +6,7 @@ use plx_machine::machine::{FocusKey, Measure};
 use plx_ui::icons::Icon;
 use plx_ui::fmt::Wall;
 use plx_ui::widgets::{self, ChromeRead, ClockRead, ProfileChipRead, TabFace, TabLabels, TopFocus};
-use plx_ui::widgets::room_button::{self, RoomRead};
+use plx_ui::widgets::room_button::{self, RoomRead, RoomRide};
 use plx_data::stores::browse::{DirectoryView, SecKind};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -108,6 +108,7 @@ struct RoomFace {
     label: std::ffi::CString,
     label_full_w: f32,
     label_w: f32,
+    budget: f32,
 }
 
 /// The instant `stillclock` holds the bar's clock at: 2025-01-01 10:10:00 UTC, in UTC (the watch-shop
@@ -192,6 +193,7 @@ impl ChromeSnapshot {
             widgets::profile_chip_text(&self.label, &self.initial_text, budget, measure);
         if let Some(room) = self.room.as_mut() {
             room.label_w = room_button::label_w_within(room.label_full_w, budget);
+            room.budget = budget;
         }
     }
 
@@ -202,7 +204,7 @@ impl ChromeSnapshot {
             let count_w = measure.width(&count_text, room_button::COUNT_SIZE, true);
             let label = std::ffi::CString::new(plx_os::i18n::msg::watch_party_people(room.count as i64)).unwrap_or_default();
             let label_full_w = measure.width(&label, room_button::LABEL_SIZE, true);
-            RoomFace { room, count_text, count_w, label, label_full_w, label_w: 0.0 }
+            RoomFace { room, count_text, count_w, label, label_full_w, label_w: 0.0, budget: 0.0 }
         });
         self.elide_chip_name(measure);
         true
@@ -216,13 +218,18 @@ impl ChromeSnapshot {
         self.room().is_some_and(|room| room.waiting)
     }
 
+    #[cfg(test)]
     fn room_read(&self) -> Option<RoomRead<'_>> {
+        self.room_read_riding(RoomRide::on_chip(0.0))
+    }
+
+    fn room_read_riding(&self, ride: RoomRide) -> Option<RoomRead<'_>> {
         self.room.as_ref().map(|face| RoomRead {
             count: face.room.count,
             count_text: &face.count_text,
             count_w: face.count_w,
             label: &face.label,
-            label_w: face.label_w,
+            label_w: room_button::label_w_standing(face.label_w, face.budget, ride, self.name_w),
             waiting: face.room.waiting,
         })
     }
@@ -245,8 +252,12 @@ impl ChromeSnapshot {
     }
 
     pub(crate) fn read(&self, chip_expand: f32, room_expand: f32) -> ChromeRead<'_> {
+        self.read_riding(chip_expand, room_expand, RoomRide::on_chip(chip_expand))
+    }
+
+    pub(crate) fn read_riding(&self, chip_expand: f32, room_expand: f32, room_ride: RoomRide) -> ChromeRead<'_> {
         ChromeRead { profile: self.profile(), labels: self.labels(), chip_expand, clock: self.clock_read(),
-            room: self.room_read(), room_expand }
+            room: self.room_read_riding(room_ride), room_expand, room_ride: room_ride.pos }
     }
 
     /// **Capture the bar's clock for this frame's wall time** (the loop's one clock publication,
@@ -289,13 +300,14 @@ impl ChromeSnapshot {
 
     /// `scroll` is the shared strip's current offset (`StripRender::scroll_pos`, owned by
     /// `app::bridge::Bridge`) — a parameter because this snapshot holds no `StripRender` of its
-    /// own; the `Bridge` methods that call this are the one place both live.
-    pub(crate) fn members(&self, selected: i32, focus: Option<FocusKey<u32>>, scroll: f32, chip_expand: f32,
+    /// own; the `Bridge` methods that call this are the one place both live. `room_ride` is where the
+    /// room button stands on the chip's unfurl (`StripRender::room_ride`).
+    pub(crate) fn members(&self, selected: i32, focus: Option<FocusKey<u32>>, scroll: f32, room_ride: f32,
         out: &mut Vec<StripMember<u32>>) {
         out.clear();
         out.push(StripMember::new(widgets::TAB_KEY_CHIP, widgets::CHIP_FRAME));
         if self.room.is_some() {
-            let chip = widgets::chip_cap(chip_expand.clamp(0.0, 1.0), self.name_w);
+            let chip = widgets::chip_cap(room_ride.clamp(0.0, 1.0), self.name_w);
             out.push(StripMember::new(widgets::TAB_KEY_ROOM, room_button::room_frame(chip)));
         }
         widgets::tab_members(&self.widths, &self.keys, selected, self.focus(focus), scroll, out);
@@ -738,5 +750,31 @@ mod tests {
         let room = snapshot.room_read().unwrap();
         assert_eq!(room.label_w, 0.0, "a label the bar has no room for is not shown");
         assert!(snapshot.room.as_ref().unwrap().label_full_w > 0.0);
+    }
+
+    #[test]
+    fn a_button_standing_off_the_chip_is_a_stop_where_it_stands_and_its_label_stays_clear_of_the_tabs() {
+        let _serial = plx_base::testlock::serial();
+        let measure = &plx_ui::fixture::FixtureMeasure;
+        let directory = directory(&[SecKind::Movie, SecKind::Show]);
+        let standing = RoomRide { pos: 1.0, reach: Some(1.0) };
+        for (name, opens) in [("Sam", true), ("A profile name long enough to overflow any budget the bar could leave it", false)] {
+            let mut snapshot = bar();
+            snapshot.label = name.into();
+            snapshot.tabs_generation = None;
+            snapshot.refresh(measure, directory.view(), true);
+            snapshot.set_room(people(3), measure);
+            let priced = snapshot.read(0.0, 1.0).room.unwrap().label_w;
+            assert!(priced > 0.0, "{name}: premise: beside the folded chip the bar has room for the label");
+            let read = snapshot.read_riding(0.0, 1.0, standing);
+            assert_eq!(read.room_ride, 1.0);
+            let label_w = read.room.unwrap().label_w;
+            assert_eq!(label_w, if opens { priced } else { 0.0 }, "{name}: the label beside the name the button stands past");
+            let cap = room_button::room_cap(widgets::chip_cap(read.room_ride, snapshot.name_w), read.room_expand, label_w);
+            let tabs = (plx_ui::consts::SCR_W - widgets::tab_track_w(&snapshot.widths)) * 0.5 - plx_ui::theme::space::SM;
+            assert!(cap.x + cap.w <= tabs + 1e-3, "{name}: the button ends at {} against the tabs at {tabs}", cap.x + cap.w);
+            assert_eq!(elems(&snapshot, read.room_ride)[1].drawn, room_button::room_frame(widgets::chip_cap(1.0, snapshot.name_w)),
+                "{name}: the stop is where the button stands");
+        }
     }
 }

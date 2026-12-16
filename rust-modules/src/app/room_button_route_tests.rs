@@ -165,16 +165,17 @@ fn a_reconnecting_rooms_fade_rests_while_the_label_covers_its_plate_or_one_perso
     assert_eq!(age(&mut w), 0.0, "one person has no plate: no fade and no frame");
 }
 
-#[test]
-fn a_pointer_click_on_the_button_beside_an_unfurled_chip_opens_the_watch_party_page() {
+struct RestoreProfile(std::sync::Arc<plx_plex::plex::session::CurrentProfile>);
+
+impl Drop for RestoreProfile {
+    fn drop(&mut self) { plx_plex::plex::session::publish_profile_for_test(self.0.user.clone(), self.0.generation); }
+}
+
+fn in_a_room_beside_sams_unfurled_chip(id: &str) -> (World, RestoreProfile, plx_ui::Rect) {
     use plx_plex::plex::session;
-    struct Restore(std::sync::Arc<session::CurrentProfile>);
-    impl Drop for Restore {
-        fn drop(&mut self) { session::publish_profile_for_test(self.0.user.clone(), self.0.generation); }
-    }
-    let mut w = World::home_grid("route-room-pointer", 3, 5);
-    let _restore = Restore(session::current_snapshot());
-    session::publish_profile_for_test(Some(session::UserRef { uuid: "u-room-pointer".into(), title: "Sam".into(), ..Default::default() }),
+    let mut w = World::home_grid(id, 3, 5);
+    let restore = RestoreProfile(session::current_snapshot());
+    session::publish_profile_for_test(Some(session::UserRef { uuid: format!("u-{id}"), title: "Sam".into(), ..Default::default() }),
         session::current_gen().wrapping_add(1));
     enter_a_room(&mut w);
     w.settle(4);
@@ -187,6 +188,39 @@ fn a_pointer_click_on_the_button_beside_an_unfurled_chip_opens_the_watch_party_p
     assert!(chip_expand > 0.99 && name_w > 0.0, "premise: the focused chip unfurls its name ({chip_expand}, {name_w})");
     let drawn = plx_ui::widgets::room_button::room_cap(plx_ui::widgets::chip_cap(chip_expand, name_w), 0.0, 0.0);
     assert!(drawn.x > plx_ui::widgets::room_button::ROOM_CAP_REST.x, "premise: the name pushes the button right");
+    (w, restore, drawn)
+}
+
+#[test]
+fn a_pointer_resting_on_the_button_beside_the_unfurled_chip_clicks_it_once_the_chip_has_folded() {
+    let (mut w, _profile, drawn) = in_a_room_beside_sams_unfurled_chip("route-room-hover");
+    let fold = drawn.x - plx_ui::widgets::room_button::ROOM_CAP_REST.x;
+    assert!(fold > plx_ui::widgets::CHIP_D * 0.5, "premise: folding the chip would carry the button {fold} px from under the pointer");
+    w.bridge.bridge().bar_pointer_mode(true);
+    w.present_bar();
+    w.hover(drawn.cx(), drawn.cy());
+    assert_eq!(w.elem(), Some(TAB_KEY_ROOM), "the pointer takes the button");
+    step_the_bar(&mut w);
+    let (chip_expand, room_expand) = {
+        let bridge = w.bridge.bridge();
+        (bridge.retained.strip.chip_expand_pos(), bridge.retained.strip.room_expand_pos())
+    };
+    assert!(chip_expand < 0.01 && room_expand > 0.99, "premise: the chip has folded and the button unfurled ({chip_expand}, {room_expand})");
+    let label = plx_os::i18n::msg::watch_party_people(2);
+    let named: Vec<_> = w.drawn().runs.into_iter().filter(|run| run.text == label).collect();
+    assert_eq!(named.len(), 1, "the label, once: {named:?}");
+    assert!(named[0].at.x > drawn.x + drawn.w - plx_ui::widgets::TAB_TRACK_PAD,
+        "the label opens from the button where it stands: {:?} against {drawn:?}", named[0].at);
+    w.present_bar();
+    w.click(drawn.cx(), drawn.cy());
+    w.settle(40);
+    assert!(crate::app::bridge::settings_up(&w.d), "the click lands on the button the pointer rests on");
+    assert_eq!(crate::app::bridge::overlay_word(&w.d), Some("watch-party"));
+}
+
+#[test]
+fn a_pointer_click_on_the_button_beside_an_unfurled_chip_opens_the_watch_party_page() {
+    let (mut w, _profile, drawn) = in_a_room_beside_sams_unfurled_chip("route-room-pointer");
     let plate: Vec<_> = w.drawn().runs.into_iter()
         .filter(|run| run.text == "2" && run.size == plx_ui::widgets::room_button::COUNT_SIZE && run.at.y < drawn.y + drawn.h)
         .collect();

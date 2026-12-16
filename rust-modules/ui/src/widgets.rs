@@ -3271,6 +3271,7 @@ pub struct ChromeRead<'a> {
     pub clock: Option<ClockRead<'a>>,
     pub room: Option<room_button::RoomRead<'a>>,
     pub room_expand: f32,
+    pub room_ride: f32,
 }
 
 /// Measure and own the chip's two glyph runs when the application's captured profile changes, **or
@@ -7333,6 +7334,9 @@ pub struct StripRender {
     chip_expand: crate::Spring,
     room_expand: crate::Spring,
     room_wait: Option<f32>,
+    room_stand: Option<RoomStand>,
+    room_focused: bool,
+    pointer: bool,
     /// A running tab pulse (see [`TAB_PULSE_S`]): the pill's index in the captured faces and how
     /// long it has run. Time-driven rather than a spring on purpose: it is a one-shot ornament
     /// that must start and end at exactly rest, and it asks for its frames as motion
@@ -7356,6 +7360,13 @@ pub const TAB_PULSE_GLOW_BLUR: f32 = 14.0;
 struct TabPulse {
     idx: usize,
     age: f32,
+}
+
+#[derive(Clone, Copy)]
+struct RoomStand {
+    ride: crate::Spring,
+    reach: f32,
+    held: bool,
 }
 
 /// The pulse's envelope at `age` seconds: 0 at both ends, 1 at the peak (a half sine, so the
@@ -7421,7 +7432,50 @@ impl StripRender {
             chip_expand: crate::Spring::at(0.0),
             room_expand: crate::Spring::at(0.0),
             room_wait: None,
+            room_stand: None,
+            room_focused: false,
+            pointer: false,
             pulse: None,
+        }
+    }
+
+    pub fn pointer_mode(&mut self, on: bool) {
+        self.pointer = on;
+    }
+
+    pub fn pointer_mode_on(&self) -> bool {
+        self.pointer
+    }
+
+    pub fn room_ride(&self) -> room_button::RoomRide {
+        match self.room_stand {
+            Some(stand) => room_button::RoomRide { pos: stand.ride.pos.max(self.chip_expand.pos), reach: Some(stand.reach) },
+            None => room_button::RoomRide::on_chip(self.chip_expand.pos),
+        }
+    }
+
+    fn stand_room(&mut self, on_room: bool, dt: f32) {
+        let ride = self.room_ride().pos;
+        if on_room && !self.room_focused && self.pointer && plx_machine::motion::moving(ride, 0.0, 0.0, dt) {
+            let reach = self.room_stand.map_or(ride, |stand| stand.reach.max(ride));
+            self.room_stand = Some(RoomStand { ride: crate::Spring::at(ride), reach, held: true });
+        }
+        self.room_focused = on_room;
+        if let Some(stand) = self.room_stand.as_mut() {
+            stand.held &= on_room;
+        }
+    }
+
+    fn return_room(&mut self, dt: f32) {
+        let chip = self.chip_expand.pos;
+        let folded = !plx_machine::motion::moving(self.room_expand.pos, 0.0, self.room_expand.vel, dt);
+        let Some(stand) = self.room_stand.as_mut() else { return };
+        if stand.held {
+            return;
+        }
+        stand.ride.step(chip, K_CHIP, dt);
+        if folded && !plx_machine::motion::moving(stand.ride.pos, chip, stand.ride.vel, dt) {
+            self.room_stand = None;
         }
     }
 
@@ -8368,12 +8422,15 @@ impl StripRender {
         // screen happens to own the focus this frame — the same reason the capsules and the track's
         // weight are. It is also why [`TopFocus`] is one value: with a separate `chip: bool` beside
         // `focused`, a screen could hand down a lit chip AND a lit pill.
+        let on_room = matches!(focus, TopFocus::Room);
+        self.stand_room(on_room, dt);
         self.chip_expand.step(
             if matches!(focus, TopFocus::Chip) { 1.0 } else { 0.0 },
             K_CHIP,
             dt,
         );
-        self.room_expand.step(if matches!(focus, TopFocus::Room) { 1.0 } else { 0.0 }, K_CHIP, dt);
+        self.room_expand.step(if on_room { 1.0 } else { 0.0 }, K_CHIP, dt);
+        self.return_room(dt);
         // The bar is CONTINUOUS chrome across the Home↔Library route change and the capsule has to
         // start travelling on the PRESS frame, before the route flips — so the selection is the
         // NAV's pending one whenever there is one, exactly as `library::view_section` is the

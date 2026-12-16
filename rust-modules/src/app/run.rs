@@ -4198,8 +4198,11 @@ pub(crate) unsafe fn update(app: &mut App, fr: &mut Frame) {
             // Player/Detail frames was pure waste on the A53. Scoped, because the page can be the
             // one UNDER the account popover and its glass backdrop is refreshed off the
             // underlay's motion.
+            let pointer = !app.ptr.dpad_mode;
             let (_, moving) = plx_machine::motion::report::scoped_motion(|| {
-                app.runtime.bridge(&mut app.bridge).update_home_chrome(&mut app.pages, &mut app.glass, fr.dt);
+                let mut bridge = app.runtime.bridge(&mut app.bridge);
+                bridge.bar_pointer_mode(pointer);
+                bridge.update_home_chrome(&mut app.pages, &mut app.glass, fr.dt);
             });
             fr.underlay_moving |= moving;
         }
@@ -7623,6 +7626,22 @@ pub(in crate::app) mod lifecycle_regression_tests {
         assert_eq!(app.runtime.bridge(&mut app.bridge).bar_room(&app.pages), Some(BarRoom { count: 2, waiting: false }),
             "premise: the bar under the menu shows the room");
         assert!(app.pages.present.page_damage_epoch() > page, "the page under the menu is drawn again with its room");
+    }
+
+    #[test]
+    fn the_bar_hears_each_frame_whether_the_pointer_or_the_d_pad_moves_focus() {
+        let _serial = plx_base::testlock::serial();
+        let mut app = app();
+        super::super::bridge::nav_root(&mut app.pages, AppArg::Home);
+        for i in 0..40 { frame(&mut app, i * 16); }
+        for (i, dpad) in [false, true, false].into_iter().enumerate() {
+            app.ptr.dpad_mode = dpad;
+            let mut fr = Frame::begin(&app.player.session, app.runtime.metadata_view());
+            fr.now = (40 + i as u32) * 16;
+            fr.dt = 0.016;
+            unsafe { update(&mut app, &mut fr); }
+            assert_eq!(app.runtime.bridge(&mut app.bridge).bar_pointer_mode_for_test(), !dpad, "D-pad mode {dpad}");
+        }
     }
 
     /// **The dev fps counter and the bar's clock do not collide.** The counter's right digit ends

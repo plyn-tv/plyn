@@ -1795,7 +1795,7 @@ impl Bridge<'_> {
     /// landing rule (`TabContainer::strip_selected`) cannot name a pill the members do not hold.
     fn publish_strip(&mut self, d: &mut Dispatcher<AppHost>, selected: i32) {
         self.retained.chrome.members(selected, Self::home_focus(d), self.retained.strip.scroll_pos(),
-            self.retained.strip.chip_expand_pos(), &mut d.nav.tabs.strip);
+            self.retained.strip.room_ride().pos, &mut d.nav.tabs.strip);
         d.nav.tabs.strip_selected = self.retained.chrome.key_at(selected);
     }
 
@@ -2003,12 +2003,21 @@ impl Bridge<'_> {
         let chrome_focus = self.retained.chrome.focus(focus);
         let bar_shown = d.bar_presented(self.navigation_presentation(&d.nav)).is_some();
         let plate_shown = self.retained.chrome
-            .read(self.retained.strip.chip_expand_pos(), self.retained.strip.room_expand_pos())
+            .read_riding(self.retained.strip.chip_expand_pos(), self.retained.strip.room_expand_pos(), self.retained.strip.room_ride())
             .room.is_some_and(|room| plx_ui::widgets::room_button::plate_shows(&room, self.retained.strip.room_expand_pos()));
         self.retained.strip.room_waiting(bar_shown && plate_shown && self.retained.chrome.room_waiting());
         self.retained.strip.update(labels, selected, chrome_focus, dt);
         glass.step_tab_band(dt);
         self.publish_strip(d, selected);
+    }
+
+    pub(crate) fn bar_pointer_mode(&mut self, pointer: bool) {
+        self.retained.strip.pointer_mode(pointer);
+    }
+
+    #[cfg(all(test, feature = "sim", feature = "play-feed"))]
+    pub(crate) fn bar_pointer_mode_for_test(&self) -> bool {
+        self.retained.strip.pointer_mode_on()
     }
 
     #[cfg(test)]
@@ -4038,13 +4047,13 @@ impl Rig<AppHost> for Bridge<'_> {
         if !Self::draws_chrome_for(arg) { return; }
         let Some(glass) = glass else { return };
         let p = plx_ui::Painter::root().alpha(nav.chrome_alpha).translate(0.0, -nav.chrome_lift);
-        let chrome = self.retained.chrome.read(self.retained.strip.chip_expand_pos(), self.retained.strip.room_expand_pos());
+        let chrome = self.retained.chrome.read_riding(self.retained.strip.chip_expand_pos(), self.retained.strip.room_expand_pos(), self.retained.strip.room_ride());
         self.retained.strip.draw(chrome.labels, p, glass.tab_band_mut(), nav);
         // The clock is a status on the bar, so it rides the bar's painter (the tuck, fade and lift)
         // and stays up when a menu consumes the chip below.
         if let Some(clock) = chrome.clock { plx_ui::widgets::draw_top_bar_clock(p, clock); }
         if let Some(room) = chrome.room {
-            let chip = plx_ui::widgets::chip_cap(chrome.chip_expand.clamp(0.0, 1.0), chrome.profile.name_w);
+            let chip = plx_ui::widgets::chip_cap(chrome.room_ride.clamp(0.0, 1.0), chrome.profile.name_w);
             plx_ui::widgets::room_button::draw(p, room, chip, chrome.room_expand, self.retained.strip.room_wait_age(), glass.tab_face());
         }
         // The chip a morphing menu consumed (`lifted`) is the lift's alone: left out here, it is not

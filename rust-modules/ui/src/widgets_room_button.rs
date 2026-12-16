@@ -6,6 +6,11 @@
 //! room reconnects the plate is amber and fades down to [`WAIT_PULSE_MIN_A`] and back every
 //! [`WAIT_PULSE_S`], on the strip's `room_wait` clock, which runs only while the plate shows
 //! ([`plate_shows`]).
+//!
+//! The button rides the chip's unfurl ([`RoomRide`]). With the pointer it stands still instead: taken
+//! from the unfurled chip, it stays where the pointer found it while the chip folds, so a click lands
+//! on it, and its label opens there only if it still clears the tabs ([`label_w_standing`]). Once focus
+//! leaves, it glides back onto the chip.
 
 use std::ffi::CStr;
 use std::os::raw::c_int;
@@ -68,6 +73,25 @@ pub fn shows_count(count: usize) -> bool {
 
 pub fn label_w_within(label_w: f32, budget: f32) -> f32 {
     if label_w <= budget { label_w } else { 0.0 }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RoomRide {
+    pub pos: f32,
+    pub reach: Option<f32>,
+}
+
+impl RoomRide {
+    pub const fn on_chip(pos: f32) -> Self {
+        Self { pos, reach: None }
+    }
+}
+
+pub fn label_w_standing(label_w: f32, budget: f32, ride: RoomRide, name_w: f32) -> f32 {
+    match ride.reach {
+        None => label_w,
+        Some(reach) => label_w_within(label_w, budget - (chip_cap(reach.clamp(0.0, 1.0), name_w).w - BAND_CAP_CLOSED)),
+    }
 }
 
 fn label_alpha(room: &RoomRead<'_>, room_expand: f32) -> f32 {
@@ -319,6 +343,148 @@ mod tests {
             let drawn = capture_rrects(|| draw(Painter::recording(), ROOM, chip_cap(0.0, 0.0), e, 0.0, None))
                 .iter().any(|fill| fill.rect == plate);
             assert_eq!(drawn, plate_shows(&ROOM, e), "unfurl {e}: the plate is drawn exactly while it shows");
+        }
+    }
+
+    #[test]
+    fn the_label_opens_beside_a_standing_button_only_where_it_clears_the_tabs() {
+        let budget = 320.0;
+        let tabs = ROOM_CAP_REST.x + ROOM_CAP_REST.w + budget + CHIP_NAME_GAP + crate::widgets::CHIP_NAME_TAIL;
+        assert_eq!(label_w_standing(120.0, budget, RoomRide::on_chip(1.0), 300.0), 120.0, "riding the chip: the label the bar priced");
+        for name_w in [0.0, 40.0, 150.0, 300.0] {
+            for i in 0..=10 {
+                let reach = i as f32 / 10.0;
+                let label_w = label_w_standing(120.0, budget, RoomRide { pos: reach, reach: Some(reach) }, name_w);
+                assert!(label_w == 120.0 || label_w == 0.0, "whole or not at all: {label_w}");
+                let cap = room_cap(chip_cap(reach, name_w), 1.0, label_w);
+                assert!(cap.x + cap.w <= tabs + 1e-3, "name {name_w} at {reach}: the button ends at {} past the tabs at {tabs}", cap.x + cap.w);
+            }
+        }
+        assert_eq!(label_w_standing(120.0, budget, RoomRide { pos: 1.0, reach: Some(1.0) }, 40.0), 120.0, "a short name leaves it room");
+        assert_eq!(label_w_standing(120.0, budget, RoomRide { pos: 1.0, reach: Some(1.0) }, 300.0), 0.0, "a long one does not");
+    }
+
+    #[test]
+    fn under_the_pointer_a_button_taken_from_the_unfurled_chip_stands_where_it_was_until_focus_leaves() {
+        use crate::widgets::{StripRender, TabFace, TabLabels, TopFocus};
+        use plx_machine::motion::report;
+        let _serial = plx_base::testlock::serial();
+        let dt = 1.0 / 60.0;
+        let faces = [TabFace::Label("Home".into())];
+        let labels = TabLabels { generation: 1, faces: &faces };
+        let step = |strip: &mut StripRender, focus: TopFocus| {
+            report::frame_begin(dt);
+            strip.update(labels, 0, focus, dt);
+            report::page_moving()
+        };
+        let mut strip = StripRender::new();
+        strip.pointer_mode(true);
+        for _ in 0..120 { step(&mut strip, TopFocus::Chip); }
+        let unfurled = strip.room_ride();
+        assert!(unfurled.pos > 0.99 && unfurled.reach.is_none(), "premise: the button rides the unfurled chip: {unfurled:?}");
+        for i in 0..120 {
+            step(&mut strip, TopFocus::Room);
+            assert_eq!(strip.room_ride().pos, unfurled.pos, "frame {i}: the button stays under the pointer");
+        }
+        assert!(strip.chip_expand_pos() < 0.01 && strip.room_expand_pos() > 0.99,
+            "the chip folds and the button unfurls where it stands ({}, {})", strip.chip_expand_pos(), strip.room_expand_pos());
+        assert!(!step(&mut strip, TopFocus::Room), "a standing button that has unfurled asks for nothing");
+        assert!(step(&mut strip, TopFocus::Pill(0)), "focus gone, the button glides back");
+        assert!(strip.room_ride().pos > 0.5 * unfurled.pos, "a glide, not a jump: {:?}", strip.room_ride());
+        let (mut last, mut frames) = (strip.room_ride().pos, 0);
+        while strip.room_ride().reach.is_some() {
+            step(&mut strip, TopFocus::Pill(0));
+            let ride = strip.room_ride();
+            assert!(ride.pos <= last && ride.pos >= strip.chip_expand_pos(), "frame {frames}: {ride:?} after {last}, chip at {}", strip.chip_expand_pos());
+            last = ride.pos;
+            frames += 1;
+            assert!(frames < 600, "the glide back ends");
+        }
+        assert!(frames > 5, "it glides back over {frames} frames");
+        assert_eq!(strip.room_ride(), RoomRide::on_chip(strip.chip_expand_pos()), "back on the chip");
+        assert!(!step(&mut strip, TopFocus::Pill(0)), "home, it asks for nothing");
+    }
+
+    #[test]
+    fn a_button_that_stood_keeps_its_reach_until_its_label_has_folded() {
+        use crate::widgets::{StripRender, TabFace, TabLabels, TopFocus};
+        use plx_machine::motion::report;
+        let _serial = plx_base::testlock::serial();
+        let dt = 1.0 / 60.0;
+        let faces = [TabFace::Label("Home".into())];
+        let labels = TabLabels { generation: 1, faces: &faces };
+        let step = |strip: &mut StripRender, focus: TopFocus| {
+            report::frame_begin(dt);
+            strip.update(labels, 0, focus, dt);
+        };
+        let mut strip = StripRender::new();
+        strip.pointer_mode(true);
+        for _ in 0..120 { step(&mut strip, TopFocus::Chip); }
+        for _ in 0..120 { step(&mut strip, TopFocus::Room); }
+        for _ in 0..5 { step(&mut strip, TopFocus::Pill(0)); }
+        strip.pointer_mode(false);
+        for i in 0..240 {
+            step(&mut strip, TopFocus::Room);
+            assert!(strip.room_ride().reach.is_some(), "frame {i}: back by the D-pad mid-glide, the label keeps the reach it was priced at");
+        }
+        assert!((strip.room_ride().pos - strip.chip_expand_pos()).abs() < 1e-3, "the button has rejoined the chip");
+        let mut frames = 0;
+        while strip.room_ride().reach.is_some() {
+            step(&mut strip, TopFocus::Pill(0));
+            frames += 1;
+            assert!(frames < 600, "the reach ends");
+        }
+        assert!(strip.room_expand_pos() < 0.01, "the reach ends once the label has folded, at {}", strip.room_expand_pos());
+    }
+
+    #[test]
+    fn a_standing_button_handed_back_to_the_unfurling_chip_never_slides_under_it() {
+        use crate::widgets::{StripRender, TabFace, TabLabels, TopFocus};
+        use plx_machine::motion::report;
+        let _serial = plx_base::testlock::serial();
+        let dt = 1.0 / 60.0;
+        let faces = [TabFace::Label("Home".into())];
+        let labels = TabLabels { generation: 1, faces: &faces };
+        let step = |strip: &mut StripRender, focus: TopFocus| {
+            report::frame_begin(dt);
+            strip.update(labels, 0, focus, dt);
+        };
+        let mut strip = StripRender::new();
+        strip.pointer_mode(true);
+        for _ in 0..120 { step(&mut strip, TopFocus::Chip); }
+        for _ in 0..120 { step(&mut strip, TopFocus::Room); }
+        assert!(strip.room_ride().reach.is_some(), "premise: the button stands");
+        for i in 0..240 {
+            step(&mut strip, TopFocus::Chip);
+            let (ride, chip) = (strip.room_ride().pos, strip.chip_expand_pos());
+            assert!(ride >= chip, "frame {i}: the button at {ride} stays clear of the chip unfurled to {chip}");
+        }
+    }
+
+    #[test]
+    fn by_the_d_pad_or_at_rest_the_button_rides_the_chip() {
+        use crate::widgets::{StripRender, TabFace, TabLabels, TopFocus};
+        use plx_machine::motion::report;
+        let _serial = plx_base::testlock::serial();
+        let dt = 1.0 / 60.0;
+        let faces = [TabFace::Label("Home".into())];
+        let labels = TabLabels { generation: 1, faces: &faces };
+        let step = |strip: &mut StripRender, focus: TopFocus| {
+            report::frame_begin(dt);
+            strip.update(labels, 0, focus, dt);
+        };
+        let mut keys = StripRender::new();
+        for _ in 0..120 { step(&mut keys, TopFocus::Chip); }
+        for i in 0..120 {
+            step(&mut keys, TopFocus::Room);
+            assert_eq!(keys.room_ride(), RoomRide::on_chip(keys.chip_expand_pos()), "frame {i}: by the D-pad it rides the folding chip");
+        }
+        let mut rest = StripRender::new();
+        rest.pointer_mode(true);
+        for _ in 0..120 { step(&mut rest, TopFocus::Away); }
+        for i in 0..120 {
+            step(&mut rest, TopFocus::Room);
+            assert_eq!(rest.room_ride(), RoomRide::on_chip(0.0), "frame {i}: a button at rest has nowhere to stand");
         }
     }
 }

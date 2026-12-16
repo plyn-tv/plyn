@@ -1131,9 +1131,15 @@ fn choose_audio_index(
             native[i]
                 .language
                 .as_deref()
-                .is_some_and(|l| names_language(l) && lang_matches(language, l))
+                .filter(|l| names_language(l))
+                .map_or(true, |l| lang_matches(language, l))
         });
-        if candidates.is_empty() {
+        if !candidates.iter().any(|&i| {
+            native[i]
+                .language
+                .as_deref()
+                .is_some_and(|l| names_language(l) && lang_matches(language, l))
+        }) {
             return Err(format!(
                 "no sourceInfo audio track matches language {language:?}"
             ));
@@ -1164,6 +1170,16 @@ fn choose_audio_index(
     }
     match candidates.as_slice() {
         &[only] => {
+            if names_language(language)
+                && !native[only]
+                    .language
+                    .as_deref()
+                    .is_some_and(|l| names_language(l) && lang_matches(language, l))
+            {
+                return Err(format!(
+                    "no sourceInfo audio track matches language {language:?}"
+                ));
+            }
             let matched = i64::try_from(only).map_err(|_| "native audio index overflow".to_owned())?;
             if matched != ordinal {
                 plx_base::eventlog::log(&format!(
@@ -3676,6 +3692,33 @@ mod tests {
             SourceAudioTrack { language: Some("eng".into()), codec: Some("ac3".into()), channels: Some(6), sample_rate: None },
         ];
         assert_eq!(choose_audio_index(9, 0, "eng", "aac", 2, &ruled_out_sibling), Ok(0));
+
+        // Unknown native language (None or "und") stays a competing candidate so a sibling cannot win.
+        let missing_lang = vec![
+            SourceAudioTrack { language: None, codec: Some("ac3".into()), channels: Some(6), sample_rate: None },
+            SourceAudioTrack { language: Some("eng".into()), codec: Some("ac3".into()), channels: Some(6), sample_rate: None },
+        ];
+        assert!(choose_audio_index(10, 0, "eng", "ac3", 6, &missing_lang).is_err());
+
+        let und_lang = vec![
+            SourceAudioTrack { language: Some("und".into()), codec: Some("ac3".into()), channels: Some(6), sample_rate: None },
+            SourceAudioTrack { language: Some("eng".into()), codec: Some("ac3".into()), channels: Some(6), sample_rate: None },
+        ];
+        assert!(choose_audio_index(11, 0, "eng", "ac3", 6, &und_lang).is_err());
+
+        // Unknown-language track ruled out by codec still lets a confirmed language+codec track match.
+        let unknown_lang_wrong_codec = vec![
+            SourceAudioTrack { language: None, codec: Some("aac".into()), channels: Some(2), sample_rate: None },
+            SourceAudioTrack { language: Some("eng".into()), codec: Some("ac3".into()), channels: Some(6), sample_rate: None },
+        ];
+        assert_eq!(choose_audio_index(12, 0, "eng", "ac3", 6, &unknown_lang_wrong_codec), Ok(1));
+
+        // If the only language-confirmed track is ruled out by codec, an unconfirmed-language track must not win.
+        let confirmed_lang_wrong_codec = vec![
+            SourceAudioTrack { language: None, codec: Some("aac".into()), channels: Some(2), sample_rate: None },
+            SourceAudioTrack { language: Some("eng".into()), codec: Some("ac3".into()), channels: Some(6), sample_rate: None },
+        ];
+        assert!(choose_audio_index(13, 0, "eng", "aac", 2, &confirmed_lang_wrong_codec).is_err());
     }
 
     #[test]

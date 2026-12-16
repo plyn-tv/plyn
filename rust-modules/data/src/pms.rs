@@ -2433,16 +2433,12 @@ struct Projection<'a> {
     /// Cards the hero pool may still take from Recently Added rows the ring would give up; the
     /// pool is built from the refresh's rows before the ring is applied.
     hero_left: usize,
-    /// `(hub_identifier, key)` pairs already seen across all windows of this projection, so
-    /// duplicate hubs in an unpaged response or fallback read are dropped without inflating `counts`.
-    seen_hubs: std::collections::HashSet<(String, String)>,
 }
 
 impl<'a> Projection<'a> {
     fn new(sid: ServerId, held: Option<&'a [(String, String)]>) -> Self {
         Self { sid, out: SourceBuild::default(), counts: Default::default(), titled: Vec::new(), held,
-            fresh_left: HOLD_ROWS.saturating_sub(held.map_or(0, <[_]>::len)), hero_left: HERO_MAX,
-            seen_hubs: Default::default() }
+            fresh_left: HOLD_ROWS.saturating_sub(held.map_or(0, <[_]>::len)), hero_left: HERO_MAX }
     }
 
     /// Whether a freshly parsed row keeps its cards.
@@ -2463,14 +2459,9 @@ impl<'a> Projection<'a> {
 
     /// One run of the hub list, in list order.
     fn take(&mut self, hubs: &[plx_plex::plex::Hub]) {
+        for hub in hubs { *self.counts.entry(hub.hub_identifier.clone()).or_insert(0) += 1; }
         let mut window = Vec::new();
         for hub in hubs {
-            if (!hub.hub_identifier.is_empty() || !hub.key.is_empty())
-                && !self.seen_hubs.insert((hub.hub_identifier.clone(), hub.key.clone()))
-            {
-                continue;
-            }
-            *self.counts.entry(hub.hub_identifier.clone()).or_insert(0) += 1;
             if hub.kind != "mixed" && !listable(&hub.kind) {
                 continue;
             }

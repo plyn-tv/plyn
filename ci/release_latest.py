@@ -90,7 +90,7 @@ def cmd_latest_json(repo: str) -> int:
     """Print the schema v1 JSON payload for `repo`'s highest published stable release."""
     out = subprocess.run(
         ["gh", "api", f"repos/{repo}/releases?per_page=100", "--paginate"],
-        capture_output=True,
+        stdout=subprocess.PIPE,
         text=True,
         check=True,
     ).stdout

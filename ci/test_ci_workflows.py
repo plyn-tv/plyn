@@ -1468,7 +1468,8 @@ class StableLatestFeed(unittest.TestCase):
     def test_release_dispatches_pages_on_main_without_deploying_pages_directly(self):
         hook = job_body("release.yml", "pages")
         self.assertIn("needs: [guard, publish]", hook)
-        self.assertIn("needs.publish.result == 'success'", hook)
+        self.assertIn("needs.publish.result == 'success' || needs.publish.result == 'failure'", hook)
+        self.assertIn("gh release view", hook)
         self.assertIn("continue-on-error: true", hook)
         self.assertIn("actions: write", hook)
         self.assertIn('gh workflow run pages.yml --repo "$GITHUB_REPOSITORY" --ref main', hook)

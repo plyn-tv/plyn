@@ -11,6 +11,8 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 
 use plx_data::update_check::{
@@ -118,8 +120,19 @@ fn load_from_dirs(dirs: &[PathBuf]) -> Stored {
     Stored::default()
 }
 
-fn persist_to_dirs(dirs: &[PathBuf], bytes: &[u8]) -> Option<usize> {
+fn persist_for_epoch(
+    dirs: &[PathBuf],
+    bytes: &[u8],
+    epoch: &AtomicU64,
+    expected_epoch: u64,
+) -> Option<usize> {
+    if epoch.load(Ordering::Acquire) != expected_epoch {
+        return None;
+    }
     for (idx, dir) in dirs.iter().enumerate() {
+        if epoch.load(Ordering::Acquire) != expected_epoch {
+            return None;
+        }
         let path = dir.join(STATE_FILE_NAME);
         if install_files::write_atomic(dir, &path, bytes).is_ok() {
             return Some(idx);
@@ -188,6 +201,7 @@ pub(crate) struct UpdateDriver {
     load_slot: Option<Slot<Stored>>,
     fetch_slots: Vec<(u64, Slot<Result<FeedAnswer, FetchFailure>>)>,
     persist_slots: VecDeque<(u64, Slot<Option<usize>>)>,
+    erase_epoch: Arc<AtomicU64>,
 }
 
 impl UpdateDriver {
@@ -233,6 +247,7 @@ impl UpdateDriver {
             load_slot: None,
             fetch_slots: Vec::new(),
             persist_slots: VecDeque::new(),
+            erase_epoch: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -260,6 +275,7 @@ impl UpdateDriver {
             load_slot: None,
             fetch_slots: Vec::new(),
             persist_slots: VecDeque::new(),
+            erase_epoch: Arc::new(AtomicU64::new(0)),
         };
         driver.execute_effects(fx);
         driver
@@ -400,6 +416,8 @@ impl UpdateDriver {
         if self.disabled {
             return;
         }
+        // Invalidate any Persist closures already queued in storage_worker before dropping slots.
+        self.erase_epoch.fetch_add(1, Ordering::Release);
         let mut fx = Vec::new();
         self.machine.step(Event::Erased, &mut fx);
         // Drop pre-erase fetch/persist answers; keep load_slot so a still-pending initial Load
@@ -439,7 +457,9 @@ impl UpdateDriver {
                 UpdateEffect::Persist { tag, stored } => {
                     let dirs = self.dirs.clone();
                     let bytes = stored.to_json();
-                    let slot = self.spawn_storage(move || persist_to_dirs(&dirs, &bytes));
+                    let epoch = Arc::clone(&self.erase_epoch);
+                    let expected = epoch.load(Ordering::Acquire);
+                    let slot = self.spawn_storage(move || persist_for_epoch(&dirs, &bytes, &epoch, expected));
                     self.persist_slots.push_back((tag, slot));
                 }
                 UpdateEffect::Toast { latest } => {
@@ -619,6 +639,55 @@ mod tests {
             );
             assert!(take_toasts().is_empty(), "already-toasted version does not re-toast");
         }
+    }
+
+    #[test]
+    fn stale_erase_epoch_prevents_queued_persist_from_recreating_state() {
+        let root = TempRoot::new("erase_epoch");
+        let dir = root.0.join("r1");
+        let epoch = Arc::new(AtomicU64::new(0));
+        let expected = epoch.load(Ordering::Acquire);
+        let bytes = Stored {
+            enabled: false,
+            ..Stored::default()
+        }
+        .to_json();
+
+        assert_eq!(persist_for_epoch(std::slice::from_ref(&dir), &bytes, &epoch, expected), Some(0));
+        let path = dir.join(STATE_FILE_NAME);
+        assert!(path.exists());
+
+        std::fs::remove_file(&path).unwrap();
+        epoch.fetch_add(1, Ordering::Release);
+        assert_eq!(
+            persist_for_epoch(std::slice::from_ref(&dir), &bytes, &epoch, expected),
+            None,
+            "stale Persist after erase epoch bump must not write update-check.json"
+        );
+        assert!(!path.exists());
+
+        let mut driver = UpdateDriver::inline_for_test(
+            Init {
+                current: v("0.11.0"),
+                policy: Policy {
+                    checks: false,
+                    endpoint: DEFAULT_ENDPOINT.to_owned(),
+                },
+            },
+            vec![dir.clone()],
+            true,
+            get_new,
+            record_toast,
+        );
+        let captured = Arc::clone(&driver.erase_epoch);
+        let before = captured.load(Ordering::Acquire);
+        driver.erased();
+        assert_eq!(captured.load(Ordering::Acquire), before + 1);
+        assert_eq!(
+            persist_for_epoch(std::slice::from_ref(&dir), &bytes, &captured, before),
+            None
+        );
+        assert!(!path.exists());
     }
 
     #[test]

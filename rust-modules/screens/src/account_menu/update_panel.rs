@@ -107,9 +107,54 @@ pub fn panel_rect(content_h: f32) -> Rect {
     )
 }
 
+fn fit_display_address(
+    raw: &str,
+    versions: f32,
+    body: f32,
+    caption: &str,
+    measure: &dyn Measure,
+) -> (Stack, String, QrLinkLayout) {
+    let qr_frame = Rect::new(0.0, 0.0, CONTENT_W, QR_BOX_H);
+    let measure_with = |addr: &str| {
+        let qr_layout = QrLink::new(caption, addr).layout(qr_frame, measure);
+        let s = stack(Blocks {
+            versions,
+            body,
+            qr: qr_layout.height,
+        });
+        (s, qr_layout)
+    };
+    let (s, qr_layout) = measure_with(raw);
+    if s.h <= max_panel_h() {
+        return (s, raw.to_owned(), qr_layout);
+    }
+
+    let boundaries: Vec<usize> = raw.char_indices().map(|(i, _)| i).collect();
+    let mut lo = 0usize;
+    let mut hi = boundaries.len().saturating_sub(1);
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        let candidate = format!("{}…", &raw[..boundaries[mid]]);
+        if measure_with(&candidate).0.h <= max_panel_h() {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let addr = if lo > 0 {
+        format!("{}…", &raw[..boundaries[lo]])
+    } else if measure_with("…").0.h <= max_panel_h() {
+        "…".to_owned()
+    } else {
+        String::new()
+    };
+    let (s, qr_layout) = measure_with(&addr);
+    (s, addr, qr_layout)
+}
+
 fn measure_panel(offer: &Offer, measure: &dyn Measure) -> (Stack, String, String, QrLinkLayout) {
     let url = offer.url_or_fallback();
-    let addr = display_address(url);
+    let raw_addr = display_address(url);
     let versions_text =
         plx_os::i18n::msg::update_panel_versions(&offer.current.to_string(), &offer.latest.to_string());
     let body_text = plx_os::i18n::msg::update_panel_body();
@@ -124,14 +169,14 @@ fn measure_panel(offer: &Offer, measure: &dyn Measure) -> (Stack, String, String
         .with_measure(measure)
         .h(theme::alert::TEXT_ALIGN)
         .leading(BODY_LEAD);
-    let qr_layout = QrLink::new(caption, addr).layout(Rect::new(0.0, 0.0, CONTENT_W, QR_BOX_H), measure);
-
-    let s = stack(Blocks {
-        versions: versions_view.measure_h(CONTENT_W),
-        body: body_view.measure_h(CONTENT_W),
-        qr: qr_layout.height,
-    });
-    (s, versions_text, addr.to_owned(), qr_layout)
+    let (s, addr, qr_layout) = fit_display_address(
+        raw_addr,
+        versions_view.measure_h(CONTENT_W),
+        body_view.measure_h(CONTENT_W),
+        caption,
+        measure,
+    );
+    (s, versions_text, addr, qr_layout)
 }
 
 /// Modal `Style::Alert` sheet displaying update instructions and a QR link.
@@ -579,21 +624,38 @@ pub(crate) mod tests {
     #[test]
     fn panel_fits_within_edge_clear_in_every_shipped_language() {
         use plx_os::i18n::{language_on_this_thread_for_test, SHIPPED};
-        let offer = sample_offer(Some("https://github.com/plyn-tv/plyn/releases/tag/v0.99.99-rc.12"));
+        let base_prefix = "https://github.com/plyn-tv/plyn/releases/tag/v0.99.99-rc.12/";
+        let max_len_url = format!(
+            "{base_prefix}{}",
+            "a".repeat(plx_data::update_check::RELEASE_URL_BYTE_LIMIT - base_prefix.len())
+        );
+        assert_eq!(max_len_url.len(), plx_data::update_check::RELEASE_URL_BYTE_LIMIT);
+        assert!(QrCode::new(&max_len_url).is_ok());
+
+        let offers = [
+            sample_offer(Some("https://github.com/plyn-tv/plyn/releases/tag/v0.99.99-rc.12")),
+            sample_offer(Some(&max_len_url)),
+        ];
         let measure = plx_base::fontcov::advances::ShippedMeasure;
-        for language in SHIPPED {
-            let _guard = language_on_this_thread_for_test(language);
-            let (s, _, _, qr) = measure_panel(&offer, &measure);
-            assert!(qr.height > 0.0);
-            assert!(
-                s.h <= max_panel_h(),
-                "{} UpdatePanel height {} exceeds max_panel_h {}",
-                language.tag(),
-                s.h,
-                max_panel_h()
-            );
-            let rect = panel_rect(s.h);
-            assert!(rect.y >= EDGE_CLEAR && rect.y + rect.h <= SCR_H - EDGE_CLEAR);
+        for offer in &offers {
+            for language in SHIPPED {
+                let _guard = language_on_this_thread_for_test(language);
+                let (s, _, addr, qr) = measure_panel(offer, &measure);
+                assert!(qr.height > 0.0);
+                assert!(!addr.is_empty());
+                assert!(
+                    s.h <= max_panel_h(),
+                    "{} UpdatePanel height {} exceeds max_panel_h {} (addr len {})",
+                    language.tag(),
+                    s.h,
+                    max_panel_h(),
+                    addr.len()
+                );
+                let rect = panel_rect(s.h);
+                assert_eq!(rect.h, s.h);
+                assert!(s.footer + KeyHint::height() + KeyHint::pad_below() <= rect.h + 0.001);
+                assert!(rect.y >= EDGE_CLEAR && rect.y + rect.h <= SCR_H - EDGE_CLEAR);
+            }
         }
         let mut rects = Vec::new();
         overscan_rects(&mut rects);

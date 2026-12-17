@@ -269,6 +269,20 @@ fn account_form(inputs: &AccountInputs) -> (String, Form<Action, Action, Infalli
     (header, Form::new().section(sec))
 }
 
+/// Preserve Settings as the opening seat when Update leads a signed-in menu that has neither
+/// Change profile nor Watch Party, so an immediate OK still opens Settings.
+fn opening_row(inputs: &AccountInputs) -> Option<Action> {
+    if inputs.signed_in && inputs.can_switch {
+        Some(Action::ChangeProfile)
+    } else if inputs.signed_in && inputs.party.is_some() {
+        Some(Action::WatchParty)
+    } else if !inputs.signed_in {
+        Some(Action::SignIn)
+    } else {
+        Some(Action::Settings)
+    }
+}
+
 /// One action's row. Rows that leave for another screen carry the drill-in chevron ("Sign out"
 /// acts in place); rows whose action ends something in place are destructive and so never where
 /// the menu's focus starts ([`plx_ui::table::TableView::opening_row`]): with *Change profile*
@@ -373,9 +387,15 @@ impl AccountMenuScreen {
         };
         let (header, form) = account_form(&account);
         self.header = header;
+        let opening = opening_row(&account);
         // the first build installs the root, as the Watchlist's options do
         let mut form = Some(form);
-        self.menu.step(Event::ReplaceRoot { slide: None }, &mut |page| page.is_none().then(|| form.take()).flatten().map(plx_ui::menu::Page::root));
+        self.menu.step(Event::ReplaceRoot { slide: None }, &mut |page| {
+            page.is_none()
+                .then(|| form.take())
+                .flatten()
+                .map(|built| plx_ui::menu::Page::root(built).initial(opening))
+        });
     }
 
     /// The panel as laid this frame (over the chip's live rect).
@@ -1529,5 +1549,51 @@ mod retained_input_tests {
 
         step_ev(&mut menu, &base, ScreenEvent::Tick(Tick::default()));
         assert!(menu.menu.form().index_of(&Action::Update).is_none(), "cleared offer removes Update row on tick");
+    }
+
+    #[test]
+    fn opening_focus_stays_on_settings_when_update_leads_the_menu() {
+        let _serial = plx_base::testlock::serial();
+        let _session = plx_plex::plex::session::TempSession::new("account-menu-update-opening");
+        plx_plex::plex::session::save(&local(Session { account_token: "acct".into(), ..Default::default() }));
+
+        let v = |s: &str| plx_data::update_check::AppVersion::parse(s).unwrap();
+        let read = published(true);
+        let mut inputs = crate::registry::ScreenInputs::default();
+        inputs.settled = true;
+        inputs.update = plx_data::update_check::UpdateView {
+            enabled: true,
+            offer: Some(plx_data::update_check::Offer {
+                current: v("0.11.0"),
+                latest: v("0.12.0"),
+                dot: false,
+                release_url: None,
+            }),
+        };
+
+        let mut menu = AccountMenuScreen::new(EntryId(0));
+        let cx = Cx::<tests::MenuHost> {
+            views: (read.read(), &inputs),
+            tick: plx_machine::machine::Tick::default(),
+            measure: &plx_ui::fixture::FixtureMeasure,
+            press: Default::default(),
+            focus: Default::default(),
+            modal: Default::default(),
+            page_image: Default::default(),
+            hold_hint: Default::default(),
+            owner: plx_machine::machine::InputOwner::Entry(EntryId(0)),
+        };
+        let mut out = Vec::new();
+        let mut present = plx_machine::present::Present::new();
+        let mut fx = Effects::new(&mut out, plx_machine::machine::MachineId::Session, &mut present);
+        menu.step(&ScreenEvent::Mount, &cx, &mut fx);
+
+        assert_eq!(menu_rows(&menu), [Action::Update, Action::Settings, Action::SignOut]);
+        assert_eq!(
+            menu.menu.form().selected_id(),
+            Some(&Action::Settings),
+            "Update leads the menu visually while opening focus stays on Settings"
+        );
+        assert_eq!(menu.sel(), 1);
     }
 }

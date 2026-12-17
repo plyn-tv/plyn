@@ -7187,6 +7187,9 @@ pub fn demux(
             Err(_) => {
                 session.media().record("hls: demux panicked");
                 session.media().publish(DemuxEffect::FailFault(DemuxFault::DemuxPanicked));
+                if PUSHED_ANY.load(Ordering::Relaxed) {
+                    session.media().publish(DemuxEffect::IoFailed);
+                }
             }
         }
         if unproductive_exit_failed(PUSHED_ANY.load(Ordering::Relaxed), unsafe {

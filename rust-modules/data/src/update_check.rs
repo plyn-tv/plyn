@@ -1793,7 +1793,9 @@ mod tests {
                 assert!(!stored.enabled);
                 *tag
             }
-            other => panic!("unexpected effect: {other:?}"),
+            other @ (UpdateEffect::Load
+            | UpdateEffect::Fetch { .. }
+            | UpdateEffect::Toast { .. }) => panic!("unexpected effect: {other:?}"),
         };
         fx.clear();
 

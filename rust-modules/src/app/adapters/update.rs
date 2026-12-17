@@ -1,0 +1,652 @@
+//! Application runner for [`plx_data::update_check::UpdateCheck`].
+//!
+//! Owns the pure machine plus its async IO slots and executes `Load`, `Fetch`, `Persist`, and
+//! `Toast` effects outside the machine boundary:
+//! - Disk IO (`Load`, `Persist`) runs sequentially on `plx_base::storage_worker::submit_retained`
+//!   using the shared [`super::install_files`] helpers across `plx_base::paths::update_check_dirs()`.
+//! - Network fetches (`Fetch`) run on `plx_base::task::spawn_small` through
+//!   [`plx_net::net::https_get_public_bounded`], requiring HTTP 200 to parse [`Feed`].
+//! - Toasts (`Toast`) build the localized message on the frame thread and dispatch
+//!   `plx_os::tv::toast::toast` on `spawn_small`.
+
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, TryRecvError};
+
+use plx_data::update_check::{
+    AppVersion, Channel, DEFAULT_ENDPOINT, Event, FEED_BYTE_LIMIT, Feed, FeedAnswer, FetchFailure,
+    Init, Pre, Policy, STORED_BYTE_LIMIT, Stored, UpdateCheck, UpdateEffect, UpdateView,
+};
+use plx_net::net::{RequestFailure, Resp};
+
+use super::install_files;
+
+pub(crate) const STATE_FILE_NAME: &str = "update-check.json";
+pub(crate) const STATE_TEMP_FILE_NAME: &str = "update-check.json.tmp";
+
+type GetFn = fn(&str, usize) -> Result<Resp, RequestFailure>;
+type ToastFn = fn(&str);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExecMode {
+    Worker,
+    #[cfg(test)]
+    Inline,
+}
+
+enum Slot<T> {
+    Waiting(Receiver<T>),
+    #[cfg(test)]
+    Ready(Option<T>),
+}
+
+impl<T> Slot<T> {
+    fn poll(&mut self) -> Option<Option<T>> {
+        match self {
+            Self::Waiting(rx) => match rx.try_recv() {
+                Ok(v) => Some(Some(v)),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(None),
+            },
+            #[cfg(test)]
+            Self::Ready(v) => Some(v.take()),
+        }
+    }
+}
+
+#[cfg(feature = "devtriggers")]
+fn read_feed_trigger() -> Option<String> {
+    plx_base::devtrig::read("update-feed")
+}
+
+#[cfg(not(feature = "devtriggers"))]
+fn read_feed_trigger() -> Option<String> {
+    None
+}
+
+fn fallback_dev_version() -> AppVersion {
+    AppVersion {
+        major: 0,
+        minor: 0,
+        patch: 0,
+        pre: Pre::Dev,
+    }
+}
+
+/// Derive boot update policy from the running binary version, store flag, and optional dev trigger.
+fn policy_for(current: Option<AppVersion>, is_store: bool, dev_feed: Option<&str>) -> Policy {
+    if is_store {
+        return Policy {
+            checks: false,
+            endpoint: DEFAULT_ENDPOINT.to_owned(),
+        };
+    }
+    if let Some(url) = dev_feed.map(str::trim).filter(|u| !u.is_empty()) {
+        return Policy {
+            checks: true,
+            endpoint: url.to_owned(),
+        };
+    }
+    let checks = current.is_some_and(|v| matches!(v.channel(), Channel::Stable | Channel::Rc));
+    Policy {
+        checks,
+        endpoint: DEFAULT_ENDPOINT.to_owned(),
+    }
+}
+
+/// Extract host (without userinfo, path, or query) for safe event logging.
+pub(crate) fn log_host(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    if host.is_empty() {
+        "unknown"
+    } else {
+        host
+    }
+}
+
+fn load_from_dirs(dirs: &[PathBuf]) -> Stored {
+    for dir in dirs {
+        let path = dir.join(STATE_FILE_NAME);
+        match install_files::read_bounded(dir, &path, false, STORED_BYTE_LIMIT) {
+            Ok(bytes) => return Stored::from_json(&bytes),
+            Err(install_files::ReadErr::Missing) => continue,
+            Err(install_files::ReadErr::TooLarge | install_files::ReadErr::Failed) => continue,
+        }
+    }
+    Stored::default()
+}
+
+fn persist_to_dirs(dirs: &[PathBuf], bytes: &[u8]) -> Option<usize> {
+    for (idx, dir) in dirs.iter().enumerate() {
+        let path = dir.join(STATE_FILE_NAME);
+        if install_files::write_atomic(dir, &path, bytes).is_ok() {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+fn fetch_with(get: GetFn, url: &str) -> Result<FeedAnswer, FetchFailure> {
+    let host = log_host(url);
+    match get(url, FEED_BYTE_LIMIT) {
+        Ok(resp) if resp.status == 200 => match Feed::parse(&resp.body) {
+            Some(ref answer @ FeedAnswer::Latest(ref feed)) => {
+                plx_base::eventlog::log(&format!(
+                    "update: fetch host={host} status=200 latest={}",
+                    feed.version
+                ));
+                Ok(answer.clone())
+            }
+            Some(FeedAnswer::NotAvailable) => {
+                plx_base::eventlog::log(&format!("update: fetch host={host} status=200 available=false"));
+                Ok(FeedAnswer::NotAvailable)
+            }
+            None => {
+                plx_base::eventlog::log(&format!("update: fetch host={host} malformed"));
+                Err(FetchFailure::Malformed)
+            }
+        },
+        Ok(resp) => {
+            plx_base::eventlog::log(&format!("update: fetch host={host} status={}", resp.status));
+            Err(FetchFailure::HttpStatus(resp.status))
+        }
+        Err(failure) => {
+            let detail = match (failure.curl_rc, failure.verify) {
+                (Some(rc), Some(v)) => format!("curl{rc}/x509-{v}"),
+                (Some(rc), None) => format!("curl{rc}"),
+                (None, _) => format!("{:?}", failure.cause),
+            };
+            plx_base::eventlog::log(&format!("update: fetch host={host} err={detail}"));
+            Err(FetchFailure::Transport)
+        }
+    }
+}
+
+fn deliver_toast_live(message: &str) {
+    let owned = message.to_owned();
+    if !plx_base::task::spawn_small("update-toast", move || {
+        let outcome = plx_os::tv::toast::toast(&owned);
+        plx_base::eventlog::log(&format!("update: toast {outcome:?}"));
+    }) {
+        plx_base::eventlog::log("update: toast IGNORED — worker thread refused");
+    }
+}
+
+pub(crate) struct UpdateDriver {
+    machine: UpdateCheck,
+    dirs: Vec<PathBuf>,
+    offered: bool,
+    disabled: bool,
+    exec: ExecMode,
+    get: GetFn,
+    toast: ToastFn,
+    prev_ms: Option<u32>,
+    last_ui: Option<(bool, bool)>,
+    written_rung: Option<usize>,
+    load_slot: Option<Slot<Stored>>,
+    fetch_slots: Vec<(u64, Slot<Result<FeedAnswer, FetchFailure>>)>,
+    persist_slots: VecDeque<(u64, Slot<Option<usize>>)>,
+}
+
+impl UpdateDriver {
+    /// Production driver: reads boot version and dev policy, starts async `Load`, and latches `Booted`.
+    pub(crate) fn live() -> Self {
+        let raw_version = plx_plex::plex::identity::version();
+        let parsed = AppVersion::parse(raw_version);
+        let is_store = plx_base::paths::is_store_install();
+        let dev_feed = read_feed_trigger();
+        let policy = policy_for(parsed, is_store, dev_feed.as_deref());
+        let init = Init {
+            current: parsed.unwrap_or_else(fallback_dev_version),
+            policy,
+        };
+        let offered = !is_store;
+        let dirs = plx_base::paths::update_check_dirs();
+        Self::start(init, dirs, offered, ExecMode::Worker, plx_net::net::https_get_public_bounded, deliver_toast_live)
+    }
+
+    /// Inert driver for controlled/replay hosts and non-update test bridges: emits no IO and offers no update.
+    pub(crate) fn disabled() -> Self {
+        let init = Init {
+            current: fallback_dev_version(),
+            policy: Policy {
+                checks: false,
+                endpoint: DEFAULT_ENDPOINT.to_owned(),
+            },
+        };
+        let (mut machine, _) = UpdateCheck::new(init);
+        let mut fx = Vec::new();
+        machine.step(Event::Loaded(Stored::default()), &mut fx);
+        Self {
+            machine,
+            dirs: Vec::new(),
+            offered: false,
+            disabled: true,
+            exec: ExecMode::Worker,
+            get: plx_net::net::https_get_public_bounded,
+            toast: deliver_toast_live,
+            prev_ms: None,
+            last_ui: None,
+            written_rung: None,
+            load_slot: None,
+            fetch_slots: Vec::new(),
+            persist_slots: VecDeque::new(),
+        }
+    }
+
+    fn start(
+        init: Init,
+        dirs: Vec<PathBuf>,
+        offered: bool,
+        exec: ExecMode,
+        get: GetFn,
+        toast: ToastFn,
+    ) -> Self {
+        let (mut machine, mut fx) = UpdateCheck::new(init);
+        machine.step(Event::Booted, &mut fx);
+        let mut driver = Self {
+            machine,
+            dirs,
+            offered,
+            disabled: false,
+            exec,
+            get,
+            toast,
+            prev_ms: None,
+            last_ui: None,
+            written_rung: None,
+            load_slot: None,
+            fetch_slots: Vec::new(),
+            persist_slots: VecDeque::new(),
+        };
+        driver.execute_effects(fx);
+        driver
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inline_for_test(
+        init: Init,
+        dirs: Vec<PathBuf>,
+        offered: bool,
+        get: GetFn,
+        toast: ToastFn,
+    ) -> Self {
+        Self::start(init, dirs, offered, ExecMode::Inline, get, toast)
+    }
+
+    pub(crate) fn view(&self) -> UpdateView {
+        self.machine.view()
+    }
+
+    pub(crate) fn offered(&self) -> bool {
+        self.offered
+    }
+
+    pub(crate) fn pump(&mut self, now_ms: u32, now_s: Option<i64>, main_ui: bool, playing: bool) {
+        if self.disabled {
+            return;
+        }
+        let mut fx = Vec::new();
+        if let Some(mut slot) = self.load_slot.take() {
+            match slot.poll() {
+                None => self.load_slot = Some(slot),
+                Some(Some(stored)) => self.machine.step(Event::Loaded(stored), &mut fx),
+                Some(None) => self.machine.step(Event::Loaded(Stored::default()), &mut fx),
+            }
+        }
+        let mut pending_fetches = Vec::with_capacity(self.fetch_slots.len());
+        for (tag, mut slot) in std::mem::take(&mut self.fetch_slots) {
+            match slot.poll() {
+                None => pending_fetches.push((tag, slot)),
+                Some(Some(result)) => {
+                    self.machine.step(Event::Fetched { tag, now_s, result }, &mut fx);
+                }
+                Some(None) => {
+                    self.machine.step(
+                        Event::Fetched {
+                            tag,
+                            now_s,
+                            result: Err(FetchFailure::Transport),
+                        },
+                        &mut fx,
+                    );
+                }
+            }
+        }
+        self.fetch_slots = pending_fetches;
+
+        let mut pending_persists = VecDeque::with_capacity(self.persist_slots.len());
+        for (tag, mut slot) in std::mem::take(&mut self.persist_slots) {
+            match slot.poll() {
+                None => pending_persists.push_back((tag, slot)),
+                Some(Some(rung)) => {
+                    if let Some(idx) = rung {
+                        if self.written_rung != Some(idx) {
+                            self.written_rung = Some(idx);
+                            if let Some(dir) = self.dirs.get(idx) {
+                                plx_base::eventlog::log(&format!(
+                                    "update: state saved in rung={idx} dir={}",
+                                    dir.display()
+                                ));
+                            }
+                        }
+                    } else {
+                        plx_base::eventlog::log("update: state persist refused on every candidate dir");
+                    }
+                    self.machine.step(
+                        Event::Persisted {
+                            tag,
+                            ok: rung.is_some(),
+                        },
+                        &mut fx,
+                    );
+                }
+                Some(None) => {
+                    self.machine.step(Event::Persisted { tag, ok: false }, &mut fx);
+                }
+            }
+        }
+        self.persist_slots = pending_persists;
+
+        let dt_ms = match self.prev_ms {
+            None => 0,
+            Some(prev) => now_ms.wrapping_sub(prev),
+        };
+        self.prev_ms = Some(now_ms);
+        if self.last_ui != Some((main_ui, playing)) {
+            self.last_ui = Some((main_ui, playing));
+            self.machine.step(
+                Event::MainUi {
+                    shown: main_ui,
+                    playing,
+                },
+                &mut fx,
+            );
+        }
+        self.machine.step(Event::Tick { dt_ms, now_s }, &mut fx);
+        self.execute_effects(fx);
+    }
+
+    pub(crate) fn resumed(&mut self) {
+        if self.disabled {
+            return;
+        }
+        let mut fx = Vec::new();
+        self.machine.step(Event::Resumed, &mut fx);
+        self.execute_effects(fx);
+    }
+
+    pub(crate) fn set_enabled(&mut self, on: bool) {
+        if self.disabled {
+            return;
+        }
+        let mut fx = Vec::new();
+        self.machine.step(Event::Enabled(on), &mut fx);
+        self.execute_effects(fx);
+    }
+
+    pub(crate) fn menu_shown(&mut self) {
+        if self.disabled {
+            return;
+        }
+        let mut fx = Vec::new();
+        self.machine.step(Event::MenuShown, &mut fx);
+        self.execute_effects(fx);
+    }
+
+    pub(crate) fn erased(&mut self) {
+        if self.disabled {
+            return;
+        }
+        let mut fx = Vec::new();
+        self.machine.step(Event::Erased, &mut fx);
+        // Drop pre-erase fetch/persist answers; keep load_slot so a still-pending initial Load
+        // still completes the Loading->Ready transition and honours pending_erased.
+        self.fetch_slots.clear();
+        self.persist_slots.clear();
+        self.written_rung = None;
+        self.execute_effects(fx);
+    }
+
+    fn execute_effects(&mut self, fx: Vec<UpdateEffect>) {
+        if self.disabled {
+            return;
+        }
+        for eff in fx {
+            match eff {
+                UpdateEffect::Load => {
+                    let dirs = self.dirs.clone();
+                    self.load_slot = Some(self.spawn_storage(move || load_from_dirs(&dirs)));
+                }
+                UpdateEffect::Fetch { tag, url } => {
+                    let get = self.get;
+                    let slot = match self.exec {
+                        ExecMode::Worker => {
+                            let (tx, rx) = std::sync::mpsc::channel();
+                            let _ = plx_base::task::spawn_small("update-check", move || {
+                                let _ = tx.send(fetch_with(get, &url));
+                                plx_machine::present::wake_from_worker();
+                            });
+                            Slot::Waiting(rx)
+                        }
+                        #[cfg(test)]
+                        ExecMode::Inline => Slot::Ready(Some(fetch_with(get, &url))),
+                    };
+                    self.fetch_slots.push((tag, slot));
+                }
+                UpdateEffect::Persist { tag, stored } => {
+                    let dirs = self.dirs.clone();
+                    let bytes = stored.to_json();
+                    let slot = self.spawn_storage(move || persist_to_dirs(&dirs, &bytes));
+                    self.persist_slots.push_back((tag, slot));
+                }
+                UpdateEffect::Toast { latest } => {
+                    let msg = plx_os::i18n::msg::update_toast(&latest.to_string());
+                    (self.toast)(&msg);
+                }
+            }
+        }
+    }
+
+    fn spawn_storage<T: Send + 'static>(&self, job: impl FnOnce() -> T + Send + 'static) -> Slot<T> {
+        match self.exec {
+            ExecMode::Worker => {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let _ = plx_base::storage_worker::submit_retained(move || {
+                    let _ = tx.send(job());
+                    plx_machine::present::wake_from_worker();
+                });
+                Slot::Waiting(rx)
+            }
+            #[cfg(test)]
+            ExecMode::Inline => Slot::Ready(Some(job())),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    thread_local! {
+        static TOASTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn record_toast(msg: &str) {
+        TOASTS.with(|t| t.borrow_mut().push(msg.to_owned()));
+    }
+
+    fn take_toasts() -> Vec<String> {
+        TOASTS.with(|t| std::mem::take(&mut *t.borrow_mut()))
+    }
+
+    fn v(s: &str) -> AppVersion {
+        AppVersion::parse(s).expect("valid version")
+    }
+
+    fn resp(status: u16, body: &[u8]) -> Result<Resp, RequestFailure> {
+        Ok(Resp {
+            status,
+            body: body.to_vec(),
+            peer_pin: None,
+            etag: None,
+        })
+    }
+
+    fn get_new(url: &str, _max: usize) -> Result<Resp, RequestFailure> {
+        assert_eq!(url, DEFAULT_ENDPOINT);
+        resp(
+            200,
+            br#"{"schema":1,"channel":"stable","version":"0.12.0","release_url":"https://plyn.tv/install/"}"#,
+        )
+    }
+
+    fn get_404(_url: &str, _max: usize) -> Result<Resp, RequestFailure> {
+        resp(404, b"not found")
+    }
+
+    fn get_not_available(_url: &str, _max: usize) -> Result<Resp, RequestFailure> {
+        resp(200, br#"{"schema":1,"available":false}"#)
+    }
+
+    struct TempRoot(PathBuf);
+    impl TempRoot {
+        fn new(tag: &str) -> Self {
+            let p = std::env::temp_dir().join(format!("plx-upd-test-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+    }
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn policy_gates_channels_store_and_dev_feed_trigger() {
+        let stable = Some(v("0.10.0"));
+        let rc = Some(v("0.11.0-rc.1"));
+        let nightly = Some(v("0.11.0-nightly-20261217"));
+        let dev = Some(v("0.11.0-dev"));
+        assert!(policy_for(stable, false, None).checks);
+        assert!(policy_for(rc, false, None).checks);
+        assert!(!policy_for(nightly, false, None).checks);
+        assert!(!policy_for(dev, false, None).checks);
+        assert!(!policy_for(None, false, None).checks);
+        assert!(!policy_for(stable, true, None).checks);
+        assert!(!policy_for(stable, true, Some("http://127.0.0.1:8080/latest.json")).checks);
+        let forced = policy_for(dev, false, Some("  http://127.0.0.1:8080/latest.json\n"));
+        assert!(forced.checks);
+        assert_eq!(forced.endpoint, "http://127.0.0.1:8080/latest.json");
+    }
+
+    #[test]
+    fn log_host_strips_credentials_path_and_query() {
+        assert_eq!(
+            log_host("https://user:pw@plyn.tv/releases/latest.json?token=secret#frag"),
+            "plyn.tv"
+        );
+        assert_eq!(log_host("http://127.0.0.1:32400/releases/latest.json"), "127.0.0.1:32400");
+        assert_eq!(log_host(""), "unknown");
+    }
+
+    #[test]
+    fn driver_loads_fetches_toasts_persists_and_preserves_cache_on_404_or_not_available() {
+        let _serial = plx_base::testlock::serial();
+        let _en = plx_os::i18n::language_on_this_thread_for_test(plx_os::i18n::Preference::En);
+        let _ = take_toasts();
+        let root = TempRoot::new("roundtrip");
+        let dir1 = root.0.join("r1");
+        let dir2 = root.0.join("r2");
+        // Make r1 unwritable as a file blocking dir creation so r2 takes the write.
+        std::fs::write(&dir1, b"blocked").unwrap();
+        let init = Init {
+            current: v("0.11.0"),
+            policy: Policy {
+                checks: true,
+                endpoint: DEFAULT_ENDPOINT.to_owned(),
+            },
+        };
+        let t0 = 1_700_000_000;
+        let mut driver = UpdateDriver::inline_for_test(
+            init.clone(),
+            vec![dir1.clone(), dir2.clone()],
+            true,
+            get_new,
+            record_toast,
+        );
+        // Pump 1: Loaded -> Tick starts Fetch.
+        driver.pump(16, Some(t0), false, false);
+        assert_eq!(driver.view().offer, None);
+        // Pump 2: Fetched lands (while on login screen -> no toast yet).
+        driver.pump(32, Some(t0 + 1), false, false);
+        let view = driver.view();
+        assert_eq!(view.offer.as_ref().map(|o| (o.latest, o.dot)), Some((v("0.12.0"), true)));
+        assert!(take_toasts().is_empty(), "toast deferred off main UI");
+        // Pump 3: Enter main UI -> toast fires once, Persist queues.
+        driver.pump(48, Some(t0 + 2), true, false);
+        assert_eq!(take_toasts().len(), 1);
+        // Pump 4: Persist completes, no second toast.
+        driver.pump(64, Some(t0 + 3), true, false);
+        assert!(take_toasts().is_empty());
+        let saved = std::fs::read(dir2.join(STATE_FILE_NAME)).expect("saved to fallback rung");
+        let decoded = Stored::from_json(&saved);
+        assert_eq!(decoded.latest, Some(v("0.12.0")));
+        assert_eq!(decoded.toasted, Some(v("0.12.0")));
+
+        // Reboot later with HTTP 404 or available:false: cached 0.12.0 is preserved and not re-toasted.
+        for fail_get in [get_404 as GetFn, get_not_available as GetFn] {
+            let _ = take_toasts();
+            let mut after = UpdateDriver::inline_for_test(
+                init.clone(),
+                vec![dir1.clone(), dir2.clone()],
+                true,
+                fail_get,
+                record_toast,
+            );
+            after.pump(16, Some(t0 + 90_000), true, false);
+            after.pump(32, Some(t0 + 90_001), true, false);
+            after.pump(48, Some(t0 + 90_002), true, false);
+            assert_eq!(
+                after.view().offer.as_ref().map(|o| o.latest),
+                Some(v("0.12.0")),
+                "cached latest survives 404 and available:false"
+            );
+            assert!(take_toasts().is_empty(), "already-toasted version does not re-toast");
+        }
+    }
+
+    #[test]
+    fn every_shipped_language_fits_the_update_toast() {
+        const LIMIT: usize = 120;
+        const LINE: usize = 40;
+        const LINES: usize = 3;
+        for language in plx_os::i18n::SHIPPED {
+            let _guard = plx_os::i18n::language_on_this_thread_for_test(language);
+            let tag = language.tag();
+            let text = plx_os::i18n::msg::update_toast("0.11.0");
+            assert!(!text.trim().is_empty(), "{tag}: empty");
+            assert!(!text.contains('\n'), "{tag}: unexpected newline: {text}");
+            let length = text.chars().count();
+            assert!(length <= LIMIT, "{tag}: {length} chars, over {LIMIT}: {text}");
+            assert!(text.contains("0.11.0"), "{tag}: must carry version: {text}");
+            let mut lines = 1;
+            let mut width = 0;
+            for word in text.split_whitespace() {
+                let w = word.chars().count();
+                if width != 0 && width + 1 + w > LINE {
+                    lines += 1;
+                    width = w;
+                } else {
+                    width += if width == 0 { w } else { 1 + w };
+                }
+            }
+            assert!(lines <= LINES, "{tag}: wraps to {lines} lines at {LINE}: {text}");
+        }
+    }
+}

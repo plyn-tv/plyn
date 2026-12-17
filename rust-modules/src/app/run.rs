@@ -886,16 +886,8 @@ fn publish_product_frame(app: &mut App, was_player: bool) {
         app.pages.present.note_in_scope(scope,
             plx_machine::present::PresentEvent::Damage(plx_machine::present::Provenance::Lifecycle));
     }
-    let main_ui = !super::bridge::consent_up(&app.pages)
-        && !matches!(
-            app.route(),
-            AppArg::Login
-                | AppArg::Profiles
-                | AppArg::Onboard
-                | AppArg::FirstRunConsent(_)
-                | AppArg::Player
-        );
-    let playing = matches!(app.route(), AppArg::Player)
+    let main_ui = is_main_ui_ready(&app.pages);
+    let playing = matches!(app.pages.top_or_mounting_arg(), Some(AppArg::Player))
         || plx_media::player::state(&app.player.session) != plx_media::player::PlaybackState::Idle
         || plx_media::route::play_pending();
     let update_changed = {
@@ -907,6 +899,37 @@ fn publish_product_frame(app: &mut App, was_player: bool) {
         app.note_presentation_damage(plx_machine::present::Provenance::Lifecycle);
     }
     publish_player_model(app);
+}
+
+fn is_main_ui_ready(pages: &plx_ui::dispatch::Dispatcher<super::bridge::AppHost>) -> bool {
+    use plx_machine::machine::NavOp;
+    if super::bridge::consent_up(pages) {
+        return false;
+    }
+    if pages.has_parked_nav(|op| {
+        matches!(
+            op,
+            NavOp::Root(_)
+                | NavOp::Push(_)
+                | NavOp::Replace(_)
+                | NavOp::SelectTab(_)
+                | NavOp::SelectTabWithChild { .. }
+        ) || matches!(op, NavOp::Present(AppArg::FirstRunConsent(_)))
+    }) {
+        return false;
+    }
+    matches!(
+        pages.top_or_mounting_arg(),
+        Some(arg)
+            if !matches!(
+                arg,
+                AppArg::Login
+                    | AppArg::Profiles
+                    | AppArg::Onboard
+                    | AppArg::FirstRunConsent(_)
+                    | AppArg::Player
+            )
+    )
 }
 
 /// Frame-boundary runner inputs, captured before the event pump.
@@ -7704,6 +7727,90 @@ pub(in crate::app) mod lifecycle_regression_tests {
         assert_eq!(app.runtime.bridge(&mut app.bridge).bar_room(&app.pages), Some(BarRoom { count: 2, waiting: false }),
             "premise: the bar under the menu shows the room");
         assert!(app.pages.present.page_damage_epoch() > page, "the page under the menu is drawn again with its room");
+    }
+
+    #[test]
+    fn update_check_defers_toast_while_stack_empty_or_nav_or_consent_pending() {
+        use std::cell::RefCell;
+        use plx_data::update_check::{AppVersion, DEFAULT_ENDPOINT, Init, Policy, Stored};
+        use plx_net::net::{RequestFailure, Resp};
+
+        thread_local! {
+            static TOASTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        }
+        fn get_none(_url: &str, _max: usize) -> Result<Resp, RequestFailure> {
+            Ok(Resp {
+                status: 404,
+                body: Vec::new(),
+                peer_pin: None,
+                etag: None,
+            })
+        }
+        fn record_toast(msg: &str) {
+            TOASTS.with(|t| t.borrow_mut().push(msg.to_owned()));
+        }
+
+        let _serial = plx_base::testlock::serial();
+        let _sess = plx_plex::plex::session::TempSession::new("run-update-pending-guard");
+        _sess.seated("", "acct");
+        TOASTS.with(|t| t.borrow_mut().clear());
+
+        let dir = std::env::temp_dir().join(format!("plx-run-update-pending-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        struct Clean(std::path::PathBuf);
+        impl Drop for Clean {
+            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+        }
+        let _clean = Clean(dir.clone());
+        let cached = Stored {
+            enabled: true,
+            checked_at_s: Some(1_700_000_000),
+            latest: AppVersion::parse("0.12.0"),
+            release_url: Some("https://plyn.tv/install/".to_owned()),
+            toasted: None,
+            seen: None,
+            ..Stored::default()
+        };
+        std::fs::write(dir.join(crate::app::adapters::update::STATE_FILE_NAME), cached.to_json()).unwrap();
+
+        let mut app = app();
+        let init = Init {
+            current: AppVersion::parse("0.11.0").unwrap(),
+            policy: Policy { checks: true, endpoint: DEFAULT_ENDPOINT.to_owned() },
+        };
+        app.runtime.update.driver = crate::app::adapters::update::UpdateDriver::inline_for_test(
+            init, vec![dir], true, get_none, record_toast,
+        );
+        app.runtime.bridge(&mut app.bridge).publish_clock(Some(crate::app::clock::Reading {
+            unix_ms: 1_700_000_010_000, utc_offset_s: None,
+        }));
+
+        // (1) Empty stack (boot frame 1 before nav_root commits): must not treat None as Home.
+        assert!(!super::is_main_ui_ready(&app.pages));
+        publish_product_frame(&mut app, false);
+        assert!(TOASTS.with(|t| t.borrow().is_empty()), "no toast when top_arg is None");
+
+        // (2) Parked Root(Home) + parked FirstRunConsent before commit: still deferred.
+        super::super::bridge::nav_root(&mut app.pages, AppArg::Home);
+        super::super::bridge::open_first_run_consent_at(&mut app.pages, 0);
+        assert!(!super::is_main_ui_ready(&app.pages));
+        publish_product_frame(&mut app, false);
+        assert!(TOASTS.with(|t| t.borrow().is_empty()), "no toast while nav/consent parked");
+
+        // (3) Commit mounts Home + FirstRunConsent surface: still deferred until consent closes.
+        frame(&mut app, 16);
+        assert!(super::super::bridge::consent_up(&app.pages));
+        assert!(!super::is_main_ui_ready(&app.pages));
+        publish_product_frame(&mut app, false);
+        assert!(TOASTS.with(|t| t.borrow().is_empty()), "no toast while consent surface mounted");
+
+        // (4) Dismiss consent surface on Home: now settles into main UI and toasts once.
+        super::super::bridge::dismiss_surfaces_now(&mut app.pages);
+        frame(&mut app, 32);
+        assert!(super::is_main_ui_ready(&app.pages));
+        publish_product_frame(&mut app, false);
+        assert_eq!(TOASTS.with(|t| t.borrow().len()), 1, "toasts once Home is settled");
     }
 
     #[test]

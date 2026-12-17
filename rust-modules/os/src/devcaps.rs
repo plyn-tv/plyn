@@ -1458,12 +1458,14 @@ pub fn vp9_bit_depth_for(major: u32) -> u32 {
 ///
 /// LG ships a different GStreamer sink plugin family per generation (a 2018 image also ships the
 /// 2016/2017 one, so the probe order decides; Realtek and MStar images have none of the four; read
-/// from unpacked firmware images, 2016 to 2025, including 2022/23 OLEDs on webOS 8.x/9.x and 11.2.0
-/// — #1093, #1757). The plugin is what [`probe`] fingerprints, because in the firmware images read
-/// directly `liblxa.so.2` is not under the image's `/usr/lib` on any: it lives in the BSP partition
-/// (`bsp/usr/lib/`), which `mount-bsp` overlays onto rootfs at boot (`mount-bsp.conf` on webOS 4.x:
-/// `overlay -olowerdir=/mnt/bsppart/bsp:/` + `pivot_root`; `mount-bsp.service` + `/usr/sbin/mount-bsp`
-/// on newer webOS: `overlay -olowerdir=/overlay/bsppart/bsp/%s:/%s /%s`). Because of that overlay,
+/// from locally unpacked firmware images (2016 to 2025, including W23O 8.3.1, W24G 9.2.4, W25G
+/// 10.3.1 and W22O/W23O 11.2.0) plus the webOS 8.x/9.x OTA checks reported in #1757 (W22O 8.3.0,
+/// W23O 8.3.1/9.2.2, W24G 9.2.4 BSP)). The plugin is what [`probe`] fingerprints, because in the
+/// firmware images read directly `liblxa.so.2` is not under the image's `/usr/lib` on any: it lives
+/// in the BSP partition (`bsp/usr/lib/`), which `mount-bsp` overlays onto rootfs at boot
+/// (`mount-bsp.conf` on webOS 4.x: `overlay -olowerdir=/mnt/bsppart/bsp:/` + `pivot_root`;
+/// `mount-bsp.service` + `/usr/sbin/mount-bsp` on newer webOS:
+/// `overlay -olowerdir=/overlay/bsppart/bsp/%s:/%s /%s`). Because of that overlay,
 /// `/usr/lib/liblxa.so.2` answers yes at runtime on both `liblxa` sets and 2022–2024 OLEDs running
 /// webOS 8.x/9.x that play through `libgstlgaudiosink.so`. Checked in this order, the first present
 /// file decides:
@@ -1471,7 +1473,7 @@ pub fn vp9_bit_depth_for(major: u32) -> u32 {
 /// | Stack | Present | Sets |
 /// |---|---|---|
 /// | 1 [`Liblxa`](AudioStack::Liblxa) | `libgstlxaudiosink.so` | 2019-2021 LG chips |
-/// | 2 [`LgAudioSink`](AudioStack::LgAudioSink) | `libgstlgaudiosink.so` | 2022/23 OLEDs from webOS 23 (8.x) on (8.3.0, 8.3.1, 9.2.2, 11.2.0; webOS 22 / 7.x unchecked), 2024 OLED (9.2.4), 2025 OLED (10.3.1) |
+/// | 2 [`LgAudioSink`](AudioStack::LgAudioSink) | `libgstlgaudiosink.so` | 2022/23 OLEDs from webOS 23 (8.x) on (locally unpacked: W23O 8.3.1, W22O/W23O 11.2.0; #1757: W22O 8.3.0, W23O 8.3.1/9.2.2; webOS 22 / 7.x and W22O 9.x unchecked), 2024 OLED (W24G 9.2.4), 2025 OLED (W25G 10.3.1) |
 /// | 3 [`Liblxa`](AudioStack::Liblxa) | `/usr/lib/liblxa.so.2` (the fallback) | dev set answers it at runtime via the BSP overlay; fallback if a `liblxa` set lacks the plugin path above |
 /// | 4 [`AudioSinkNew`](AudioStack::AudioSinkNew) | `libgstaudiosink_new-1.0.so` | 2018 LG chips (webOS 4.4.3) |
 /// | 5 [`AdecSink`](AudioStack::AdecSink) | `libgstaudiosink-1.0.so` (after `_new`: 2018 ships both) | 2016, 2017 LG chips |

@@ -9,11 +9,13 @@
 //! - Toasts (`Toast`) build the localized message on the frame thread and dispatch
 //!   `plx_os::tv::toast::toast` on `spawn_small`.
 
+use std::cmp::Reverse;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
+use std::time::SystemTime;
 
 use plx_data::update_check::{
     AppVersion, Channel, DEFAULT_ENDPOINT, Event, FEED_BYTE_LIMIT, Feed, FeedAnswer, FetchFailure,
@@ -108,16 +110,70 @@ pub(crate) fn log_host(url: &str) -> &str {
     }
 }
 
-fn load_from_dirs(dirs: &[PathBuf]) -> Stored {
-    for dir in dirs {
-        let path = dir.join(STATE_FILE_NAME);
-        match install_files::read_bounded(dir, &path, false, STORED_BYTE_LIMIT) {
-            Ok(bytes) => return Stored::from_json(&bytes),
-            Err(install_files::ReadErr::Missing) => continue,
-            Err(install_files::ReadErr::TooLarge | install_files::ReadErr::Failed) => continue,
+struct LoadedState {
+    stored: Stored,
+    max_seq: u64,
+}
+
+fn encode_with_seq(stored: &Stored, seq: u64) -> Vec<u8> {
+    let mut bytes = stored.to_json();
+    if seq > 0 && bytes.last() == Some(&b'}') {
+        bytes.pop();
+        let extra = format!(",\"seq\":{seq}}}");
+        if bytes.len() + extra.len() <= STORED_BYTE_LIMIT {
+            bytes.extend_from_slice(extra.as_bytes());
+        } else {
+            bytes.push(b'}');
         }
     }
-    Stored::default()
+    bytes
+}
+
+fn decode_valid_state(bytes: &[u8]) -> Option<(Stored, u64)> {
+    #[derive(serde::Deserialize)]
+    struct RawMeta {
+        version: Option<u32>,
+        seq: Option<u64>,
+    }
+    if bytes.len() > STORED_BYTE_LIMIT {
+        return None;
+    }
+    let meta = serde_json::from_slice::<RawMeta>(bytes).ok()?;
+    if meta.version != Some(1) {
+        return None;
+    }
+    Some((Stored::from_json(bytes), meta.seq.unwrap_or(0)))
+}
+
+fn load_from_dirs(dirs: &[PathBuf]) -> LoadedState {
+    let mut best: Option<((u64, Option<SystemTime>, Reverse<usize>), Stored)> = None;
+    let mut max_seq = 0u64;
+    for (idx, dir) in dirs.iter().enumerate() {
+        let path = dir.join(STATE_FILE_NAME);
+        let bytes = match install_files::read_bounded(dir, &path, false, STORED_BYTE_LIMIT) {
+            Ok(bytes) => bytes,
+            Err(install_files::ReadErr::Missing | install_files::ReadErr::TooLarge | install_files::ReadErr::Failed) => continue,
+        };
+        let Some((stored, seq)) = decode_valid_state(&bytes) else {
+            continue;
+        };
+        max_seq = max_seq.max(seq);
+        let modified = std::fs::symlink_metadata(&path)
+            .ok()
+            .and_then(|meta| meta.modified().ok());
+        let rank = (seq, modified, Reverse(idx));
+        let replace = match &best {
+            None => true,
+            Some((cur_rank, _)) => rank > *cur_rank,
+        };
+        if replace {
+            best = Some((rank, stored));
+        }
+    }
+    LoadedState {
+        stored: best.map_or_else(Stored::default, |(_, s)| s),
+        max_seq,
+    }
 }
 
 fn persist_for_epoch(
@@ -135,6 +191,13 @@ fn persist_for_epoch(
         }
         let path = dir.join(STATE_FILE_NAME);
         if install_files::write_atomic(dir, &path, bytes).is_ok() {
+            // Remove any writable stale copy in other candidate dirs so reads stay aligned.
+            for (other_idx, other_dir) in dirs.iter().enumerate() {
+                if other_idx != idx {
+                    install_files::delete_if_trusted(other_dir, &other_dir.join(STATE_FILE_NAME));
+                    install_files::delete_if_trusted(other_dir, &other_dir.join(STATE_TEMP_FILE_NAME));
+                }
+            }
             return Some(idx);
         }
     }
@@ -198,7 +261,8 @@ pub(crate) struct UpdateDriver {
     prev_ms: Option<u32>,
     last_ui: Option<(bool, bool)>,
     written_rung: Option<usize>,
-    load_slot: Option<Slot<Stored>>,
+    write_seq: u64,
+    load_slot: Option<Slot<LoadedState>>,
     fetch_slots: Vec<(u64, Slot<Result<FeedAnswer, FetchFailure>>)>,
     persist_slots: VecDeque<(u64, Slot<Option<usize>>)>,
     erase_epoch: Arc<AtomicU64>,
@@ -244,6 +308,7 @@ impl UpdateDriver {
             prev_ms: None,
             last_ui: None,
             written_rung: None,
+            write_seq: 0,
             load_slot: None,
             fetch_slots: Vec::new(),
             persist_slots: VecDeque::new(),
@@ -272,6 +337,7 @@ impl UpdateDriver {
             prev_ms: None,
             last_ui: None,
             written_rung: None,
+            write_seq: 0,
             load_slot: None,
             fetch_slots: Vec::new(),
             persist_slots: VecDeque::new(),
@@ -305,10 +371,24 @@ impl UpdateDriver {
             return;
         }
         let mut fx = Vec::new();
+        // Apply current screen visibility and playback state before async completions can toast.
+        if self.last_ui != Some((main_ui, playing)) {
+            self.last_ui = Some((main_ui, playing));
+            self.machine.step(
+                Event::MainUi {
+                    shown: main_ui,
+                    playing,
+                },
+                &mut fx,
+            );
+        }
         if let Some(mut slot) = self.load_slot.take() {
             match slot.poll() {
                 None => self.load_slot = Some(slot),
-                Some(Some(stored)) => self.machine.step(Event::Loaded(stored), &mut fx),
+                Some(Some(loaded)) => {
+                    self.write_seq = self.write_seq.max(loaded.max_seq);
+                    self.machine.step(Event::Loaded(loaded.stored), &mut fx);
+                }
                 Some(None) => self.machine.step(Event::Loaded(Stored::default()), &mut fx),
             }
         }
@@ -371,16 +451,6 @@ impl UpdateDriver {
             Some(prev) => now_ms.wrapping_sub(prev),
         };
         self.prev_ms = Some(now_ms);
-        if self.last_ui != Some((main_ui, playing)) {
-            self.last_ui = Some((main_ui, playing));
-            self.machine.step(
-                Event::MainUi {
-                    shown: main_ui,
-                    playing,
-                },
-                &mut fx,
-            );
-        }
         self.machine.step(Event::Tick { dt_ms, now_s }, &mut fx);
         self.execute_effects(fx);
     }
@@ -456,7 +526,8 @@ impl UpdateDriver {
                 }
                 UpdateEffect::Persist { tag, stored } => {
                     let dirs = self.dirs.clone();
-                    let bytes = stored.to_json();
+                    self.write_seq = self.write_seq.saturating_add(1).max(1);
+                    let bytes = encode_with_seq(&stored, self.write_seq);
                     let epoch = Arc::clone(&self.erase_epoch);
                     let expected = epoch.load(Ordering::Acquire);
                     let slot = self.spawn_storage(move || persist_for_epoch(&dirs, &bytes, &epoch, expected));
@@ -688,6 +759,135 @@ mod tests {
             None
         );
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn fallback_dir_opt_out_outranks_stale_earlier_dir_on_reload() {
+        let _serial = plx_base::testlock::serial();
+        let root = TempRoot::new("fallback_opt_out");
+        let dir1 = root.0.join("r1");
+        let dir2 = root.0.join("r2");
+        std::fs::create_dir_all(&dir1).unwrap();
+        let stale = Stored {
+            enabled: true,
+            ..Stored::default()
+        };
+        std::fs::write(dir1.join(STATE_FILE_NAME), encode_with_seq(&stale, 1)).unwrap();
+
+        // Make dir1 read-only AND block STATE_TEMP_FILE_NAME with a non-empty dir so Persist falls
+        // back to dir2 and cannot unlink the stale dir1 file under non-root (or root).
+        std::fs::create_dir_all(dir1.join(STATE_TEMP_FILE_NAME).join("keep")).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        struct RestorePerm(PathBuf);
+        impl Drop for RestorePerm {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+        let _restore = RestorePerm(dir1.clone());
+        std::fs::set_permissions(&dir1, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let init = Init {
+            current: v("0.11.0"),
+            policy: Policy {
+                checks: true,
+                endpoint: DEFAULT_ENDPOINT.to_owned(),
+            },
+        };
+        let mut driver = UpdateDriver::inline_for_test(
+            init.clone(),
+            vec![dir1.clone(), dir2.clone()],
+            true,
+            get_not_available,
+            record_toast,
+        );
+        driver.pump(16, Some(1_700_000_000), false, false);
+        driver.set_enabled(false);
+        driver.pump(32, Some(1_700_000_001), false, false);
+        assert!(dir2.join(STATE_FILE_NAME).exists());
+
+        // Reloading from [dir1, dir2] must select the newer dir2 opt-out over stale dir1.
+        let mut reloaded = UpdateDriver::inline_for_test(
+            init,
+            vec![dir1, dir2],
+            true,
+            get_not_available,
+            record_toast,
+        );
+        reloaded.pump(16, Some(1_700_000_010), false, false);
+        assert!(!reloaded.view().enabled, "newer fallback opt-out must survive restart");
+    }
+
+    #[test]
+    fn failed_persist_retries_when_directory_becomes_writable() {
+        let _serial = plx_base::testlock::serial();
+        let root = TempRoot::new("persist_retry");
+        let blocked = root.0.join("blocked");
+        // Occupy blocked as a regular file so write_atomic refuses every candidate dir.
+        std::fs::write(&blocked, b"file").unwrap();
+
+        let init = Init {
+            current: v("0.11.0"),
+            policy: Policy {
+                checks: false,
+                endpoint: DEFAULT_ENDPOINT.to_owned(),
+            },
+        };
+        let mut driver = UpdateDriver::inline_for_test(
+            init,
+            vec![blocked.clone()],
+            true,
+            get_not_available,
+            record_toast,
+        );
+        driver.pump(16, Some(1_700_000_000), false, false);
+        driver.set_enabled(false);
+        driver.pump(32, Some(1_700_000_001), false, false);
+        assert!(!driver.view().enabled);
+        assert!(!blocked.is_dir());
+
+        // Free the candidate path and advance past PERSIST_RETRY_MS.
+        std::fs::remove_file(&blocked).unwrap();
+        driver.pump(32 + plx_data::update_check::PERSIST_RETRY_MS, Some(1_700_000_032), false, false);
+        let saved = std::fs::read(blocked.join(STATE_FILE_NAME)).expect("retried save succeeded");
+        assert!(!Stored::from_json(&saved).enabled);
+    }
+
+    #[test]
+    fn fetch_completing_on_frame_entering_playback_or_leaving_main_ui_does_not_toast() {
+        let _serial = plx_base::testlock::serial();
+        let _en = plx_os::i18n::language_on_this_thread_for_test(plx_os::i18n::Preference::En);
+        let _ = take_toasts();
+        let root = TempRoot::new("stale_mainui");
+        let dir = root.0.join("r1");
+
+        let init = Init {
+            current: v("0.11.0"),
+            policy: Policy {
+                checks: true,
+                endpoint: DEFAULT_ENDPOINT.to_owned(),
+            },
+        };
+        let mut driver = UpdateDriver::inline_for_test(
+            init,
+            vec![dir],
+            true,
+            get_new,
+            record_toast,
+        );
+        // Pump 1 (main_ui=true, playing=false): Load completes and Fetch queues into fetch_slots.
+        driver.pump(16, Some(1_700_000_000), true, false);
+        assert_eq!(driver.fetch_slots.len(), 1);
+        assert!(take_toasts().is_empty());
+
+        // On the very same pump where playing turns true, Fetched completes: no toast!
+        driver.pump(32, Some(1_700_000_001), true, true);
+        assert!(take_toasts().is_empty(), "current frame playing=true must block toast on Fetched");
+        assert_eq!(driver.view().offer.as_ref().map(|o| o.latest), Some(v("0.12.0")));
+
+        // Once back in main UI with playing=false, the deferred toast fires once.
+        driver.pump(48, Some(1_700_000_002), true, false);
+        assert_eq!(take_toasts().len(), 1);
     }
 
     #[test]

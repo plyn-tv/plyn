@@ -888,6 +888,7 @@ fn publish_product_frame(app: &mut App, was_player: bool) {
     }
     let main_ui = is_main_ui_ready(&app.pages);
     let playing = matches!(app.pages.top_or_mounting_arg(), Some(AppArg::Player))
+        || matches!(app.pages.nav.tabs.stack.pending_dest(), Some(AppArg::Player))
         || plx_media::player::state(&app.player.session) != plx_media::player::PlaybackState::Idle
         || plx_media::route::play_pending();
     let update_changed = {
@@ -903,7 +904,10 @@ fn publish_product_frame(app: &mut App, was_player: bool) {
 
 fn is_main_ui_ready(pages: &plx_ui::dispatch::Dispatcher<super::bridge::AppHost>) -> bool {
     use plx_machine::machine::NavOp;
-    if super::bridge::consent_up(pages) {
+    if pages.nav.suspended || super::bridge::consent_up(pages) {
+        return false;
+    }
+    if pages.nav.tabs.stack.pending_dest().is_some() {
         return false;
     }
     if pages.has_parked_nav(|op| {
@@ -7805,12 +7809,33 @@ pub(in crate::app) mod lifecycle_regression_tests {
         publish_product_frame(&mut app, false);
         assert!(TOASTS.with(|t| t.borrow().is_empty()), "no toast while consent surface mounted");
 
-        // (4) Dismiss consent surface on Home: now settles into main UI and toasts once.
+        // (4) Dismiss consent surface on Home, then background: toast stays deferred while suspended.
         super::super::bridge::dismiss_surfaces_now(&mut app.pages);
         frame(&mut app, 32);
+        super::super::bridge::background(&mut app.pages);
+        assert!(app.pages.nav.suspended);
+        assert!(!super::is_main_ui_ready(&app.pages));
+        publish_product_frame(&mut app, false);
+        assert!(TOASTS.with(|t| t.borrow().is_empty()), "no toast while app is backgrounded");
+
+        // (5) Foreground with a PageDip navigation transition in NavStack::pending: still deferred until committed.
+        super::super::bridge::foreground(&mut app.pages);
+        app.pages.nav.tabs.stack.transition = Box::new(plx_ui::containers::transition::PageDip::default());
+        super::super::bridge::nav_root(&mut app.pages, AppArg::Login);
+        // Step dispatcher so the parked op moves into NavStack::pending without finishing the fade yet.
+        frame(&mut app, 48);
+        assert!(app.pages.nav.tabs.stack.pending_dest().is_some());
+        assert!(!super::is_main_ui_ready(&app.pages));
+        publish_product_frame(&mut app, false);
+        assert!(TOASTS.with(|t| t.borrow().is_empty()), "no toast while NavStack::pending is active");
+
+        // (6) Cancel/settle back onto Home under Immediate transition: now settles into main UI and toasts once.
+        app.pages.nav.tabs.stack.transition = Box::new(plx_ui::containers::transition::Immediate);
+        super::super::bridge::nav_root(&mut app.pages, AppArg::Home);
+        frame(&mut app, 64);
         assert!(super::is_main_ui_ready(&app.pages));
         publish_product_frame(&mut app, false);
-        assert_eq!(TOASTS.with(|t| t.borrow().len()), 1, "toasts once Home is settled");
+        assert_eq!(TOASTS.with(|t| t.borrow().len()), 1, "toasts once Home is settled and foregrounded");
     }
 
     #[test]

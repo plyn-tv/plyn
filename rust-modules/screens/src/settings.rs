@@ -1189,6 +1189,8 @@ pub struct RootPage {
     /// A switch flipped here and not yet reflected by the answers it reads (`grant::choices`):
     /// shown optimistically until they agree.
     pending_plaintext: Option<(String, bool)>,
+    /// An update-check toggle flipped here and not yet reflected by `inputs.update.enabled`.
+    pending_update_check: Option<bool>,
     /// The shared question (`screens::plaintext_question`), asked when a switch is turned ON.
     alert: PlaintextAlert,
     /// `plex::grant::revision` as last read — an offer or an answer landing rebuilds the rows.
@@ -1532,6 +1534,7 @@ impl RootPage {
             order_preview: library_order::Preview::new(),
             plaintext_rows: Vec::new(),
             pending_plaintext: None,
+            pending_update_check: None,
             alert: PlaintextAlert::new(ALERT_GROUP, super::registry::ALERT, super::registry::ALERT + 1),
             grant_seen: inputs.grant_generation,
             // placeholder: the page opens on the sentence of the row it seats, set below
@@ -1569,7 +1572,10 @@ impl RootPage {
         let resolution = sess.ui_resolution();
         let resolution_offered = self.inputs.resolution_offered;
         let update_check_offered = self.inputs.update_check_offered;
-        let update_check = self.inputs.update.enabled;
+        if self.pending_update_check == Some(self.inputs.update.enabled) {
+            self.pending_update_check = None;
+        }
+        let update_check = self.pending_update_check.unwrap_or(self.inputs.update.enabled);
         let multi_user = sess.home_users.len() > 1;
         self.state.auto_sign_in = auto_sign_in;
         self.state.detail_autoplay = detail_autoplay;
@@ -1681,7 +1687,10 @@ impl RootPage {
                 self.rebuild(directory);
             }
             Action::UpdateCheck => {
-                fx.push(Fx::App(AppFx::Loop(super::registry::LoopReq::SetUpdateCheck(!self.state.update_check))));
+                let on = !self.state.update_check;
+                fx.push(Fx::App(AppFx::Loop(super::registry::LoopReq::SetUpdateCheck(on))));
+                self.pending_update_check = Some(on);
+                self.rebuild(directory);
             }
             Action::Plaintext(ServerMachineId(machine)) => {
                 use plx_plex::plex::session::PlaintextChoice;
@@ -1781,10 +1790,13 @@ impl Machine<InnerHost> for RootPage {
                     self.order_preview.sync(rows, rows.iter().find(|r| r.kind.library().is_some()), cx.views.directory, cx.measure);
                     self.order_preview.step(t.dt());
                 }
+                if self.pending_update_check == Some(self.inputs.update.enabled) {
+                    self.pending_update_check = None;
+                }
                 let key = self.inputs.session_key();
                 let mut landed = self.session_watch != Some(key)
                     || ext_changed
-                    || self.state.update_check != self.inputs.update.enabled
+                    || (self.pending_update_check.is_none() && self.state.update_check != self.inputs.update.enabled)
                     || self.update_check_offered != self.inputs.update_check_offered
                     || self.state.language != self.inputs.install_language
                     || self.state.under_posters != self.inputs.preference::<plx_plex::plex::session::UnderPostersPref>()

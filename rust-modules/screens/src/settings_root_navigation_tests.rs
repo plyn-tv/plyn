@@ -1180,6 +1180,13 @@ fn the_update_check_row_respects_store_gate_and_emits_toggle_without_pushing() {
         out.iter().any(|s| matches!(s.fx, Fx::App(AppFx::Loop(crate::registry::LoopReq::SetUpdateCheck(false))))),
         "activating Check for updates emits SetUpdateCheck(false)"
     );
+    assert!(!page.state.update_check, "Check for updates toggle rebuilds immediately on Activate without waiting for Tick");
+    let row_idx = page.form.index_of(&RootId::UpdateCheck).unwrap();
+    assert_eq!(
+        plx_ui::table::row_mut_in(&mut page.form.table.sections, row_idx).unwrap().toggle,
+        Some(false),
+        "visible row switches to Off on the Activate frame"
+    );
 
     let mut off = inputs;
     off.update.enabled = false;

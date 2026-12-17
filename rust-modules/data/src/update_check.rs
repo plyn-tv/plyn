@@ -315,6 +315,7 @@ struct State {
     playing: bool,
     uptime_ms: u64,
     last_attempt_uptime_ms: Option<u64>,
+    last_attempt_s: Option<i64>,
     in_flight_fetch: Option<u64>,
     next_tag: u64,
     min_valid_tag: u64,
@@ -330,11 +331,22 @@ fn is_due(
     stored: &Stored,
     uptime_ms: u64,
     last_attempt_uptime_ms: Option<u64>,
+    last_attempt_s: Option<i64>,
     now_s: Option<i64>,
 ) -> bool {
-    if let Some(last) = last_attempt_uptime_ms {
-        if uptime_ms.saturating_sub(last) < CHECK_INTERVAL_MS {
-            return false;
+    let wall_confirmed_since_attempt = match (now_s, stored.checked_at_s, last_attempt_s) {
+        (Some(now), Some(prev), Some(attempt)) => {
+            now.saturating_sub(prev) >= CHECK_INTERVAL_S
+                && now.saturating_sub(attempt) >= CHECK_INTERVAL_S
+        }
+        (Some(now), None, Some(attempt)) => now.saturating_sub(attempt) >= CHECK_INTERVAL_S,
+        (Some(_), Some(_), None) | (Some(_), None, None) | (None, _, _) => false,
+    };
+    if !wall_confirmed_since_attempt {
+        if let Some(last) = last_attempt_uptime_ms {
+            if uptime_ms.saturating_sub(last) < CHECK_INTERVAL_MS {
+                return false;
+            }
         }
     }
     match (stored.checked_at_s, now_s) {
@@ -393,6 +405,7 @@ impl UpdateCheck {
                 playing: false,
                 uptime_ms: 0,
                 last_attempt_uptime_ms: None,
+                last_attempt_s: None,
                 in_flight_fetch: None,
                 next_tag: 0,
                 min_valid_tag: 0,
@@ -541,6 +554,7 @@ impl UpdateCheck {
                             &self.state.stored,
                             self.state.uptime_ms,
                             self.state.last_attempt_uptime_ms,
+                            self.state.last_attempt_s,
                             now_s,
                         )
                     {
@@ -548,6 +562,7 @@ impl UpdateCheck {
                         let tag = self.state.next_tag;
                         self.state.in_flight_fetch = Some(tag);
                         self.state.last_attempt_uptime_ms = Some(self.state.uptime_ms);
+                        self.state.last_attempt_s = now_s;
                         fx.push(UpdateEffect::Fetch {
                             tag,
                             url: self.state.policy.endpoint.clone(),
@@ -565,6 +580,7 @@ impl UpdateCheck {
                 self.state.in_flight_fetch = None;
                 let mut changed = false;
                 if let Some(t) = now_s {
+                    self.state.last_attempt_s = Some(t);
                     if self.state.stored.checked_at_s != Some(t) {
                         self.state.stored.checked_at_s = Some(t);
                         changed = true;
@@ -682,6 +698,7 @@ impl UpdateCheck {
                     self.state.in_flight_fetch = None;
                     self.state.min_valid_tag = self.state.next_tag;
                     self.state.last_attempt_uptime_ms = None;
+                    self.state.last_attempt_s = None;
                     self.state.check_wanted = false;
                 }
             },
@@ -1357,5 +1374,123 @@ mod tests {
         nightly.step(Event::Tick { dt_ms: 16, now_s: Some(1_000) }, &mut fx);
         assert!(fx.is_empty());
         assert_eq!(nightly.offer(), None);
+    }
+
+    #[test]
+    fn resume_after_suspend_checks_when_wall_time_passes_despite_short_uptime() {
+        let t0 = 1_700_000_000;
+        let mut m = boot_ready("0.10.0", true, Stored::default());
+        let mut fx = Vec::new();
+
+        // Boot check succeeds at T0+2.
+        m.step(Event::Booted, &mut fx);
+        m.step(Event::Tick { dt_ms: 16, now_s: Some(t0) }, &mut fx);
+        assert_eq!(fx.len(), 1);
+        fx.clear();
+        m.step(
+            Event::Fetched {
+                tag: 1,
+                now_s: Some(t0 + 2),
+                result: Ok(FeedAnswer::NotAvailable),
+            },
+            &mut fx,
+        );
+        fx.clear();
+
+        // 1h awake + short 1h suspend (< 12h): still not due.
+        m.step(Event::Resumed, &mut fx);
+        m.step(
+            Event::Tick {
+                dt_ms: 3_600_000,
+                now_s: Some(t0 + 7_200),
+            },
+            &mut fx,
+        );
+        assert!(fx.is_empty());
+
+        // Overnight Quick Start+ suspend: wall clock moved 24h while monotonic uptime only moved ~1h.
+        m.step(Event::Resumed, &mut fx);
+        m.step(
+            Event::Tick {
+                dt_ms: 16,
+                now_s: Some(t0 + 86_400),
+            },
+            &mut fx,
+        );
+        assert!(matches!(fx.as_slice(), [UpdateEffect::Fetch { tag: 3, .. }]));
+        fx.clear();
+
+        // Offline failure (`now_s: None` on Fetched) still wakes cleanly after 24h suspend, while
+        // short retries are still blocked.
+        let mut failed = boot_ready("0.10.0", true, Stored::default());
+        failed.step(Event::Booted, &mut fx);
+        failed.step(Event::Tick { dt_ms: 16, now_s: Some(t0) }, &mut fx);
+        assert_eq!(fx.len(), 1);
+        fx.clear();
+        failed.step(
+            Event::Fetched {
+                tag: 1,
+                now_s: None,
+                result: Err(FetchFailure::Transport),
+            },
+            &mut fx,
+        );
+        failed.step(Event::Resumed, &mut fx);
+        failed.step(Event::Tick { dt_ms: 16, now_s: Some(t0 + 5) }, &mut fx);
+        assert!(fx.is_empty());
+        failed.step(Event::Resumed, &mut fx);
+        failed.step(
+            Event::Tick {
+                dt_ms: 16,
+                now_s: Some(t0 + 86_400),
+            },
+            &mut fx,
+        );
+        assert!(matches!(fx.as_slice(), [UpdateEffect::Fetch { tag: 2, .. }]));
+        fx.clear();
+
+        // Attempt without wall timestamp keeps monotonic cooldown even when disk checked_at_s is old.
+        let mut no_attempt_clock = boot_ready(
+            "0.10.0",
+            true,
+            Stored {
+                checked_at_s: Some(t0 - 86_400),
+                ..Stored::default()
+            },
+        );
+        no_attempt_clock.step(Event::Booted, &mut fx);
+        no_attempt_clock.step(Event::Tick { dt_ms: 16, now_s: None }, &mut fx);
+        assert_eq!(fx.len(), 1);
+        fx.clear();
+        no_attempt_clock.step(
+            Event::Fetched {
+                tag: 1,
+                now_s: None,
+                result: Err(FetchFailure::Transport),
+            },
+            &mut fx,
+        );
+        no_attempt_clock.step(Event::Resumed, &mut fx);
+        no_attempt_clock.step(
+            Event::Tick {
+                dt_ms: 5_000,
+                now_s: Some(t0),
+            },
+            &mut fx,
+        );
+        assert!(fx.is_empty());
+
+        // Erased clears both monotonic and wall attempt cooldowns.
+        failed.step(Event::Erased, &mut fx);
+        assert!(fx.is_empty());
+        failed.step(Event::Resumed, &mut fx);
+        failed.step(
+            Event::Tick {
+                dt_ms: 16,
+                now_s: Some(t0 + 86_405),
+            },
+            &mut fx,
+        );
+        assert!(matches!(fx.as_slice(), [UpdateEffect::Fetch { .. }]));
     }
 }

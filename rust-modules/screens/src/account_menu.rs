@@ -710,8 +710,7 @@ pub(crate) mod tests {
 
         let v = |s: &str| plx_data::update_check::AppVersion::parse(s).unwrap();
         let read = published(true);
-        let mut inputs = crate::registry::ScreenInputs::default();
-        inputs.settled = true;
+        let mut inputs = crate::registry::publication_fixture().clone();
         inputs.update = plx_data::update_check::UpdateView {
             enabled: true,
             offer: Some(plx_data::update_check::Offer {

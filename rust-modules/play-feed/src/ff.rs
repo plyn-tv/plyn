@@ -8146,6 +8146,9 @@ pub fn demux(
                         );
                         av_packet_unref(pkt);
                         if pushed != 0 {
+                            if !crate::aq::aq_is_aborted(aq_p) {
+                                session.media().publish(DemuxEffect::IoFailed);
+                            }
                             break;
                         }
                         PUSHED_ANY.store(true, Ordering::Relaxed);
@@ -8254,6 +8257,9 @@ pub fn demux(
                             break;
                         }
                         if pushed != 0 {
+                            if !crate::aq::aq_is_aborted(aq_p) && !crate::aq::aq_is_aborted(aqa_p) {
+                                session.media().publish(DemuxEffect::IoFailed);
+                            }
                             break;
                         }
                         let step = headroom.after_audio(pts);

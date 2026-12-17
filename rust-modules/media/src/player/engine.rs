@@ -1514,6 +1514,8 @@ mod prime_livelock_tests {
         for _ in 0..20 {
             tick(&mt, &mut eng);
         }
+        assert!(!eng.prime_play, "stopped producer must still release the stall hold");
+        assert_eq!(plx_play_feed::aq::aq_bytes(qv), 0, "remaining video AUs must actually drain");
         assert!(!eng.eos_pushed, "route handoff stop must not push EOS when the video lane drains");
     }
 

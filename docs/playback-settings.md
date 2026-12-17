@@ -125,6 +125,8 @@ or an obsolete preference revision cannot replace newer settings.
 Audio **Original** clears the preferred language while enabling automatic selection. Subtitle
 mode offers manual selection, "when audio isn't in the subtitle language", and always; **No preference** clears only the
 subtitle language. The "when audio isn't in the subtitle language" mode shows subtitles when the audio that will play is not in the subtitle language (`route/plan.rs` compares the two).
+**Start with forced only** (Audio & subtitles → This profile) is off by default. It starts movies and episodes with only embedded forced subtitles matching the audio that plays, or no subtitles if none match. If a server transcode cannot confirm the matching track without changing a selected download, Plyn keeps the download and shows no subtitles. While on, it takes precedence over Plex subtitle settings and remembered show subtitle choices at playback start; it does not change those preferences. For a single title, use **Forced only** in the player. An explicit subtitle choice in the player, including Off, still takes precedence.
+
 The Subtitles menu's second row, **Forced only**, is a third remembered state: the next episode shows its forced subtitle in the
 language of the audio that plays (audio that names none uses the language it was chosen in), or
 nothing (never a full track), and switching the audio switches

@@ -316,7 +316,10 @@ fn bind_private(path: &std::path::Path) -> std::io::Result<UnixListener> {
 fn peer_disconnected(conn: &UnixStream) -> bool {
     let mut fd = libc::pollfd {
         fd: conn.as_raw_fd(),
-        events: 0,
+        // Darwin needs an event filter to report a hangup. The read side
+        // already reached EOF, so watch the write side: a half-closed
+        // client can still receive replies. POLLOUT alone is not a hangup.
+        events: libc::POLLOUT,
         revents: 0,
     };
     // SAFETY: fd is live through conn, and poll reads/writes exactly one pollfd.
@@ -777,6 +780,16 @@ mod tests {
         assert_eq!(v["ok"], true);
         assert_eq!(v["outcome"]["kind"], "state");
         assert_eq!(v["outcome"]["snapshot"]["pos_ms"], 354_000);
+    }
+
+    #[test]
+    fn only_a_full_close_disconnects_the_reply_path() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        assert_eq!(server.read(&mut [0]).unwrap(), 0);
+        assert!(!peer_disconnected(&server));
+        drop(client);
+        assert!(peer_disconnected(&server));
     }
 
     #[test]

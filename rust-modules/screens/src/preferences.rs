@@ -19,7 +19,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::sync::mpsc::{self, Receiver};
 use plx_appkit::skip_policy::MarkerPrefsView;
-use plx_plex::plex::session::{MarkerSkipMode, DolbyVisionMode, InstantDpadSeeking, RemoteControl, UiResolution, UriEngine, DetailAutoplay, QualityPref, DirectPlayModePref, SubtitleSizePref, SubtitlePositionPref, SubtitleTonePref, HdrOverlayBrightnessPref, NextEpisodeModePref, DeckPressPref, SkipIntervalPref, InstantDpadSeekingPref, RemoteControlPref, UriEnginePref, DolbyVisionModePref, DetailAutoplayPref, SubtitleFontPref};
+use plx_plex::plex::session::{MarkerSkipMode, DolbyVisionMode, InstantDpadSeeking, RemoteControl, UiResolution, UriEngine, DetailAutoplay, QualityPref, DirectPlayModePref, AutomaticForcedSubtitlesPref, SubtitleSizePref, SubtitlePositionPref, SubtitleTonePref, HdrOverlayBrightnessPref, NextEpisodeModePref, DeckPressPref, SkipIntervalPref, InstantDpadSeekingPref, RemoteControlPref, UriEnginePref, DolbyVisionModePref, DetailAutoplayPref, SubtitleFontPref};
 use plx_plex::plex::account::{AudioPreferences, PreferenceError, PreferenceRequest, PreferenceSnapshot, PreferenceUpdate};
 use plx_media::route::{Choice, DeckPress, DirectPlayMode, NextEpisodeMode, Quality, SkipInterval, SubtitleBackground, SubtitleEdge, SubtitleFont, SubtitlePosition, SubtitleSize, SubtitleTone, HdrOverlayBrightness};
 use plx_ui::form::{Form, FormId, FormSection, FormTable, RowKey, RowKind};
@@ -63,6 +63,7 @@ impl PickerKind {
         Self::DetailAutoplay => plx_os::i18n::msg::settings_detail_autoplay_title(),
         Self::AudioLanguage => plx_os::i18n::msg::settings_audio_language(), Self::SubtitleMode => plx_os::i18n::msg::settings_audio_subtitles(),
         Self::SubtitleLanguage => plx_os::i18n::msg::settings_audio_subtitle_language(), Self::ForcedSubtitles => plx_os::i18n::msg::settings_audio_forced_subtitles(),
+        Self::AutomaticForcedSubtitles => plx_os::i18n::msg::settings_audio_automatic_forced(),
     }}
     /// What this field's picker says about it under its title. The four account fields share the
     /// account note (it is about where those values are saved); each local one has its own.
@@ -82,12 +83,13 @@ impl PickerKind {
         Self::UiResolution => plx_os::i18n::msg::settings_resolution_detail(),
         Self::DetailAutoplay => plx_os::i18n::msg::settings_detail_autoplay_detail(),
         Self::AudioLanguage | Self::SubtitleMode | Self::SubtitleLanguage | Self::ForcedSubtitles => plx_os::i18n::msg::settings_audio_account_note(),
+        Self::AutomaticForcedSubtitles => plx_os::i18n::msg::settings_audio_automatic_forced_copy(),
     }}
     /// The field-list page this field belongs to; `None` for a field the Settings root lists itself.
     fn kind(self) -> Option<Kind> {
         match self {
             Self::Quality | Self::DirectPlay | Self::HdrOverlay | Self::NextEpisode | Self::DeckPress | Self::SkipInterval | Self::InstantDpadSeeking | Self::UriEngine | Self::DolbyVision | Self::IntroSkip | Self::CreditsSkip | Self::RemoteControl => Some(Kind::Playback),
-            Self::AudioLanguage | Self::SubtitleMode | Self::SubtitleLanguage | Self::ForcedSubtitles => Some(Kind::AudioSubtitles),
+            Self::AudioLanguage | Self::SubtitleMode | Self::SubtitleLanguage | Self::ForcedSubtitles | Self::AutomaticForcedSubtitles => Some(Kind::AudioSubtitles),
             Self::UiResolution | Self::DetailAutoplay => None,
         }
     }
@@ -112,7 +114,7 @@ impl Kind {
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Value { IntroSkip(MarkerSkipMode, u64), CreditsSkip(MarkerSkipMode, u64), InstantDpadSeeking(InstantDpadSeeking), RemoteControl(RemoteControl), UriEngine(UriEngine), DolbyVision(DolbyVisionMode), DetailAutoplay(DetailAutoplay), Quality(Quality), DirectPlay(DirectPlayMode), SubtitleSize(SubtitleSize), SubtitlePosition(SubtitlePosition), SubtitleFont(SubtitleFont), SubtitleEdge(SubtitleEdge), SubtitleBackground(SubtitleBackground), SubtitleTone(SubtitleTone), HdrOverlay(HdrOverlayBrightness), NextEpisode(NextEpisodeMode), DeckPress(DeckPress), SkipInterval(SkipInterval), UiResolution(UiResolution), Language(String), Mode(i64), Forced(i64) }
+enum Value { AutomaticForcedSubtitles(bool), IntroSkip(MarkerSkipMode, u64), CreditsSkip(MarkerSkipMode, u64), InstantDpadSeeking(InstantDpadSeeking), RemoteControl(RemoteControl), UriEngine(UriEngine), DolbyVision(DolbyVisionMode), DetailAutoplay(DetailAutoplay), Quality(Quality), DirectPlay(DirectPlayMode), SubtitleSize(SubtitleSize), SubtitlePosition(SubtitlePosition), SubtitleFont(SubtitleFont), SubtitleEdge(SubtitleEdge), SubtitleBackground(SubtitleBackground), SubtitleTone(SubtitleTone), HdrOverlay(HdrOverlayBrightness), NextEpisode(NextEpisodeMode), DeckPress(DeckPress), SkipInterval(SkipInterval), UiResolution(UiResolution), Language(String), Mode(i64), Forced(i64) }
 
 /// The hashed half of a transaction: what the page shows while a load or save is in flight.
 struct Io { busy: bool, status: String }
@@ -279,6 +281,7 @@ impl Txn {
             Value::CreditsSkip(mode, scope) => PreferenceCmd::ChooseMarker { kind: plx_data::metadata::MarkerKind::Credits, mode, scope, reply },
             Value::Quality(quality) => PreferenceCmd::Choose(Choice::Quality(quality), reply),
             Value::DirectPlay(mode) => PreferenceCmd::Choose(Choice::DirectPlay(mode), reply),
+            Value::AutomaticForcedSubtitles(enabled) => PreferenceCmd::Choose(Choice::AutomaticForcedSubtitles(enabled), reply),
             Value::SubtitleSize(size) => PreferenceCmd::Choose(Choice::SubtitleSize(size), reply),
             Value::SubtitlePosition(position) => PreferenceCmd::Choose(Choice::SubtitlePosition(position), reply),
             Value::SubtitleTone(tone) => PreferenceCmd::Choose(Choice::SubtitleTone(tone), reply),
@@ -366,6 +369,7 @@ impl FormId for RowId {
             Self::Field(PickerKind::DirectPlay | PickerKind::SubtitleMode) => 1,
             Self::Field(PickerKind::SubtitleLanguage) => 2,
             Self::Field(PickerKind::ForcedSubtitles) => 3,
+            Self::Field(PickerKind::AutomaticForcedSubtitles) => 20,
             // Moved from the Playback list to the Audio & subtitles page, whose own keys 0-3 they
             // must not meet.
             // The one Style row, on the number the first of the four it replaced (Size) held.
@@ -399,6 +403,7 @@ impl FormId for RowId {
             Self::Field(PickerKind::SubtitleMode) => "subtitle_mode",
             Self::Field(PickerKind::SubtitleLanguage) => "subtitle_language",
             Self::Field(PickerKind::ForcedSubtitles) => "forced_subtitles",
+            Self::Field(PickerKind::AutomaticForcedSubtitles) => "automatic_forced_subtitles",
             Self::Field(PickerKind::UiResolution) => "ui_resolution",
             Self::Field(PickerKind::DetailAutoplay) => "detail_autoplay",
             Self::Field(PickerKind::InstantDpadSeeking) => "instant_dpad_seeking",
@@ -449,6 +454,7 @@ pub struct PreferencesPage {
     /// notices a pick made elsewhere (the Subtitle style page, or this page's picker, which
     /// publish the live value before their write lands) so the cached read-outs are rebuilt.
     look: (SubtitleSize, SubtitlePosition, SubtitleTone, SubtitleFont, HdrOverlayBrightness),
+    automatic_forced_subtitles: bool,
     /// The next-episode mode, deck press and skip interval the rows were last built from (not
     /// canonical state, like `look`).
     next_episode: NextEpisodeMode,
@@ -468,6 +474,7 @@ impl PreferencesPage {
             state: State { marker_prefs: Default::default(), kind, selected: 0, io: Io { busy: false, status: String::new() },
                 quality: inputs.preference::<QualityPref>(), direct_play: inputs.preference::<DirectPlayModePref>(), values: Vec::new() },
             copy: String::new(), follow: plx_ui::follow_copy::FollowCopy::new(""), txn: Txn::new(false, &inputs.profile),
+            automatic_forced_subtitles: inputs.preference::<AutomaticForcedSubtitlesPref>(),
             look: preference_look(inputs),
             next_episode: inputs.preference::<NextEpisodeModePref>(), deck_press: inputs.preference::<DeckPressPref>(),
             skip_interval: inputs.preference::<SkipIntervalPref>(), instant_dpad_seeking: inputs.preference::<InstantDpadSeekingPref>(),
@@ -485,7 +492,7 @@ impl PreferencesPage {
     }
     /// The sentence the focused row states beside the table ([`row_sentence`]).
     fn sentence(&self) -> Cow<'_, str> {
-        row_sentence(self.state.kind, self.form.selected_id(), &self.copy, !self.state.io.status.is_empty(), self.state.direct_play, &self.whose.1)
+        row_sentence(self.state.kind, self.form.selected_id(), &self.copy, !self.state.io.status.is_empty(), self.state.direct_play, &self.whose.1, self.automatic_forced_subtitles)
     }
     fn focus(&self, fx: &mut Effects<'_, InnerHost>) {
         let key = self.form.key_at(self.form.table.sel.max(0) as usize).map_or(0, |k| k.0);
@@ -504,6 +511,7 @@ impl PreferencesPage {
         self.state.marker_prefs = self.marker_prefs;
         self.state.quality = self.inputs.preference::<QualityPref>();
         self.state.direct_play = self.inputs.preference::<DirectPlayModePref>();
+        self.automatic_forced_subtitles = self.inputs.preference::<AutomaticForcedSubtitlesPref>();
         self.look = preference_look(&self.inputs);
         self.next_episode = self.inputs.preference::<NextEpisodeModePref>();
         self.deck_press = self.inputs.preference::<DeckPressPref>();
@@ -547,18 +555,19 @@ impl PreferencesPage {
 
 /// **The groups of a field-list page** (Settings v2), in the order the page draws them: each is its
 /// header and the fields it can show. Video & playback is Video, Player and Up next; Audio &
-/// subtitles is Audio and Subtitles (both from the Plex account) and Style (this app's own).
-fn groups_of(kind: Kind) -> [(&'static str, &'static [PickerKind]); 3] {
+/// subtitles separates the Plex account groups from This profile and Style.
+fn groups_of(kind: Kind) -> Vec<(&'static str, &'static [PickerKind])> {
     use plx_os::i18n::msg;
     match kind {
-        Kind::Playback => [
+        Kind::Playback => vec![
             (msg::settings_playback_group_video(), &[PickerKind::Quality, PickerKind::DirectPlay, PickerKind::DolbyVision, PickerKind::UriEngine]),
             (msg::settings_playback_group_player(), &[PickerKind::SkipInterval, PickerKind::InstantDpadSeeking, PickerKind::HdrOverlay, PickerKind::IntroSkip, PickerKind::CreditsSkip, PickerKind::RemoteControl]),
             (msg::settings_playback_group_up_next(), &[PickerKind::NextEpisode, PickerKind::DeckPress]),
         ],
-        Kind::AudioSubtitles => [
+        Kind::AudioSubtitles => vec![
             (msg::settings_audio_group_audio(), &[PickerKind::AudioLanguage]),
             (msg::settings_audio_group_subtitles(), &[PickerKind::SubtitleMode, PickerKind::SubtitleLanguage, PickerKind::ForcedSubtitles]),
+            (msg::settings_audio_group_profile(), &[PickerKind::AutomaticForcedSubtitles]),
             // The Style group's one row, Style editor, opens the Subtitle style page (`field_form`), not a picker.
             (msg::settings_audio_group_style(), &[]),
         ],
@@ -566,12 +575,12 @@ fn groups_of(kind: Kind) -> [(&'static str, &'static [PickerKind]); 3] {
 }
 
 /// Whether the page lists `field` now: a marker skip only when the marker prefs are granted, an
-/// account field (Audio & subtitles' first two groups) only once a snapshot has loaded, and the
-/// Style rows (this app's own, so they never wait for the account) once the page has settled, with
+/// account field only once a snapshot has loaded, and the local subtitle rows once the page has settled, with
 /// its rows or its Retry (a failed load): a page still loading lists nothing, so the first landing
 /// seats its top row.
 fn shown(field: PickerKind, inputs: &FieldListInputs<'_>) -> bool {
     match field {
+        PickerKind::AutomaticForcedSubtitles => inputs.prefs.is_some() || (inputs.show_retry && !inputs.busy),
         PickerKind::IntroSkip => inputs.marker_prefs.intro_granted,
         PickerKind::CreditsSkip => inputs.marker_prefs.credits_granted,
         PickerKind::AudioLanguage | PickerKind::SubtitleMode | PickerKind::SubtitleLanguage | PickerKind::ForcedSubtitles => inputs.prefs.is_some(),
@@ -592,16 +601,20 @@ fn fields_of(inputs: &FieldListInputs<'_>) -> Vec<PickerKind> {
 ///   (Playback's page sentence says so itself);
 /// * a Playback row, and the Style group, state their own explanation (the one their picker opens
 ///   on); Default quality, overridden by Force Direct Play, says so first;
-/// * the account rows (Audio, Subtitles), the Retry button and the Player HUD row have none of their
-///   own: the page's sentence.
-fn row_sentence<'a>(kind: Kind, id: Option<&RowId>, page: &'a str, status: bool, direct_play: DirectPlayMode, whose: &Whose) -> Cow<'a, str> {
+/// * Plex subtitle rows explain the local override when active; other account rows, Retry and
+///   Player HUD use the page's sentence.
+fn row_sentence<'a>(kind: Kind, id: Option<&RowId>, page: &'a str, status: bool, direct_play: DirectPlayMode, whose: &Whose, automatic_forced_subtitles: bool) -> Cow<'a, str> {
     use plx_os::i18n::msg;
     if id == Some(&RowId::SubtitleStyle) && !status {
         // The Style editor row: this app's own per-profile picks, so it names the missing seat as the field rows do.
         return Cow::Borrowed(if *whose == Whose::Nobody { msg::settings_playback_unseated() } else { msg::settings_subtitle_style_copy() });
     }
     let Some(RowId::Field(field)) = id else { return Cow::Borrowed(page) };
-    if field.is_account() || status { return Cow::Borrowed(page); }
+    if status { return Cow::Borrowed(page); }
+    if overrides_plex_subtitles(*field, automatic_forced_subtitles) {
+        return Cow::Borrowed(msg::settings_audio_automatic_forced_copy());
+    }
+    if field.is_account() { return Cow::Borrowed(page); }
     if *whose == Whose::Nobody {
         return Cow::Borrowed(if kind == Kind::Playback { page } else { msg::settings_playback_unseated() });
     }
@@ -609,6 +622,10 @@ fn row_sentence<'a>(kind: Kind, id: Option<&RowId>, page: &'a str, status: bool,
         return Cow::Owned(format!("{} {}", msg::settings_playback_overridden(), field.copy()));
     }
     Cow::Borrowed(field.copy())
+}
+
+fn overrides_plex_subtitles(field: PickerKind, enabled: bool) -> bool {
+    enabled && matches!(field, PickerKind::SubtitleMode | PickerKind::SubtitleLanguage | PickerKind::ForcedSubtitles)
 }
 
 fn preference_look(inputs: &crate::registry::ScreenInputs) -> (SubtitleSize, SubtitlePosition, SubtitleTone, SubtitleFont, HdrOverlayBrightness) {
@@ -632,6 +649,7 @@ fn resolve_value(field: PickerKind, quality: Quality, direct_play: DirectPlayMod
         PickerKind::DolbyVision => Value::DolbyVision(local.preference::<DolbyVisionModePref>()),
         PickerKind::DetailAutoplay => Value::DetailAutoplay(local.preference::<DetailAutoplayPref>()),
         PickerKind::UiResolution => unreachable!("resolution requires the retained inputs"),
+        PickerKind::AutomaticForcedSubtitles => Value::AutomaticForcedSubtitles(local.preference::<AutomaticForcedSubtitlesPref>()),
         // A deprecated code (`pb`) resolves to its replacement so the picker checks that entry.
         PickerKind::AudioLanguage => Value::Language(prefs.and_then(|p| p.stated_language.as_deref()).map(plx_plex::plex::languages::canonical).unwrap_or_default().to_string()),
         PickerKind::SubtitleLanguage => Value::Language(prefs.and_then(|p| p.subtitle_language.as_deref()).map(plx_plex::plex::languages::canonical).unwrap_or_default().to_string()),
@@ -647,6 +665,10 @@ fn field_options(field: PickerKind, _quality: Quality, _direct_play: DirectPlayM
             .map(|q| (q.label().into(), Value::Quality(*q))).collect(),
         PickerKind::DirectPlay => [DirectPlayMode::Auto, DirectPlayMode::Forced, DirectPlayMode::Disabled]
             .into_iter().map(|m| (mode_label(m).into(), Value::DirectPlay(m))).collect(),
+        PickerKind::AutomaticForcedSubtitles => [
+            (plx_os::i18n::msg::widgets_toggle_off().into(), Value::AutomaticForcedSubtitles(false)),
+            (plx_os::i18n::msg::widgets_toggle_on().into(), Value::AutomaticForcedSubtitles(true)),
+        ].into(),
         PickerKind::HdrOverlay => HdrOverlayBrightness::LADDER.into_iter()
             .map(|b| (hdr_overlay_label(b).into(), Value::HdrOverlay(b))).collect(),
         PickerKind::NextEpisode => NextEpisodeMode::LADDER.into_iter()
@@ -689,6 +711,8 @@ fn field_options(field: PickerKind, _quality: Quality, _direct_play: DirectPlayM
 /// label.
 fn field_readout(field: PickerKind, quality: Quality, direct_play: DirectPlayMode, prefs: Option<&AudioPreferences>, local: &crate::registry::ScreenInputs) -> String {
     match field {
+        field if overrides_plex_subtitles(field, local.preference::<AutomaticForcedSubtitlesPref>()) =>
+            plx_os::i18n::msg::settings_playback_overridden_value().into(),
         PickerKind::DirectPlay => direct_play_readout(direct_play).into(),
         // Force Direct Play plays the original file whatever this says (the row's sentence tells it).
         PickerKind::Quality if direct_play == DirectPlayMode::Forced => plx_os::i18n::msg::settings_playback_overridden_value().into(),
@@ -728,7 +752,7 @@ fn field_form(inputs: &FieldListInputs<'_>) -> Form<RowId, Action, SettingsPage>
     let mut form = Form::new();
     for (index, (header, fields)) in groups_of(inputs.kind).into_iter().enumerate() {
         // The Audio & subtitles Retry button belongs to the account groups (the first two), so it
-        // stands after them, ahead of Style.
+        // stands after them, ahead of the local groups.
         if inputs.kind == Kind::AudioSubtitles && index == 2 {
             form = form.section(FormSection::new("").visible(!inputs.busy && inputs.show_retry).item(
                 RowId::Retry, RowKind::Button, Action::Retry,
@@ -755,7 +779,7 @@ fn field_form(inputs: &FieldListInputs<'_>) -> Form<RowId, Action, SettingsPage>
         // Style: the Style editor row opens the Subtitle style page, this app's own per-profile picks, so it never waits for the
         // account; listed once the page has settled, with its rows or its Retry (a page still loading
         // lists nothing, so the first landing seats its top row).
-        if inputs.kind == Kind::AudioSubtitles && index == 2 && (inputs.prefs.is_some() || (inputs.show_retry && !inputs.busy)) {
+        if inputs.kind == Kind::AudioSubtitles && index == 3 && (inputs.prefs.is_some() || (inputs.show_retry && !inputs.busy)) {
             section = section.visible(true).item(RowId::SubtitleStyle, RowKind::Nav(SettingsPage::SubtitleStyle), Action::Open,
                 Row::new(msg::settings_subtitle_style_editor()).chevron(true).dim(inputs.busy))
                 .disabled(inputs.read_only);
@@ -888,6 +912,7 @@ impl Machine<InnerHost> for PreferencesPage {
                 let landed = self.txn.poll(&mut self.state.io, fx, &self.inputs.profile) != Landed::Nothing;
                 if landed || stale || started || adopted || self.state.quality != self.inputs.preference::<QualityPref>()
                     || self.state.direct_play != self.inputs.preference::<DirectPlayModePref>()
+                    || self.automatic_forced_subtitles != self.inputs.preference::<AutomaticForcedSubtitlesPref>()
                     || self.look != preference_look(&self.inputs)
                     || self.next_episode != self.inputs.preference::<NextEpisodeModePref>()
                     || self.deck_press != self.inputs.preference::<DeckPressPref>()

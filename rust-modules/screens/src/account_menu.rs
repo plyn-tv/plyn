@@ -702,6 +702,52 @@ pub(crate) mod tests {
         read_menu(&menu, &cx)
     }
 
+    #[test]
+    fn opening_focus_stays_on_settings_when_update_leads_the_menu() {
+        let _serial = plx_base::testlock::serial();
+        let _session = plx_plex::plex::session::TempSession::new("account-menu-update-opening");
+        plx_plex::plex::session::save(&local(Session { account_token: "acct".into(), ..Default::default() }));
+
+        let v = |s: &str| plx_data::update_check::AppVersion::parse(s).unwrap();
+        let read = published(true);
+        let mut inputs = crate::registry::ScreenInputs::default();
+        inputs.settled = true;
+        inputs.update = plx_data::update_check::UpdateView {
+            enabled: true,
+            offer: Some(plx_data::update_check::Offer {
+                current: v("0.11.0"),
+                latest: v("0.12.0"),
+                dot: false,
+                release_url: None,
+            }),
+        };
+
+        let mut menu = AccountMenuScreen::new(EntryId(0));
+        let cx = Cx::<MenuHost> {
+            views: (read.read(), &inputs),
+            tick: plx_machine::machine::Tick::default(),
+            measure: &plx_ui::fixture::FixtureMeasure,
+            press: Default::default(),
+            focus: Default::default(),
+            modal: Default::default(),
+            page_image: Default::default(),
+            hold_hint: Default::default(),
+            owner: plx_machine::machine::InputOwner::Entry(EntryId(0)),
+        };
+        let mut out = Vec::new();
+        let mut present = plx_machine::present::Present::new();
+        let mut fx = Effects::new(&mut out, plx_machine::machine::MachineId::Session, &mut present);
+        menu.step(&ScreenEvent::Mount, &cx, &mut fx);
+
+        assert_eq!(menu_rows(&menu), [Action::Update, Action::Settings, Action::SignOut]);
+        assert_eq!(
+            menu.menu.form().selected_id(),
+            Some(&Action::Settings),
+            "Update leads the menu visually while opening focus stays on Settings"
+        );
+        assert_eq!(menu.sel(), 1);
+    }
+
     /// A host whose only view is the Session publication — the one fact the menu reads off it.
     pub(super) struct MenuHost;
     impl plx_machine::machine::Host for MenuHost {
@@ -1549,51 +1595,5 @@ mod retained_input_tests {
 
         step_ev(&mut menu, &base, ScreenEvent::Tick(Tick::default()));
         assert!(menu.menu.form().index_of(&Action::Update).is_none(), "cleared offer removes Update row on tick");
-    }
-
-    #[test]
-    fn opening_focus_stays_on_settings_when_update_leads_the_menu() {
-        let _serial = plx_base::testlock::serial();
-        let _session = plx_plex::plex::session::TempSession::new("account-menu-update-opening");
-        plx_plex::plex::session::save(&local(Session { account_token: "acct".into(), ..Default::default() }));
-
-        let v = |s: &str| plx_data::update_check::AppVersion::parse(s).unwrap();
-        let read = published(true);
-        let mut inputs = crate::registry::ScreenInputs::default();
-        inputs.settled = true;
-        inputs.update = plx_data::update_check::UpdateView {
-            enabled: true,
-            offer: Some(plx_data::update_check::Offer {
-                current: v("0.11.0"),
-                latest: v("0.12.0"),
-                dot: false,
-                release_url: None,
-            }),
-        };
-
-        let mut menu = AccountMenuScreen::new(EntryId(0));
-        let cx = Cx::<tests::MenuHost> {
-            views: (read.read(), &inputs),
-            tick: plx_machine::machine::Tick::default(),
-            measure: &plx_ui::fixture::FixtureMeasure,
-            press: Default::default(),
-            focus: Default::default(),
-            modal: Default::default(),
-            page_image: Default::default(),
-            hold_hint: Default::default(),
-            owner: plx_machine::machine::InputOwner::Entry(EntryId(0)),
-        };
-        let mut out = Vec::new();
-        let mut present = plx_machine::present::Present::new();
-        let mut fx = Effects::new(&mut out, plx_machine::machine::MachineId::Session, &mut present);
-        menu.step(&ScreenEvent::Mount, &cx, &mut fx);
-
-        assert_eq!(menu_rows(&menu), [Action::Update, Action::Settings, Action::SignOut]);
-        assert_eq!(
-            menu.menu.form().selected_id(),
-            Some(&Action::Settings),
-            "Update leads the menu visually while opening focus stays on Settings"
-        );
-        assert_eq!(menu.sel(), 1);
     }
 }

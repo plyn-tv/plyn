@@ -87,7 +87,7 @@ pub struct SystemHooks {
     pub go_home: fn(),
     pub poll_home: fn(),
     pub deliver_toast: fn(&str, toast::Identity) -> toast::Sent,
-    pub open_updater: fn() -> updater::Attempt,
+    pub open_updater: fn(Option<&str>) -> updater::Attempt,
 }
 
 /// The Starfish, ACB and `com.webos.media` verbs: webOS's own playback seam, named for what it is.
@@ -247,7 +247,11 @@ mod tests {
             toast::Sent { reply: None, outcome: toast::Outcome::NoBus }
         );
         assert_eq!(
-            open_updater(),
+            open_updater(None),
+            updater::Attempt { reply: None, outcome: updater::Opened::Unsupported }
+        );
+        assert_eq!(
+            open_updater(Some("com.example.absent")),
             updater::Attempt { reply: None, outcome: updater::Opened::Unsupported }
         );
         assert_eq!(updater::open(), updater::Opened::Unsupported);

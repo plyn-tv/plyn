@@ -77,7 +77,7 @@ fn resolve_trigger(raw: Option<&str>) -> TriggerAction {
 
 /// Ask SAM to launch Homebrew Channel on webOS (`Unsupported` in host tests).
 #[cfg(test)]
-pub fn open() -> Attempt {
+pub fn open(_app_id: Option<&str>) -> Attempt {
     plx_base::eventlog::log("updater: no LS2 bus off-device — SAM launch skipped in tests");
     Attempt {
         reply: None,
@@ -87,12 +87,16 @@ pub fn open() -> Attempt {
 
 /// Ask SAM to launch Homebrew Channel on webOS. Blocks for one LS2 round trip.
 #[cfg(not(test))]
-pub fn open() -> Attempt {
+pub fn open(app_id: Option<&str>) -> Attempt {
     use super::ls2::{self, Fail};
     use std::borrow::Cow;
 
     #[cfg(feature = "devtriggers")]
-    let target_id: Cow<'static, str> =
+    let target_id: Cow<'static, str> = if let Some(explicit) =
+        app_id.map(str::trim).filter(|id| !id.is_empty())
+    {
+        Cow::Owned(explicit.to_owned())
+    } else {
         match resolve_trigger(plx_base::devtrig::read("updater").as_deref()) {
             TriggerAction::ForceAbsent => {
                 plx_base::eventlog::log("updater: forced absent by dev trigger");
@@ -103,9 +107,13 @@ pub fn open() -> Attempt {
             }
             TriggerAction::LaunchApp(id) => Cow::Owned(id),
             TriggerAction::LaunchDefault => Cow::Borrowed(HBC_APP_ID),
-        };
+        }
+    };
     #[cfg(not(feature = "devtriggers"))]
-    let target_id: Cow<'static, str> = Cow::Borrowed(HBC_APP_ID);
+    let target_id: Cow<'static, str> = {
+        let _ = app_id;
+        Cow::Borrowed(HBC_APP_ID)
+    };
 
     let payload = payload(target_id.as_ref());
     let bus = |fail: Fail| match fail {

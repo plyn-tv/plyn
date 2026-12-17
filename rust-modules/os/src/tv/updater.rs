@@ -17,7 +17,8 @@ pub enum Opened {
     Absent,
     /// SAM answered and refused for another reason (for example, ACL or policy refusal).
     Refused { error_text: String },
-    /// The bus never carried the launch call (`timeout`, registration, or send error).
+    /// Registration or send failed, or the sent call timed out without a reply.
+    /// A timeout leaves the launch outcome unknown: the updater may already have opened.
     Bus {
         stage: &'static str,
         code: Option<i32>,
@@ -44,11 +45,21 @@ pub fn open_attempt() -> Attempt {
     let _block = plx_base::task::assert_may_block(
         const { &plx_base::task::BlockingLabel::new("LS2 updater") },
     );
-    (super::services().system.open_updater)()
+    (super::services().system.open_updater)(None)
+}
+
+/// Dev-probe attempt targeting an explicit captured app id (or the platform default when `None`).
+/// Blocks for one round trip.
+#[cfg(any(feature = "devtriggers", test, feature = "test-support"))]
+pub fn open_target_attempt(app_id: Option<&str>) -> Attempt {
+    let _block = plx_base::task::assert_may_block(
+        const { &plx_base::task::BlockingLabel::new("LS2 updater") },
+    );
+    (super::services().system.open_updater)(app_id)
 }
 
 /// Default answer when a platform or build does not wire an updater launcher.
-pub(super) fn open_without_port() -> Attempt {
+pub(super) fn open_without_port(_app_id: Option<&str>) -> Attempt {
     plx_base::eventlog::log("updater: no platform port — updater launch unsupported");
     Attempt {
         reply: None,
@@ -75,6 +86,13 @@ mod tests {
         assert_eq!(open(), Opened::Unsupported);
         assert_eq!(
             open_attempt(),
+            Attempt {
+                reply: None,
+                outcome: Opened::Unsupported,
+            }
+        );
+        assert_eq!(
+            open_target_attempt(Some("com.example.absent")),
             Attempt {
                 reply: None,
                 outcome: Opened::Unsupported,

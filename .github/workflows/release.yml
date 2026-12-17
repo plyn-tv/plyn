@@ -702,3 +702,23 @@ jobs:
               raise SystemExit(probe.stderr)
           subprocess.run(['gh','workflow','run','hud-simulator.yml','--repo',repo,'--ref',tag,'-f',f'release_tag={tag}'],check=True)
           PY
+
+  pages:
+    name: refresh plyn.tv/releases/latest.json (separate run, never blocks the release)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    continue-on-error: true
+    needs: [guard, publish]
+    if: always() && needs.publish.result == 'success'
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Dispatch pages.yml on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.guard.outputs.tag }}
+        run: |
+          set -euo pipefail
+          gh workflow run pages.yml --repo "$GITHUB_REPOSITORY" --ref main
+          echo "dispatched pages.yml on main after $TAG to refresh plyn.tv/releases/latest.json" | tee -a "$GITHUB_STEP_SUMMARY"

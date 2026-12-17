@@ -78,6 +78,12 @@ case "$name" in
     echo $! > "$FAKE_HOME/hang_child.pid"
     sleep 600
     exit 0;;
+  closeout_*)
+    sleep 600 &
+    echo $! > "$FAKE_HOME/hang_child.pid"
+    exec >/dev/null 2>&1
+    sleep 600
+    exit 0;;
   slow2s_*)
     sleep 2
     echo "running 1 test"
@@ -385,6 +391,18 @@ class Timeouts(unittest.TestCase):
             self.assertEqual(out.returncode, 101, out.stdout + out.stderr)
             self.assertIn("pipe stayed open", out.stdout)
             self.assertIn("FAILED orphan_a (exit 1)", out.stdout)
+
+    def test_closing_stdout_early_still_enforces_deadline(self):
+        with Fixture() as f:
+            out = f.run(["closeout_a"], "--timeout", "1")
+            self.assertEqual(out.returncode, 101, out.stdout + out.stderr)
+            self.assertIn("TIMED OUT after 1s", out.stdout)
+            self.assertIn("FAILED closeout_a (TIMED OUT", out.stdout)
+            pid = int((f.home / "hang_child.pid").read_text().strip())
+            deadline = time.monotonic() + 5.0
+            while _pid_alive(pid) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertFalse(_pid_alive(pid), f"child sleep pid {pid} survived post-EOF timeout")
 
     def test_invalid_or_negative_timeout_exits_2(self):
         with Fixture() as f:

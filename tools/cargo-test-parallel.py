@@ -370,9 +370,18 @@ def main() -> int:
                 r.proc.stdout.close()
             except OSError:
                 pass
-        code = r.proc.wait()
-        if timed_out:
-            code = EX_TIMEOUT
+        if r.proc.poll() is None:
+            if timeout_secs > 0:
+                remaining = max(0.0, (r.started + timeout_secs) - time.monotonic())
+                try:
+                    r.proc.wait(timeout=remaining)
+                except subprocess.TimeoutExpired:
+                    timed_out = True
+                    terminate_group(r.proc)
+                    r.proc.wait()
+            else:
+                r.proc.wait()
+        code = EX_TIMEOUT if timed_out else r.proc.returncode
         return bytes(buf), code, timed_out, pipe_leaked
 
     def run_one(r: Run) -> None:

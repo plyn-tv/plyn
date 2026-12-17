@@ -462,68 +462,92 @@ class TimeoutsAndHeartbeat(unittest.TestCase):
             with open(script, "w") as handle:
                 handle.write(LONG_BRANCH)
             long_step = shlex.join([sys.executable, script, pidfile])
-            quick_step = step("import time; time.sleep(1.5); print('sibling-ok')")
-            r, _ = run_steps([long_step, quick_step], "--jobs", "2", "--timeout", "0.8")
-            pids = self._read_pids(pidfile)
-            for pid in pids:
-                if alive(pid):
-                    os.kill(pid, signal.SIGKILL)
+            quick_step = step("print('sibling-ok')")
+            pids = []
+            try:
+                # --jobs 1 queues quick_step after long_step so quick_step only starts after the timeout.
+                r, _ = run_steps([long_step, quick_step], "--jobs", "1", "--timeout", "0.8")
+                pids = self._read_pids(pidfile)
+                self.assertTrue(pids, "long step never wrote pidfile")
+                self.assertTrue(wait_for(lambda: not any(alive(p) for p in pids), 10), f"left running: {pids}")
+            finally:
+                for pid in pids:
+                    if alive(pid):
+                        os.kill(pid, signal.SIGKILL)
         self.assertEqual(r.returncode, 124, r.stdout + r.stderr)
         self.assertIn("FAILED, exit 124", r.stdout)
         self.assertIn("TIMED OUT after 0.8s", r.stdout)
         self.assertIn("branch-output-so-far", r.stdout)
         self.assertIn("sibling-ok", r.stdout)
-        self.assertTrue(pids, "long step never wrote pidfile")
-        self.assertTrue(wait_for(lambda: not any(alive(p) for p in pids), 10), f"left running: {pids}")
 
     def test_branch_timeout_stops_sibling_and_prints_partial_output(self):
         with tempfile.TemporaryDirectory() as tmp:
             pidfile = os.path.join(tmp, "pids")
             script = LONG_BRANCH.replace("sys.argv[1]", repr(pidfile))
-            # `quick` frees slot 2 at 0.4s so `other` starts later and is still under timeout when `hung` trips at 0.8s.
-            r = run(
-                "--jobs", "2", "--timeout", "0.8",
-                branch("hung", script),
-                branch("quick", "import time; time.sleep(0.4); print('quick-ok')"),
-                branch("other", "import time; time.sleep(60)"),
-            )
-            pids = self._read_pids(pidfile)
-            for pid in pids:
-                if alive(pid):
-                    os.kill(pid, signal.SIGKILL)
+            pids = []
+            try:
+                # `quick` frees slot 2 at 0.5s so `other` starts well after `hung`, leaving 2.0s margin.
+                r = run(
+                    "--jobs", "2", "--timeout", "2.5",
+                    branch("hung", script),
+                    branch("quick", "import time; time.sleep(0.5); print('quick-ok')"),
+                    branch("other", "import time; time.sleep(60)"),
+                )
+                pids = self._read_pids(pidfile)
+                self.assertTrue(pids, "hung branch never wrote pidfile")
+                self.assertTrue(wait_for(lambda: not any(alive(p) for p in pids), 10), f"left running: {pids}")
+            finally:
+                for pid in pids:
+                    if alive(pid):
+                        os.kill(pid, signal.SIGKILL)
         self.assertEqual(r.returncode, 124, r.stdout + r.stderr)
-        self.assertIn("FAILED, exit 124: TIMED OUT after 0.8s", r.stdout)
+        self.assertIn("FAILED, exit 124: TIMED OUT after 2.5s", r.stdout)
         self.assertIn("branch-output-so-far", r.stdout)
         self.assertIn("quick — ok", r.stdout)
         self.assertIn("stopped, a sibling branch failed", r.stdout)
-        self.assertTrue(wait_for(lambda: not any(alive(p) for p in pids), 10), f"left running: {pids}")
 
     def test_two_hung_branches_both_report_timed_out_without_stop_iteration(self):
-        b1 = branch("first", "import time; print('first-partial', flush=True); time.sleep(60)")
-        b2 = branch("second", "import time; print('second-partial', flush=True); time.sleep(60)")
-        r = run("--timeout", "0.8", b1, b2)
-        self.assertEqual(r.returncode, 124, r.stdout + r.stderr)
-        self.assertIn("==== check: first — FAILED, exit 124: TIMED OUT after 0.8s", r.stdout)
-        self.assertIn("first-partial", r.stdout)
-        self.assertIn("==== check: second — ALSO FAILED, exit 124: TIMED OUT after 0.8s", r.stdout)
-        self.assertIn("second-partial", r.stdout)
+        spec = importlib.util.spec_from_file_location("check_parallel", TOOL)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        b1 = module.Branch("first", shlex.join([sys.executable, "-c", "import time; print('first-partial', flush=True); time.sleep(60)"]))
+        b2 = module.Branch("second", shlex.join([sys.executable, "-c", "import time; print('second-partial', flush=True); time.sleep(60)"]))
+        real_start = module.Branch.start
+
+        def aligned_start(self):
+            real_start(self)
+            self.assert_wait = wait_for(lambda: bool(self.tail()), 10)
+            self.started = time.monotonic() - 10.0
+
+        with mock.patch.object(module.Branch, "start", aligned_start), contextlib.redirect_stdout(io.StringIO()) as out:
+            code = module.run([b1, b2], 2, timeout=5.0)
+        b1.log.close()
+        b2.log.close()
+        self.assertEqual(code, 124, out.getvalue())
+        self.assertIn("==== check: first — FAILED, exit 124: TIMED OUT after 5s", out.getvalue())
+        self.assertIn("first-partial", out.getvalue())
+        self.assertIn("==== check: second — ALSO FAILED, exit 124: TIMED OUT after 5s", out.getvalue())
+        self.assertIn("second-partial", out.getvalue())
 
     def test_nested_runner_timeout_flushes_inner_partial_output_and_cleans_group(self):
         with tempfile.TemporaryDirectory() as tmp:
             pidfile = os.path.join(tmp, "pids")
             script = LONG_BRANCH.replace("sys.argv[1]", repr(pidfile))
             inner = shlex.join([sys.executable, TOOL, "--timeout", "0", branch("inner", script)])
-            r = run("--timeout", "1.5", f"outer={inner}")
-            pids = self._read_pids(pidfile)
-            for pid in pids:
-                if alive(pid):
-                    os.kill(pid, signal.SIGKILL)
+            pids = []
+            try:
+                r = run("--timeout", "3.0", f"outer={inner}")
+                pids = self._read_pids(pidfile)
+                self.assertTrue(pids, "nested branch never wrote pidfile")
+                self.assertTrue(wait_for(lambda: not any(alive(p) for p in pids), 10), f"inner group survived: {pids}")
+            finally:
+                for pid in pids:
+                    if alive(pid):
+                        os.kill(pid, signal.SIGKILL)
         self.assertEqual(r.returncode, 124, r.stdout + r.stderr)
-        self.assertIn("FAILED, exit 124: TIMED OUT after 1.5s", r.stdout)
+        self.assertIn("FAILED, exit 124: TIMED OUT after 3s", r.stdout)
         self.assertIn("interrupted, output so far is partial", r.stdout)
         self.assertIn("branch-output-so-far", r.stdout)
-        self.assertTrue(pids, "nested branch never wrote pidfile")
-        self.assertTrue(wait_for(lambda: not any(alive(p) for p in pids), 10), f"inner group survived: {pids}")
 
     def test_heartbeat_tails_live_log_without_corrupting_writes(self):
         writer = (

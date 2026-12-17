@@ -347,6 +347,14 @@ gh api repos/plyn-tv/plyn/releases/tags/vX.Y.Z --jq '.assets[]|"\(.name) \(.uplo
 An audit whose generated block is still the template's placeholder means the release did not go
 through `release.yml`, which is the same defect as v0.2.1 wearing different clothes.
 
+**Confirm the static update feed refreshed.** `release.yml`'s `pages` job dispatches `pages.yml`
+on `main` (`docs/update-check.md`); once `pages.yml` finishes, verify that the published feed shows
+the new stable release version:
+
+```sh
+curl -fsS https://plyn.tv/releases/latest.json
+```
+
 ### 6. Install it the way a user would
 
 Deploying over ssh does not exercise the package. Install the real `.ipk` — this is how two

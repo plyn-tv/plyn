@@ -191,12 +191,11 @@ fn persist_for_epoch(
         }
         let path = dir.join(STATE_FILE_NAME);
         if install_files::write_atomic(dir, &path, bytes).is_ok() {
-            // Remove any writable stale copy in other candidate dirs so reads stay aligned.
-            for (other_idx, other_dir) in dirs.iter().enumerate() {
-                if other_idx != idx {
-                    install_files::delete_if_trusted(other_dir, &other_dir.join(STATE_FILE_NAME));
-                    install_files::delete_if_trusted(other_dir, &other_dir.join(STATE_TEMP_FILE_NAME));
-                }
+            // Clean up lower-priority fallback copies after a higher-priority write, while never
+            // deleting earlier persistent state when falling back to lower-priority/temporary dirs.
+            for other_dir in &dirs[idx + 1..] {
+                install_files::delete_if_trusted(other_dir, &other_dir.join(STATE_FILE_NAME));
+                install_files::delete_if_trusted(other_dir, &other_dir.join(STATE_TEMP_FILE_NAME));
             }
             return Some(idx);
         }
@@ -502,6 +501,7 @@ impl UpdateDriver {
         if self.disabled {
             return;
         }
+        let mut newest_toast: Option<AppVersion> = None;
         for eff in fx {
             match eff {
                 UpdateEffect::Load => {
@@ -534,10 +534,13 @@ impl UpdateDriver {
                     self.persist_slots.push_back((tag, slot));
                 }
                 UpdateEffect::Toast { latest } => {
-                    let msg = plx_os::i18n::msg::update_toast(&latest.to_string());
-                    (self.toast)(&msg);
+                    newest_toast = Some(newest_toast.map_or(latest, |prev| prev.max(latest)));
                 }
             }
+        }
+        if let Some(latest) = newest_toast {
+            let msg = plx_os::i18n::msg::update_toast(&latest.to_string());
+            (self.toast)(&msg);
         }
     }
 
@@ -888,6 +891,94 @@ mod tests {
         // Once back in main UI with playing=false, the deferred toast fires once.
         driver.pump(48, Some(1_700_000_002), true, false);
         assert_eq!(take_toasts().len(), 1);
+    }
+
+    #[test]
+    fn fallback_save_preserves_earlier_persistent_copy_and_primary_save_cleans_later_fallback() {
+        let _serial = plx_base::testlock::serial();
+        let root = TempRoot::new("preserve_persistent");
+        let dir1 = root.0.join("persistent");
+        let dir2 = root.0.join("temp");
+        std::fs::create_dir_all(&dir1).unwrap();
+        let saved1 = Stored {
+            enabled: false,
+            ..Stored::default()
+        };
+        std::fs::write(dir1.join(STATE_FILE_NAME), encode_with_seq(&saved1, 1)).unwrap();
+
+        // Block dir1 atomic writes while leaving dir1 itself deletable if cleanup ever tried.
+        let dir1_tmp = dir1.join(STATE_TEMP_FILE_NAME);
+        std::fs::create_dir_all(dir1_tmp.join("keep")).unwrap();
+        let epoch = Arc::new(AtomicU64::new(0));
+        let expected = epoch.load(Ordering::Acquire);
+        let dirs = vec![dir1.clone(), dir2.clone()];
+        let saved2 = Stored {
+            enabled: false,
+            checked_at_s: Some(1_700_000_000),
+            ..Stored::default()
+        };
+        assert_eq!(
+            persist_for_epoch(&dirs, &encode_with_seq(&saved2, 2), &epoch, expected),
+            Some(1),
+            "falls back to dir2"
+        );
+        assert!(
+            dir1.join(STATE_FILE_NAME).exists(),
+            "falling back to temporary dir2 must preserve dir1 persistent copy across reboots"
+        );
+        assert!(dir2.join(STATE_FILE_NAME).exists());
+
+        // When primary dir1 recovers later, saving to dir1 cleans up the stale fallback in dir2.
+        std::fs::remove_dir_all(&dir1_tmp).unwrap();
+        assert_eq!(
+            persist_for_epoch(&dirs, &encode_with_seq(&saved2, 3), &epoch, expected),
+            Some(0)
+        );
+        assert!(dir1.join(STATE_FILE_NAME).exists());
+        assert!(!dir2.join(STATE_FILE_NAME).exists());
+    }
+
+    #[test]
+    fn cached_offer_and_newer_fetch_entering_main_ui_deliver_only_newest_toast() {
+        let _serial = plx_base::testlock::serial();
+        let _en = plx_os::i18n::language_on_this_thread_for_test(plx_os::i18n::Preference::En);
+        let _ = take_toasts();
+        let root = TempRoot::new("coalesce_toast");
+        let dir = root.0.join("r1");
+        std::fs::create_dir_all(&dir).unwrap();
+        let cached = Stored {
+            enabled: true,
+            latest: Some(v("0.11.5")),
+            toasted: None,
+            ..Stored::default()
+        };
+        std::fs::write(dir.join(STATE_FILE_NAME), encode_with_seq(&cached, 1)).unwrap();
+
+        let init = Init {
+            current: v("0.11.0"),
+            policy: Policy {
+                checks: true,
+                endpoint: DEFAULT_ENDPOINT.to_owned(),
+            },
+        };
+        let mut driver = UpdateDriver::inline_for_test(
+            init,
+            vec![dir],
+            true,
+            get_new,
+            record_toast,
+        );
+        // Pump 1 off main UI: Loaded sees cached 0.11.5 and queues Fetch for 0.12.0.
+        driver.pump(16, Some(1_700_000_000), false, false);
+        assert_eq!(driver.fetch_slots.len(), 1);
+        assert!(take_toasts().is_empty());
+
+        // Pump 2 enters main UI on the exact frame Fetched(0.12.0) lands: only ONE toast for 0.12.0.
+        driver.pump(32, Some(1_700_000_001), true, false);
+        let toasts = take_toasts();
+        assert_eq!(toasts.len(), 1, "expected single coalesced toast, got {toasts:?}");
+        assert!(toasts[0].contains("0.12.0"), "expected newest version in toast: {toasts:?}");
+        assert!(!toasts[0].contains("0.11.5"), "stale cached version must not toast: {toasts:?}");
     }
 
     #[test]

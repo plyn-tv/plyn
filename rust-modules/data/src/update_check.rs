@@ -25,6 +25,9 @@ pub const BACKWARDS_CLOCK_SLACK_S: i64 = 5 * 60;
 pub const FEED_BYTE_LIMIT: usize = 4 * 1024;
 /// Maximum accepted local `update-check.json` file size (4 KiB).
 pub const STORED_BYTE_LIMIT: usize = 4 * 1024;
+/// Maximum accepted byte length of a sanitized `release_url`, guaranteeing every
+/// [`Stored::to_json`] encoding stays well within [`STORED_BYTE_LIMIT`].
+pub const RELEASE_URL_BYTE_LIMIT: usize = 512;
 
 /// Static boot configuration deciding whether this build checks and which endpoint it queries.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -144,7 +147,7 @@ impl Stored {
             enabled: self.enabled,
             checked_at_s: self.checked_at_s,
             latest: self.latest.map(|v| v.to_string()),
-            release_url: self.release_url.clone(),
+            release_url: self.release_url.as_deref().and_then(sanitize_release_url),
             toasted: self.toasted.map(|v| v.to_string()),
             seen: self.seen.map(|v| v.to_string()),
         };
@@ -196,10 +199,18 @@ impl Feed {
     }
 }
 
-/// Keep `url` iff it uses `https://`, has no control/whitespace characters, has no userinfo or
-/// explicit port, and points to exact host `plyn.tv` or `github.com`.
+/// Keep `url` iff it is printable ASCII without whitespace/quotes/backslashes, fits within
+/// [`RELEASE_URL_BYTE_LIMIT`], uses `https://` with no userinfo or explicit port, has no path
+/// traversal segments, and points either to `https://plyn.tv` (or any path on it) or to
+/// `https://github.com/plyn-tv/plyn/releases` (or a subpath under it).
 pub fn sanitize_release_url(url: &str) -> Option<String> {
-    if url.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) {
+    if url.len() > RELEASE_URL_BYTE_LIMIT {
+        return None;
+    }
+    if url
+        .bytes()
+        .any(|b| b <= 0x20 || b >= 0x7f || b == b'"' || b == b'\\')
+    {
         return None;
     }
     let rest = url.strip_prefix("https://")?;
@@ -209,11 +220,30 @@ pub fn sanitize_release_url(url: &str) -> Option<String> {
         return None;
     }
     let host = authority.to_ascii_lowercase();
-    if host == "plyn.tv" || host == "github.com" {
-        Some(url.to_owned())
-    } else {
-        None
+    let tail = &rest[authority_end..];
+    let path_end = tail.find(['?', '#']).unwrap_or(tail.len());
+    let path = &tail[..path_end];
+    let lower_path = path.to_ascii_lowercase();
+    if path.split('/').any(|seg| seg == "..")
+        || lower_path.contains("%2e")
+        || lower_path.contains("%2f")
+        || lower_path.contains("%5c")
+    {
+        return None;
     }
+    if host == "plyn.tv" {
+        if tail.is_empty() || tail.starts_with('/') {
+            return Some(url.to_owned());
+        }
+        return None;
+    }
+    if host == "github.com" {
+        if path == "/plyn-tv/plyn/releases" || path.starts_with("/plyn-tv/plyn/releases/") {
+            return Some(url.to_owned());
+        }
+        return None;
+    }
+    None
 }
 
 /// Reason a network attempt to fetch `latest.json` did not yield a [`FeedAnswer`].
@@ -296,10 +326,18 @@ pub enum UpdateEffect {
     Toast { latest: AppVersion },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Phase {
-    Loading,
-    Ready,
+    Loading {
+        pending_erased: bool,
+        pending_enabled: Option<bool>,
+    },
+    Ready {
+        stored: Stored,
+        in_flight_fetch: Option<u64>,
+        last_attempt_uptime_ms: Option<u64>,
+        last_attempt_s: Option<i64>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -307,16 +345,10 @@ struct State {
     current: AppVersion,
     policy: Policy,
     phase: Phase,
-    stored: Stored,
-    pending_erased: bool,
-    pending_enabled: Option<bool>,
     check_wanted: bool,
     main_ui_shown: bool,
     playing: bool,
     uptime_ms: u64,
-    last_attempt_uptime_ms: Option<u64>,
-    last_attempt_s: Option<i64>,
-    in_flight_fetch: Option<u64>,
     next_tag: u64,
     min_valid_tag: u64,
 }
@@ -359,33 +391,27 @@ fn is_due(
 }
 
 fn needs_toast(
-    phase: Phase,
     policy: &Policy,
     stored: &Stored,
     current: AppVersion,
     main_ui_shown: bool,
     playing: bool,
 ) -> Option<AppVersion> {
-    match phase {
-        Phase::Loading => None,
-        Phase::Ready => {
-            if !main_ui_shown || playing || !stored.enabled || !policy.checks {
-                return None;
-            }
-            let latest = stored.latest?;
-            if latest <= current {
-                return None;
-            }
-            let unseen = match stored.toasted {
-                Some(t) => t < latest,
-                None => true,
-            };
-            if unseen {
-                Some(latest)
-            } else {
-                None
-            }
-        }
+    if !main_ui_shown || playing || !stored.enabled || !policy.checks {
+        return None;
+    }
+    let latest = stored.latest?;
+    if latest <= current {
+        return None;
+    }
+    let unseen = match stored.toasted {
+        Some(t) => t < latest,
+        None => true,
+    };
+    if unseen {
+        Some(latest)
+    } else {
+        None
     }
 }
 
@@ -396,17 +422,14 @@ impl UpdateCheck {
             state: State {
                 current: init.current,
                 policy: init.policy,
-                phase: Phase::Loading,
-                stored: Stored::default(),
-                pending_erased: false,
-                pending_enabled: None,
+                phase: Phase::Loading {
+                    pending_erased: false,
+                    pending_enabled: None,
+                },
                 check_wanted: false,
                 main_ui_shown: false,
                 playing: false,
                 uptime_ms: 0,
-                last_attempt_uptime_ms: None,
-                last_attempt_s: None,
-                in_flight_fetch: None,
                 next_tag: 0,
                 min_valid_tag: 0,
             },
@@ -421,40 +444,42 @@ impl UpdateCheck {
 
     /// Whether disk state has finished loading.
     pub fn is_ready(&self) -> bool {
-        match self.state.phase {
-            Phase::Loading => false,
-            Phase::Ready => true,
+        match &self.state.phase {
+            Phase::Loading { .. } => false,
+            Phase::Ready { .. } => true,
         }
     }
 
     /// Effective enabled state of the user toggle (reflects pending overrides while loading).
     pub fn enabled(&self) -> bool {
-        match self.state.phase {
-            Phase::Loading => match self.state.pending_enabled {
-                Some(on) => on,
+        match &self.state.phase {
+            Phase::Loading {
+                pending_enabled, ..
+            } => match pending_enabled {
+                Some(on) => *on,
                 None => true,
             },
-            Phase::Ready => self.state.stored.enabled,
+            Phase::Ready { stored, .. } => stored.enabled,
         }
     }
 
     /// Active update offer, if loaded, enabled, allowed by build policy, and newer than `current`.
     pub fn offer(&self) -> Option<Offer> {
-        match self.state.phase {
-            Phase::Loading => None,
-            Phase::Ready => {
-                if !self.state.stored.enabled || !self.state.policy.checks {
+        match &self.state.phase {
+            Phase::Loading { .. } => None,
+            Phase::Ready { stored, .. } => {
+                if !stored.enabled || !self.state.policy.checks {
                     return None;
                 }
-                let latest = self.state.stored.latest?;
+                let latest = stored.latest?;
                 if latest <= self.state.current {
                     return None;
                 }
-                let dot = match self.state.stored.seen {
+                let dot = match stored.seen {
                     Some(seen) => seen < latest,
                     None => true,
                 };
-                let release_url = match &self.state.stored.release_url {
+                let release_url = match &stored.release_url {
                     Some(url) => Some(url.clone()),
                     None => None,
                 };
@@ -484,53 +509,72 @@ impl UpdateCheck {
             Event::MainUi { shown, playing } => {
                 self.state.main_ui_shown = shown;
                 self.state.playing = playing;
-                if let Some(latest) = needs_toast(
-                    self.state.phase,
-                    &self.state.policy,
-                    &self.state.stored,
-                    self.state.current,
-                    self.state.main_ui_shown,
-                    self.state.playing,
-                ) {
-                    self.state.stored.toasted = Some(latest);
-                    self.state.next_tag = self.state.next_tag.wrapping_add(1);
-                    let tag = self.state.next_tag;
-                    fx.push(UpdateEffect::Toast { latest });
-                    fx.push(UpdateEffect::Persist {
-                        tag,
-                        stored: self.state.stored.clone(),
-                    });
+                if let Phase::Ready {
+                    stored,
+                    in_flight_fetch,
+                    last_attempt_uptime_ms,
+                    last_attempt_s,
+                } = &self.state.phase
+                {
+                    if let Some(latest) = needs_toast(
+                        &self.state.policy,
+                        stored,
+                        self.state.current,
+                        self.state.main_ui_shown,
+                        self.state.playing,
+                    ) {
+                        let mut next_stored = stored.clone();
+                        next_stored.toasted = Some(latest);
+                        let in_flight = *in_flight_fetch;
+                        let last_up = *last_attempt_uptime_ms;
+                        let last_s = *last_attempt_s;
+                        self.state.next_tag = self.state.next_tag.wrapping_add(1);
+                        let tag = self.state.next_tag;
+                        fx.push(UpdateEffect::Toast { latest });
+                        fx.push(UpdateEffect::Persist {
+                            tag,
+                            stored: next_stored.clone(),
+                        });
+                        self.state.phase = Phase::Ready {
+                            stored: next_stored,
+                            in_flight_fetch: in_flight,
+                            last_attempt_uptime_ms: last_up,
+                            last_attempt_s: last_s,
+                        };
+                    }
                 }
             }
             Event::Loaded(disk) => {
-                if matches!(self.state.phase, Phase::Ready) {
-                    return;
-                }
-                let mut resolved = if self.state.pending_erased {
+                let (pending_erased, pending_enabled) = match &self.state.phase {
+                    Phase::Loading {
+                        pending_erased,
+                        pending_enabled,
+                    } => (*pending_erased, *pending_enabled),
+                    Phase::Ready { .. } => return,
+                };
+                let mut resolved = if pending_erased {
                     Stored::default()
                 } else {
-                    disk
+                    Stored {
+                        release_url: disk.release_url.as_deref().and_then(sanitize_release_url),
+                        ..disk
+                    }
                 };
                 let mut should_persist = false;
-                if let Some(en) = self.state.pending_enabled {
-                    if resolved.enabled != en || self.state.pending_erased {
+                if let Some(en) = pending_enabled {
+                    if resolved.enabled != en || pending_erased {
                         should_persist = true;
                     }
                     resolved.enabled = en;
                 }
-                self.state.stored = resolved;
-                self.state.phase = Phase::Ready;
-                self.state.pending_erased = false;
-                self.state.pending_enabled = None;
                 if let Some(latest) = needs_toast(
-                    self.state.phase,
                     &self.state.policy,
-                    &self.state.stored,
+                    &resolved,
                     self.state.current,
                     self.state.main_ui_shown,
                     self.state.playing,
                 ) {
-                    self.state.stored.toasted = Some(latest);
+                    resolved.toasted = Some(latest);
                     fx.push(UpdateEffect::Toast { latest });
                     should_persist = true;
                 }
@@ -539,30 +583,49 @@ impl UpdateCheck {
                     let tag = self.state.next_tag;
                     fx.push(UpdateEffect::Persist {
                         tag,
-                        stored: self.state.stored.clone(),
+                        stored: resolved.clone(),
                     });
                 }
+                self.state.phase = Phase::Ready {
+                    stored: resolved,
+                    in_flight_fetch: None,
+                    last_attempt_uptime_ms: None,
+                    last_attempt_s: None,
+                };
             }
             Event::Tick { dt_ms, now_s } => {
                 self.state.uptime_ms = self.state.uptime_ms.saturating_add(u64::from(dt_ms));
-                if matches!(self.state.phase, Phase::Ready) && self.state.check_wanted {
-                    self.state.check_wanted = false;
-                    if self.state.stored.enabled
+                if !self.state.check_wanted {
+                    return;
+                }
+                if let Phase::Ready {
+                    stored,
+                    in_flight_fetch,
+                    last_attempt_uptime_ms,
+                    last_attempt_s,
+                } = &self.state.phase
+                {
+                    let should_fetch = stored.enabled
                         && self.state.policy.checks
-                        && self.state.in_flight_fetch.is_none()
+                        && in_flight_fetch.is_none()
                         && is_due(
-                            &self.state.stored,
+                            stored,
                             self.state.uptime_ms,
-                            self.state.last_attempt_uptime_ms,
-                            self.state.last_attempt_s,
+                            *last_attempt_uptime_ms,
+                            *last_attempt_s,
                             now_s,
-                        )
-                    {
+                        );
+                    let next_stored = should_fetch.then(|| stored.clone());
+                    self.state.check_wanted = false;
+                    if let Some(next_stored) = next_stored {
                         self.state.next_tag = self.state.next_tag.wrapping_add(1);
                         let tag = self.state.next_tag;
-                        self.state.in_flight_fetch = Some(tag);
-                        self.state.last_attempt_uptime_ms = Some(self.state.uptime_ms);
-                        self.state.last_attempt_s = now_s;
+                        self.state.phase = Phase::Ready {
+                            stored: next_stored,
+                            in_flight_fetch: Some(tag),
+                            last_attempt_uptime_ms: Some(self.state.uptime_ms),
+                            last_attempt_s: now_s,
+                        };
                         fx.push(UpdateEffect::Fetch {
                             tag,
                             url: self.state.policy.endpoint.clone(),
@@ -571,29 +634,38 @@ impl UpdateCheck {
                 }
             }
             Event::Fetched { tag, now_s, result } => {
-                if !matches!(self.state.phase, Phase::Ready)
-                    || self.state.in_flight_fetch != Some(tag)
-                    || tag <= self.state.min_valid_tag
-                {
-                    return;
-                }
-                self.state.in_flight_fetch = None;
+                let (mut next_stored, last_up, mut next_last_s) = match &self.state.phase {
+                    Phase::Loading { .. } => return,
+                    Phase::Ready {
+                        stored,
+                        in_flight_fetch,
+                        last_attempt_uptime_ms,
+                        last_attempt_s,
+                    } => {
+                        if *in_flight_fetch != Some(tag) || tag <= self.state.min_valid_tag {
+                            return;
+                        }
+                        (stored.clone(), *last_attempt_uptime_ms, *last_attempt_s)
+                    }
+                };
                 let mut changed = false;
                 if let Some(t) = now_s {
-                    self.state.last_attempt_s = Some(t);
-                    if self.state.stored.checked_at_s != Some(t) {
-                        self.state.stored.checked_at_s = Some(t);
+                    next_last_s = Some(t);
+                    if next_stored.checked_at_s != Some(t) {
+                        next_stored.checked_at_s = Some(t);
                         changed = true;
                     }
                 }
                 match result {
                     Ok(FeedAnswer::Latest(feed)) => {
+                        let sanitized_url =
+                            feed.release_url.as_deref().and_then(sanitize_release_url);
                         if matches!(feed.version.pre, Pre::Release)
-                            && (self.state.stored.latest != Some(feed.version)
-                                || self.state.stored.release_url != feed.release_url)
+                            && (next_stored.latest != Some(feed.version)
+                                || next_stored.release_url != sanitized_url)
                         {
-                            self.state.stored.latest = Some(feed.version);
-                            self.state.stored.release_url = feed.release_url;
+                            next_stored.latest = Some(feed.version);
+                            next_stored.release_url = sanitized_url;
                             changed = true;
                         }
                     }
@@ -605,14 +677,13 @@ impl UpdateCheck {
                     ) => {}
                 }
                 if let Some(latest) = needs_toast(
-                    self.state.phase,
                     &self.state.policy,
-                    &self.state.stored,
+                    &next_stored,
                     self.state.current,
                     self.state.main_ui_shown,
                     self.state.playing,
                 ) {
-                    self.state.stored.toasted = Some(latest);
+                    next_stored.toasted = Some(latest);
                     fx.push(UpdateEffect::Toast { latest });
                     changed = true;
                 }
@@ -621,84 +692,131 @@ impl UpdateCheck {
                     let persist_tag = self.state.next_tag;
                     fx.push(UpdateEffect::Persist {
                         tag: persist_tag,
-                        stored: self.state.stored.clone(),
+                        stored: next_stored.clone(),
                     });
                 }
+                self.state.phase = Phase::Ready {
+                    stored: next_stored,
+                    in_flight_fetch: None,
+                    last_attempt_uptime_ms: last_up,
+                    last_attempt_s: next_last_s,
+                };
             }
             Event::MenuShown => {
-                if !matches!(self.state.phase, Phase::Ready)
-                    || !self.state.stored.enabled
-                    || !self.state.policy.checks
-                {
+                if !self.state.policy.checks {
                     return;
                 }
-                let Some(latest) = self.state.stored.latest else {
-                    return;
+                let (next_stored, in_flight, last_up, last_s) = match &self.state.phase {
+                    Phase::Loading { .. } => return,
+                    Phase::Ready {
+                        stored,
+                        in_flight_fetch,
+                        last_attempt_uptime_ms,
+                        last_attempt_s,
+                    } => {
+                        if !stored.enabled {
+                            return;
+                        }
+                        let Some(latest) = stored.latest else {
+                            return;
+                        };
+                        if latest <= self.state.current {
+                            return;
+                        }
+                        let unseen = match stored.seen {
+                            Some(seen) => seen < latest,
+                            None => true,
+                        };
+                        if !unseen {
+                            return;
+                        }
+                        let mut next = stored.clone();
+                        next.seen = Some(latest);
+                        (next, *in_flight_fetch, *last_attempt_uptime_ms, *last_attempt_s)
+                    }
                 };
-                if latest <= self.state.current {
-                    return;
-                }
-                let unseen = match self.state.stored.seen {
-                    Some(seen) => seen < latest,
-                    None => true,
+                self.state.next_tag = self.state.next_tag.wrapping_add(1);
+                let tag = self.state.next_tag;
+                fx.push(UpdateEffect::Persist {
+                    tag,
+                    stored: next_stored.clone(),
+                });
+                self.state.phase = Phase::Ready {
+                    stored: next_stored,
+                    in_flight_fetch: in_flight,
+                    last_attempt_uptime_ms: last_up,
+                    last_attempt_s: last_s,
                 };
-                if unseen {
-                    self.state.stored.seen = Some(latest);
-                    self.state.next_tag = self.state.next_tag.wrapping_add(1);
-                    let tag = self.state.next_tag;
-                    fx.push(UpdateEffect::Persist {
-                        tag,
-                        stored: self.state.stored.clone(),
-                    });
-                }
             }
-            Event::Enabled(on) => match self.state.phase {
-                Phase::Loading => {
-                    self.state.pending_enabled = Some(on);
+            Event::Enabled(on) => match &self.state.phase {
+                Phase::Loading { pending_erased, .. } => {
+                    let erased = *pending_erased;
+                    self.state.phase = Phase::Loading {
+                        pending_erased: erased,
+                        pending_enabled: Some(on),
+                    };
                 }
-                Phase::Ready => {
-                    if self.state.stored.enabled == on {
+                Phase::Ready {
+                    stored,
+                    in_flight_fetch,
+                    last_attempt_uptime_ms,
+                    last_attempt_s,
+                } => {
+                    if stored.enabled == on {
                         return;
                     }
-                    self.state.stored.enabled = on;
-                    if !on {
-                        self.state.in_flight_fetch = None;
+                    let mut next_stored = stored.clone();
+                    next_stored.enabled = on;
+                    let last_up = *last_attempt_uptime_ms;
+                    let last_s = *last_attempt_s;
+                    let next_in_flight = if !on {
                         self.state.min_valid_tag = self.state.next_tag;
                         self.state.check_wanted = false;
+                        None
                     } else {
                         self.state.check_wanted = true;
                         if let Some(latest) = needs_toast(
-                            self.state.phase,
                             &self.state.policy,
-                            &self.state.stored,
+                            &next_stored,
                             self.state.current,
                             self.state.main_ui_shown,
                             self.state.playing,
                         ) {
-                            self.state.stored.toasted = Some(latest);
+                            next_stored.toasted = Some(latest);
                             fx.push(UpdateEffect::Toast { latest });
                         }
-                    }
+                        *in_flight_fetch
+                    };
                     self.state.next_tag = self.state.next_tag.wrapping_add(1);
                     let tag = self.state.next_tag;
                     fx.push(UpdateEffect::Persist {
                         tag,
-                        stored: self.state.stored.clone(),
+                        stored: next_stored.clone(),
                     });
+                    self.state.phase = Phase::Ready {
+                        stored: next_stored,
+                        in_flight_fetch: next_in_flight,
+                        last_attempt_uptime_ms: last_up,
+                        last_attempt_s: last_s,
+                    };
                 }
             },
-            Event::Erased => match self.state.phase {
-                Phase::Loading => {
-                    self.state.pending_erased = true;
-                    self.state.pending_enabled = None;
+            Event::Erased => match &self.state.phase {
+                Phase::Loading { .. } => {
+                    self.state.phase = Phase::Loading {
+                        pending_erased: true,
+                        pending_enabled: None,
+                    };
                     self.state.check_wanted = false;
                 }
-                Phase::Ready => {
-                    self.state.stored = Stored::default();
-                    self.state.in_flight_fetch = None;
+                Phase::Ready { .. } => {
+                    self.state.phase = Phase::Ready {
+                        stored: Stored::default(),
+                        in_flight_fetch: None,
+                        last_attempt_uptime_ms: None,
+                        last_attempt_s: None,
+                    };
                     self.state.min_valid_tag = self.state.next_tag;
-                    self.state.last_attempt_uptime_ms = None;
-                    self.state.last_attempt_s = None;
                     self.state.check_wanted = false;
                 }
             },
@@ -846,7 +964,9 @@ mod tests {
         assert_eq!(Feed::parse(&too_big), None);
 
         for good in [
+            "https://plyn.tv",
             "https://plyn.tv/install/",
+            "https://github.com/plyn-tv/plyn/releases",
             "https://github.com/plyn-tv/plyn/releases/tag/v0.11.0",
         ] {
             assert_eq!(sanitize_release_url(good), Some(good.to_owned()), "{good}");
@@ -856,12 +976,67 @@ mod tests {
             "https://evil-plyn.tv/",
             "https://plyn.tv.evil.com/",
             "https://plyn.tv@evil.com/",
-            "https://github.com:8443/plyn",
+            "https://github.com:8443/plyn-tv/plyn/releases/tag/v0.11.0",
+            "https://github.com/other/repo/releases/tag/v1.0.0",
+            "https://github.com/plyn-tv/plyn/issues/1",
+            "https://github.com/plyn-tv/plyn/releases-evil/v1.0.0",
+            "https://github.com/plyn-tv/plyn/releases/../other",
+            "https://github.com/plyn-tv/plyn/releases/%2e%2e/other",
             "https://plyn.tv/install\n",
             "https://plyn.tv/install path",
+            "https://plyn.tv/install\"quote",
         ] {
             assert_eq!(sanitize_release_url(rejected), None, "{rejected}");
         }
+
+        // Oversized URL inside an otherwise valid <= 4 KiB feed is dropped so Stored::to_json
+        // can never exceed STORED_BYTE_LIMIT and wipe saved preferences on reload.
+        let huge_url = format!("https://plyn.tv/{}", "a".repeat(4_000));
+        let huge_feed = format!(r#"{{"schema":1,"version":"0.11.0","release_url":"{huge_url}"}}"#);
+        assert!(huge_feed.len() <= FEED_BYTE_LIMIT);
+        assert_eq!(
+            Feed::parse(huge_feed.as_bytes()),
+            Some(FeedAnswer::Latest(Feed {
+                version: v("0.11.0"),
+                release_url: None,
+            }))
+        );
+
+        let max_url = format!(
+            "https://plyn.tv/{}",
+            "a".repeat(RELEASE_URL_BYTE_LIMIT - "https://plyn.tv/".len())
+        );
+        assert_eq!(max_url.len(), RELEASE_URL_BYTE_LIMIT);
+        assert_eq!(sanitize_release_url(&max_url), Some(max_url.clone()));
+        let over_max_url = format!("{max_url}a");
+        assert_eq!(sanitize_release_url(&over_max_url), None);
+
+        let full_stored = Stored {
+            enabled: false,
+            checked_at_s: Some(1_765_000_000),
+            latest: Some(v("0.11.0")),
+            release_url: Some(max_url),
+            toasted: Some(v("0.11.0")),
+            seen: Some(v("0.11.0")),
+        };
+        let encoded = full_stored.to_json();
+        assert!(encoded.len() <= STORED_BYTE_LIMIT);
+        assert_eq!(Stored::from_json(&encoded), full_stored);
+
+        // Even an unsanitized huge URL on Stored::to_json is dropped instead of breaking reload.
+        let bad_stored = Stored {
+            enabled: false,
+            checked_at_s: Some(1_765_000_000),
+            latest: Some(v("0.11.0")),
+            release_url: Some(huge_url),
+            toasted: Some(v("0.11.0")),
+            seen: Some(v("0.11.0")),
+        };
+        let encoded_bad = bad_stored.to_json();
+        assert!(encoded_bad.len() <= STORED_BYTE_LIMIT);
+        let decoded_bad = Stored::from_json(&encoded_bad);
+        assert!(!decoded_bad.enabled);
+        assert_eq!(decoded_bad.release_url, None);
     }
 
     #[test]

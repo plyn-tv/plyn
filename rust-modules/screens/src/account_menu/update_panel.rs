@@ -23,9 +23,6 @@ use plx_ui::{Painter, Rect};
 
 use crate::registry::ScreenInputsLike;
 
-/// Fallback install guide URL when a feed offer carries no validated `release_url`.
-pub const FALLBACK_INSTALL_URL: &str = "https://plyn.tv/install/";
-
 /// Canonical shape for [`UpdatePanelScreen`]. The screen holds no persisted interactive cursor.
 pub const SHAPE: &str = "UpdatePanel{}";
 
@@ -44,11 +41,6 @@ const G_BODY: f32 = 16.0;
 const G_QR: f32 = 24.0;
 const G_RULE: f32 = 28.0;
 const G_FOOTER: f32 = 24.0;
-
-/// Resolve the release/install URL presented by [`UpdatePanelScreen`].
-pub fn target_url(offer: &Offer) -> &str {
-    offer.release_url.as_deref().unwrap_or(FALLBACK_INSTALL_URL)
-}
 
 fn display_address(url: &str) -> &str {
     url.strip_prefix("https://").unwrap_or(url)
@@ -116,7 +108,7 @@ pub fn panel_rect(content_h: f32) -> Rect {
 }
 
 fn measure_panel(offer: &Offer, measure: &dyn Measure) -> (Stack, String, String, QrLinkLayout) {
-    let url = target_url(offer);
+    let url = offer.url_or_fallback();
     let addr = display_address(url);
     let versions_text =
         plx_os::i18n::msg::update_panel_versions(&offer.current.to_string(), &offer.latest.to_string());
@@ -145,6 +137,7 @@ fn measure_panel(offer: &Offer, measure: &dyn Measure) -> (Stack, String, String
 /// Modal `Style::Alert` sheet displaying update instructions and a QR link.
 pub struct UpdatePanelScreen {
     entry: EntryId,
+    last_offer: Option<Offer>,
     qr: Option<(String, QrCode)>,
     dismiss_requested: bool,
 }
@@ -153,9 +146,20 @@ impl UpdatePanelScreen {
     pub fn new(entry: EntryId) -> Self {
         Self {
             entry,
+            last_offer: None,
             qr: None,
             dismiss_requested: false,
         }
+    }
+
+    fn current_offer(&mut self, live: Option<&Offer>) -> Option<Offer> {
+        if let Some(offer) = live {
+            if self.last_offer.as_ref() != Some(offer) {
+                self.last_offer = Some(offer.clone());
+            }
+            return Some(offer.clone());
+        }
+        self.last_offer.clone()
     }
 
     fn ensure_qr(&mut self, url: &str) {
@@ -170,6 +174,9 @@ impl<H: crate::registry::AppLike + ScreenInputsLike> Machine<H> for UpdatePanelS
     type Ev = ScreenEvent<H>;
 
     fn step(&mut self, ev: &Self::Ev, cx: &Cx<'_, H>, fx: &mut Effects<'_, H>) -> Handled {
+        if let Some(offer) = H::screen_inputs(cx).update.offer.as_ref() {
+            self.current_offer(Some(offer));
+        }
         match ev {
             ScreenEvent::Tick(_) => {
                 if !self.dismiss_requested && H::screen_inputs(cx).update.offer.is_none() {
@@ -240,10 +247,10 @@ impl<H: crate::registry::AppLike + ScreenInputsLike> Screen<H> for UpdatePanelSc
         None
     }
     fn prepare(&mut self, _b: &mut plx_ui::frame::Budget, cx: &Cx<'_, H>) {
-        let Some(offer) = H::screen_inputs(cx).update.offer.as_ref() else {
+        let Some(offer) = self.current_offer(H::screen_inputs(cx).update.offer.as_ref()) else {
             return;
         };
-        let url = target_url(offer);
+        let url = offer.url_or_fallback();
         self.ensure_qr(url);
         let addr = display_address(url);
         let layout = QrLink::new(plx_os::i18n::msg::update_panel_qr_caption(), addr)
@@ -256,10 +263,10 @@ impl<H: crate::registry::AppLike + ScreenInputsLike> Screen<H> for UpdatePanelSc
         plx_ui::screen::Scrim::dim(theme::underlay::DIM_PANEL)
     }
     fn draw(&mut self, f: &mut plx_ui::screen::DrawFrame<'_, '_, H>) {
-        let Some(offer) = H::screen_inputs(f.cx).update.offer.clone() else {
+        let Some(offer) = self.current_offer(H::screen_inputs(f.cx).update.offer.as_ref()) else {
             return;
         };
-        let url = target_url(&offer);
+        let url = offer.url_or_fallback();
         self.ensure_qr(url);
 
         let appear = f.page_alpha;
@@ -530,8 +537,9 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn disappearing_offer_dismisses_the_panel_on_tick() {
-        let with_offer = inputs_with_offer(Some(sample_offer(None)));
+    fn disappearing_offer_dismisses_the_panel_and_retains_last_offer_for_fade() {
+        let offer = sample_offer(None);
+        let with_offer = inputs_with_offer(Some(offer.clone()));
         let no_offer = inputs_with_offer(None);
         let mut panel = UpdatePanelScreen::new(ENTRY);
 
@@ -540,20 +548,32 @@ pub(crate) mod tests {
 
         let (out, _) = step_panel(&mut panel, &no_offer, ScreenEvent::Tick(Tick::default()));
         assert!(dismissed(&out), "disappearing offer dismisses panel");
+        assert_eq!(
+            panel.current_offer(None).as_ref(),
+            Some(&offer),
+            "closing fade retains last seen offer after live offer clears"
+        );
 
         let (out, _) = step_panel(&mut panel, &no_offer, ScreenEvent::Tick(Tick::default()));
         assert!(out.is_empty(), "dismiss is emitted once");
     }
 
     #[test]
-    fn target_url_prefers_release_url_and_falls_back_to_install_page() {
+    fn panel_uses_offer_url_or_fallback_for_display_address() {
         let with_url = sample_offer(Some("https://github.com/plyn-tv/plyn/releases/tag/v0.12.0"));
         assert_eq!(
-            target_url(&with_url),
-            "https://github.com/plyn-tv/plyn/releases/tag/v0.12.0"
+            display_address(with_url.url_or_fallback()),
+            "github.com/plyn-tv/plyn/releases/tag/v0.12.0"
         );
         let without_url = sample_offer(None);
-        assert_eq!(target_url(&without_url), FALLBACK_INSTALL_URL);
+        assert_eq!(
+            without_url.url_or_fallback(),
+            plx_data::update_check::FALLBACK_RELEASE_URL
+        );
+        assert_eq!(
+            display_address(without_url.url_or_fallback()),
+            display_address(plx_data::update_check::FALLBACK_RELEASE_URL)
+        );
     }
 
     #[test]

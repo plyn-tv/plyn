@@ -268,18 +268,23 @@ pub(crate) struct UpdateDriver {
 }
 
 impl UpdateDriver {
-    /// Production driver: reads boot version and dev policy, starts async `Load`, and latches `Booted`.
-    pub(crate) fn live() -> Self {
-        let raw_version = plx_plex::plex::identity::version();
+    fn boot_init_and_offered(raw_version: &str, is_store: bool, dev_feed: Option<&str>) -> (Init, bool) {
         let parsed = AppVersion::parse(raw_version);
-        let is_store = plx_base::paths::is_store_install();
-        let dev_feed = read_feed_trigger();
-        let policy = policy_for(parsed, is_store, dev_feed.as_deref());
+        let policy = policy_for(parsed, is_store, dev_feed);
+        let offered = policy.checks;
         let init = Init {
             current: parsed.unwrap_or_else(fallback_dev_version),
             policy,
         };
-        let offered = !is_store;
+        (init, offered)
+    }
+
+    /// Production driver: reads boot version and dev policy, starts async `Load`, and latches `Booted`.
+    pub(crate) fn live() -> Self {
+        let raw_version = plx_plex::plex::identity::version();
+        let is_store = plx_base::paths::is_store_install();
+        let dev_feed = read_feed_trigger();
+        let (init, offered) = Self::boot_init_and_offered(raw_version, is_store, dev_feed.as_deref());
         let dirs = plx_base::paths::update_check_dirs();
         Self::start(init, dirs, offered, ExecMode::Worker, plx_net::net::https_get_public_bounded, deliver_toast_live)
     }
@@ -637,6 +642,13 @@ mod tests {
         let forced = policy_for(dev, false, Some("  http://127.0.0.1:8080/latest.json\n"));
         assert!(forced.checks);
         assert_eq!(forced.endpoint, "http://127.0.0.1:8080/latest.json");
+
+        assert!(UpdateDriver::boot_init_and_offered("0.10.0", false, None).1);
+        assert!(UpdateDriver::boot_init_and_offered("0.11.0-rc.1", false, None).1);
+        assert!(!UpdateDriver::boot_init_and_offered("0.11.0-nightly-20261217", false, None).1);
+        assert!(!UpdateDriver::boot_init_and_offered("0.11.0-dev", false, None).1);
+        assert!(!UpdateDriver::boot_init_and_offered("0.10.0", true, None).1);
+        assert!(UpdateDriver::boot_init_and_offered("0.11.0-dev", false, Some("http://127.0.0.1:8080/latest.json")).1);
     }
 
     #[test]

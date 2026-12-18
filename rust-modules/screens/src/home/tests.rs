@@ -5473,6 +5473,247 @@ fn home_pages_regular_and_continue_watching_shelves_when_livetv_with_shelf_has_n
 }
 
 #[test]
+fn home_continue_watching_22_card_grouped_deck_does_not_oscillate_between_after_and_before() {
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let _guard = plx_base::testlock::serial();
+    if !plx_net::net::global_init() { return; }
+    plx_plex::plex::reset_servers_for_test();
+
+    // 3 servers matching #1440: 24 raw cards collapse via duplicate shows to 22 grouped cards in
+    // window 0 (0..24 raw, offset=0, more=true) and window 1 (12..36 raw, offset=12, more=true).
+    let show_guid = |show: usize| format!("plex://show/{}", format!("{show:02x}").repeat(12));
+    let ep = |rk: String, show: usize, viewed: i64| serde_json::json!({
+        "ratingKey": rk, "type": "episode", "title": format!("Ep {rk}"),
+        "thumb": "/still", "grandparentThumb": "/poster", "lastViewedAt": viewed,
+        "grandparentRatingKey": format!("show{show}"), "grandparentTitle": format!("Show {show}"),
+        "grandparentGuid": show_guid(show), "parentIndex": 1, "index": 1,
+        "Media": [{"videoCodec": "h264", "Part": [{"key": format!("/library/parts/{rk}/file.mkv")}]}]
+    });
+    let s0: Vec<serde_json::Value> = (0..36).map(|i| ep(format!("s0-{i}"), i, 9000 - i as i64 * 20)).collect();
+    let s1: Vec<serde_json::Value> = vec![
+        ep("s1-20".into(), 20, 8595),
+        ep("s1-21".into(), 21, 8575),
+        ep("s1-36".into(), 36, 8200),
+        ep("s1-37".into(), 37, 8180),
+        ep("s1-38".into(), 38, 8160),
+        ep("s1-39".into(), 39, 8140),
+    ];
+    let s2: Vec<serde_json::Value> = vec![
+        ep("s2-24".into(), 24, 8515),
+        ep("s2-25".into(), 25, 8495),
+    ];
+
+    struct ServerGuard {
+        port: i32,
+        stop: Arc<AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+    impl Drop for ServerGuard {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(t) = self.thread.take() { let _ = t.join(); }
+        }
+    }
+    let spawn_pms = |items: Vec<serde_json::Value>| -> ServerGuard {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = i32::from(listener.local_addr().unwrap().port());
+        let stop = Arc::new(AtomicBool::new(false));
+        let quit = Arc::clone(&stop);
+        let thread = std::thread::spawn(move || {
+            let mut handlers = Vec::new();
+            while !quit.load(Ordering::Acquire) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    continue;
+                };
+                let items = items.clone();
+                handlers.push(std::thread::spawn(move || {
+                    let _ = stream.set_nonblocking(false);
+                    let mut head = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match stream.read(&mut chunk) { Ok(0) | Err(_) => return, Ok(n) => head.extend_from_slice(&chunk[..n]) }
+                    }
+                    let line = String::from_utf8_lossy(&head);
+                    let target = line.split_whitespace().nth(1).unwrap_or("");
+                    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+                    let param = |name: &str| query.split('&').find_map(|p| p.strip_prefix(name)?.strip_prefix('='))
+                        .and_then(|v| v.parse::<usize>().ok());
+                    let body = if path == "/hubs/continueWatching" {
+                        let first: Vec<_> = items.iter().take(12).cloned().collect();
+                        serde_json::json!({"MediaContainer": {"Hub": [{"hubIdentifier": "continueWatching",
+                            "more": items.len() > 12, "totalSize": items.len(), "Metadata": first}]}})
+                    } else if path == "/hubs/continueWatching/items" {
+                        let start = param("X-Plex-Container-Start").unwrap_or(0);
+                        let size = param("X-Plex-Container-Size").unwrap_or(items.len());
+                        let page: Vec<_> = items.iter().skip(start).take(size).cloned().collect();
+                        serde_json::json!({"MediaContainer": {"offset": start, "size": page.len(),
+                            "totalSize": items.len(), "Metadata": page}})
+                    } else {
+                        serde_json::json!({"MediaContainer": {"Hub": []}})
+                    }.to_string();
+                    let reply = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    let _ = stream.write_all(reply.as_bytes());
+                }));
+            }
+            for h in handlers { let _ = h.join(); }
+        });
+        ServerGuard { port, stop, thread: Some(thread) }
+    };
+
+    let _srv = [spawn_pms(s0), spawn_pms(s1), spawn_pms(s2)];
+    for (i, srv) in _srv.iter().enumerate() {
+        let sid = plx_plex::plex::register_for_test(&format!("cw-{i}"), "127.0.0.1", srv.port, "synthetic", "t");
+        plx_plex::plex::client_for(sid).unwrap().set_link(plx_plex::plex::probe::Location::Local);
+    }
+
+    let mut store = plx_data::stores::hubs::HubsStore::default();
+    let run_jobs = |store: &mut plx_data::stores::hubs::HubsStore, cmd: Option<HubsCmd>| {
+        if let Some(cmd) = cmd {
+            let _ = store.run(cmd);
+        }
+        for job in store.take_jobs() {
+            let plx_data::stores::StoreJob::Hubs(job, port) = job else { unreachable!() };
+            let client = plx_plex::plex::client_for(job.req.server().0).unwrap();
+            assert!(plx_data::pms::launch_hubs_job(job, port, client, |work| {
+                std::thread::spawn(work);
+                true
+            }));
+        }
+        let started = std::time::Instant::now();
+        loop {
+            let landings = store.take_results();
+            if landings.is_empty() && !store.owed() {
+                break;
+            }
+            assert!(started.elapsed() < std::time::Duration::from_secs(10));
+            for landing in landings {
+                let adapter = store.adapter();
+                let _ = plx_data::pms::land(store.state_mut(), &adapter, &landing);
+                for job in store.take_jobs() {
+                    let plx_data::stores::StoreJob::Hubs(job, port) = job else { unreachable!() };
+                    let client = plx_plex::plex::client_for(job.req.server().0).unwrap();
+                    assert!(plx_data::pms::launch_hubs_job(job, port, client, |work| {
+                        std::thread::spawn(work);
+                        true
+                    }));
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    };
+    run_jobs(&mut store, Some(HubsCmd::RefetchHubs));
+
+    let emitted_pages = |out: &[Stamped<TestHost>]| -> Vec<HubsCmd> {
+        out.iter().filter_map(|fx| match &fx.fx {
+            Fx::App(AppFx::Store(StoreId::Hubs, StoreCmd::Hubs(cmd @ HubsCmd::Page { .. }))) => Some(cmd.clone()),
+            _ => None,
+        }).collect()
+    };
+
+    let mut snap = store.snapshot();
+    {
+        let cw = snap.view().hub(0).unwrap();
+        assert_eq!(cw.items.len(), 22, "3-server CW collapsed to 22 cards");
+        assert_eq!(cw.offset, 0);
+        assert!(cw.more);
+    }
+
+    let mut s = screen(snap.view());
+    s.snap.pos = 1.0;
+    s.snap_target = 1.0;
+    s.layout_grid();
+    let start_focus = FocusKey { entry: s.entry, elem: s.rows[0].elems[15] };
+    pop_card(&mut s, snap.view(), start_focus, 10);
+    let mut focus = FocusKey { entry: s.entry, elem: s.rows[0].elems[17] };
+    step(&mut s, snap.view(), Some(focus), &ScreenEvent::FocusMoved { from: Some(start_focus), to: focus, by: By::Dir });
+    // Tick at col 17 (`17 + 6 >= 22`) -> emits After.
+    let mut ms = 200u32;
+    let (_, out, _) = step(&mut s, snap.view(), Some(focus), &ScreenEvent::Tick(Tick { ms, dt_us: 16_667 }));
+    let pages = emitted_pages(&out);
+    assert_eq!(pages.len(), 1);
+    assert!(matches!(pages[0], HubsCmd::Page { before: false, .. }));
+
+    // Land After page -> window 1 has len <= 23, offset > 0, more = true, focused card moved to col < 6.
+    run_jobs(&mut store, Some(pages[0].clone()));
+    snap = store.snapshot();
+    {
+        let cw = snap.view().hub(0).unwrap();
+        assert!(cw.items.len() <= 23 && cw.offset > 0 && cw.more);
+    }
+    step(&mut s, snap.view(), Some(focus), &ScreenEvent::StoreChanged(StoreId::Hubs.ord(), snap.view().catalog_generation().raw()));
+    let col = s.item_col(0, focus.elem).expect("focused card remained in window 1");
+    assert!(col < 6, "premise: focused card landed inside leading zone at col={col}");
+
+    // Must NOT bounce to Before for 120 ticks (even after unrelated StoreChanged).
+    for f in 0..120 {
+        ms += 17;
+        if f == 30 {
+            step(&mut s, snap.view(), Some(focus), &ScreenEvent::StoreChanged(StoreId::Hubs.ord(), snap.view().catalog_generation().raw()));
+        }
+        let (_, out, _) = step(&mut s, snap.view(), Some(focus), &ScreenEvent::Tick(Tick { ms, dt_us: 16_667 }));
+        assert!(emitted_pages(&out).is_empty(), "frame {f}: must not bounce to Before: {:?}", emitted_pages(&out));
+    }
+
+    // Leaving Up to Hero while Continue Watching remains visible (ticks run while unfocused),
+    // then returning Down to the same landing card must keep Before suppressed.
+    let hero = FocusKey { entry: s.entry, elem: HERO_PLAY_ELEM };
+    step(&mut s, snap.view(), Some(hero), &ScreenEvent::FocusMoved { from: Some(focus), to: hero, by: By::Dir });
+    for f in 0..10 {
+        ms += 17;
+        let (_, out, _) = step(&mut s, snap.view(), Some(hero), &ScreenEvent::Tick(Tick { ms, dt_us: 16_667 }));
+        assert!(emitted_pages(&out).is_empty(), "hero frame {f}: must not ask while unfocused: {:?}", emitted_pages(&out));
+    }
+    step(&mut s, snap.view(), Some(focus), &ScreenEvent::FocusMoved { from: Some(hero), to: focus, by: By::Dir });
+    ms += 17;
+    let (_, out, _) = step(&mut s, snap.view(), Some(focus), &ScreenEvent::Tick(Tick { ms, dt_us: 16_667 }));
+    assert!(emitted_pages(&out).is_empty(), "returning Down to same card stays calm: {:?}", emitted_pages(&out));
+
+    // Deliberate Left (`col -> col - 1`) -> must emit Before.
+    let prev = focus;
+    focus = FocusKey { entry: s.entry, elem: s.rows[0].elems[col - 1] };
+    step(&mut s, snap.view(), Some(focus), &ScreenEvent::FocusMoved { from: Some(prev), to: focus, by: By::Dir });
+    ms += 17;
+    let (_, out, _) = step(&mut s, snap.view(), Some(focus), &ScreenEvent::Tick(Tick { ms, dt_us: 16_667 }));
+    let pages = emitted_pages(&out);
+    assert_eq!(pages.len(), 1);
+    assert!(matches!(pages[0], HubsCmd::Page { before: true, .. }));
+
+    // Land Before page -> back in window 0 (`offset == 0, len == 22, more == true`), card at col >= 16.
+    run_jobs(&mut store, Some(pages[0].clone()));
+    snap = store.snapshot();
+    {
+        let cw = snap.view().hub(0).unwrap();
+        assert_eq!((cw.items.len(), cw.offset, cw.more), (22, 0, true));
+    }
+    step(&mut s, snap.view(), Some(focus), &ScreenEvent::StoreChanged(StoreId::Hubs.ord(), snap.view().catalog_generation().raw()));
+    let back_col = s.item_col(0, focus.elem).expect("focused card remained in window 0");
+    assert!(back_col + 6 >= 22, "premise: focused card landed inside trailing zone at col={back_col}");
+
+    // Must NOT bounce back to After for 120 ticks.
+    for f in 0..120 {
+        ms += 17;
+        let (_, out, _) = step(&mut s, snap.view(), Some(focus), &ScreenEvent::Tick(Tick { ms, dt_us: 16_667 }));
+        assert!(emitted_pages(&out).is_empty(), "frame {f}: must not bounce back to After: {:?}", emitted_pages(&out));
+    }
+
+    // Deliberate Right (`back_col -> back_col + 1`) -> must emit After again.
+    let prev = focus;
+    focus = FocusKey { entry: s.entry, elem: s.rows[0].elems[back_col + 1] };
+    step(&mut s, snap.view(), Some(focus), &ScreenEvent::FocusMoved { from: Some(prev), to: focus, by: By::Dir });
+    ms += 17;
+    let (_, out, _) = step(&mut s, snap.view(), Some(focus), &ScreenEvent::Tick(Tick { ms, dt_us: 16_667 }));
+    let pages = emitted_pages(&out);
+    assert_eq!(pages.len(), 1);
+    assert!(matches!(pages[0], HubsCmd::Page { before: false, .. }));
+
+    let _ = store.run(HubsCmd::Reset);
+    plx_plex::plex::reset_servers_for_test();
+}
+
+#[test]
 fn livetv_store_change_does_not_reset_pending_pms_shelf_page_request() {
     let _guard = plx_base::testlock::serial();
     let mut state = plx_data::pms::PmsState::default();

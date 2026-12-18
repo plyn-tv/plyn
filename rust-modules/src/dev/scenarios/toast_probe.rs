@@ -6,7 +6,7 @@
 //! **Two attempts, each on its own log line, so a refusal is never silent:**
 //!
 //! 1. `toast-probe plain: …` — the plain anonymous call, `sourceId` set to this app's id.
-//! 2. `toast-probe as-app: …` — the same payload through `LSCallFromApplicationOneReply`.
+//! 2. `toast-probe as-app: …` — forwarded through `<app_id>.storage`'s named LS2 identity.
 //!
 //! Each line carries the service's whole reply (`reply=<json>`, a refusal's `errorText` included) or
 //! the bus failure's `stage`/`code`/`detail`. The attempts run on a worker, [`LEAD_IN`] after boot

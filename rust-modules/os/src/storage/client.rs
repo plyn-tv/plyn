@@ -304,6 +304,28 @@ pub fn clear_device_blob_with(transport: &mut dyn Transport) -> Result<(), Clien
     }
 }
 
+/// Ask the packaged `<app_id>.storage` service to deliver a system toast using its named LS2
+/// identity (returning the raw JSON reply from `com.webos.notification/createToast`).
+///
+/// Does not require `capabilities.db8` to be healthy so toast notices still surface if DB8 is
+/// unavailable.
+pub fn create_toast(message: &str) -> Result<String, ClientError> {
+    if message.trim().is_empty() || message.len() > wire::TOAST_MESSAGE_BYTES {
+        return Err(ClientError::Invalid);
+    }
+    match transact_inner(
+        Request::CreateToast {
+            message: message.to_owned(),
+        },
+        false,
+    )? {
+        Response::ToastReply { reply } if reply.len() <= wire::TOAST_REPLY_BYTES => Ok(reply),
+        Response::ToastReply { .. } => Err(ClientError::Corrupt),
+        Response::Error { code } => Err(error(code)),
+        _ => Err(ClientError::Protocol),
+    }
+}
+
 /// Stage B supplies the application resource adapter's nonblocking LS2 activation hint.
 /// An absent hint never becomes permission to load a legacy file.
 static ACTIVATION_HINT: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
@@ -343,7 +365,12 @@ fn activate(service: &str) -> failure::Detail {
 
 // The transport needs Linux (peer credentials, procfs); any other OS answers `Unsupported`.
 #[cfg(not(target_os = "linux"))]
-fn transact(_command: Request) -> Result<Response, ClientError> {
+fn transact(command: Request) -> Result<Response, ClientError> {
+    transact_inner(command, true)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn transact_inner(_command: Request, _require_db8: bool) -> Result<Response, ClientError> {
     let _block = plx_base::task::assert_may_block(const { &plx_base::task::BlockingLabel::new("storage helper transact") });
     failure::clear();
     let _report = TransactionReport::new();
@@ -414,6 +441,11 @@ static START_GATE: std::sync::Mutex<StartGate> = std::sync::Mutex::new(StartGate
 
 #[cfg(target_os = "linux")]
 fn transact(command: Request) -> Result<Response, ClientError> {
+    transact_inner(command, true)
+}
+
+#[cfg(target_os = "linux")]
+fn transact_inner(command: Request, require_db8: bool) -> Result<Response, ClientError> {
     let _block = plx_base::task::assert_may_block(const { &plx_base::task::BlockingLabel::new("storage helper transact") });
     failure::clear();
     let mut report = TransactionReport::new();
@@ -463,7 +495,7 @@ fn transact(command: Request) -> Result<Response, ClientError> {
                 _ => None,
             };
             // A matching Hello can report DB8 setup failure; it still proves the generation.
-            if let Err(error) = validate_hello(hello.clone(), &descriptor) {
+            if let Err(error) = validate_hello_for(hello.clone(), &descriptor, require_db8) {
                 read_helper_failure(&runtime_path(), generation, attempt.as_ref().map(|a| a.nonce()));
                 return Err(error);
             }
@@ -542,10 +574,19 @@ fn read_response(stream: &mut impl Read, root: &Path, generation: &str) -> Resul
 }
 
 fn validate_hello(response: Response, descriptor: &Descriptor) -> Result<(), ClientError> {
+    validate_hello_for(response, descriptor, true)
+}
+
+fn validate_hello_for(
+    response: Response,
+    descriptor: &Descriptor,
+    require_db8: bool,
+) -> Result<(), ClientError> {
     match response {
         Response::Hello { protocol, nonce, helper_generation, capabilities }
             if protocol == wire::PROTOCOL && nonce == descriptor.nonce
-                && helper_generation == descriptor.helper_generation && capabilities.db8 => Ok(()),
+                && helper_generation == descriptor.helper_generation
+                && (!require_db8 || capabilities.db8) => Ok(()),
         Response::Error { code } => {
             let error = failed(Stage::HelloRejected, None, classify_error(code));
             failure::update(|f| f.wire = Some(code));

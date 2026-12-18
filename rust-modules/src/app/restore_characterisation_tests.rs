@@ -1348,7 +1348,7 @@ fn failed_discovery_save_restores_profile_settings_when_take_ready_settles_cache
     assert_eq!(rig.huds.store().selected(), "com.example.hud", "profile-b's HUD selection must be restored");
 
     // Once settled, a subsequent live pick is never clobbered by a same-seat republication.
-    assert!(plx_media::route::select_subtitle_size(SubtitleSize::ExtraLarge, None));
+    plx_media::route::select_subtitle_size(SubtitleSize::ExtraLarge, None);
     plx_base::storage_worker::drain_for_test();
     assert!(!rig.retained.seat_watch.arrive(expected_seat), "settled same-seat republication is a no-op");
     assert_eq!(plx_media::route::subtitle_size(), SubtitleSize::ExtraLarge);

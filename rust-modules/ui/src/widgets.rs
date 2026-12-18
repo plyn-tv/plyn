@@ -3034,17 +3034,14 @@ pub const BAND_BADGE_OUT: f32 = 4.0;
 /// Measured from `ref-closed.png` / `ref-open.png`: `D_dot / D_avatar ≈ 0.213–0.223`
 /// (`12.8–13.4 px` at `CHIP_D = 60`).
 pub const NOTICE_DOT_D: f32 = 13.0;
-/// Radial padding of the dark knockout collar around [`notice_dot`] (`~6.9 px` in the reference
-/// mockup, `~3.3 px` at `CHIP_D = 60`), separating the white disc from both the avatar hairline
-/// border and the outer glass rim.
-pub const NOTICE_DOT_COLLAR_PAD: f32 = 3.0;
-/// Opacity of the dark knockout collar (`lum` drops from `148` to `52` across the bright glass rim
-/// in `ref-closed.png`, `1 - 52 / 148 ≈ 0.65`).
-const NOTICE_DOT_COLLAR_A: f32 = 0.65;
+/// Radial padding of the circular cutout around [`notice_dot`] (`~6.9 px` in the reference
+/// mockup, `~3.3 px` at `CHIP_D = 60`), punching through the avatar disc/hairline and (when closed)
+/// the outer glass rim to reveal what lies underneath.
+pub const NOTICE_DOT_CUTOUT_PAD: f32 = 3.0;
 /// Center offset of [`notice_dot`] from the circular avatar center, as fractions of avatar size
 /// (`+23.5, -21.5 px` at `CHIP_D = 60`, `r ≈ 31.85 px`, `θ ≈ 42.5°`), keeping the white disc flush
-/// with the outer glass rim (`38.35` vs `38.0`) while the dark collar straddles it (`41.35`).
-/// Aligns both the dot and collar to exact integer pixels on [`CHIP_FRAME`].
+/// with the outer glass rim (`38.35` vs `38.0`) while the cutout straddles it (`41.35`).
+/// Aligns both the dot and cutout to exact integer pixels on [`CHIP_FRAME`].
 const NOTICE_DOT_DX: f32 = 23.5 / CHIP_D;
 const NOTICE_DOT_DY: f32 = 21.5 / CHIP_D;
 
@@ -3068,34 +3065,57 @@ pub const fn notice_dot_rect(avatar: Rect) -> Rect {
     )
 }
 
-/// Geometry of the dark knockout collar drawn behind [`notice_dot`].
-pub const fn notice_dot_collar_rect(avatar: Rect) -> Rect {
+/// Geometry of the true circular cutout punched behind [`notice_dot`] through the avatar disc
+/// (and closed glass rim).
+pub const fn notice_dot_cutout_rect(avatar: Rect) -> Rect {
     let r = notice_dot_rect(avatar);
     Rect::new(
-        r.x - NOTICE_DOT_COLLAR_PAD,
-        r.y - NOTICE_DOT_COLLAR_PAD,
-        r.w + 2.0 * NOTICE_DOT_COLLAR_PAD,
-        r.h + 2.0 * NOTICE_DOT_COLLAR_PAD,
+        r.x - NOTICE_DOT_CUTOUT_PAD,
+        r.y - NOTICE_DOT_CUTOUT_PAD,
+        r.w + 2.0 * NOTICE_DOT_CUTOUT_PAD,
+        r.h + 2.0 * NOTICE_DOT_CUTOUT_PAD,
     )
 }
 
-/// Small white `ACCENT` disc with a translucent dark knockout collar on the upper-right glass rim
-/// of the profile chip.
+struct CutScope {
+    active: bool,
+    prev: Option<plx_gfx::gfx::RCut>,
+}
+
+impl CutScope {
+    fn enter(p: Painter, cut: Rect, strength: f32) -> Self {
+        if p.records() || strength <= 0.004 {
+            return Self { active: false, prev: None };
+        }
+        let prev = plx_gfx::gfx::rcut();
+        let m = p.place(cut);
+        plx_gfx::gfx::rcut_set(Some(plx_gfx::gfx::RCut {
+            cx: m.x + m.w * 0.5,
+            cy: m.y + m.h * 0.5,
+            radius: m.h * 0.5,
+            strength,
+        }));
+        Self { active: true, prev }
+    }
+}
+
+impl Drop for CutScope {
+    fn drop(&mut self) {
+        if self.active {
+            plx_gfx::gfx::rcut_set(self.prev);
+        }
+    }
+}
+
+/// Small white `ACCENT` disc (no rim, no glyph) sitting inside the cutout punched by
+/// [`profile_chip_on`] on the upper-right glass rim of the profile chip.
 pub fn notice_dot(p: Painter, avatar: Rect, alpha: f32) {
     let a = alpha.clamp(0.0, 1.0);
     if a <= 0.004 {
         return;
     }
-    let collar = notice_dot_collar_rect(avatar);
-    let pa = p.alpha(a);
-    pa.rrect(
-        collar,
-        collar.h * 0.5,
-        collar.h * 0.5,
-        theme::scrim_black(NOTICE_DOT_COLLAR_A),
-    );
     let r = notice_dot_rect(avatar);
-    pa.rrect(r, r.h * 0.5, r.h * 0.5, theme::ACCENT);
+    p.alpha(a).rrect(r, r.h * 0.5, r.h * 0.5, theme::ACCENT);
 }
 
 pub const fn chip_cap(e: f32, name_w: f32) -> Rect {
@@ -3426,13 +3446,20 @@ fn profile_chip_on(
     // band's grab is the union of both surfaces at rest, measured on the set with the surround up:
     // `home-hero` and `home-fold` both clear 50.
     let e = expand.clamp(0.0, 1.0);
+    let cut = data.notice.then(|| notice_dot_cutout_rect(r));
     {
         // The rect comes from [`chip_cap`] rather than being built here, because it is also what
         // [`chip_name_budget`] keeps clear of the track — see there.
         let cap = chip_cap(e, name_w);
-        // the tab track's own material — literally the same material: glass when the track
-        // resolved glass this frame, the flat capsule when it did not.
-        band_capsule(p, cap, bar_material, stand);
+        // Punch through the closed capsule's outer glass rim to show the pure page backdrop; fade
+        // the capsule cutout out as the pill unfurls so the pill body stays unbroken under the
+        // crescent biting into the avatar (`ref-closed.png` / `ref-open.png`).
+        {
+            let _cap_cut = cut.map(|c| CutScope::enter(p, c, 1.0 - e));
+            // the tab track's own material — literally the same material: glass when the track
+            // resolved glass this frame, the flat capsule when it did not.
+            band_capsule(p, cap, bar_material, stand);
+        }
         // the name rides in on the TAIL of the widening, so the glyphs land in a capsule that has
         // already made room for them instead of smearing across the grow
         let na = band_label_alpha(e);
@@ -3449,6 +3476,8 @@ fn profile_chip_on(
             );
         }
     }
+    // Always punch the notice-dot cutout through the avatar's shadow, disc, and hairline stroke.
+    let _av_cut = cut.map(|c| CutScope::enter(p, c, 1.0));
     // resting shadow + perimeter stroke always; lift the shadow with the focus (same as shelf tiles)
     p.focus_shadow(r, d * 0.5, e);
     let mut drew = false;
@@ -3498,6 +3527,7 @@ fn profile_chip_on(
             );
         }
     }
+    drop(_av_cut);
     if data.notice {
         notice_dot(p, r, 1.0);
     }
@@ -10434,8 +10464,7 @@ fn profile_chip_notice_dot_sits_on_avatar_rim_and_stays_when_unfurled() {
     let avatar = CHIP_FRAME;
     let cap = chip_cap(0.0, 0.0);
     let dot_rect = notice_dot_rect(avatar);
-    let collar_rect = notice_dot_collar_rect(avatar);
-    let collar_col = theme::scrim_black(NOTICE_DOT_COLLAR_A);
+    let cut_rect = notice_dot_cutout_rect(avatar);
     let avatar_r = avatar.h * 0.5;
     let glass_r = cap.h * 0.5;
     let dot_cx = dot_rect.x + dot_rect.w * 0.5;
@@ -10444,10 +10473,10 @@ fn profile_chip_notice_dot_sits_on_avatar_rim_and_stays_when_unfurled() {
     let dy = dot_cy - avatar.cy();
     assert_eq!((dot_rect.w, dot_rect.h), (NOTICE_DOT_D, NOTICE_DOT_D));
     assert_eq!(
-        (collar_rect.w, collar_rect.h),
+        (cut_rect.w, cut_rect.h),
         (
-            NOTICE_DOT_D + 2.0 * NOTICE_DOT_COLLAR_PAD,
-            NOTICE_DOT_D + 2.0 * NOTICE_DOT_COLLAR_PAD
+            NOTICE_DOT_D + 2.0 * NOTICE_DOT_CUTOUT_PAD,
+            NOTICE_DOT_D + 2.0 * NOTICE_DOT_CUTOUT_PAD
         )
     );
     assert!(dx > 0.0 && dy < 0.0, "dot sits in the upper-right quadrant: dx={dx}, dy={dy}");
@@ -10463,18 +10492,18 @@ fn profile_chip_notice_dot_sits_on_avatar_rim_and_stays_when_unfurled() {
         "dot center sits between avatar rim and outer glass rim: dist={dist}, r_av={avatar_r}, r_glass={glass_r}"
     );
     let dot_outer_r = dist + NOTICE_DOT_D * 0.5;
-    let collar_outer_r = dist + collar_rect.h * 0.5;
+    let cut_outer_r = dist + cut_rect.h * 0.5;
     assert!(
         (dot_outer_r - glass_r).abs() < 0.5,
         "white dot stays flush with the outer glass rim: dot_outer={dot_outer_r}, r_glass={glass_r}"
     );
     assert!(
-        collar_outer_r > glass_r && dist - collar_rect.h * 0.5 < avatar_r,
-        "dark collar straddles the outer glass rim and avatar rim"
+        cut_outer_r > glass_r && dist - cut_rect.h * 0.5 < avatar_r,
+        "cutout straddles the outer glass rim and avatar rim"
     );
     assert!(
-        collar_rect.x + collar_rect.w < avatar.x + avatar.w + CHIP_NAME_GAP,
-        "collar and dot clear the unfurled profile name"
+        cut_rect.x + cut_rect.w < avatar.x + avatar.w + CHIP_NAME_GAP,
+        "cutout and dot clear the unfurled profile name"
     );
 
     let chip = |notice: bool| ProfileChipRead {
@@ -10490,35 +10519,33 @@ fn profile_chip_notice_dot_sits_on_avatar_rim_and_stays_when_unfurled() {
         profile_chip_with(Painter::recording(), chip(false), 0.0, None);
     });
     assert!(
-        off.iter().all(|f| f.rect != dot_rect && f.rect != collar_rect),
-        "no dot or collar when notice is false"
+        off.iter().all(|f| f.rect != dot_rect && f.rect != cut_rect),
+        "no dot or cutout rect when notice is false"
     );
 
     let rest = crate::draw_census::capture_rrects(|| {
         profile_chip_with(Painter::recording(), chip(true), 0.0, None);
     });
-    let collar_idx = rest
-        .iter()
-        .position(|f| f.rect == collar_rect && f.col == collar_col)
-        .expect("dark knockout collar drawn on resting chip");
-    let dot_idx = rest
-        .iter()
-        .position(|f| f.rect == dot_rect && f.col == theme::ACCENT)
-        .expect("dot drawn on resting chip");
-    assert!(collar_idx < dot_idx, "collar draws underneath the white dot");
+    assert!(
+        rest.iter().all(|f| f.rect != cut_rect),
+        "cutout uses shader alpha mask, never a painted dark ring"
+    );
+    assert!(
+        rest.iter().any(|f| f.rect == dot_rect && f.col == theme::ACCENT),
+        "dot drawn on resting chip"
+    );
 
     let open = crate::draw_census::capture_rrects(|| {
         profile_chip_with(Painter::recording(), chip(true), 1.0, None);
     });
-    let open_collar = open
-        .iter()
-        .position(|f| f.rect == collar_rect && f.col == collar_col)
-        .expect("collar stays visible when chip unfurls");
-    let open_dot = open
-        .iter()
-        .position(|f| f.rect == dot_rect && f.col == theme::ACCENT)
-        .expect("dot stays visible when chip unfurls");
-    assert!(open_collar < open_dot, "collar draws underneath the white dot when unfurled");
+    assert!(
+        open.iter().all(|f| f.rect != cut_rect),
+        "cutout uses shader alpha mask when unfurled too"
+    );
+    assert!(
+        open.iter().any(|f| f.rect == dot_rect && f.col == theme::ACCENT),
+        "dot stays visible when chip unfurls"
+    );
 
     for expand in [0.0, 1.0] {
         let lifted = crate::draw_census::capture_rrects(|| {
@@ -10531,8 +10558,8 @@ fn profile_chip_notice_dot_sits_on_avatar_rim_and_stays_when_unfurled() {
             );
         });
         assert!(
-            lifted.iter().any(|f| f.rect == collar_rect && f.col == collar_col),
-            "lifted opener chip keeps the dark collar at expand={expand}"
+            lifted.iter().all(|f| f.rect != cut_rect),
+            "lifted opener chip paints no dark ring at expand={expand}"
         );
         assert!(
             lifted.iter().any(|f| f.rect == dot_rect && f.col == theme::ACCENT),

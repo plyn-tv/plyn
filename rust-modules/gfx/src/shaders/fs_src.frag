@@ -111,7 +111,11 @@ void main(){
 #ifdef PLX_RCLIP
     gl_FragColor = rclip_out(mix(u_colTop, u_colBot, vy));
 #else
+#ifdef PLX_RCUT
+    gl_FragColor = rcut_out(mix(u_colTop, u_colBot, vy));
+#else
     gl_FragColor = mix(u_colTop, u_colBot, vy);
+#endif
 #endif
     return;
   }
@@ -138,7 +142,11 @@ void main(){
 #ifdef PLX_RCLIP
     gl_FragColor = rclip_out(mix(u_colTop, u_colBot, vy));
 #else
+#ifdef PLX_RCUT
+    gl_FragColor = rcut_out(mix(u_colTop, u_colBot, vy));
+#else
     gl_FragColor = mix(u_colTop, u_colBot, vy);
+#endif
 #endif
     return;
   }
@@ -213,6 +221,10 @@ void main(){
 #ifdef PLX_RCLIP
   gl_FragColor = rclip_out(vec4(min(rgb, vec3(u_rgb_cap)), a));
 #else
+#ifdef PLX_RCUT
+  gl_FragColor = rcut_out(vec4(min(rgb, vec3(u_rgb_cap)), a));
+#else
   gl_FragColor = vec4(min(rgb, vec3(u_rgb_cap)), a);
+#endif
 #endif
 }

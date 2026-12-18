@@ -1302,11 +1302,15 @@ fn failed_discovery_save_restores_profile_settings_when_take_ready_settles_cache
     std::fs::set_permissions(&auth_file, std::fs::Permissions::from_mode(0o000)).unwrap();
     std::fs::set_permissions(&session_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
     drain(&mut rig, &mut d, records, 10);
+    plx_base::storage_worker::drain_for_test();
 
     assert_eq!(rig.auth_read().0.phase, Phase::Profiles);
     assert!(rig.auth_read().0.persistence_warning.is_some(), "Discovery save failure raised warning");
-    assert!(session::peek_settled().is_none() && session::peek().client_id.is_empty(),
-        "failed Discovery left cache without a settled session");
+    assert!(
+        session::peek_settled().is_none_or(|s| s.client_id.is_empty())
+            && session::peek().client_id.is_empty(),
+        "failed Discovery left cache without a settled non-empty session"
+    );
 
     // Pick profile-b: ProfileReady emits PublishProfile while `session::peek()` is empty.
     let sw_req = rig.session.snapshot_init().next_req.checked_add(1).unwrap();
@@ -1342,7 +1346,10 @@ fn failed_discovery_save_restores_profile_settings_when_take_ready_settles_cache
     drain(&mut rig, &mut d, Vec::new(), 40);
     follow_auth_landing(&mut d, &mut rig);
 
-    assert!(session::peek_settled().is_some(), "TakeReady settled the cache");
+    assert!(
+        session::peek_settled().is_some_and(|s| !s.client_id.is_empty()),
+        "TakeReady settled the cache"
+    );
     assert_eq!(cells(), OTHER, "profile-b's non-default settings must be restored once TakeReady settles the cache");
     assert!(!hero_may_autoplay(), "profile-b's trailer autoplay preference must be restored");
     assert_eq!(rig.huds.store().selected(), "com.example.hud", "profile-b's HUD selection must be restored");

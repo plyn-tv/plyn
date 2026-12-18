@@ -62,11 +62,12 @@
 //!   household member's statement, so at the kick and when a refusal lands
 //!   ([`ViewStateState::admit`]) a write whose profile moved, whose server left, or whose client
 //!   carries another `grant` than the press named is dropped and its ledger entry retired. Comparing
-//!   `grant` (rather than `token`) covers the frames in which a switch has swapped the tokens and
-//!   the new profile's identity is not published yet (there `profile` still reads as the press's,
-//!   while `grant` moved at `revoke_for_profile_switch`), without dropping a genuine same-profile
-//!   token refresh or live-to-live same-server re-point — both preserve `grant`, so the write
-//!   re-keys to the current [`ClientKey`] and goes out under the refreshed credential.
+//!   `grant` (rather than `token`) pairs with `ProfileReady` publishing the moved profile
+//!   immediately on the `RosterCommit::Switch` commit: any grant revocation (switch revocation,
+//!   foreign retoken, or withdrawn plaintext grant) drops the write fail-closed even independently
+//!   of `profile`, without dropping a genuine same-profile token refresh or live-to-live same-server
+//!   re-point — both preserve `grant`, so the write re-keys to the current [`ClientKey`] and goes
+//!   out under the refreshed credential.
 //! * **The fan-out reaches other servers through the snapshot.** The job carries the whole
 //!   [`ClientKeys`] the step decided under, and the worker builds [`KeyedClients`] from it: a source
 //!   whose client no longer carries the key is neither asked for its copy nor written to.
@@ -868,10 +869,9 @@ impl ViewStateState {
     ///   viewing record — never sent as another's.
     /// - A server that holds no client now: DROPPED, with a line, so no PMS write goes unrecorded.
     /// - A client whose `grant` moved since the press (profile switch revocation, foreign retoken,
-    ///   or lost plaintext grant): DROPPED, with a line, even when `profile` still reads as the
-    ///   press's (between a switch's token swap and `PublishProfile`). A same-profile token refresh
-    ///   or live-to-live same-server re-point preserves `grant`, so the write survives and adopts
-    ///   the refreshed `key`.
+    ///   or lost plaintext grant): DROPPED, with a line, fail-closed even if `profile` has not moved.
+    ///   A same-profile token refresh or live-to-live same-server re-point preserves `grant`, so the
+    ///   write survives and adopts the refreshed `key`.
     fn admit(&mut self, mut req: Req, keys: &ClientKeys, profile: u32) -> Option<Req> {
         if req.profile != profile {
             self.drop_queued(&req, "the profile changed while it was queued");
@@ -1954,7 +1954,8 @@ mod tests {
     }
 
     /// A server that left the registry while the write waited has no client to send it through: it
-    /// is dropped with a line, never sent to whatever now occupies the slot.
+    /// is dropped with a line, never sent to whatever now occupies the slot (both at kick and when
+    /// a runner refusal lands).
     #[test]
     fn a_write_whose_server_left_the_registry_is_dropped_and_retired() {
         let mut state = ViewStateState::default();
@@ -1962,6 +1963,17 @@ mod tests {
         press(&mut state, SRV_A, key(1, 1), "5", Write::Watched);
         state.kick(&adapter, &keys_of(&[(SRV_B, key(2, 1))]), PROFILE);
         assert!(!state.has_jobs() && !state.is_busy());
+        assert!(state.ledger.since(0).is_empty());
+
+        let mut state = ViewStateState::default();
+        let adapter = Arc::new(ViewStateAdapter::default());
+        press(&mut state, SRV_A, key(1, 1), "5", Write::Watched);
+        state.kick(&adapter, &keys_of(&[(SRV_A, key(1, 1))]), PROFILE);
+        let (addr, _, port) = sent_jobs(&mut state).remove(0);
+        port.refused(addr);
+        let _ = frame(&mut state, &adapter, &keys_of(&[(SRV_B, key(2, 1))]), PROFILE);
+        assert!(!state.has_jobs() && !state.is_busy());
+        assert_eq!(state.retry_cd, 0);
         assert!(state.ledger.since(0).is_empty());
     }
 

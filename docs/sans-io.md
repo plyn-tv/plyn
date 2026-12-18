@@ -996,11 +996,13 @@ worker start and the `client_for` read inside that worker are gone too. The hous
     when a refusal lands, a write whose profile moved, whose server left, or whose client carries
     another `grant` (`Client::grant_epoch`) than the press named is dropped and its ledger entry
     retired: a profile switch revokes grants before re-tokening the registry's clients in place
-    (`revoke_for_profile_switch`), so a write is never sent under the next profile's credential even
-    during the frames between the token swap and `PublishProfile`. A genuine same-profile token
-    refresh (`RosterCommit::Refresh { same_identity: true }`) or live-to-live same-server re-point
-    preserves `grant`, so the write survives, updates its `key` to the step's current `ClientKey`,
-    and goes out under the current `ClientKeys` snapshot.
+    (`revoke_for_profile_switch`), and `ProfileReady` publishes the moved profile immediately on
+    the `RosterCommit::Switch` commit itself (before `TakeReady`), so both `profile` and `grant`
+    reject any queued write from the prior profile fail-closed (and a foreign retoken or withdrawn
+    plaintext grant still drops on `grant` even if `profile` did not move). A genuine same-profile
+    token refresh (`RosterCommit::Refresh { same_identity: true }`) or live-to-live same-server
+    re-point preserves `grant`, so the write survives, updates its `key` to the step's current
+    `ClientKey`, and goes out under the current `ClientKeys` snapshot.
   - **The fan-out reaches other servers through the snapshot.** The job carries the whole
     `ClientKeys` the step decided under, and the worker (`finish_view_write_job`) builds
     `plx_plex::plex::KeyedClients` from it, with the registry read the runner passes in as a `fn`

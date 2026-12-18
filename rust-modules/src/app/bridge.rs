@@ -666,6 +666,7 @@ pub(crate) struct BridgeRetained {
     initial_subhash: u64,
 
     session_ready: Option<(u64, plx_session::auth::owner::ProfileScope, plx_plex::plex::session::ServerRef, String, plx_session::auth::owner::ReadyInstall)>,
+    published_profile: Option<std::sync::Arc<plx_plex::plex::session::CurrentProfile>>,
     /// The seat the per-profile cells (the player settings and trailer autoplay) were last restored for ([`SeatWatch`]).
     seat_watch: SeatWatch,
     /// Last server catalog inputs observed (`(tenure, visible_gen, user, stamp, browse_stamp, live_definitive)`),
@@ -1120,6 +1121,7 @@ impl BridgeRetained {
             #[cfg(feature = "devtriggers")]
             api_profile_admission: None,
             session_ready: None,
+            published_profile: None,
             seat_watch: SeatWatch::new(),
             last_catalog_check: None,
             last_catalog_written: None,
@@ -2241,9 +2243,16 @@ impl Bridge<'_> {
         use plx_plex::plex::session;
         let controlled = !self.retained.live_screen_inputs || plx_data::stores::tape::active();
         let owner = self.session.read().0;
+        let profile = if controlled {
+            self.retained.published_profile.clone().unwrap_or_else(|| self.retained.screen_inputs.profile.clone())
+        } else if !self.session_adapter.publishes_globally() {
+            self.retained.published_profile.clone().unwrap_or_else(session::current_snapshot)
+        } else {
+            session::current_snapshot()
+        };
         self.retained.pending_person_open = Some(PendingPersonOpen {
             command, sender, scope: owner.scope.0, owner_epoch: owner.flow_epoch, controlled,
-            profile: if controlled { self.retained.screen_inputs.profile.clone() } else { session::current_snapshot() },
+            profile,
             tenure: if controlled { 0 } else { session::tenure() },
             session: controlled.then(|| self.retained.screen_inputs.session.clone()),
         });
@@ -2337,7 +2346,7 @@ impl Bridge<'_> {
         let capture = &mut self.retained.store_session;
         let previous_session = capture.observed.clone();
         if controlled {
-            let profile = &self.retained.screen_inputs.profile;
+            let profile = self.retained.published_profile.as_ref().unwrap_or(&self.retained.screen_inputs.profile);
             let key = profile.user.as_ref().map_or("", |user| user.uuid.as_str());
             if !capture.controlled || capture.profile_generation != profile.generation || capture.profile_key != key
                 || (self.retained.screen_inputs.settled && (capture.observed.client_id != self.retained.screen_inputs.session.client_id
@@ -2347,12 +2356,18 @@ impl Bridge<'_> {
             capture.session = self.retained.screen_inputs.settled_session().cloned();
             capture.observed = self.retained.screen_inputs.session.clone();
             capture.visible_generation = self.retained.screen_inputs.visible_generation;
-            capture.profile_generation = self.retained.screen_inputs.profile.generation;
-            let key = self.retained.screen_inputs.profile.user.as_ref().map_or("", |user| user.uuid.as_str());
+            capture.profile_generation = profile.generation;
             if capture.profile_key != key { capture.profile_key.clear(); capture.profile_key.push_str(key); }
             capture.revision = None;
         } else {
             if !capture.refill_store_session(session::screen_input_revision) { return false; }
+            if !self.session_adapter.publishes_globally() {
+                if let Some(published) = &self.retained.published_profile {
+                    capture.profile_generation = published.generation;
+                    let key = published.user.as_ref().map_or("", |user| user.uuid.as_str());
+                    if capture.profile_key != key { capture.profile_key.clear(); capture.profile_key.push_str(key); }
+                }
+            }
         }
         if controlled && !std::sync::Arc::ptr_eq(&previous_session, &capture.observed) {
             capture.household = capture.observed.household_ids();
@@ -4608,12 +4623,18 @@ impl Bridge<'_> {
             }
             SessionFx::PublishProfile(publication) => {
                 if self.session.publication_is_current(&publication) {
+                    let published = std::sync::Arc::new(plx_plex::plex::session::CurrentProfile {
+                        user: publication.profile.clone(),
+                        generation: publication.scope.0,
+                        stamp: publication.stamp.clone(),
+                    });
                     if let Some(seat) = self.session_adapter.publish_profile(publication) {
                         let arrived = seat.clone();
                         if self.retained.seat_watch.arrive(seat) {
                             self.huds_refresh_for(&arrived);
                         }
                     }
+                    self.retained.published_profile = Some(published);
                     if let Some(io) = &mut self.retained.home_io {
                         io.profile = self.session_adapter.profile_resource_view().expect("controlled publisher");
                     }

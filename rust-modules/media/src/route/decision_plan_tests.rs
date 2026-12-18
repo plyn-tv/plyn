@@ -1915,7 +1915,7 @@ fn a_plan_that_lands_and_then_fails_to_start_keeps_the_pick_for_the_next_launch(
     for failure in [RouteStartResult::StartFailed, RouteStartResult::NoRoute] {
         let mut rig = PickRig::new();
         let off = rig.off;
-        // the plans are resolved at their presses; the first install marks the page's copy as played
+        // resolved ahead of landing
         let (first, second) = (rig.plan(PickRig::URL), rig.plan(PickRig::URL));
         let attempt = rig.land(first).expect("a playable plan");
         assert!(rig.settle(attempt, failure));
@@ -2011,7 +2011,7 @@ fn a_cancelled_request_keeps_the_restored_plans_pick_to_spend() {
 fn a_landing_for_another_item_or_part_replaces_the_pair_and_spends_nothing_of_the_first() {
     let mut rig = PickRig::new();
     let off = rig.off;
-    // resolved at their presses: the first install marks the page's copy as played
+    // resolved ahead of landing
     let (plan_a, mut other, mut other_part) = (rig.plan(PickRig::URL), rig.plan(PickRig::URL), rig.plan(PickRig::URL));
     other.part_id = 9002;
     other.playing.as_mut().expect("the plan carries its item").rk = "m2".into();
@@ -2046,7 +2046,7 @@ fn a_landing_for_another_item_or_part_replaces_the_pair_and_spends_nothing_of_th
 fn a_cancelled_retry_request_keeps_the_failure_screens_held_pick_until_a_landing_consumes_it() {
     use plx_data::metadata::{PreplayPick, SubPick};
     let mut rig = PickRig::new();
-    // resolved at their presses: the first install marks the page's copy as played
+    // resolved ahead of landing
     let (first_plan, retry_plan) = (rig.plan(PickRig::URL), rig.plan(PickRig::URL));
     rig.ps.request = Some(rig.request("m1"));
     let first = rig.land(first_plan).expect("a playable plan");
@@ -2171,4 +2171,61 @@ fn a_cancelled_retry_then_a_retry_keeps_the_pick_and_a_fresh_request_carries_non
     // feed fallback read it) has no held pick to apply
     begin_track_selection(&mut rig.ps, None);
     assert_ne!(current_retry_context(&rig.ps, 0).selection.map(|s| (s.part_id, s.audio_sid, s.sub_sid)), Some((9001, 11, 21)));
+}
+
+/// **Issue #1664: a refused, preview, or unstarted plan installs `playing` for the failure readout
+/// without marking `played_since_load`, so returning to Detail keeps `has_preplay_tracks` true.**
+/// Only a confirmed non-preview start (`RouteStartResult::Started` drained by
+/// `spend_confirmed_picks`) marks `played_since_load`.
+#[test]
+fn a_refused_or_unstarted_plan_keeps_preplay_tracks_and_only_a_confirmed_start_marks_played() {
+    let mut rig = PickRig::new();
+    assert!(rig.store.view().has_preplay_tracks(rig.sid, "m1", None), "precondition: Detail has preplay tracks");
+    assert!(rig.store.view().preplay_tracks(rig.sid, "m1", None).is_some());
+    assert!(rig.store.view().cached_playing(rig.sid, "m1").is_some());
+
+    // 1. A refused plan landed through `pump_play` installs `playing` for the error readout, yet
+    //    must keep `has_preplay_tracks` and `cached_playing` intact.
+    let mut refused = rig.plan("");
+    refused.verdict = Some(PlayVerdict::Server("synthetic refusal".into(), DecisionCodes::default()));
+    assert!(begin_playback_request().is_some());
+    let _ = seed_play_landing_for_test(
+        0,
+        desired_contract_revision(),
+        CandidatePurpose::NewCandidate,
+        refused,
+        "m1".into(),
+    );
+    assert!(pump_play(&mut rig.ps, &mut rig.store).is_none(), "refused plan has no playable start");
+    spend_confirmed_picks(&mut rig.ps, &mut rig.store);
+    assert!(rig.store.view().playing().is_some(), "refused landing still installs playing item for error readout");
+    assert!(rig.store.view().has_preplay_tracks(rig.sid, "m1", None), "refused plan via pump_play keeps preplay tracks");
+    assert!(rig.store.view().preplay_tracks(rig.sid, "m1", None).is_some());
+    assert!(rig.store.view().cached_playing(rig.sid, "m1").is_some());
+
+    // 2. A hero preview plan never marks `played_since_load`, even once started.
+    let preview = rig.plan(PickRig::URL);
+    rig.ps.request = Some(PlaybackRequest { preview: true, ..rig.request("m1") });
+    let previewed = rig.land(preview).expect("preview plan is playable");
+    assert!(rig.settle(previewed, RouteStartResult::Started));
+    assert!(rig.store.view().has_preplay_tracks(rig.sid, "m1", None), "preview start keeps preplay tracks");
+    assert!(rig.store.view().cached_playing(rig.sid, "m1").is_some());
+
+    // 3. A playable non-preview plan before `Started`, and after `StartFailed`, keeps preplay tracks.
+    rig.ps.request = Some(rig.request("m1"));
+    let playable = rig.plan(PickRig::URL);
+    let attempt = rig.land(playable).expect("playable plan");
+    spend_confirmed_picks(&mut rig.ps, &mut rig.store);
+    assert!(rig.store.view().has_preplay_tracks(rig.sid, "m1", None), "landing before Started keeps preplay tracks");
+    assert!(rig.settle(attempt, RouteStartResult::StartFailed));
+    assert!(rig.store.view().has_preplay_tracks(rig.sid, "m1", None), "StartFailed keeps preplay tracks");
+    assert!(rig.store.view().cached_playing(rig.sid, "m1").is_some());
+
+    // 4. Only a confirmed non-preview start marks `played_since_load`.
+    let started_plan = rig.plan(PickRig::URL);
+    let started_attempt = rig.land(started_plan).expect("playable plan");
+    assert!(rig.settle(started_attempt, RouteStartResult::Started));
+    assert!(!rig.store.view().has_preplay_tracks(rig.sid, "m1", None), "confirmed start marks item played");
+    assert!(rig.store.view().preplay_tracks(rig.sid, "m1", None).is_none());
+    assert!(rig.store.view().cached_playing(rig.sid, "m1").is_none());
 }

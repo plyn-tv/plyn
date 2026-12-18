@@ -515,6 +515,15 @@ fn the_playing_item_cache_is_not_trusted_once_the_item_has_played() {
 
     install_playing(test_state(), cached_playing(test_state(), SRV_A, "42"));
     assert!(
+        cached_playing(test_state(), SRV_A, "42").is_some(),
+        "installing a playing item without a confirmed start does not spoil the cache"
+    );
+    assert!(super::run(
+        test_state(),
+        test_adapter(),
+        crate::stores::metadata::MetadataCmd::MarkPlayed { sid: SRV_A, rk: "42".into() },
+    ));
+    assert!(
         cached_playing(test_state(), SRV_A, "42").is_none(),
         "the item played since this page was read: its stream list may be stale — fetch it"
     );
@@ -525,7 +534,12 @@ fn the_playing_item_cache_is_not_trusted_once_the_item_has_played() {
 
     // a fresh landing of the played item is a fresh read
     set_current_for_test(test_state(), Some(page(vec![embedded.clone()])));
-    install_playing(test_state(), cached_playing(test_state(), SRV_A, "42"));
+    assert!(cached_playing(test_state(), SRV_A, "42").is_none(), "still marked played before a fresh Detail landing");
+    assert!(!super::run(
+        test_state(),
+        test_adapter(),
+        crate::stores::metadata::MetadataCmd::MarkPlayed { sid: SRV_A, rk: "42".into() },
+    ));
     assert!(install_landed_detail(test_state(), test_adapter(), Some(page(vec![embedded])), &plx_plex::plex::ClientKeys::default(), false));
     assert!(cached_playing(test_state(), SRV_A, "42").is_some(), "read after the playback: trusted again");
     clear(test_state(), test_adapter());
@@ -912,6 +926,37 @@ fn a_pick_is_spent_by_exactly_the_playback_it_fed() {
     assert_eq!(state.picks.len(), 1);
     assert!(super::run(state, test_adapter(), MetadataCmd::SpendPick { sid: SRV_A, rk: "m1".into(), part_id: 11 }));
     assert!(state.picks.is_empty(), "the playback that started under the pick spent it");
+    clear(test_state(), test_adapter());
+}
+
+/// **Issue #1664: installing a playing item (e.g. a refused plan) is not a playback start, so
+/// `played_since_load` must stay unset and `has_preplay_tracks`/`preplay_tracks` must stay `Some`.**
+#[test]
+fn installing_playing_without_confirmed_start_keeps_preplay_tracks_and_cache() {
+    use crate::stores::metadata::MetadataCmd;
+    let _serial = plx_base::testlock::serial();
+    let keys = plx_plex::plex::ClientKeys::default();
+    let state = test_state();
+    assert!(install_landed_detail(state, test_adapter(), Some(pick_page("m1", 11)), &keys, false));
+    assert!(has_preplay_tracks(state, SRV_A, "m1", None));
+    assert!(preplay_tracks(state, SRV_A, "m1", None).is_some());
+    let playing = cached_playing(state, SRV_A, "m1").expect("the page's streams");
+    assert!(super::run(state, test_adapter(), MetadataCmd::InstallPlaying(Some(playing))));
+    assert!(state.played_since_load.is_none(), "installing a playing item is not a confirmed start");
+    assert!(has_preplay_tracks(state, SRV_A, "m1", None), "pre-play Audio & Subtitles stays available");
+    assert!(preplay_tracks(state, SRV_A, "m1", None).is_some());
+    assert!(cached_playing(state, SRV_A, "m1").is_some(), "cached_playing stays valid until playback starts");
+
+    assert!(super::run(state, test_adapter(), MetadataCmd::MarkPlayed { sid: SRV_A, rk: "m1".into() }));
+    assert!(!super::run(state, test_adapter(), MetadataCmd::MarkPlayed { sid: SRV_A, rk: "m1".into() }), "idempotent for the same item");
+    assert!(!has_preplay_tracks(state, SRV_A, "m1", None), "confirmed start marks item played until a fresh Detail read");
+    assert!(preplay_tracks(state, SRV_A, "m1", None).is_none());
+    assert!(cached_playing(state, SRV_A, "m1").is_none());
+
+    assert!(install_landed_detail(state, test_adapter(), Some(pick_page("m1", 11)), &keys, false));
+    assert!(state.played_since_load.is_none(), "a fresh Detail read clears played_since_load");
+    assert!(has_preplay_tracks(state, SRV_A, "m1", None));
+    assert!(preplay_tracks(state, SRV_A, "m1", None).is_some());
     clear(test_state(), test_adapter());
 }
 

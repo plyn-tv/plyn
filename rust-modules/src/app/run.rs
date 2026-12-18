@@ -12093,6 +12093,8 @@ pub(in crate::app) mod lifecycle_regression_tests {
         assert!(!plx_media::route::url(&rig.app.player.session).is_empty(), "setup: the plan landed playable");
         loop_tick(&mut rig, 16);
         assert_eq!(rig.app.runtime.metadata_mut().view().picks_of(sid, "1"), [off], "a landed plan has not started");
+        assert!(rig.app.runtime.metadata_mut().view().has_preplay_tracks(sid, "1", None),
+            "a landed plan has not started, so preplay tracks remain valid");
         let transaction = plx_media::route::begin_route_start().unwrap();
         assert!(plx_media::route::prepare_route_start(transaction));
         let attempt = plx_media::route::claim_route_start_attempt(transaction).unwrap();
@@ -12100,8 +12102,90 @@ pub(in crate::app) mod lifecycle_regression_tests {
             &mut rig.app.player.session, attempt, plx_media::route::RouteStartResult::Started,
         ));
         assert_eq!(rig.app.runtime.metadata_mut().view().picks_of(sid, "1"), [off], "the drain is the loop's, next tick");
+        assert!(rig.app.runtime.metadata_mut().view().has_preplay_tracks(sid, "1", None),
+            "the drain is the loop's, next tick");
         loop_tick(&mut rig, 32);
         assert!(rig.app.runtime.metadata_mut().view().picks_of(sid, "1").is_empty(), "the confirmed start spent the pick");
+        assert!(!rig.app.runtime.metadata_mut().view().has_preplay_tracks(sid, "1", None),
+            "the confirmed start marked the item played");
+    }
+
+    /// **Issue #1664, end to end through the app loop**: Detail shows *Audio & Subtitles*, the viewer
+    /// presses Play, the server refuses `/decision` (installing `playing` for the failure readout), and
+    /// pressing Back returns to Detail with `has_preplay_tracks` still true and `detail.hero.audio_subtitles`
+    /// still present on the hero row.
+    #[test]
+    fn a_refused_play_then_back_keeps_audio_and_subtitles_on_detail() {
+        let _serial = plx_base::testlock::serial();
+        let Some(mut rig) = Rig::serving_with(|request: &str| {
+            if request.contains("/decision?") {
+                return r#"{"MediaContainer":{"generalDecisionCode":2000,"generalDecisionText":"Neither direct play nor conversion is available.","transcodeDecisionCode":4005,"transcodeDecisionText":"synthetic refusal"}}"#.into();
+            }
+            if request.contains("/related") || request.contains("/extras") || request.contains("/:/timeline") {
+                return r#"{"MediaContainer":{}}"#.into();
+            }
+            if request.contains("/library/metadata/1") {
+                return r#"{"MediaContainer":{"size":1,"Metadata":[
+                    {"ratingKey":"1","type":"movie","title":"First","duration":60000,
+                     "Media":[{"id":1,"videoCodec":"h264","audioCodec":"truehd","width":1280,"height":720,
+                     "Part":[{"id":1,"key":"/library/parts/1/file.mkv","Stream":[
+                     {"id":10,"streamType":1,"codec":"h264"},
+                     {"id":11,"streamType":2,"codec":"truehd","language":"English","languageCode":"eng","selected":true},
+                     {"id":21,"streamType":3,"codec":"srt","language":"Spanish","languageCode":"spa"}]}]}]}]}}"#.into();
+            }
+            queue_body(request, false).to_owned()
+        }) else {
+            eprintln!("SKIPPED a_refused_play_then_back_keeps_audio_and_subtitles_on_detail: fixture worker could not be spawned");
+            return;
+        };
+        rig.release.send(()).unwrap();
+        let mut t = product_transition(&mut rig.app);
+        settle(&mut rig.app, &mut t);
+        super::super::bridge::open_detail(
+            &mut rig.app.pages,
+            &mut rig.app.runtime.bridge(&mut rig.app.bridge),
+            rig.sid,
+            "1",
+            None,
+            None,
+        );
+        poll_until("Detail page never loaded", || {
+            rig.app.runtime.bridge(&mut rig.app.bridge).run_held_store_jobs_for_test();
+            step(&mut rig.app, &mut t, vec![]);
+            rig.app.runtime.metadata_view().current().is_some_and(|d| d.rk == "1")
+        });
+        settle(&mut rig.app, &mut t);
+        assert!(rig.app.runtime.metadata_view().has_preplay_tracks(rig.sid, "1", None), "premise: Detail has preplay tracks");
+        let has_tracks_btn = |rig: &mut Rig| {
+            rig.app.pages.a11y_snapshot(&mut rig.app.runtime.bridge(&mut rig.app.bridge))
+                .elems.iter().any(|e| e.id == "detail.hero.audio_subtitles")
+        };
+        assert!(has_tracks_btn(&mut rig), "premise: Audio & Subtitles button is shown on Detail");
+
+        press_ok(&mut rig.app, &mut t);
+        poll_until("refused play never entered Error state", || {
+            step(&mut rig.app, &mut t, vec![]);
+            matches!(rig.app.route(), AppArg::Player)
+                && !plx_media::route::play_pending()
+                && plx_media::player::state(&rig.app.player.session) == plx_media::player::PlaybackState::Error
+        });
+        assert!(rig.app.runtime.metadata_view().playing().is_some(), "refused plan installed playing for the failure readout");
+        rig.app.runtime.bridge(&mut rig.app.bridge).publish_player_presentation(&rig.app.player.session);
+        settle(&mut rig.app, &mut t);
+
+        let back = back_key(t + 16);
+        step(&mut rig.app, &mut t, vec![back]);
+        settle_after_back(&mut rig.app, &mut t);
+
+        assert!(
+            matches!(rig.app.route(), AppArg::Content(plx_screens::registry::ContentArg::Detail { .. })),
+            "Back returned to Detail: {}",
+            super::super::words::route_word(&rig.app.route())
+        );
+        assert!(rig.app.runtime.metadata_view().has_preplay_tracks(rig.sid, "1", None),
+            "Detail keeps preplay tracks after a refused play attempt");
+        assert!(rig.app.runtime.metadata_view().preplay_tracks(rig.sid, "1", None).is_some());
+        assert!(has_tracks_btn(&mut rig), "Audio & Subtitles button remains visible on Detail after Back");
     }
 
     #[test]

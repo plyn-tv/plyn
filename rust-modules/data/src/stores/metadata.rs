@@ -93,6 +93,8 @@
 //!   change, answers whether it actually changed anything.
 //! - `InstallPlaying(Option<PlayingItem>)` → `metadata::install_playing` — the playback plan's leaf
 //!   (`route.rs`).
+//! - `MarkPlayed{sid, rk}` → `metadata::mark_played` — marks `(sid, rk)` as having started playback
+//!   since the loaded page was read (`played_since_load`), sent by the loop on confirmed start.
 //! - `PatchTracks{sid, rk, pick}` / `SpendPick{sid, rk, part_id}` → `metadata::pick_step` — the pre-play
 //!   pick's events: the viewer's choice in the Audio & Subtitles panel, and the start of a playback of its
 //!   file. Its third event is the page's end: `Clear`, `ClearItem`, `Reset` and the landing of another
@@ -253,6 +255,12 @@ pub enum MetadataCmd {
     /// carries the failure screen's pair is not). The only spend; nothing else but the page's own close or
     /// replacement removes a pick.
     SpendPick { sid: ServerId, rk: String, part_id: i64 },
+    /// A playable, non-preview playback of `(sid, rk)` has STARTED (sent by the loop once the
+    /// engine confirmed it, `route::spend_confirmed_picks`; a refused plan or unstarted attempt
+    /// never sends it): the loaded page's stream list and selection flags may now lag behind the
+    /// server, so `cached_playing` and `preplay_source` refuse it until a page read after this
+    /// playback lands (`install_landed_detail`).
+    MarkPlayed { sid: ServerId, rk: String },
     MarkSkipped(crate::metadata::Marker),
     RetirePlaying,
     RetirePlayingItem,

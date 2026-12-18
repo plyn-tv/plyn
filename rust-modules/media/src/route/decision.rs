@@ -13367,9 +13367,10 @@ pub fn pump_play(ps: &mut PlaybackSession, meta: &mut plx_data::stores::metadata
         uri_offer })
 }
 
-/// One start the engine confirmed, for the pre-play pick held for that file: what
-/// `MetadataCmd::SpendPick` is sent with. Built by [`apply_plan`] for a playable, non-preview plan,
-/// released by [`settle_route_start`]'s `Started` edge, drained by [`spend_confirmed_picks`].
+/// One start the engine confirmed, for a playable, non-preview item: what
+/// `MetadataCmd::SpendPick` and `MetadataCmd::MarkPlayed` are sent with. Built by [`apply_plan`]
+/// for a playable, non-preview plan, released by [`settle_route_start`]'s `Started` edge, drained
+/// by [`spend_confirmed_picks`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PickSpend {
     pub sid: plx_plex::plex::ServerId,
@@ -13377,12 +13378,14 @@ pub struct PickSpend {
     pub part_id: i64,
 }
 
-/// The loop's half of the hand-off: send each confirmed start's `SpendPick` to the metadata owner,
-/// the session having no handle on it. The ONE place a pick is spent (`metadata::pick_step`
-/// `PickEvent::Started` stays its only writer).
+/// The loop's half of the hand-off: send each confirmed start's `SpendPick` and `MarkPlayed` to
+/// the metadata owner, the session having no handle on it. The ONE place a pick is spent
+/// (`metadata::pick_step` `PickEvent::Started` stays its only writer) and a started item marks
+/// `played_since_load`.
 pub fn spend_confirmed_picks(ps: &mut PlaybackSession, meta: &mut plx_data::stores::metadata::MetadataStore) {
     for PickSpend { sid, rk, part_id } in ps.take_confirmed_pick_spends() {
-        meta.run(plx_data::stores::metadata::MetadataCmd::SpendPick { sid, rk, part_id });
+        meta.run(plx_data::stores::metadata::MetadataCmd::SpendPick { sid, rk: rk.clone(), part_id });
+        meta.run(plx_data::stores::metadata::MetadataCmd::MarkPlayed { sid, rk });
     }
 }
 

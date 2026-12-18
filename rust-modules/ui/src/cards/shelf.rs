@@ -109,10 +109,12 @@ struct ShelfPaging {
     asked_after: Option<usize>,
     asked_before: Option<usize>,
     retry: Retry,
-    /// Edge suppressed immediately after an opposite-edge landing so a short post-filter window
-    /// (`len < 24` with `offset > 0` and `more = true`) settles instead of ping-ponging
-    /// `After <-> Before` without deliberate user focus movement.
-    suppressed: Option<PageEdge>,
+    /// Edges suppressed immediately after a landing so a short post-filter window (`len < 24` with
+    /// `offset > 0` and `more = true`) settles instead of bouncing or chaining without user movement.
+    suppress_before: bool,
+    suppress_after: bool,
+    landed_edge: Option<PageEdge>,
+    prefer: Option<PageEdge>,
     suppressed_key: Option<u64>,
 }
 
@@ -125,8 +127,41 @@ impl ShelfPaging {
             asked_after: None,
             asked_before: None,
             retry: Retry::new(),
-            suppressed: None,
+            suppress_before: false,
+            suppress_after: false,
+            landed_edge: None,
+            prefer: None,
             suppressed_key: None,
+        }
+    }
+
+    fn is_suppressed(&self) -> bool {
+        self.suppress_before || self.suppress_after
+    }
+
+    fn suppress_edge(&mut self, edge: PageEdge) {
+        match edge {
+            PageEdge::Before => self.suppress_before = true,
+            PageEdge::After => self.suppress_after = true,
+        }
+    }
+
+    fn is_edge_suppressed(&self, edge: PageEdge) -> bool {
+        match edge {
+            PageEdge::Before => self.suppress_before,
+            PageEdge::After => self.suppress_after,
+        }
+    }
+
+    fn unblock_edge(&mut self, edge: PageEdge) {
+        match edge {
+            PageEdge::Before => self.suppress_before = false,
+            PageEdge::After => self.suppress_after = false,
+        }
+        self.landed_edge = None;
+        self.prefer = Some(edge);
+        if !self.is_suppressed() {
+            self.suppressed_key = None;
         }
     }
 
@@ -136,10 +171,11 @@ impl ShelfPaging {
             self.epoch = epoch;
             self.clear_flight();
             if let Some(edge) = landed {
-                self.suppressed = Some(match edge {
+                self.suppress_edge(match edge {
                     PageEdge::Before => PageEdge::After,
                     PageEdge::After => PageEdge::Before,
                 });
+                self.landed_edge = Some(edge);
                 self.suppressed_key = None;
             }
             return landed;
@@ -148,7 +184,10 @@ impl ShelfPaging {
     }
 
     fn clear_suppressed(&mut self) {
-        self.suppressed = None;
+        self.suppress_before = false;
+        self.suppress_after = false;
+        self.landed_edge = None;
+        self.prefer = None;
         self.suppressed_key = None;
     }
 
@@ -164,10 +203,21 @@ impl ShelfPaging {
         if !active {
             return;
         }
-        match self.suppressed {
-            Some(PageEdge::Before) if offset == 0 || (focused && !before) => self.clear_suppressed(),
-            Some(PageEdge::After) if !more_after || (focused && !after) => self.clear_suppressed(),
-            _ => {}
+        if self.suppress_before && (offset == 0 || (focused && !before)) {
+            self.suppress_before = false;
+        }
+        if self.suppress_after && (!more_after || (focused && !after)) {
+            self.suppress_after = false;
+        }
+        if !self.is_suppressed() {
+            self.suppressed_key = None;
+        }
+        if focused {
+            match self.prefer {
+                Some(PageEdge::Before) if !before => self.prefer = None,
+                Some(PageEdge::After) if !after => self.prefer = None,
+                _ => {}
+            }
         }
     }
 
@@ -183,6 +233,7 @@ impl ShelfPaging {
         self.want_after = None;
         self.asked_after = None;
         self.asked_before = None;
+        self.prefer = None;
         self.retry.reset();
     }
 
@@ -226,6 +277,10 @@ impl ShelfPaging {
 
     fn mark_sent(&mut self, edge: PageEdge) {
         self.flight = Some(edge);
+        match edge {
+            PageEdge::Before => self.asked_after = None,
+            PageEdge::After => self.asked_before = None,
+        }
         self.retry.sent();
     }
 }
@@ -463,25 +518,20 @@ impl Shelf {
                     } else {
                         arrived.map(|_| pool::key(&to.elem)).or_else(|| self.anchor.map(|(_, k)| k))
                     };
-                } else if self.paging.suppressed.is_some()
+                } else if self.paging.is_suppressed()
                     && !matches!(by, By::Dir | By::Pointer | By::Script)
                     && arrived.is_some()
                 {
                     self.paging.suppressed_key = Some(pool::key(&to.elem));
                 }
                 if matches!(by, By::Dir | By::Pointer | By::Script) {
-                    if let Some(edge) = self.paging.suppressed {
-                        let clear = match (left, arrived) {
-                            (Some(from_i), Some(to_i)) => match edge {
-                                PageEdge::Before => to_i < from_i,
-                                PageEdge::After => to_i > from_i,
-                            },
-                            (None, Some(_)) => self.paging.suppressed_key != Some(pool::key(&to.elem)),
-                            _ => false,
-                        };
-                        if clear {
+                    match (left, arrived) {
+                        (Some(from_i), Some(to_i)) if to_i < from_i => self.paging.unblock_edge(PageEdge::Before),
+                        (Some(from_i), Some(to_i)) if to_i > from_i => self.paging.unblock_edge(PageEdge::After),
+                        (None, Some(_)) if self.paging.suppressed_key != Some(pool::key(&to.elem)) => {
                             self.paging.clear_suppressed();
                         }
+                        _ => {}
                     }
                 }
                 let arrival = to.entry == self.entry && std::mem::take(&mut self.arriving) && arrived.is_some();
@@ -541,16 +591,17 @@ impl Shelf {
                         ..
                     } => {
                         let focus = self.engine_focus(cx, src);
-                        if *key == plx_machine::machine::Key::Left
-                            && self.paging.suppressed == Some(PageEdge::Before)
-                            && focus == Some(0)
-                        {
-                            self.paging.clear_suppressed();
+                        let edge = if *key == plx_machine::machine::Key::Left && focus == Some(0) {
+                            Some(PageEdge::Before)
                         } else if *key == plx_machine::machine::Key::Right
-                            && self.paging.suppressed == Some(PageEdge::After)
                             && focus.is_some_and(|i| i + 1 == src.len())
                         {
-                            self.paging.clear_suppressed();
+                            Some(PageEdge::After)
+                        } else {
+                            None
+                        };
+                        if let Some(edge) = edge {
+                            self.paging.unblock_edge(edge);
                         }
                     }
                     _ => {}
@@ -751,8 +802,23 @@ impl Shelf {
         let before = self.near(PageEdge::Before, focus, src, offset);
         let after = self.near(PageEdge::After, focus, src, offset);
         self.paging.clear_suppressed_outside(active, focus.is_some(), before, after, offset, src.more_after());
-        let allow_before = active && before && self.paging.suppressed != Some(PageEdge::Before);
-        let allow_after = active && after && !before && self.paging.suppressed != Some(PageEdge::After);
+        if let Some(landed) = self.paging.landed_edge {
+            if focus.is_some() && active {
+                self.paging.landed_edge = None;
+                if before && after {
+                    self.paging.suppress_edge(landed);
+                }
+            }
+        }
+        let can_before = active && before && !self.paging.suppress_before;
+        let can_after = active && after && !self.paging.suppress_after;
+        let (allow_before, allow_after) = match (can_before, can_after) {
+            (true, true) => match self.paging.prefer {
+                Some(PageEdge::After) => (false, true),
+                Some(PageEdge::Before) | None => (true, false),
+            },
+            pair => pair,
+        };
         let edge = if self.paging.ask_before(offset, allow_before) {
             Some(PageEdge::Before)
         } else if self.paging.ask_after(src.len(), allow_after) {
@@ -818,7 +884,16 @@ impl Shelf {
         self.observe_page_landing(cx, src);
         let edge = self.paging.flight()?;
         let focus = self.engine_focus(cx, src);
-        if active && self.near(edge, focus, src, offset) { return None; }
+        if active && self.near(edge, focus, src, offset) {
+            if let Some(prefer) = self.paging.prefer.filter(|&p| {
+                p != edge && self.near(p, focus, src, offset) && !self.paging.is_edge_suppressed(p)
+            }) {
+                self.paging.clear_flight();
+                self.paging.prefer = Some(prefer);
+                return Some(edge);
+            }
+            return None;
+        }
         self.paging.clear_flight();
         Some(edge)
     }

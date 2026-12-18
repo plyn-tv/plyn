@@ -1568,6 +1568,60 @@ fn page_ask_unblocks_on_edge_key_press_and_pointer_or_different_card_reentry_whi
     assert_eq!(page_frame(&mut r2, 12, true), Some(PageEdge::Before), "entering onto another card in zone asks Before");
 }
 
+#[test]
+fn page_ask_short_overlapping_window_stays_calm_and_pages_on_deliberate_direction() {
+    use plx_machine::machine::{Edge, InputEvent, InputKind, Key, Source};
+    let mut r = settled::<Shelf>(5);
+    r.src.more = true;
+    // Focus card 2 (`offset = 0`): ask After -> slides to another 5-card window (`offset = 12, more = true`).
+    r.land_focus(102, By::Dir);
+    assert_eq!(page_frame(&mut r, 0, true), Some(PageEdge::After));
+    r.src.elems = (110..115).collect(); // 5 cards; every card 0..5 satisfies both before and after
+    r.src.epoch += 1;
+    r.land_focus(112, By::Reconcile);
+    // (a) After landing: must neither bounce to Before nor autonomously chain After.
+    for frame in 0..60 {
+        assert_eq!(cancel_frame(&mut r, 12, true), None, "frame {frame}: no flight to cancel");
+        assert_eq!(page_frame(&mut r, 12, true), None, "frame {frame}: short <=6 window must settle after landing");
+    }
+    // (b) Moving Right (`112 -> 113 -> 114`) triggers After even though before is still true.
+    r.land_focus(113, By::Dir);
+    assert_eq!(page_frame(&mut r, 12, true), Some(PageEdge::After), "moving Right on <=6 window triggers After");
+    // Land another After onto 5 cards, move to last card (`119`), settle, and test Key::Right at len - 1.
+    r.src.elems = (115..120).collect();
+    r.src.epoch += 1;
+    r.land_focus(119, By::Reconcile);
+    for frame in 0..10 {
+        assert_eq!(page_frame(&mut r, 24, true), None, "frame {frame}: must settle at last card after landing");
+    }
+    r.feed(ScreenEvent::Input(InputEvent {
+        at: Tick::default(),
+        source: Source::Sdl,
+        kind: InputKind::Key { key: Key::Right, sym: 0, wcode: 0, edge: Edge::Down, at_edge: false },
+    }));
+    assert_eq!(page_frame(&mut r, 24, true), Some(PageEdge::After), "Key::Right at len - 1 triggers After");
+
+    // Land After -> move Left (`117 -> 116`) triggers Before, then Before landing settles calmly too.
+    r.src.elems = (115..120).collect();
+    r.src.epoch += 1;
+    r.land_focus(117, By::Reconcile);
+    assert_eq!(page_frame(&mut r, 24, true), None);
+    r.land_focus(116, By::Dir);
+    assert_eq!(page_frame(&mut r, 24, true), Some(PageEdge::Before), "moving Left on <=6 window triggers Before");
+    r.src.elems = (110..115).collect();
+    r.src.epoch += 1;
+    r.land_focus(110, By::Reconcile);
+    for frame in 0..30 {
+        assert_eq!(page_frame(&mut r, 12, true), None, "frame {frame}: must settle after Before landing");
+    }
+    r.feed(ScreenEvent::Input(InputEvent {
+        at: Tick::default(),
+        source: Source::Sdl,
+        kind: InputKind::Key { key: Key::Left, sym: 0, wcode: 0, edge: Edge::Down, at_edge: false },
+    }));
+    assert_eq!(page_frame(&mut r, 12, true), Some(PageEdge::Before), "Key::Left at col 0 triggers Before");
+}
+
 // ---- the loading edge: placeholders where the list goes on ------------------------------------
 
 /// How many skeleton cards the shelf paints that are not real cards: every card draws through the

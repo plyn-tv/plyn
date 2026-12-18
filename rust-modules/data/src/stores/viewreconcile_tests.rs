@@ -585,7 +585,7 @@ fn a_write_whose_client_was_re_tokened_for_same_profile_rekeys_and_switch_commit
         stores.viewstate.borrow_mut().hold_inflight_for_test(sid, "held");
         press_as(&mut stores, sid, Write::Watched, 5);
         assert_eq!(stores.view_ledger.since(0).len(), 1, "the press is in the ledger until its fate is known");
-        plx_plex::plex::client_for(sid).unwrap().set_token("refreshed-same-profile-token");
+        plx_plex::plex::client_for(sid).unwrap().set_token("refreshed-tok");
         let land_held = stores.viewstate.borrow().late_completion_for_test();
         land_held();
         let directory = DirectorySnapshot::default();
@@ -599,7 +599,7 @@ fn a_write_whose_client_was_re_tokened_for_same_profile_rekeys_and_switch_commit
         assert_eq!(pms.truth.scrobbles.load(Ordering::SeqCst), 1, "same-profile token refresh re-keys and sends 1 scrobble");
         let paths = pms.truth.scrobble_paths.lock().unwrap().clone();
         assert_eq!(paths.len(), 1);
-        assert!(paths[0].contains("X-Plex-Token=refreshed-same-profile-token"), "scrobble used refreshed token: {paths:?}");
+        assert!(paths[0].contains("X-Plex-Token=refreshed-tok"), "scrobble used refreshed token: {paths:?}");
         assert_eq!(stores.view_ledger.since(0).len(), 1, "taken write remains in the ledger");
         drop(stores);
     }

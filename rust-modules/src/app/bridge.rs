@@ -474,7 +474,9 @@ impl ConsentMachine {
 /// path (a stored boot, the boot picker's pick, a change of profile, a fresh sign-in, a sign-out) and
 /// puts the restore before the `Ready` of the same step, which is why `follow_auth_landing` no longer
 /// has one. A republication of the SAME seat (a roster refresh) restores nothing, so a pick in flight
-/// is not clobbered.
+/// is not clobbered — except once when the initial restore for that seat read an unloaded or
+/// mismatched session cache (e.g. after a failed Discovery write) and `TakeReady` or `RefreshCache`
+/// subsequently settles it ([`SeatWatch::refresh_if_settled`]).
 ///
 /// Process start is the first seat, `Unseated`: boot restores the cells for it itself
 /// (`boot::restore_player_preferences`), so a watch starts there too.
@@ -489,22 +491,44 @@ impl ConsentMachine {
 struct SeatWatch {
     restored: plx_plex::plex::session::Seat,
     arm_pending: bool,
+    /// True when the latest restore for a `Seated` profile ran while `session::peek_settled()` was
+    /// missing or belonged to another stamp (for example because a failed Discovery save unloaded
+    /// the cache before `ProfileReady` published the profile). Cleared once `TakeReady` or
+    /// `RefreshCache` settles the cache for `self.restored` and re-restores the profile cells/HUD.
+    cache_stale: bool,
 }
 
 impl SeatWatch {
     fn new() -> Self {
-        Self { restored: plx_plex::plex::session::Seat::Unseated, arm_pending: true }
+        Self { restored: plx_plex::plex::session::Seat::Unseated, arm_pending: true, cache_stale: false }
     }
 
-    /// The process now occupies `seat`. Restore for it if that is a change; say whether it was.
+    fn settled_for_seat(seat: &plx_plex::plex::session::Seat)
+        -> Option<std::sync::Arc<plx_plex::plex::session::Session>> {
+        let plx_plex::plex::session::Seat::Seated { stamp, .. } = seat else { return None };
+        let settled = plx_plex::plex::session::peek_settled()?;
+        if settled.client_id.is_empty()
+            || settled.account_token.is_empty()
+            || plx_plex::plex::session::account_stamp(&settled) != *stamp
+        {
+            return None;
+        }
+        Some(settled)
+    }
+
+    /// The process now occupies `seat`. Restore for it if that is a change (or if the seated
+    /// profile previously restored from an unloaded cache and that cache is now settled).
     fn arrive(&mut self, seat: plx_plex::plex::session::Seat) -> bool {
         if self.restored == seat {
-            return false;
+            return self.refresh_if_settled().is_some();
         }
-        plx_media::route::restore_profile_rows(&plx_plex::plex::session::peek(), &seat,
+        let settled = Self::settled_for_seat(&seat);
+        let record = settled.clone().unwrap_or_else(plx_plex::plex::session::peek);
+        plx_media::route::restore_profile_rows(&record, &seat,
             plx_media::route::Overrides { quality: crate::dev::playback_quality_override() });
         let seated = seat.user().is_some();
         self.restored = seat;
+        self.cache_stale = seated && settled.is_none();
         if seated && std::mem::take(&mut self.arm_pending) {
             crate::dev::scenarios::arm_audio_enhancements();
             if let Some(user) = self.restored.user() {
@@ -512,6 +536,19 @@ impl SeatWatch {
             }
         }
         true
+    }
+
+    /// Re-restore the currently seated profile's cells once a previously unloaded/stale session
+    /// cache settles for it. Returns the seat when a re-restore ran so the caller can refresh HUD.
+    fn refresh_if_settled(&mut self) -> Option<plx_plex::plex::session::Seat> {
+        if !self.cache_stale {
+            return None;
+        }
+        let settled = Self::settled_for_seat(&self.restored)?;
+        plx_media::route::restore_profile_rows(&settled, &self.restored,
+            plx_media::route::Overrides { quality: crate::dev::playback_quality_override() });
+        self.cache_stale = false;
+        Some(self.restored.clone())
     }
 }
 
@@ -1224,6 +1261,9 @@ impl Bridge<'_> {
         let generation = plx_plex::plex::session::visible_generation();
         if self.retained.session_cache_generation != generation {
             self.retained.session_cache_generation = generation;
+            if let Some(seat) = self.retained.seat_watch.refresh_if_settled() {
+                self.huds_refresh_for(&seat);
+            }
             d.present.note_in_scope(plx_machine::present::Scope::Page,
                 plx_machine::present::PresentEvent::Damage(plx_machine::present::Provenance::Landing(MachineId::Session)));
         }
@@ -4642,6 +4682,9 @@ impl Bridge<'_> {
             }
             SessionFx::Ready { epoch, scope, server, token, install } => {
                 if self.session.ready_is_current(epoch, scope) {
+                    if let Some(seat) = self.retained.seat_watch.refresh_if_settled() {
+                        self.huds_refresh_for(&seat);
+                    }
                     self.retained.session_ready = Some((epoch, scope, server, token, install));
                 }
             }

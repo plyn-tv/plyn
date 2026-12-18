@@ -3030,8 +3030,16 @@ pub const CHIP_FRAME: Rect = Rect::new(
 /// Corner badge overhang past a closed band capsule's right edge, used by the Watch Party count
 /// plate (`room_button::count_plate`).
 pub const BAND_BADGE_OUT: f32 = 4.0;
-/// Diameter of the update notification dot anchored on the profile chip avatar rim.
-pub const NOTICE_DOT_D: f32 = 14.0;
+/// Diameter of the update notification dot anchored on the profile chip's upper-right glass rim.
+/// Measured from the reference mockup across all three rows: `D_dot / D_avatar ≈ 0.213–0.223`
+/// (`12.8–13.4 px` at `CHIP_D = 60`).
+pub const NOTICE_DOT_D: f32 = 13.0;
+/// Center offset of [`notice_dot`] from the circular avatar center, as fractions of avatar size
+/// (`+25.5, -22.5 px` at `CHIP_D = 60`, `r ≈ 34.0 px`, `θ ≈ 41.4°`). Measured from the reference
+/// mockup so the dot sits across the outer glass rim and slightly overlaps the inner avatar rim,
+/// aligning to exact integer pixels on [`CHIP_FRAME`].
+const NOTICE_DOT_DX: f32 = 0.425;
+const NOTICE_DOT_DY: f32 = 0.375;
 
 /// Position a corner badge at a closed band capsule's upper-right corner (`y = cap.y`, right edge
 /// extending [`BAND_BADGE_OUT`] past the closed capsule).
@@ -3039,18 +3047,21 @@ pub const fn band_corner_badge(cap: Rect, w: f32, h: f32) -> Rect {
     Rect::new(cap.x + BAND_CAP_CLOSED + BAND_BADGE_OUT - w, cap.y, w, h)
 }
 
-/// Geometry of [`notice_dot`] anchored on the upper-right rim (45° / 1:30 o'clock) of a circular
-/// avatar frame `avatar`.
+/// Geometry of [`notice_dot`] anchored on the upper-right glass-rim shoulder (~41.4° / ~1:35
+/// o'clock) of a circular avatar frame `avatar`.
 pub const fn notice_dot_rect(avatar: Rect) -> Rect {
-    let radius = avatar.h * 0.5;
-    let offset = radius * std::f32::consts::FRAC_1_SQRT_2;
     let half = NOTICE_DOT_D * 0.5;
     let cx = avatar.x + avatar.w * 0.5;
     let cy = avatar.y + avatar.h * 0.5;
-    Rect::new(cx + offset - half, cy - offset - half, NOTICE_DOT_D, NOTICE_DOT_D)
+    Rect::new(
+        cx + avatar.w * NOTICE_DOT_DX - half,
+        cy - avatar.h * NOTICE_DOT_DY - half,
+        NOTICE_DOT_D,
+        NOTICE_DOT_D,
+    )
 }
 
-/// Small white `ACCENT` disc (no rim, no glyph) on the upper-right rim of the profile avatar.
+/// Small white `ACCENT` disc (no rim, no glyph) on the upper-right glass rim of the profile chip.
 pub fn notice_dot(p: Painter, avatar: Rect, alpha: f32) {
     let a = alpha.clamp(0.0, 1.0);
     if a <= 0.004 {
@@ -10397,18 +10408,24 @@ fn profile_chip_notice_dot_sits_on_avatar_rim_and_stays_when_unfurled() {
     let cap = chip_cap(0.0, 0.0);
     let dot_rect = notice_dot_rect(avatar);
     let avatar_r = avatar.h * 0.5;
+    let glass_r = cap.h * 0.5;
     let dot_cx = dot_rect.x + dot_rect.w * 0.5;
     let dot_cy = dot_rect.y + dot_rect.h * 0.5;
     let dx = dot_cx - avatar.cx();
     let dy = dot_cy - avatar.cy();
     assert_eq!((dot_rect.w, dot_rect.h), (NOTICE_DOT_D, NOTICE_DOT_D));
     assert!(dx > 0.0 && dy < 0.0, "dot sits in the upper-right quadrant: dx={dx}, dy={dy}");
-    assert!((dx + dy).abs() < 1e-4, "dot sits at 45° on the avatar rim: dx={dx}, dy={dy}");
+    assert!((dx - 25.5).abs() < 1e-4 && (dy + 22.5).abs() < 1e-4, "unexpected dot offset: dx={dx}, dy={dy}");
     let dist = (dx * dx + dy * dy).sqrt();
-    assert!((dist - avatar_r).abs() < 1e-4, "dot center sits on avatar rim: dist={dist}, r={avatar_r}");
+    let theta_deg = (-dy).atan2(dx).to_degrees();
+    assert!((theta_deg - 41.42).abs() < 0.1, "dot angle matches reference: theta={theta_deg}");
     assert!(
-        dist + NOTICE_DOT_D * 0.5 <= cap.h * 0.5,
-        "dot stays inside the closed glass capsule rim"
+        dist > avatar_r && dist < glass_r,
+        "dot center sits between avatar rim and outer glass rim: dist={dist}, r_av={avatar_r}, r_glass={glass_r}"
+    );
+    assert!(
+        dist + NOTICE_DOT_D * 0.5 > glass_r && dist - NOTICE_DOT_D * 0.5 < avatar_r,
+        "dot straddles the outer glass rim and slightly overlaps the avatar rim"
     );
     assert!(
         dot_rect.x + dot_rect.w < avatar.x + avatar.w + CHIP_NAME_GAP,

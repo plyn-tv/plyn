@@ -3027,10 +3027,10 @@ pub const CHIP_FRAME: Rect = Rect::new(
 /// with no name (`name_w == 0`) has nothing to unfurl for: it stays the closed circle at every
 /// `e`**, the gap and the tail being the name's air and not the capsule's own width — which is what
 /// a bar too wide to leave the name any room asks of it ([`chip_name_budget`]).
-/// Corner badge overhang past a closed band capsule's right edge, shared by the Watch Party count
-/// plate (`room_button::count_plate`) and the profile chip update `notice_dot`.
+/// Corner badge overhang past a closed band capsule's right edge, used by the Watch Party count
+/// plate (`room_button::count_plate`).
 pub const BAND_BADGE_OUT: f32 = 4.0;
-/// Diameter of the update notification dot on the closed profile chip.
+/// Diameter of the update notification dot anchored on the profile chip avatar rim.
 pub const NOTICE_DOT_D: f32 = 14.0;
 
 /// Position a corner badge at a closed band capsule's upper-right corner (`y = cap.y`, right edge
@@ -3039,18 +3039,24 @@ pub const fn band_corner_badge(cap: Rect, w: f32, h: f32) -> Rect {
     Rect::new(cap.x + BAND_CAP_CLOSED + BAND_BADGE_OUT - w, cap.y, w, h)
 }
 
-/// Geometry of [`notice_dot`] on a band capsule `cap`.
-pub const fn notice_dot_rect(cap: Rect) -> Rect {
-    band_corner_badge(cap, NOTICE_DOT_D, NOTICE_DOT_D)
+/// Geometry of [`notice_dot`] anchored on the upper-right rim (45° / 1:30 o'clock) of a circular
+/// avatar frame `avatar`.
+pub const fn notice_dot_rect(avatar: Rect) -> Rect {
+    let radius = avatar.h * 0.5;
+    let offset = radius * std::f32::consts::FRAC_1_SQRT_2;
+    let half = NOTICE_DOT_D * 0.5;
+    let cx = avatar.x + avatar.w * 0.5;
+    let cy = avatar.y + avatar.h * 0.5;
+    Rect::new(cx + offset - half, cy - offset - half, NOTICE_DOT_D, NOTICE_DOT_D)
 }
 
-/// Small white `ACCENT` disc (no rim, no glyph) at the upper-right corner of a band capsule.
-pub fn notice_dot(p: Painter, cap: Rect, alpha: f32) {
+/// Small white `ACCENT` disc (no rim, no glyph) on the upper-right rim of the profile avatar.
+pub fn notice_dot(p: Painter, avatar: Rect, alpha: f32) {
     let a = alpha.clamp(0.0, 1.0);
     if a <= 0.004 {
         return;
     }
-    let r = notice_dot_rect(cap);
+    let r = notice_dot_rect(avatar);
     p.alpha(a).rrect(r, r.h * 0.5, r.h * 0.5, theme::ACCENT);
 }
 
@@ -3455,7 +3461,7 @@ fn profile_chip_on(
         }
     }
     if data.notice {
-        notice_dot(p, chip_cap(0.0, 0.0), 1.0 - e);
+        notice_dot(p, r, 1.0);
     }
 }
 
@@ -10386,12 +10392,28 @@ fn a_channel_logo_is_requested_as_a_png_and_every_other_card_art_as_a_jpeg() {
 
 #[cfg(test)]
 #[test]
-fn profile_chip_notice_dot_sits_on_top_right_corner_and_fades_with_unfurl() {
+fn profile_chip_notice_dot_sits_on_avatar_rim_and_stays_when_unfurled() {
+    let avatar = CHIP_FRAME;
     let cap = chip_cap(0.0, 0.0);
-    let dot_rect = notice_dot_rect(cap);
-    assert_eq!(dot_rect.y, crate::consts::MARGIN_Y);
-    assert_eq!(dot_rect.x + dot_rect.w, cap.x + cap.w + BAND_BADGE_OUT);
+    let dot_rect = notice_dot_rect(avatar);
+    let avatar_r = avatar.h * 0.5;
+    let dot_cx = dot_rect.x + dot_rect.w * 0.5;
+    let dot_cy = dot_rect.y + dot_rect.h * 0.5;
+    let dx = dot_cx - avatar.cx();
+    let dy = dot_cy - avatar.cy();
     assert_eq!((dot_rect.w, dot_rect.h), (NOTICE_DOT_D, NOTICE_DOT_D));
+    assert!(dx > 0.0 && dy < 0.0, "dot sits in the upper-right quadrant: dx={dx}, dy={dy}");
+    assert!((dx + dy).abs() < 1e-4, "dot sits at 45° on the avatar rim: dx={dx}, dy={dy}");
+    let dist = (dx * dx + dy * dy).sqrt();
+    assert!((dist - avatar_r).abs() < 1e-4, "dot center sits on avatar rim: dist={dist}, r={avatar_r}");
+    assert!(
+        dist + NOTICE_DOT_D * 0.5 <= cap.h * 0.5,
+        "dot stays inside the closed glass capsule rim"
+    );
+    assert!(
+        dot_rect.x + dot_rect.w < avatar.x + avatar.w + CHIP_NAME_GAP,
+        "dot clears the unfurled profile name"
+    );
 
     let chip = |notice: bool| ProfileChipRead {
         src: 0,
@@ -10422,22 +10444,25 @@ fn profile_chip_notice_dot_sits_on_top_right_corner_and_fades_with_unfurl() {
     let open = crate::draw_census::capture_rrects(|| {
         profile_chip_with(Painter::recording(), chip(true), 1.0, None);
     });
-    assert!(
-        open.iter().all(|f| f.rect != dot_rect),
-        "dot fades out once chip unfurls"
-    );
+    let open_fill = open
+        .iter()
+        .find(|f| f.rect == dot_rect)
+        .expect("dot stays visible when chip unfurls");
+    assert_eq!(open_fill.col, theme::ACCENT);
 
-    let lifted = crate::draw_census::capture_rrects(|| {
-        lift_profile_chip_on(
-            Painter::recording(),
-            chip(true),
-            0.0,
-            None,
-            LiftGround::Flat,
+    for expand in [0.0, 1.0] {
+        let lifted = crate::draw_census::capture_rrects(|| {
+            lift_profile_chip_on(
+                Painter::recording(),
+                chip(true),
+                expand,
+                None,
+                LiftGround::Flat,
+            );
+        });
+        assert!(
+            lifted.iter().any(|f| f.rect == dot_rect && f.col == theme::ACCENT),
+            "lifted opener chip keeps the same dot at expand={expand}"
         );
-    });
-    assert!(
-        lifted.iter().any(|f| f.rect == dot_rect && f.col == theme::ACCENT),
-        "lifted opener chip keeps the same dot"
-    );
+    }
 }

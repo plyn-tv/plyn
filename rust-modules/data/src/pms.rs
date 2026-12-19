@@ -1878,13 +1878,27 @@ fn admit(old: Option<&SourceBuild>, new: &mut SourceBuild) {
     if let Some(old) = old { carry_descriptors(old, new); }
 }
 
-/// A refresh brings every row's first page. A row that had given its cards up keeps its descriptor
-/// (window offset, ledger, the count it showed) and takes only the fresh total, so it returns where
-/// it was.
+/// A refresh brings every row's first page. Already-fetched rows stay retained in memory across
+/// refreshes: if an incoming build carries a released descriptor for a row `old` already holds
+/// cards for, `old`'s retained cards are preserved (with the fresh projection's title, total and
+/// library). A previously released row (e.g. from a legacy recording) keeps its descriptor only
+/// when it had walked off its preview; an unwalked preview takes the refresh's fresh cards.
 fn carry_descriptors(old: &SourceBuild, new: &mut SourceBuild) {
     for shelf in &mut new.shelves {
         let Some(was) = find_shelf(&old.shelves, &shelf.hub_id, &shelf.key) else { continue };
+        if shelf.released() && !was.released() {
+            let (title, total, library) = (shelf.title.clone(), shelf.total, shelf.library);
+            *shelf = was.clone();
+            (shelf.title, shelf.total, shelf.library) = (title, total, library);
+            continue;
+        }
         if !was.released() { continue; }
+        let walked = was.offset > 0
+            || was.row.ledger.as_ref().is_some_and(|ledger| ledger.active)
+            || matches!(was.row.mode, paging::RowMode::Sample(_));
+        if !shelf.released() && !walked {
+            continue;
+        }
         // the library is not carried: the refresh's projection decided it from the server's whole first
         // page (`admit` ran `decide_library` first), the latest answer, as for a row that still holds its cards
         // (the early `continue` above).
@@ -2042,18 +2056,18 @@ fn live_tv_slot(srcs: &[Src], scope: &BrowseScope, hubs: &[HubRow]) -> Option<us
     Some((deck + before).min(hubs.len()))
 }
 
-/// Whether `shelf` can give its cards up, and what it keeps to ask for them again. A row the pager
-/// reads comes back from its listing at its window, except one not yet compared with its listing
-/// (its preview may be a random sample, which a second read would replace): that one, and a row
-/// with no key the pager reads, come back through the rating keys they showed. A row that shows a
-/// card with no rating key has no way back and keeps its cards.
+/// TEST ONLY: whether `shelf` can give its cards up, and what it keeps to ask for them again.
+/// Production retains fetched row metadata in memory instead of evicting outside `HOLD_ROWS`;
+/// this helper remains for descriptor/placeholder test fixtures (`seed_ring_for_test`).
+#[cfg(any(test, feature = "test-support"))]
 fn give_up_cards(shelf: &mut Shelf) -> bool {
     paging::release_row(pages(&shelf.key), &mut shelf.row, shelf.items.iter().map(|item| item.rk.as_str()))
 }
 
-/// Gives the cards of every row outside the held range up to its descriptor. `hubs` is the merge
-/// that was just built from `srcs`; returns the rows that changed as `(row, source)`, `row` being
-/// the index into that merge's `hubs` and `source` the index into `srcs`.
+/// TEST ONLY: gives the cards of every row outside the held range up to its descriptor.
+/// Production retains fetched row metadata; this helper exists only to synthesize descriptor
+/// fixtures for placeholder-reconciliation tests (`seed_ring_for_test`).
+#[cfg(any(test, feature = "test-support"))]
 fn settle_ring(srcs: &mut [Src], scope: &BrowseScope, hubs: &[HubRow], hold: (usize, usize)) -> Vec<(usize, usize)> {
     let order = published_order(srcs, scope);
     let deck = hubs.len().saturating_sub(order.len());
@@ -2073,16 +2087,9 @@ fn settle_ring(srcs: &mut [Src], scope: &BrowseScope, hubs: &[HubRow], hold: (us
     released
 }
 
-/// [`merge_with_scope`] with the ring applied: rows outside the held range give their cards up and
-/// the catalog shows them as descriptors. The hero pool is the full merge's (it is built from the
-/// rows a refresh brought, before they were released); its cards are kept in the catalog.
-///
-/// A row that gives its cards up publishes as many placeholders as it showed (`Shelf::shown` is set
-/// to its length), so releasing it changes nothing about the catalog's shape: the same rows, the
-/// same starts and lengths, only the cards in its slice. The merge that was just built is therefore
-/// PATCHED for those rows, not built a second time from every source (every press of a Down key
-/// moves the band and used to pay for two whole merges here; `merge_held_equals_a_merge_of_the_settled_ring`
-/// pins that the patch is the merge it replaces).
+/// TEST ONLY: [`merge_with_scope`] with rows outside `hold` released to placeholders.
+/// Production retains fetched row metadata in memory and merges via [`merge_with_scope`].
+#[cfg(any(test, feature = "test-support"))]
 fn merge_held(srcs: &mut [Src], scope: &BrowseScope, hold: (usize, usize)) -> (HubBuild, bool) {
     let mut build = merge_with_scope(srcs, scope);
     let released = settle_ring(srcs, scope, &build.1, hold);
@@ -2335,7 +2342,7 @@ fn publish_staged(state: &mut PmsState, scope: &BrowseScope, home_top_visible: b
         return;
     }
     state.publish_memo = None;
-    let build = (!matches!(change, Shift::None)).then(|| merge_held(&mut srcs, scope, state.hold).0);
+    let build = (!matches!(change, Shift::None)).then_some(candidate);
     let live_tv_at = build.as_ref().and_then(|b| live_tv_slot(&srcs, scope, &b.1));
     state.srcs = srcs;
     if let Some(mut build) = build {
@@ -2344,29 +2351,22 @@ fn publish_staged(state: &mut PmsState, scope: &BrowseScope, home_top_visible: b
     }
 }
 
-/// `HubsCmd::Hold`: the screen holds rows `lo..=hi`. Rows that left the range give their cards up;
-/// rows that entered it without cards are read at their windows.
+/// `HubsCmd::Hold`: the screen reports its active viewport band `lo..=hi`. Already-loaded rows
+/// stay retained in memory (no eviction or catalog rebuild); only any still-released descriptor
+/// entering the band is reloaded.
 fn run_hold(state: &mut PmsState, adapter: &PmsAdapter, scope: &BrowseScope, lo: usize, hi: usize,
     launch: &mut dyn FnMut(HubRequest)) -> crate::stores::EndpointRefreshSet {
     if !apply_hold(state, scope, lo, hi) { return Default::default(); }
     pump_reloads(state, adapter, scope, launch)
 }
 
-/// The store's half of a hold that moved, before any read is asked for: the band is kept, rows
-/// outside it give their cards up and the catalog is published without them. False when the band
-/// is the one held already.
-fn apply_hold(state: &mut PmsState, scope: &BrowseScope, lo: usize, hi: usize) -> bool {
+/// The store's half of a hold that moved: records the active viewport band (used by [`held_keys`],
+/// [`publish_staged`], and [`wanted_reloads`]) and clears stalled reload markers without evicting
+/// already-loaded rows. False when the band is unchanged.
+fn apply_hold(state: &mut PmsState, _scope: &BrowseScope, lo: usize, hi: usize) -> bool {
     if state.hold == (lo, hi) { return false; }
     state.hold = (lo, hi);
     for source in &mut state.srcs { source.stalled.clear(); }
-    let mut srcs = std::mem::take(&mut state.srcs);
-    let (mut build, changed) = merge_held(&mut srcs, scope, state.hold);
-    let live_tv_at = live_tv_slot(&srcs, scope, &build.1);
-    state.srcs = srcs;
-    if changed {
-        preserve_heroes(state, &mut build);
-        commit(state, build, live_tv_at);
-    }
     true
 }
 
@@ -2407,18 +2407,17 @@ fn place_heroes(pool: Vec<(Arc<PmsMovie>, String, usize)>, build: &mut HubBuild)
 /// comparison downstream then trusts). A `&'static Client` also pins the exact address this fetch
 /// was aimed at even if the registry re-points that slot mid-request.
 ///
-/// The hub list is read in windows of hubs ([`paging::read_hub_list`]) and each window is projected
-/// as it arrives; `held` names the rows whose cards the source holds now, and the rest are
-/// descriptors from the moment they are parsed (see [`Projection`]).
+/// The hub list is read in windows of hubs ([`paging::read_hub_list`]) so each HTTP response stays
+/// bounded, and every parsed row retains its lightweight preview metadata in memory ([`Projection`]).
 ///
 /// The Continue Watching hub needs nothing from the hub list, so it is asked for beside it rather
 /// than after it (`plx_base::task::beside`). The read-ahead behind its preview is NOT: it starts
 /// once both answered, so a source whose hub list fails costs one extra request (the deck's), not
 /// the deck's and its look-ahead pages on every retry.
-fn fetch_source(c: &plx_plex::plex::Client, sid: ServerId, held: &[(String, String)]) -> Option<SourceBuild> {
+fn fetch_source(c: &plx_plex::plex::Client, sid: ServerId) -> Option<SourceBuild> {
     let (build, cw) = std::thread::scope(|s| {
         let cw = plx_base::task::beside(s, "hubs-deck", move || c.continue_watching(HUB_FETCH_COUNT));
-        let build = project_hubs(sid, held, |req| match req {
+        let build = project_hubs(sid, &[], |req| match req {
             Some(req) => c.home_hubs_page(HUB_FETCH_COUNT, req),
             None => c.home_hubs(HUB_FETCH_COUNT),
         });
@@ -2515,17 +2514,16 @@ fn project_deck(out: &mut SourceBuild, cw: &plx_plex::plex::MediaContainer, sid:
 }
 
 /// The shelves of a source's hub list, read in windows of hubs and projected as each arrives.
-/// `held` names the rows whose cards the source holds now (`(hub id, key)`); the refresh keeps
-/// those rows' cards, and gives every other row up to its descriptor as soon as its window is
-/// parsed, so a long list never holds more than the held rows and one window of previews. The
+/// Every fetched row retains its parsed preview cards in memory (bounded to `HUB_FETCH_COUNT`
+/// cards per row), so scrolling past `HOLD_ROWS` and back up needs no server reloads. The
 /// Continue Watching deck is not part of the list: [`project_deck`] reads it from its own hub.
-fn project_hubs(sid: ServerId, held: &[(String, String)],
+fn project_hubs(sid: ServerId, _held: &[(String, String)],
     read: impl FnMut(Option<plx_plex::plex::PageReq>) -> Option<plx_plex::plex::MediaContainer>) -> Option<SourceBuild> {
-    paging::read_hub_list(read, || Projection::new(sid, Some(held)), Projection::take).map(Projection::finish)
+    paging::read_hub_list(read, || Projection::new(sid, None), Projection::take).map(Projection::finish)
 }
 
 /// A refresh's shelves as they are projected, one window of hubs at a time.
-struct Projection<'a> {
+struct Projection {
     sid: ServerId,
     out: SourceBuild,
     /// Hubs per identifier over the WHOLE list: a heading is worded per library only when two hubs
@@ -2533,36 +2531,16 @@ struct Projection<'a> {
     counts: std::collections::HashMap<String, usize>,
     /// Each shelf's library and the hub's own heading, parallel to `out.shelves`.
     titled: Vec<(String, String)>,
-    /// The rows that keep their cards, or `None` when every row does.
-    held: Option<&'a [(String, String)]>,
-    /// Rows the source did not hold that may still keep theirs: a cold load shows its first rows,
-    /// and the ring then takes what is outside the hold.
-    fresh_left: usize,
-    /// Cards the hero pool may still take from Recently Added rows the ring would give up; the
-    /// pool is built from the refresh's rows before the ring is applied.
-    hero_left: usize,
 }
 
-impl<'a> Projection<'a> {
-    fn new(sid: ServerId, held: Option<&'a [(String, String)]>) -> Self {
-        Self { sid, out: SourceBuild::default(), counts: Default::default(), titled: Vec::new(), held,
-            fresh_left: HOLD_ROWS.saturating_sub(held.map_or(0, <[_]>::len)), hero_left: HERO_MAX }
+impl Projection {
+    fn new(sid: ServerId, _held: Option<&[(String, String)]>) -> Self {
+        Self { sid, out: SourceBuild::default(), counts: Default::default(), titled: Vec::new() }
     }
 
-    /// Whether a freshly parsed row keeps its cards.
-    fn keeps(&mut self, shelf: &Shelf) -> bool {
-        let Some(held) = self.held else { return true };
-        if held.iter().any(|(id, key)| shelf.is(id, key)) { return true; }
-        if shelf.hub_id.contains("recent") && self.hero_left > 0 {
-            let eligible = shelf.items.iter().filter(|m| !m.art.is_empty() && m.kind != 2).count();
-            self.hero_left = self.hero_left.saturating_sub(eligible);
-            return true;
-        }
-        if self.fresh_left > 0 {
-            self.fresh_left -= 1;
-            return true;
-        }
-        false
+    /// Every fetched row retains its parsed card metadata in memory.
+    fn keeps(&mut self, _shelf: &Shelf) -> bool {
+        true
     }
 
     /// One run of the hub list, in list order.
@@ -2616,12 +2594,8 @@ impl<'a> Projection<'a> {
             let parsed: usize = window.iter().map(|(shelf, _)| shelf.items.len()).sum();
             PEAK_CARDS.with(|peak| peak.set(peak.get().max(held + parsed)));
         }
-        for (mut shelf, titled) in window {
-            if !self.keeps(&shelf) && give_up_cards(&mut shelf) {
-                shelf.shown = shelf.items.len();
-                shelf.items = Vec::new();
-                shelf.positions = Vec::new();
-            }
+        for (shelf, titled) in window {
+            let _ = self.keeps(&shelf);
             self.out.shelves.push(shelf);
             self.titled.push(titled);
         }
@@ -3087,8 +3061,6 @@ impl Src {
                     if page.reload && shelf.row.kept.is_empty() { shelf.end = shelf.offset; }
                     shelf
                 })),
-            held: self.last.as_ref().map_or_else(Vec::new, |build| build.shelves.iter()
-                .filter(|shelf| !shelf.released()).map(|shelf| (shelf.hub_id.clone(), shelf.key.clone())).collect()),
             windows: self.last.as_ref().map_or_else(Vec::new, |build| build.shelves.iter()
                 .filter(|shelf| pages(&shelf.key) && !shelf.released()
                     && (shelf.offset > 0 || shelf.end > HUB_FETCH_COUNT as usize))
@@ -3223,9 +3195,6 @@ pub struct HubRequest {
     /// Each row that has moved off its preview: where to reload it, how far it had read, and the row
     /// itself (a sample or ledger row cannot be re-read at an offset, so the refresh keeps it).
     windows: Vec<(PageQuery, usize, Shelf)>,
-    /// Every row that holds its cards now (`hub id, key`): a refresh keeps those cards and reads the
-    /// others as descriptors.
-    held: Vec<(String, String)>,
     window: Option<Shelf>,
     /// The Continue Watching lane this source holds once the deck is placed on it, and the sections
     /// the user hid: a deck page reads from it, a refresh reloads it at its own offsets.
@@ -3274,7 +3243,7 @@ impl HubRequest {
                 |start, size| client.hub_items_paged(&page.key, start as i64, size as i64),
                 |keys| many_items(client, keys)),
             None => {
-                let mut build = fetch_source(client, self.sid, &self.held)?;
+                let mut build = fetch_source(client, self.sid)?;
                 if let Some((old, hidden)) = &self.lane {
                     // A deck that has moved stays where it is: the lane is read again at its own
                     // offsets, which also brings the progress of its cards up to date.
@@ -3738,7 +3707,7 @@ fn sync_roster_with_scope(state: &mut PmsState, scope: &BrowseScope) {
     let dropped = srcs.iter().any(|x| x.last.is_some());
     state.srcs = out;
     if dropped || restamped || scope_moved {
-        let (build, _) = merge_held(&mut state.srcs, scope, state.hold);
+        let build = merge_with_scope(&state.srcs, scope);
         let live_tv_at = live_tv_slot(&state.srcs, scope, &build.1);
         commit(state, build, live_tv_at);
     }
@@ -4408,7 +4377,7 @@ fn step_landings_with_scope(state: &mut PmsState, adapter: &PmsAdapter, dt: Opti
     if dirty || scope_moved { settle_deck(&mut srcs, refreshed); }
     let (build, live_tv_at) = if dirty || scope_moved {
         let t0 = crate::instruments::start();
-        let (mut build, _) = merge_held(&mut srcs, scope, state.hold);
+        let mut build = merge_with_scope(&srcs, scope);
         if paged && !refreshed && !scope_moved { preserve_heroes(state, &mut build); }
         let live_tv_at = live_tv_slot(&srcs, scope, &build.1);
         let took = crate::instruments::elapsed(t0);
@@ -4700,13 +4669,32 @@ pub fn seed_ring_for_test(state: &mut PmsState, adapter: &Arc<PmsAdapter>, rows:
     commit(state, build, None);
 }
 
-/// Test hook: the store's half of `HubsCmd::Hold` (the band moves, the rows that left it give their
-/// cards up, the catalog is published), without the reads for the rows that entered it; land those
-/// with [`land_kept_rows_for_test`]. Returns whether the band moved.
+/// Test hook: the store's half of `HubsCmd::Hold` (updates the active viewport band without
+/// evicting retained rows). Returns whether the band moved.
 #[cfg(any(test, feature = "test-support"))]
 pub fn hold_for_test(state: &mut PmsState, lo: usize, hi: usize) -> bool {
     plx_base::testlock::assert_held("the pms hub catalog (hold_for_test)");
     apply_hold(state, &BrowseScope::standalone(), lo, hi)
+}
+
+/// Test hook: synthesize released placeholder rows outside `(lo, hi)` for screen-level
+/// placeholder-reconciliation and incremental-sync tests (production retains already-loaded rows).
+#[cfg(any(test, feature = "test-support"))]
+pub fn release_outside_hold_for_test(state: &mut PmsState, lo: usize, hi: usize) -> bool {
+    plx_base::testlock::assert_held("the pms hub catalog (release_outside_hold_for_test)");
+    if state.hold == (lo, hi) { return false; }
+    state.hold = (lo, hi);
+    for source in &mut state.srcs { source.stalled.clear(); }
+    let scope = BrowseScope::standalone();
+    let mut srcs = std::mem::take(&mut state.srcs);
+    let (mut build, changed) = merge_held(&mut srcs, &scope, state.hold);
+    let live_tv_at = live_tv_slot(&srcs, &scope, &build.1);
+    state.srcs = srcs;
+    if changed {
+        preserve_heroes(state, &mut build);
+        commit(state, build, live_tv_at);
+    }
+    true
 }
 
 /// Test hook: the answer a server would give every held descriptor of a [`seed_ring_for_test`]

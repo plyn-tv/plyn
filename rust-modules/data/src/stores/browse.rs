@@ -661,6 +661,13 @@ impl BrowseStore {
         crate::browse::section_hubs::released_rows_for_owner_test(&self.state, section)
     }
 
+    /// TEST ONLY: synthesize released placeholder rows outside `hold` for screen-level
+    /// placeholder-reconciliation tests (production retains already-loaded row metadata).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn release_outside_hold_for_test(&mut self, section: usize, lo: usize, hi: usize) {
+        crate::browse::section_hubs::release_outside_hold_for_owner_test(&mut self.state, section, lo, hi);
+    }
+
     /// One row of `section` takes a fresh window of `count` cards through the store's own landing
     /// (`section_hubs::land_row`).
     #[cfg(any(test, feature = "test-support"))]

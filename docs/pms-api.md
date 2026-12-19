@@ -577,10 +577,12 @@ the next attempt needs no key press. Leaving the row cancels its paging demand. 
 starts from the new profile's preview. Both operations reject old results.
 The shared shelf widget draws only visible cards. Paging preserves the banner's current items.
 
-Home holds cards for at most `HOLD_ROWS` (16) rows at a time, each a window of at most
-`MAX_SHELF_ITEMS` (24) cards, plus at most eight retained banner items. Every row keeps a
-descriptor, so none is dropped; a row outside the held range publishes placeholders and is
-read again at its remembered offset when it returns.
+Home retains every fetched row's lightweight card metadata in memory (each row bounded to its
+`MAX_SHELF_ITEMS` (24)-card horizontal sliding window, plus at most eight retained banner items),
+so scrolling past `HOLD_ROWS` (16) rows and back up is instant with zero reload requests. The
+active viewport hold band (`HOLD_ROWS` = 16) bounds view-state re-reads (`held_keys`), quiet-refresh
+publish gating, and reload priority if a legacy descriptor row is present; GPU textures remain
+bounded independently by `TexCache` residency and viewport culling.
 
 Verified Continue Watching item (movie, trimmed):
 
@@ -686,9 +688,10 @@ Measured on this server, and every one of these is a thing the OpenAPI spec does
   `identifier`); a windowed request pages it on a live server (see [Paging, observed](#paging-observed)).
   The Library reads it in windows of `HUB_WINDOW` hubs (`paging::read_hub_list`; `library_hubs` remains the
   whole-list fallback for a server that ignores the window), so a server with many promoted collections never
-  answers with all of them at once. The Library keeps a descriptor for every hub the windows
-  bring; cards are held for at most `HOLD_ROWS` (16) rows, each a window of at most
-  `MAX_SHELF_ITEMS` (24) cards that pages through the hub's own key.
+  answers with all of them at once. The Library retains every fetched hub's lightweight card
+  metadata in memory, each a window of at most `MAX_SHELF_ITEMS` (24) cards that pages through
+  the hub's own key; the active viewport hold band (`HOLD_ROWS` = 16) bounds view-state re-reads
+  (`held_items`) and descriptor reload priority.
 * **`onlyTransient` is a no-op on this server** — `0`, `1` and absent all returned the same nine
   hubs. Do not send it and do not rely on it.
 * **`Accept: */*` returns XML here too**, like every other PMS route. The client's explicit

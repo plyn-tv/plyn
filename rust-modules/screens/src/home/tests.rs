@@ -3784,7 +3784,7 @@ fn down_from_a_collection_heading_recovers_a_pruned_slot() {
     rows[target_row] = COLLECTION_ROWS[1];
 
     plx_data::pms::seed_named_hubs_for_test(&mut state, &adapter, 12, &rows);
-    assert!(plx_data::pms::hold_for_test(&mut state, 0, 7));
+    assert!(plx_data::pms::release_outside_hold_for_test(&mut state, 0, 7));
     let first = plx_data::pms::hubs_snapshot(&state);
     let mut home = screen(first.view());
     on_grid(&mut home);
@@ -3821,7 +3821,7 @@ fn down_from_a_collection_heading_recovers_a_pruned_slot() {
         Outcome::Moved { to, by: By::Dir, .. } if to.elem == recovered),
         "a recoverable key keeps its original column before pruning");
     // Enough keys leave on the next hold to sweep the old slot out of Home's registry.
-    assert!(plx_data::pms::hold_for_test(&mut state, 16, 26));
+    assert!(plx_data::pms::release_outside_hold_for_test(&mut state, 16, 26));
     let settled = plx_data::pms::hubs_snapshot(&state);
     home.sync_catalog(&Cx { focus: engine.read(owner), ..cx(settled.view(), None) });
     assert_eq!(home.locate(slot.elem), None);
@@ -4482,7 +4482,7 @@ fn ring_step_cost(rows: usize, items: usize) -> SyncCost {
         let before = s.cost;
         // The press moves the band: the row that left gives its cards up (one publication) and the
         // read of the row that entered lands (another), each a StoreChanged for the page.
-        assert!(plx_data::pms::hold_for_test(&mut state, step, step + 5));
+        assert!(plx_data::pms::release_outside_hold_for_test(&mut state, step, step + 5));
         s.sync_catalog(&cx(plx_data::pms::hubs_snapshot(&state).view(), None));
         assert!(plx_data::pms::land_ring_rows_for_test(&mut state, items, &|_| 0), "step {step} of {rows} rows");
         s.sync_catalog(&cx(plx_data::pms::hubs_snapshot(&state).view(), None));
@@ -4524,7 +4524,7 @@ fn the_key_table_is_swept_once_per_batch_of_departed_keys() {
     s.sync_catalog(&cx(plx_data::pms::hubs_snapshot(&state).view(), None));
     let before = s.cost;
     for step in 1..=presses {
-        assert!(plx_data::pms::hold_for_test(&mut state, step, step + 5));
+        assert!(plx_data::pms::release_outside_hold_for_test(&mut state, step, step + 5));
         s.sync_catalog(&cx(plx_data::pms::hubs_snapshot(&state).view(), None));
         assert!(plx_data::pms::land_ring_rows_for_test(&mut state, items, &|_| 0));
         s.sync_catalog(&cx(plx_data::pms::hubs_snapshot(&state).view(), None));

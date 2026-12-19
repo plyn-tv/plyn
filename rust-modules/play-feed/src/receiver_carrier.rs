@@ -5,6 +5,7 @@
 //! calls never enter Rust (`src/kadp_feed.c` tail-forwards behind one relaxed atomic load).
 
 use super::receiver::{CARRIER_BYTES, FRAME_NS};
+pub use plx_playback_contract::feed::HbrArmError;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -56,12 +57,6 @@ pub(crate) struct CarrierStats {
     pub queue_full: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum HbrArmError {
-    SeamUnavailable,
-    LeaseRefused(String),
-}
-
 struct CarrierChunk {
     seq: u64,
     ts_ns: u64,
@@ -70,6 +65,7 @@ struct CarrierChunk {
 
 #[derive(Default)]
 struct CarrierState {
+    requested_epoch: Option<u32>,
     epoch: u32,
     armed: bool,
     pinned_handle: Option<usize>,
@@ -128,11 +124,20 @@ impl SessionCarrier {
         Self::default()
     }
 
+    /// Record that `epoch` intends to arm HBR passthrough on its Load thread. Cleared by `disarm`
+    /// or superseded by a newer `request_epoch`, so a slow Load that races teardown drops its
+    /// opened `/dev/earc_route` lease immediately without arming.
+    pub(crate) fn request_epoch(&self, epoch: u32) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.requested_epoch = Some(epoch);
+    }
+
     /// Arm the carrier queue for `epoch` with an acquired kernel lease (or `None` in unit tests).
     pub(crate) fn arm_with_lease(&self, epoch: u32, lease: Option<std::fs::File>) {
         let old_lease = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let prev = state.lease.take();
+            state.requested_epoch = Some(epoch);
             state.epoch = epoch;
             state.armed = true;
             state.pinned_handle = None;
@@ -140,31 +145,67 @@ impl SessionCarrier {
             state.queued.clear();
             state.lease = lease;
             state.stats = CarrierStats::default();
+            set_c_hook_armed(true);
             prev
         };
         drop(old_lease);
-        set_c_hook_armed(true);
     }
 
     /// Arm the `KADP_AUDIO_FeedRenderer` seam and `/dev/earc_route` lease for `epoch` on the Load
-    /// thread before `StarfishMediaAPIs::Load`. Fails typed on missing seam or refused lease.
-    pub(crate) fn arm_for_load(&self, epoch: u32) -> Result<(), HbrArmError> {
-        if !c_seam_available() {
-            return Err(HbrArmError::SeamUnavailable);
-        }
-        let lease = plx_os::tv::sound::hbr_lease()
-            .map_err(|e| HbrArmError::LeaseRefused(e.to_string()))?;
-        self.arm_with_lease(epoch, Some(lease));
-        Ok(())
+    /// thread before `StarfishMediaAPIs::Load`. Returns `Ok(true)` when armed, `Ok(false)` when
+    /// `epoch` was already cancelled/stopped/superseded (dropping any opened lease immediately),
+    /// or `Err(HbrArmError)` on missing seam or refused lease.
+    pub(crate) fn arm_for_load(&self, epoch: u32) -> Result<bool, HbrArmError> {
+        self.arm_for_load_with(epoch, c_seam_available(), plx_os::tv::sound::hbr_lease)
     }
 
-    /// Disarm the C hook first, then invalidate the epoch, drop queued chunks, and release any
-    /// held `/dev/earc_route` lease outside the lock.
+    pub(crate) fn arm_for_load_with<F>(
+        &self,
+        epoch: u32,
+        seam_available: bool,
+        open_lease: F,
+    ) -> Result<bool, HbrArmError>
+    where
+        F: FnOnce() -> std::io::Result<std::fs::File>,
+    {
+        {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.requested_epoch != Some(epoch) {
+                return Ok(false);
+            }
+        }
+        if !seam_available {
+            return Err(HbrArmError::SeamUnavailable);
+        }
+        let lease = open_lease().map_err(|e| HbrArmError::LeaseRefused(e.to_string()))?;
+        let (armed_now, drop_lease) = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.requested_epoch != Some(epoch) {
+                (false, Some(lease))
+            } else {
+                let prev = state.lease.replace(lease);
+                state.epoch = epoch;
+                state.armed = true;
+                state.pinned_handle = None;
+                state.next_seq = 0;
+                state.queued.clear();
+                state.stats = CarrierStats::default();
+                set_c_hook_armed(true);
+                (true, prev)
+            }
+        };
+        drop(drop_lease);
+        Ok(armed_now)
+    }
+
+    /// Disarm the C hook, clear any requested epoch, drop queued chunks, and release any held
+    /// `/dev/earc_route` lease outside the lock.
     pub(crate) fn disarm(&self) {
-        set_c_hook_armed(false);
         let (lease, stats, was_armed) = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            set_c_hook_armed(false);
             let was_armed = state.armed;
+            state.requested_epoch = None;
             state.armed = false;
             state.epoch = state.epoch.wrapping_add(1);
             state.pinned_handle = None;
@@ -174,6 +215,41 @@ impl SessionCarrier {
             (state.lease.take(), stats, was_armed)
         };
         drop(lease);
+        Self::log_disarm_stats(was_armed, stats);
+    }
+
+    /// Epoch-scoped disarm for `native_load`: only disarms if `epoch` is still the active or
+    /// requested HBR epoch, so a slow abandoned Load from epoch `N` returning failure never
+    /// tears down epoch `N+1`.
+    pub(crate) fn disarm_if_epoch(&self, epoch: u32) {
+        let (lease, stats, was_armed) = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let matches_requested = state.requested_epoch == Some(epoch);
+            let matches_armed = state.armed && state.epoch == epoch;
+            if !matches_requested && !matches_armed {
+                return;
+            }
+            if matches_requested {
+                state.requested_epoch = None;
+            }
+            if matches_armed {
+                set_c_hook_armed(false);
+                state.armed = false;
+                state.epoch = state.epoch.wrapping_add(1);
+                state.pinned_handle = None;
+                state.queued.clear();
+                let stats = state.stats;
+                state.stats = CarrierStats::default();
+                (state.lease.take(), stats, true)
+            } else {
+                (None, CarrierStats::default(), false)
+            }
+        };
+        drop(lease);
+        Self::log_disarm_stats(was_armed, stats);
+    }
+
+    fn log_disarm_stats(was_armed: bool, stats: CarrierStats) {
         if was_armed
             && (stats.substituted > 0
                 || stats.stale_dropped > 0
@@ -222,6 +298,16 @@ impl SessionCarrier {
     #[cfg(test)]
     pub(crate) fn stats(&self) -> CarrierStats {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).stats
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_armed(&self) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).armed
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_lease(&self) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).lease.is_some()
     }
 
     #[cfg(test)]
@@ -528,5 +614,53 @@ mod tests {
         carrier.reject(3, last_seq);
         assert_eq!(carrier.queued_len(), MAX_CARRIER_CHUNKS - 1);
         assert!(carrier.stage(3, 999 * CARRIER_FRAME_NS, chunk_bytes(0)).is_some());
+    }
+
+    #[test]
+    fn cancelled_or_superseded_epoch_drops_lease_without_arming() {
+        let carrier = SessionCarrier::new();
+        carrier.request_epoch(20);
+        // Teardown (`disarm()`) runs while `open_lease` is in progress: the opened File must be
+        // dropped immediately and the carrier must remain disarmed with no stored lease.
+        let armed = carrier
+            .arm_for_load_with(20, true, || {
+                carrier.disarm();
+                std::fs::File::open("/dev/null")
+            })
+            .expect("cancelled arm returns Ok(false), not refusal");
+        assert!(!armed);
+        assert!(!carrier.is_armed());
+        assert!(!carrier.has_lease());
+        assert!(carrier.stage(20, 0, chunk_bytes(0x01)).is_none());
+
+        // Superseded by epoch 21 while epoch 20 opens its lease: epoch 20 must not clobber 21.
+        carrier.request_epoch(20);
+        let armed2 = carrier
+            .arm_for_load_with(20, true, || {
+                carrier.request_epoch(21);
+                std::fs::File::open("/dev/null")
+            })
+            .expect("superseded arm returns Ok(false)");
+        assert!(!armed2);
+        assert!(!carrier.is_armed());
+        assert!(!carrier.has_lease());
+
+        // Epoch 21 arms cleanly and holds its lease.
+        let armed21 = carrier
+            .arm_for_load_with(21, true, || std::fs::File::open("/dev/null"))
+            .expect("current epoch arms");
+        assert!(armed21);
+        assert!(carrier.is_armed());
+        assert!(carrier.has_lease());
+
+        // Epoch-scoped disarm from stale epoch 20 leaves epoch 21 armed with its lease.
+        carrier.disarm_if_epoch(20);
+        assert!(carrier.is_armed());
+        assert!(carrier.has_lease());
+
+        // Matching epoch 21 disarm releases armed state and lease.
+        carrier.disarm_if_epoch(21);
+        assert!(!carrier.is_armed());
+        assert!(!carrier.has_lease());
     }
 }

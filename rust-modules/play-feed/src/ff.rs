@@ -8187,6 +8187,12 @@ pub fn demux(
                         if let Some(batch) = pcm_batch.as_mut() {
                             batch.clear();
                         }
+                        if let Some(packer) = hbr_dts_packer.as_mut() {
+                            *packer = receiver::DtsHd::default();
+                        }
+                        if let Some(packer) = hbr_truehd_packer.as_mut() {
+                            *packer = receiver::Mat::default();
+                        }
                         session.media().publish(DemuxEffect::FirstAudioPts(i64::MIN));
                     }
                     let r = av_read_frame(fmt, pkt);
@@ -8200,6 +8206,32 @@ pub fn demux(
                                 aqa_p, au.as_ptr(), au.len() as c_int, au_pts, 1, 2, audio_push_gate(aq_p, headroom.video_reach_ns()),
                                 || state.drain_wire(),
                             );
+                        }
+                        if reached_eof {
+                            let tail_chunks = if let Some(packer) = hbr_dts_packer.as_mut() {
+                                packer.finish()
+                            } else if let Some(packer) = hbr_truehd_packer.as_mut() {
+                                packer.finish()
+                            } else {
+                                Vec::new()
+                            };
+                            let gate = audio_push_gate(aq_p, headroom.video_reach_ns());
+                            for (chunk_pts, chunk) in tail_chunks {
+                                if crate::aq::aq_push_gated(
+                                    aqa_p,
+                                    chunk.as_ptr(),
+                                    chunk.len() as c_int,
+                                    chunk_pts,
+                                    1,
+                                    2,
+                                    gate,
+                                    || state.drain_wire(),
+                                ) != 0
+                                {
+                                    break;
+                                }
+                                session.media().publish(DemuxEffect::AudioTailNs(chunk_pts));
+                            }
                         }
                         break;
                     }

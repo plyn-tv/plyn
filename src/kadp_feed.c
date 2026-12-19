@@ -101,9 +101,10 @@ _Static_assert(offsetof(struct plx_lx_aud_render_feed, reserved_24) == 0x24,
 
 typedef int (*KADP_FeedRendererFn)(uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3);
 
-static pthread_once_t g_resolve_once = PTHREAD_ONCE_INIT;
+static pthread_mutex_t g_resolve_lock = PTHREAD_MUTEX_INITIALIZER;
 static KADP_FeedRendererFn g_real_feed_renderer = NULL;
 static int g_resolved_ok = 0;
+static int g_unavailable_logged = 0;
 static unsigned int g_hook_flags = 0u;
 
 int plx_kadp_feed_renderer_interposer(uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3)
@@ -185,13 +186,25 @@ static void kadp_log_capture(uintptr_t handle, const struct plx_lx_aud_render_fe
 }
 #endif
 
-static int kadp_valid_target(KADP_FeedRendererFn fn, Dl_info *owner) {
+static int kadp_owner_is_libkadaptor(KADP_FeedRendererFn fn, Dl_info *owner) {
     if (!fn || fn == plx_kadp_feed_renderer_interposer) return 0;
     if (dladdr((void *)fn, owner) == 0 || !owner->dli_fname) return 0;
     return strstr(owner->dli_fname, "libkadaptor.so") != NULL;
 }
 
-static void kadp_resolve_once(void) {
+/* Cold-path symbol resolution. Never latches `NULL` permanently because some firmware (e.g.
+ * webOS 5 W20O) loads `libkadaptor.so.2` lazily via `libgstlxaudiosink.so` -> `liblxa.so.2`
+ * on `Load`, after resolve-time probing. Decouples disarmed forwarding (`g_real_feed_renderer`
+ * accepts any non-NULL target != self) from HBR eligibility (`g_resolved_ok` requires `dladdr`
+ * ownership in `libkadaptor.so`). */
+static int kadp_try_resolve(void) {
+    if (__atomic_load_n(&g_resolved_ok, __ATOMIC_ACQUIRE)) return 1;
+    if (pthread_mutex_lock(&g_resolve_lock) != 0) return 0;
+    if (__atomic_load_n(&g_resolved_ok, __ATOMIC_ACQUIRE)) {
+        pthread_mutex_unlock(&g_resolve_lock);
+        return 1;
+    }
+
     const char *via = "next";
     Dl_info owner;
     memset(&owner, 0, sizeof owner);
@@ -199,7 +212,10 @@ static void kadp_resolve_once(void) {
     dlerror();
     KADP_FeedRendererFn real = (KADP_FeedRendererFn)dlsym(RTLD_NEXT, KADP_FEED_RENDERER_SYMBOL);
     int lookup_ok = dlerror() == NULL;
-    int valid = lookup_ok && kadp_valid_target(real, &owner);
+    if (!lookup_ok || real == plx_kadp_feed_renderer_interposer) {
+        real = NULL;
+    }
+    int valid = (real != NULL) && kadp_owner_is_libkadaptor(real, &owner);
 
     if (!valid) {
         dlerror();
@@ -209,9 +225,12 @@ static void kadp_resolve_once(void) {
             KADP_FeedRendererFn noload_real =
                 (KADP_FeedRendererFn)dlsym(dl, KADP_FEED_RENDERER_SYMBOL);
             int noload_ok = dlerror() == NULL;
+            if (!noload_ok || noload_real == plx_kadp_feed_renderer_interposer) {
+                noload_real = NULL;
+            }
             Dl_info noload_owner;
             memset(&noload_owner, 0, sizeof noload_owner);
-            if (noload_ok && kadp_valid_target(noload_real, &noload_owner)) {
+            if (noload_real != NULL && kadp_owner_is_libkadaptor(noload_real, &noload_owner)) {
                 real = noload_real;
                 owner = noload_owner;
                 via = "noload";
@@ -250,28 +269,37 @@ static void kadp_resolve_once(void) {
 #endif
             fflush(elogf);
         }
-        return;
+        pthread_mutex_unlock(&g_resolve_lock);
+        return 1;
     }
 
-    __atomic_store_n(&g_resolved_ok, 0, __ATOMIC_RELEASE);
-    if (elogf) {
-        fprintf(elogf, "kadp feed hook: UNAVAILABLE real=%p owner=%s via=%s\n",
-                (void *)real, owner.dli_fname ? owner.dli_fname : "(none)", via);
-        fflush(elogf);
+    if (real != NULL) {
+        /* Safe non-self symbol in an unexpected library: forward disarmed calls cleanly without
+         * unlocking HBR substitution (`g_resolved_ok` remains 0). */
+        __atomic_store_n(&g_real_feed_renderer, real, __ATOMIC_RELEASE);
     }
-}
-
-static int kadp_ensure_resolved(void) {
-    if (pthread_once(&g_resolve_once, kadp_resolve_once) != 0) return 0;
-    return __atomic_load_n(&g_resolved_ok, __ATOMIC_ACQUIRE);
+    if (!g_unavailable_logged) {
+        g_unavailable_logged = 1;
+        if (elogf) {
+            fprintf(elogf, "kadp feed hook: %s real=%p owner=%s via=%s\n",
+                    real ? "FORWARD-ONLY (HBR unavailable)" : "UNAVAILABLE (will retry)",
+                    (void *)real, owner.dli_fname ? owner.dli_fname : "(none)", via);
+            fflush(elogf);
+        }
+    }
+    pthread_mutex_unlock(&g_resolve_lock);
+    return 0;
 }
 
 int plx_kadp_feed_available(void) {
-    return kadp_ensure_resolved();
+    return kadp_try_resolve();
 }
 
 void plx_kadp_feed_set_armed(int armed) {
     if (armed) {
+        if (!__atomic_load_n(&g_resolved_ok, __ATOMIC_ACQUIRE) && !kadp_try_resolve()) {
+            return;
+        }
         (void)__atomic_or_fetch(&g_hook_flags, KADP_FLAG_ARMED, __ATOMIC_RELEASE);
     } else {
         (void)__atomic_and_fetch(&g_hook_flags, ~KADP_FLAG_ARMED, __ATOMIC_RELEASE);
@@ -282,7 +310,7 @@ __attribute__((visibility("default"), externally_visible, used))
 int plx_kadp_feed_renderer_interposer(uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
     KADP_FeedRendererFn real = __atomic_load_n(&g_real_feed_renderer, __ATOMIC_ACQUIRE);
     if (__builtin_expect(real == NULL, 0)) {
-        if (!kadp_ensure_resolved()) return -5;
+        (void)kadp_try_resolve();
         real = __atomic_load_n(&g_real_feed_renderer, __ATOMIC_ACQUIRE);
         if (!real) return -5;
     }
@@ -292,6 +320,9 @@ int plx_kadp_feed_renderer_interposer(uintptr_t a0, uintptr_t a1, uintptr_t a2, 
         return real(a0, a1, a2, a3);
     }
 
+    int can_substitute = ((flags & KADP_FLAG_ARMED) != 0u) && (a1 != 0) &&
+                         (__atomic_load_n(&g_resolved_ok, __ATOMIC_ACQUIRE) != 0);
+
 #ifdef PLX_DEVTRIGGERS
     if (flags & KADP_FLAG_CAPTURE) {
         struct plx_lx_aud_render_feed snap = {0};
@@ -300,7 +331,7 @@ int plx_kadp_feed_renderer_interposer(uintptr_t a0, uintptr_t a1, uintptr_t a2, 
             memcpy(&snap, (const void *)a1, sizeof snap);
         }
         unsigned int depth = ++t_reentry_depth;
-        int ret = ((flags & KADP_FLAG_ARMED) && has_param)
+        int ret = can_substitute
                       ? plx_receiver_feed(a0, (struct plx_lx_aud_render_feed *)a1, a2, a3, real)
                       : real(a0, a1, a2, a3);
         --t_reentry_depth;
@@ -309,7 +340,7 @@ int plx_kadp_feed_renderer_interposer(uintptr_t a0, uintptr_t a1, uintptr_t a2, 
     }
 #endif
 
-    if ((flags & KADP_FLAG_ARMED) && a1 != 0) {
+    if (can_substitute) {
         return plx_receiver_feed(a0, (struct plx_lx_aud_render_feed *)a1, a2, a3, real);
     }
     return real(a0, a1, a2, a3);

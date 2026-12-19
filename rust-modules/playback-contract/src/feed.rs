@@ -115,6 +115,15 @@ impl ReceiverAudioPlan {
     }
 }
 
+/// Typed refusal when arming high-bitrate eARC passthrough on the native Load thread.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HbrArmError {
+    /// `KADP_AUDIO_FeedRenderer` interposer did not resolve `libkadaptor.so`.
+    SeamUnavailable,
+    /// `/dev/earc_route` validation or lease open/write failed.
+    LeaseRefused(String),
+}
+
 /// Facts frozen by the common route adapter before native Load construction.
 pub struct PayloadFacts {
     pub pcm: Option<Result<PcmFormat, String>>,

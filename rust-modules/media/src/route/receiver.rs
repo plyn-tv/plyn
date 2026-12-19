@@ -150,6 +150,18 @@ pub enum ReceiverState {
         hbr_admitted: bool,
         watch_token: Option<u64>,
     },
+    /// HBR downgrade to `DtsCore` deferred while a native `Load` thread is still running
+    /// (`!load_thread_finished`). Keeps the sound-output watch alive and strips HBR admission
+    /// (keeping `dts_core` only) so once `Load` returns, the pump downgrades to `DtsCore`
+    /// (`ReloadDtsCore`) — or escalates to `PendingWithdraw` if the watch leaves receiver output
+    /// before `Load` finishes.
+    PendingDowngrade {
+        why: &'static str,
+        output: String,
+        pref: ReceiverAudio,
+        offer: ReceiverOffer,
+        watch_token: Option<u64>,
+    },
     /// Withdrawal triggered while a native `Load` thread was still running (`!load_thread_finished`).
     /// The sound-output watch is already stopped and receiver admission is stripped; the pump
     /// completes teardown and Standard reopen on the first frame `Load` returns, without blocking
@@ -171,6 +183,10 @@ impl ReceiverState {
                 dts_core: true,
                 hbr: *hbr_admitted && arc_output(output),
             },
+            Self::PendingDowngrade { .. } => ReceiverAdmission {
+                dts_core: true,
+                hbr: false,
+            },
             Self::Off | Self::PendingWithdraw { .. } | Self::Refused { .. } => {
                 ReceiverAdmission::NONE
             }
@@ -180,29 +196,55 @@ impl ReceiverState {
     pub fn plan(&self) -> ReceiverAudioPlan {
         match self {
             Self::Planned { plan, .. } => plan.clone(),
-            Self::Off | Self::PendingWithdraw { .. } | Self::Refused { .. } => {
-                ReceiverAudioPlan::Standard
-            }
+            Self::Off
+            | Self::PendingDowngrade { .. }
+            | Self::PendingWithdraw { .. }
+            | Self::Refused { .. } => ReceiverAudioPlan::Standard,
         }
     }
 
     pub fn is_watch_active(&self) -> bool {
         match self {
-            Self::Planned { .. } => true,
+            Self::Planned { .. } | Self::PendingDowngrade { .. } => true,
             Self::Off | Self::PendingWithdraw { .. } | Self::Refused { .. } => false,
+        }
+    }
+
+    pub fn hbr_admitted(&self) -> bool {
+        match self {
+            Self::Planned { hbr_admitted, .. } => *hbr_admitted,
+            Self::Off
+            | Self::PendingDowngrade { .. }
+            | Self::PendingWithdraw { .. }
+            | Self::Refused { .. } => false,
         }
     }
 
     pub fn pending_withdrawal(&self) -> Option<&'static str> {
         match self {
             Self::PendingWithdraw { why, .. } => Some(*why),
-            Self::Off | Self::Planned { .. } | Self::Refused { .. } => None,
+            Self::Off
+            | Self::Planned { .. }
+            | Self::PendingDowngrade { .. }
+            | Self::Refused { .. } => None,
+        }
+    }
+
+    pub fn pending_downgrade(&self) -> Option<(&'static str, &str)> {
+        match self {
+            Self::PendingDowngrade { why, output, .. } => Some((*why, output.as_str())),
+            Self::Off
+            | Self::Planned { .. }
+            | Self::PendingWithdraw { .. }
+            | Self::Refused { .. } => None,
         }
     }
 
     pub fn watch_token(&self) -> Option<u64> {
         match self {
-            Self::Planned { watch_token, .. } => *watch_token,
+            Self::Planned { watch_token, .. } | Self::PendingDowngrade { watch_token, .. } => {
+                *watch_token
+            }
             Self::Off | Self::PendingWithdraw { .. } | Self::Refused { .. } => None,
         }
     }
@@ -226,6 +268,12 @@ pub enum ReceiverEvent {
         why: &'static str,
         output: String,
         next_plan: ReceiverAudioPlan,
+    },
+    /// Defer an HBR -> `DtsCore` downgrade while an in-flight native `Load` thread has not
+    /// finished yet. Keeps the sound-output watch alive and strips HBR admission.
+    DeferDowngrade {
+        why: &'static str,
+        output: String,
     },
     /// Defer withdrawal while an in-flight native `Load` thread has not finished yet.
     /// Stops the watch immediately and strips receiver admission.
@@ -286,8 +334,16 @@ impl ReceiverMachine {
         self.state.is_watch_active()
     }
 
+    pub fn hbr_admitted(&self) -> bool {
+        self.state.hbr_admitted()
+    }
+
     pub fn pending_withdrawal(&self) -> Option<&'static str> {
         self.state.pending_withdrawal()
+    }
+
+    pub fn pending_downgrade(&self) -> Option<(&'static str, &str)> {
+        self.state.pending_downgrade()
     }
 
     pub fn watch_token(&self) -> Option<u64> {
@@ -300,6 +356,21 @@ impl ReceiverMachine {
                 Some((output.as_str(), *pref, *offer, *hbr_admitted))
             }
             ReceiverState::Off
+            | ReceiverState::PendingDowngrade { .. }
+            | ReceiverState::PendingWithdraw { .. }
+            | ReceiverState::Refused { .. } => None,
+        }
+    }
+
+    pub fn pending_downgrade_config(
+        &self,
+    ) -> Option<(&'static str, &str, ReceiverAudio, ReceiverOffer)> {
+        match &self.state {
+            ReceiverState::PendingDowngrade { why, output, pref, offer, .. } => {
+                Some((*why, output.as_str(), *pref, *offer))
+            }
+            ReceiverState::Off
+            | ReceiverState::Planned { .. }
             | ReceiverState::PendingWithdraw { .. }
             | ReceiverState::Refused { .. } => None,
         }
@@ -369,6 +440,19 @@ impl ReceiverMachine {
                             watch_token,
                         }
                     }
+                    ReceiverState::PendingDowngrade {
+                        why,
+                        output: _,
+                        pref,
+                        offer,
+                        watch_token,
+                    } => ReceiverState::PendingDowngrade {
+                        why,
+                        output: new_output,
+                        pref,
+                        offer,
+                        watch_token,
+                    },
                     other @ (ReceiverState::Off
                     | ReceiverState::PendingWithdraw { .. }
                     | ReceiverState::Refused { .. }) => other,
@@ -392,6 +476,7 @@ impl ReceiverMachine {
                         watch_token,
                     },
                     other @ (ReceiverState::Off
+                    | ReceiverState::PendingDowngrade { .. }
                     | ReceiverState::PendingWithdraw { .. }
                     | ReceiverState::Refused { .. }) => other,
                 };
@@ -416,6 +501,57 @@ impl ReceiverMachine {
                             watch_token,
                         }
                     }
+                    ReceiverState::PendingDowngrade {
+                        why: orig_why,
+                        output: _,
+                        pref,
+                        offer,
+                        watch_token,
+                    } => {
+                        fx.push(ReceiverEffect::Downgraded { why: orig_why });
+                        ReceiverState::Planned {
+                            plan: next_plan,
+                            output,
+                            pref,
+                            offer,
+                            hbr_admitted: false,
+                            watch_token,
+                        }
+                    }
+                    other @ (ReceiverState::Off
+                    | ReceiverState::PendingWithdraw { .. }
+                    | ReceiverState::Refused { .. }) => other,
+                };
+            }
+            ReceiverEvent::DeferDowngrade { why, output } => {
+                self.state = match std::mem::replace(&mut self.state, ReceiverState::Off) {
+                    ReceiverState::Planned {
+                        plan: _,
+                        output: _,
+                        pref,
+                        offer,
+                        hbr_admitted: _,
+                        watch_token,
+                    } => ReceiverState::PendingDowngrade {
+                        why,
+                        output,
+                        pref,
+                        offer,
+                        watch_token,
+                    },
+                    ReceiverState::PendingDowngrade {
+                        why: orig_why,
+                        output: _,
+                        pref,
+                        offer,
+                        watch_token,
+                    } => ReceiverState::PendingDowngrade {
+                        why: orig_why,
+                        output,
+                        pref,
+                        offer,
+                        watch_token,
+                    },
                     other @ (ReceiverState::Off
                     | ReceiverState::PendingWithdraw { .. }
                     | ReceiverState::Refused { .. }) => other,
@@ -423,7 +559,8 @@ impl ReceiverMachine {
             }
             ReceiverEvent::DeferWithdraw { why, was_passthrough } => {
                 match &self.state {
-                    ReceiverState::Planned { watch_token, .. } => {
+                    ReceiverState::Planned { watch_token, .. }
+                    | ReceiverState::PendingDowngrade { watch_token, .. } => {
                         if let Some(token) = *watch_token {
                             fx.push(ReceiverEffect::StopWatch(token));
                         }
@@ -436,7 +573,8 @@ impl ReceiverMachine {
             }
             ReceiverEvent::Abandon { why } => {
                 match &self.state {
-                    ReceiverState::Planned { watch_token, .. } => {
+                    ReceiverState::Planned { watch_token, .. }
+                    | ReceiverState::PendingDowngrade { watch_token, .. } => {
                         if let Some(token) = *watch_token {
                             fx.push(ReceiverEffect::StopWatch(token));
                         }
@@ -450,7 +588,8 @@ impl ReceiverMachine {
             }
             ReceiverEvent::Withdraw { why, was_passthrough } => {
                 match &self.state {
-                    ReceiverState::Planned { watch_token, .. } => {
+                    ReceiverState::Planned { watch_token, .. }
+                    | ReceiverState::PendingDowngrade { watch_token, .. } => {
                         if let Some(token) = *watch_token {
                             fx.push(ReceiverEffect::StopWatch(token));
                         }
@@ -892,5 +1031,75 @@ mod tests {
         );
         assert_eq!(m.pending_withdrawal(), None);
         assert_eq!(m.step(ReceiverEvent::Reset), Vec::new());
+    }
+
+    #[test]
+    fn receiver_machine_deferred_downgrade_preserves_watch_and_escalates_cleanly() {
+        let mut m = ReceiverMachine::new();
+        assert_eq!(
+            m.step(ReceiverEvent::Install(ReceiverState::Planned {
+                plan: ReceiverAudioPlan::HbrDts { output: "external_arc".into() },
+                output: "external_arc".into(),
+                pref: ReceiverAudio::Hbr,
+                offer: ReceiverOffer::DtsCoreAndHbr,
+                hbr_admitted: true,
+                watch_token: Some(15),
+            })),
+            Vec::new()
+        );
+        // Deferring HBR downgrade keeps watch token 15 alive and strips HBR admission.
+        assert_eq!(
+            m.step(ReceiverEvent::DeferDowngrade {
+                why: "missing EXSS",
+                output: "external_arc".into(),
+            }),
+            Vec::new()
+        );
+        assert!(m.is_watch_active());
+        assert_eq!(m.watch_token(), Some(15));
+        assert_eq!(m.admission(), ReceiverAdmission { dts_core: true, hbr: false });
+        assert_eq!(m.plan(), ReceiverAudioPlan::Standard);
+        assert_eq!(m.pending_downgrade(), Some(("missing EXSS", "external_arc")));
+
+        // Updating output to optical while Load is still running updates the pending target.
+        assert_eq!(
+            m.step(ReceiverEvent::UpdateOutput("external_optical".into())),
+            Vec::new()
+        );
+        assert_eq!(m.pending_downgrade(), Some(("missing EXSS", "external_optical")));
+
+        // Completing the deferred downgrade preserves watch token 15 and moves to DtsCore.
+        assert_eq!(
+            m.step(ReceiverEvent::DowngradeHbr {
+                why: "later",
+                output: "external_optical".into(),
+                next_plan: ReceiverAudioPlan::DtsCore { output: "external_optical".into() },
+            }),
+            vec![ReceiverEffect::Downgraded { why: "missing EXSS" }]
+        );
+        assert_eq!(m.watch_token(), Some(15));
+        assert_eq!(m.plan(), ReceiverAudioPlan::DtsCore { output: "external_optical".into() });
+        assert_eq!(m.pending_downgrade(), None);
+
+        // Escalation: if DeferWithdraw arrives during PendingDowngrade (e.g. switched to
+        // tv_speaker before Load returns), watch token 15 is stopped immediately.
+        assert_eq!(
+            m.step(ReceiverEvent::DeferDowngrade {
+                why: "missing EXSS",
+                output: "external_optical".into(),
+            }),
+            Vec::new()
+        );
+        assert_eq!(
+            m.step(ReceiverEvent::DeferWithdraw {
+                why: "switched to tv_speaker",
+                was_passthrough: true,
+            }),
+            vec![ReceiverEffect::StopWatch(15)]
+        );
+        assert!(!m.is_watch_active());
+        assert_eq!(m.watch_token(), None);
+        assert_eq!(m.pending_downgrade(), None);
+        assert_eq!(m.pending_withdrawal(), Some("switched to tv_speaker"));
     }
 }

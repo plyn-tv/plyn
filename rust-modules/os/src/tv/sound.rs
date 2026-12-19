@@ -312,16 +312,30 @@ pub fn hbr_lease() -> std::io::Result<std::fs::File> {
     #[cfg(target_os = "linux")]
     {
         use std::io::Write;
-        use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+        use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(EARC_ROUTE_DEV)?;
-        if !file.metadata()?.file_type().is_char_device() {
+        let meta = file.metadata()?;
+        if !meta.file_type().is_char_device() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "earc_route fd is not a char device",
             ));
+        }
+        let (major, minor) = linux_major_minor(meta.rdev());
+        match validate_earc_route_sysfs(std::path::Path::new("/sys"), major, minor) {
+            EarcRouteStatus::Ready { .. } => {}
+            EarcRouteStatus::NodeInvalid(why) => {
+                return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, why));
+            }
+            EarcRouteStatus::WrongParams { param, expected, actual } => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("earc_route {param}={actual}, expected {expected}"),
+                ));
+            }
         }
         file.write_all(b"2")?;
         Ok(file)

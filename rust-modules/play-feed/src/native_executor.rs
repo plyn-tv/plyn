@@ -442,6 +442,11 @@ pub fn launch_native_open(
     shared
         .hbr_carrier_epoch
         .store(if hbr_carrier { native_epoch } else { 0 }, Ordering::Release);
+    if hbr_carrier {
+        crate::ff::receiver_carrier::active_carrier().request_epoch(native_epoch);
+    } else {
+        crate::ff::receiver_carrier::active_carrier().disarm();
+    }
     let receipt = feed.load_receipt(attempt, native_epoch);
     let receipt_token = receipt.token();
     let load_thread = hooks.load_thread;
@@ -450,7 +455,7 @@ pub fn launch_native_open(
     });
     if load_th.is_none() {
         shared.hbr_carrier_epoch.store(0, Ordering::Release);
-        crate::ff::receiver_carrier::active_carrier().disarm();
+        crate::ff::receiver_carrier::active_carrier().disarm_if_epoch(native_epoch);
         feed.cancel_load_receipt(receipt_token);
         // Without the media thread nothing is ever Loaded and nothing drains the AU queues, so the
         // demuxer would park in aq_push forever holding raw pointers into locals this return is

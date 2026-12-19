@@ -96,6 +96,17 @@ impl CarrierChunks {
             }
         }
     }
+
+    /// Zero-pad any buffered partial 98 304-byte carrier chunk at EOF so trailing HBR audio is
+    /// never dropped.
+    fn finish(&mut self) -> Option<Vec<u8>> {
+        if self.chunk.is_empty() {
+            return None;
+        }
+        self.chunk.resize(CARRIER_BYTES, 0);
+        self.done += 1;
+        Some(std::mem::take(&mut self.chunk))
+    }
 }
 
 /// FFmpeg 9.1 `spdif_dts4_subtype` (`libavformat/spdifenc.c`).
@@ -156,11 +167,10 @@ impl DtsHd {
         let max_payload = pkt_offset.saturating_sub(20);
 
         let candidate = if raw.starts_with(&DTS_CORE_SYNC) { raw } else { core };
-        let frame = if self.dtshd_skip > 0 {
-            self.dtshd_skip -= 1;
-            self.fallback_frames += 1;
-            core
-        } else if candidate.len() > max_payload {
+        // Match FFmpeg 9.1 `spdif_header_dts4` (`spdifenc.c:232-248`): check overflow BEFORE the
+        // hold-off decrement so another overflowing VBR frame during the 60 s window resets the
+        // timer instead of resuming early.
+        let frame = if candidate.len() > max_payload {
             let holdoff_frames = (sample_rate * DTSHD_FALLBACK_SECS) / samples;
             self.dtshd_skip = holdoff_frames.saturating_sub(1);
             self.overflow_events += 1;
@@ -169,6 +179,10 @@ impl DtsHd {
                 "receiver passthrough: DTS-HD frame ({} B > {} B max, subtype=0x{:x}) overflow; falling back to core for {}s (event #{})",
                 candidate.len(), max_payload, subtype, DTSHD_FALLBACK_SECS, self.overflow_events
             ));
+            core
+        } else if self.dtshd_skip > 0 {
+            self.dtshd_skip -= 1;
+            self.fallback_frames += 1;
             core
         } else {
             candidate
@@ -213,6 +227,19 @@ impl DtsHd {
             .enumerate()
             .map(|(i, chunk)| (anchor.saturating_add((before + i) as i64 * FRAME_NS), chunk))
             .collect())
+    }
+
+    /// Flush any buffered partial 98 304-byte carrier chunk at clean EOF (zero-padded).
+    pub(crate) fn finish(&mut self) -> Vec<(i64, Vec<u8>)> {
+        let Some(anchor) = self.anchor else {
+            return Vec::new();
+        };
+        let before = self.stream.done;
+        self.stream
+            .finish()
+            .into_iter()
+            .map(|chunk| (anchor.saturating_add(before as i64 * FRAME_NS), chunk))
+            .collect()
     }
 
     pub(crate) fn overflow_events(&self) -> u64 {
@@ -342,6 +369,40 @@ impl Mat {
             .enumerate()
             .map(|(i, chunk)| (anchor.saturating_add((before + i) as i64 * FRAME_NS), chunk))
             .collect())
+    }
+
+    /// Finalize any buffered partial MAT frame (writing remaining `MAT_MIDDLE`/`MAT_END` codes and
+    /// zero-padding unused slots) and zero-pad the final partial 98 304-byte carrier chunk at EOF.
+    pub(crate) fn finish(&mut self) -> Vec<(i64, Vec<u8>)> {
+        let Some(anchor) = self.anchor else {
+            return Vec::new();
+        };
+        let before = self.stream.done;
+        if self.filled > 0 && !self.buf.is_empty() {
+            for &(offset, code) in &MAT_CODES {
+                if self.filled <= offset {
+                    self.buf[self.filled..offset].fill(0);
+                    self.buf[offset..offset + code.len()].copy_from_slice(code);
+                    self.filled = offset + code.len();
+                }
+            }
+            self.stream
+                .bytes(&[0xf8, 0x72, 0x4e, 0x1f, 0x00, 0x16, 0xef, 0xf0]);
+            let frame = std::mem::take(&mut self.buf);
+            self.stream.bytes(&frame);
+            self.buf = frame;
+            self.stream.bytes(&[0; MAT_PKT - 8 - MAT_FRAME]);
+            self.filled = 0;
+        }
+        self.prev_size = 0;
+        let mut out: Vec<Vec<u8>> = std::mem::take(&mut self.stream.ready);
+        if let Some(tail) = self.stream.finish() {
+            out.push(tail);
+        }
+        out.into_iter()
+            .enumerate()
+            .map(|(i, chunk)| (anchor.saturating_add((before + i) as i64 * FRAME_NS), chunk))
+            .collect()
     }
 }
 
@@ -517,14 +578,65 @@ mod tests {
             assert_eq!(u16::from_be_bytes([burst[18], burst[19]]) as usize, core.len());
         }
 
-        // Once holdoff reaches 0, full HD resumes.
-        packer.dtshd_skip = 0;
-        let _ = packer.push(&normal_hd, core, 32_000_000).unwrap();
+        // Another overflowing frame mid-holdoff resets the 60 s timer (FFmpeg spdifenc.c:232-248).
+        // Push 2 more frames to flush this 3-burst carrier chunk cleanly before testing resume.
+        packer.dtshd_skip = 10;
+        let _ = packer.push(&huge, core, 32_000_000).unwrap();
+        assert_eq!(packer.overflow_events(), 2);
+        assert_eq!(packer.dtshd_skip, 5624, "repeated overflow resets hold-off timer");
+        assert_eq!(packer.fallback_frames(), 4);
         let _ = packer.push(&normal_hd, core, 42_666_666).unwrap();
-        let resumed = packer.push(&normal_hd, core, 53_333_333).unwrap();
-        assert_eq!(packer.fallback_frames(), 3);
+        let holdoff_chunk = packer.push(&normal_hd, core, 53_333_333).unwrap();
+        assert_eq!(holdoff_chunk.len(), 1);
+        assert_eq!(packer.fallback_frames(), 6);
+
+        // Once holdoff reaches 0, full HD resumes on a fresh carrier chunk.
+        packer.dtshd_skip = 0;
+        let _ = packer.push(&normal_hd, core, 64_000_000).unwrap();
+        let _ = packer.push(&normal_hd, core, 74_666_666).unwrap();
+        let resumed = packer.push(&normal_hd, core, 85_333_333).unwrap();
+        assert_eq!(packer.fallback_frames(), 6);
+        assert_eq!(resumed.len(), 1);
         for burst in resumed[0].1.chunks_exact(32_768) {
             assert_eq!(u16::from_be_bytes([burst[18], burst[19]]) as usize, normal_hd.len());
         }
+    }
+
+    #[test]
+    fn dtshd_and_mat_finish_flush_trailing_audio_at_eof() {
+        // DTS-HD: pushing 1 burst (32 768 B < 98 304 B) buffers it; finish() zero-pads and flushes.
+        let core = include_bytes!("../../../tests/fixtures/dts-core-frame.dts");
+        let mut hd = core.to_vec();
+        hd.extend_from_slice(&EXSS_SYNC);
+        hd.extend_from_slice(&[0x33; 64]);
+        let mut dts_packer = DtsHd::default();
+        assert!(dts_packer.push(&hd, core, 100_000_000).unwrap().is_empty());
+        let dts_tail = dts_packer.finish();
+        assert_eq!(dts_tail.len(), 1);
+        assert_eq!(dts_tail[0].0, 100_000_000);
+        assert_eq!(dts_tail[0].1.len(), CARRIER_BYTES);
+        assert_eq!(&dts_tail[0].1[..6], &[0xf8, 0x72, 0x4e, 0x1f, 0x04, 0x11]);
+        assert!(dts_tail[0].1[32_768..].iter().all(|&b| b == 0));
+        assert!(dts_packer.finish().is_empty(), "second finish() is idempotent");
+
+        // TrueHD MAT: pushing 1 AU buffers a partial MAT frame; finish() writes MAT_MIDDLE + MAT_END
+        // and flushes a full 98 304-byte zero-padded carrier chunk with IEC 61937 Type 22 header.
+        let raw = include_bytes!("../../../tests/fixtures/receiver-truehd-silence.thd");
+        let au_len = (usize::from(u16::from_be_bytes([raw[0], raw[1]]) & 0x0fff)) * 2;
+        let mut mat = Mat::default();
+        assert!(mat.au(&raw[..au_len], 200_000_000).unwrap().is_empty());
+        let mat_tail = mat.finish();
+        assert_eq!(mat_tail.len(), 1);
+        assert_eq!(mat_tail[0].0, 200_000_000);
+        assert_eq!(mat_tail[0].1.len(), CARRIER_BYTES);
+        assert_eq!(&mat_tail[0].1[..8], &[0xf8, 0x72, 0x4e, 0x1f, 0x00, 0x16, 0xef, 0xf0]);
+        assert_eq!(&mat_tail[0].1[8..8 + MAT_START.len()], &MAT_START);
+        assert_eq!(&mat_tail[0].1[8 + 30_708..8 + 30_708 + MAT_MIDDLE.len()], &MAT_MIDDLE);
+        assert_eq!(
+            &mat_tail[0].1[8 + MAT_FRAME - MAT_END.len()..8 + MAT_FRAME],
+            &MAT_END
+        );
+        assert!(mat_tail[0].1[MAT_PKT..].iter().all(|&b| b == 0));
+        assert!(mat.finish().is_empty(), "second MAT finish() is idempotent");
     }
 }

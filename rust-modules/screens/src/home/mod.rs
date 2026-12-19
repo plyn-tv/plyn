@@ -3175,7 +3175,7 @@ impl<H: HomeLike> Focusable<H> for HomeScreen {
         for (row, projection) in self.rows.iter().enumerate() {
             let settled_top = above + if band_row.is_some_and(|f| f < row) { band_open } else { 0.0 };
             let top = GRID_TOP_Y + settled_top - self.grid.scroll_target;
-            above += style_of(&projection.identity).pitch_fixed() + ui_cards::LABEL_BAND_COLLAPSED;
+            above += kind_style(projection.kind()).pitch_fixed() + ui_cards::LABEL_BAND_COLLAPSED;
             let linked = self.linked(row).is_some();
             if linked {
                 if let Some(rect) =

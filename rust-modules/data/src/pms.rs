@@ -1887,9 +1887,10 @@ fn carry_descriptors(old: &SourceBuild, new: &mut SourceBuild) {
     for shelf in &mut new.shelves {
         let Some(was) = find_shelf(&old.shelves, &shelf.hub_id, &shelf.key) else { continue };
         if shelf.released() && !was.released() {
-            let (title, total, library) = (shelf.title.clone(), shelf.total, shelf.library);
+            let (title, total, library, shape) = (shelf.title.clone(), shelf.total, shelf.library, shelf.shape);
             *shelf = was.clone();
             (shelf.title, shelf.total, shelf.library) = (title, total, library);
+            if !shape.is_unknown() { shelf.shape = shape; }
             continue;
         }
         if !was.released() { continue; }

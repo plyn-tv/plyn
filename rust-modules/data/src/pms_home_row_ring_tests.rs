@@ -761,10 +761,18 @@ fn home_refresh_only_clears_stale_watch_for_freshly_fetched_rows_of_that_source(
     assert!(o.state.stale_watch.contains(&fresh_key));
     assert!(o.state.stale_watch.contains(&s2_key));
 
-    // Part 1: quiet refresh stages for s1 where row 30 arrived released (so admit carries old cards)
-    // while row 10 arrived fresh. Committing via publish_staged clears row 10 ONLY, keeping row 30
-    // AND source 2 marked stale.
+    // Part 1: quiet refresh stages for s1 where row 30 arrived released (so admit carries old cards),
+    // row 25 is a walked Sample row, and row 26 is an active-ledger row (both kept verbatim by
+    // HubRequest::fetch without re-reading items), while row 10 arrived fresh. Committing via
+    // publish_staged clears row 10 ONLY, keeping rows 25, 26, 30 AND source 2 marked stale.
+    let sample_key: HomeRowKey = (s1, "x.25".into(), "/hubs/sections/1/25".into());
+    let ledger_key: HomeRowKey = (s1, "x.26".into(), "/hubs/sections/1/26".into());
+    assert!(o.state.stale_watch.contains(&sample_key));
+    assert!(o.state.stale_watch.contains(&ledger_key));
+
     let mut staged_shelves: Vec<Shelf> = (0..40).map(|r| pageable_shelf(s1.raw(), r)).collect();
+    staged_shelves[25].row.mode = paging::RowMode::Sample(Default::default());
+    staged_shelves[26].row.ledger = Some(paging::Ledger { active: true, ..Default::default() });
     let shown30 = staged_shelves[30].items.len();
     let _ = release_shelf_cards(&mut staged_shelves[30], shown30);
     let mut staged = built(s1.raw(), &[], staged_shelves);
@@ -774,6 +782,8 @@ fn home_refresh_only_clears_stale_watch_for_freshly_fetched_rows_of_that_source(
     publish_staged(&mut o.state, &scope, false, None, false);
 
     assert!(!o.state.stale_watch.contains(&fresh_key), "freshly fetched row 10 clears stale_watch");
+    assert!(o.state.stale_watch.contains(&sample_key), "retained Sample row 25 MUST keep stale_watch");
+    assert!(o.state.stale_watch.contains(&ledger_key), "retained active-ledger row 26 MUST keep stale_watch");
     assert!(o.state.stale_watch.contains(&carried_key), "carried-over row 30 MUST keep stale_watch");
     assert!(o.state.stale_watch.contains(&s2_key), "uncommitted source 2 MUST keep stale_watch");
 

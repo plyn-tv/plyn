@@ -1899,6 +1899,16 @@ fn admit(old: Option<&SourceBuild>, new: &mut SourceBuild) -> std::collections::
     }
 }
 
+/// Whether `shelf` kept old cached cards across a refresh rather than receiving freshly fetched
+/// items from the server: either [`carry_descriptors`] copied `old` over a released descriptor, or
+/// [`HubRequest::fetch`] kept a walked `Sample` / active-ledger window verbatim without re-reading
+/// its items. Such rows must NOT clear `stale_watch`.
+fn shelf_kept_old_cards(shelf: &Shelf, carried: &std::collections::HashSet<(String, String)>) -> bool {
+    carried.contains(&(shelf.hub_id.clone(), shelf.key.clone()))
+        || matches!(shelf.row.mode, paging::RowMode::Sample(_))
+        || shelf.row.ledger.as_ref().is_some_and(|ledger| ledger.active)
+}
+
 /// A refresh brings every row's first page. Already-fetched rows stay retained in memory across
 /// refreshes: if an incoming build carries a released descriptor for a row `old` already holds
 /// cards for, `old`'s retained cards are preserved (with the fresh projection's title, total and
@@ -2539,13 +2549,14 @@ fn publish_staged(state: &mut PmsState, scope: &BrowseScope, home_top_visible: b
     }
     state.publish_memo = None;
     // Clear `stale_watch` ONLY for rows whose cards came back fresh from the server; rows whose
-    // old cached cards were carried forward beyond the fetch budget stay marked stale so entering
-    // the hold band still triggers a watch-state read-back.
+    // old cached cards were carried forward (beyond fetch budget, or walked Sample/active-ledger
+    // windows that `HubRequest::fetch` kept verbatim) stay marked stale so entering the hold band
+    // still triggers a watch-state read-back.
     for (i, _, carried) in olds {
         let sid = srcs[i].sid;
         if let Some(build) = srcs[i].last.as_ref() {
             for shelf in &build.shelves {
-                if !shelf.released() && !carried.contains(&(shelf.hub_id.clone(), shelf.key.clone())) {
+                if !shelf.released() && !shelf_kept_old_cards(shelf, &carried) {
                     state.stale_watch.remove(&(sid, shelf.hub_id.clone(), shelf.key.clone()));
                 }
             }
@@ -4134,7 +4145,7 @@ fn landed_ok(s: &mut Src, b: SourceBuild) -> Vec<HomeRowKey> {
     let mut b = b;
     let carried = admit(s.last.as_ref(), &mut b);
     let fresh: Vec<HomeRowKey> = b.shelves.iter()
-        .filter(|shelf| !shelf.released() && !carried.contains(&(shelf.hub_id.clone(), shelf.key.clone())))
+        .filter(|shelf| !shelf.released() && !shelf_kept_old_cards(shelf, &carried))
         .map(|shelf| (s.sid, shelf.hub_id.clone(), shelf.key.clone()))
         .collect();
     s.last = Some(b);

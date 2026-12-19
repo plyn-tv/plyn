@@ -121,7 +121,9 @@ pub struct Shelf {
     /// `pms`'s whole-server id and does not appear here — see [`shelf_is_continue`].
     pub is_continue: bool,
     /// **This row is EPISODES, so it is drawn as landscape stills** rather than portrait posters —
-    /// see [`is_episode_shelf`] for why that is decided from the items and not from the hub.
+    /// see [`is_episode_shelf`] (which delegates to [`crate::pms::is_episode_hub`]) for why all
+    /// items must be episodes and why `Recently Added` hubs are still kept portrait by hub
+    /// identifier.
     pub landscape: bool,
     /// The window of the hub's listing the row holds: at most [`MAX_SHELF_ITEMS`] cards. Empty for a
     /// row the ring has given up (`shown > 0`), which the page draws as that many placeholders.

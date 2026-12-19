@@ -1825,8 +1825,10 @@ impl HomeScreen {
 
     /// The row whose label band is open (or opening) for `focus` — the focused card's row, `None`
     /// on a linked heading, and `fallback` (the row a hero→grid door would open) otherwise.
-    /// The band the shelf at `row` opens when focused (`None`, a linked heading focused, opens none):
-    /// the Continue Watching deck's is its own ([`shelf_policy`]).
+    /// The band the shelf at `row` opens when focused: each row kind takes its own band via
+    /// [`kind_band_h`] / [`kind_policy`] (Continue Watching 0, Live TV its own policy, episode
+    /// shelves the legacy 114 px band, poster shelves the Under posters setting; `None` falls back
+    /// to the poster band).
     fn band_open_at(&self, row: Option<usize>) -> f32 {
         row.and_then(|row| self.rows.get(row)).map_or_else(|| band_open_of(false, self.caption_policy),
             |hub| ui_cards::band_open_for(kind_band_h(hub.kind(), self.caption_policy)))
@@ -4490,7 +4492,7 @@ struct ShelfColumn<K: Fn(usize) -> HomeRowKind> {
 }
 
 impl<K: Fn(usize) -> HomeRowKind> ShelfColumn<K> {
-    /// The row style row `row`'s shelf is drawn in ([`style_of`]).
+    /// The row style row `row`'s shelf is drawn in ([`kind_style`]).
     fn style(&self, row: usize) -> &'static RowStyle {
         kind_style((self.kind_of)(row))
     }

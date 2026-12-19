@@ -1291,9 +1291,10 @@ struct Shelf {
 /// bare `bool`, so a recording that predates the field (`Unknown`) is distinguished from a row
 /// projection decided is portrait (`Portrait`) and never re-decided from a paged window.
 ///
-/// Mirrors `browse::section_hubs::is_episode_shelf`: decided from the first page's ITEMS (never
-/// from the hub's `type` or identifier), and ALL of them must be episodes (`KIND_EPISODE`) so a
-/// mixed row never letterboxes a film or season poster into a landscape slot.
+/// Decided by the shared [`is_episode_hub`] rule (which `browse::section_hubs::is_episode_shelf`
+/// also delegates to): `Recently Added` hubs are kept `Portrait` by hub identifier even when page 1
+/// holds only episodes, and every other non-empty hub is `Landscape` iff all of its first-page
+/// items are episodes (`KIND_EPISODE`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum ShelfShape {
     #[default]

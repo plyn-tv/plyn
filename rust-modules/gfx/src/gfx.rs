@@ -708,8 +708,11 @@ pub struct RCut {
 static mut LIVE_RCUT: Option<RCut> = None;
 static mut RCUT_GEN: u32 = 0;
 
-/// **The one writer of the live circular cutout.** Mirrors [`rclip_set`]; saved/cleared/restored
-/// across [`RegionTarget`] and `DirectPass`.
+/// **The one writer of the live circular cutout.** Saved/cleared/restored across [`RegionTarget`],
+/// and cleared on `DirectPass` entry/drop (not restored across `DirectPass`). Precedence when
+/// variants overlap: `rcut` takes precedence over `rclip` in `rect_program()`, and `frost` takes
+/// precedence over `rcut` in `glass_program()` / `draw_glass_frozen()`. Callers should not combine
+/// a live circular cutout with a simultaneous rounded clip or frosted glass pass.
 pub fn rcut_set(c: Option<RCut>) {
     // SAFETY: render thread only, like every static in this file.
     let next = c.filter(|cut| cut.radius > 0.0 && cut.strength > 0.004);
@@ -2136,8 +2139,9 @@ enum RectFill {
 /// passes such a value on a square rect, and `draw_flat` already had the same property.
 #[inline]
 fn rect_fill(radius: f32, focus: f32, one_colour: bool, clipped: bool) -> RectFill {
-    // Under a rounded clip the masked rect program draws every rect (`rect_masked`): its flat fast
-    // path IS the flat and ramp programs' expression, and it carries the mask they do not.
+    // Under a rounded clip or circular cutout the masked/cutout rect program draws every rect
+    // (`rect_masked`): its flat fast path IS the flat and ramp programs' expression, and it carries
+    // the mask/cutout they do not.
     if clipped {
         return RectFill::Sdf;
     }
@@ -4429,14 +4433,14 @@ fn draw_tex_impl(
     // never onto all of it unless that is what `crop` says (a cover crop keeps the aspect).
     let uv = uv_compose(crop, uv_rect_padded(w, h, sides, top, qw, qh));
     let shinv = if shblur > 0.0 { 0.5 / shblur } else { 0.0 };
-    // An explicit `image` override (the still-fusion, dissolve and inset programs) always wins — it is a whole different
-    // specialization, never the plain/focus choice below. Otherwise, only a draw that is actually
-    // focused or risen reaches for `FOCUS_IMAGE`; every other draw passes `None`, which
-    // `draw_tex_core_in` resolves. A rounded resting card keeps drawing through the smaller `IPROG`
-    // exactly as before this program existed, and a square-cornered draw (the blur reductions,
-    // `warm_tex`, the `FrameCache` quads and the `field_kick` chain enter `draw_tex_core` that way
-    // directly) and a split card's interior go to `PLAIN_IMAGE` (`takes_plain_exit`) — see
-    // `FOCUS_IMAGE`'s own comment for why the focus split exists.
+    // An explicit `image` override (the still-fusion, dissolve and inset programs) always wins — it
+    // is a whole different specialization, never the plain/focus/cutout choice below. Otherwise, when
+    // `rcut().is_some()`, `draw_tex_impl` selects `RCUT_FOCUS_IMAGE` (falling back to `FOCUS_IMAGE`)
+    // when focused/risen and `RCUT_IMAGE` for resting draws too (bypassing `IPROG` and `PLAIN_IMAGE`).
+    // When no circular cutout is live, only a draw that is actually focused or risen reaches for
+    // `FOCUS_IMAGE`; every other draw passes `None`, which `draw_tex_core_in` resolves (`IPROG` for
+    // rounded resting cards, `PLAIN_IMAGE` via `takes_plain_exit` for square-cornered draws and split
+    // card interiors — see `FOCUS_IMAGE`'s own comment for why the focus split exists).
     let image = image.or_else(|| {
         if rcut().is_some() {
             if wants_focus_program(focus, dy) {
@@ -5450,9 +5454,9 @@ fn frame_cache_uv() -> [f32; 4] {
 }
 
 /// A [`FrameCache::render_region`] in progress: dropping it puts back everything the fill borrowed
-/// (the viewport, [`CLIP_TARGET`], [`CULL_RECT`], the scissor box, the rounded clip, the clear colour) and rebinds the
-/// frame's framebuffer. `BLUR_IN_PASS` is never touched: the region is drawn at full resolution, as
-/// the frame is.
+/// (the viewport, [`CLIP_TARGET`], [`CULL_RECT`], the scissor box, the rounded clip, the circular
+/// cutout, the clear colour) and rebinds the frame's framebuffer. `BLUR_IN_PASS` is never touched:
+/// the region is drawn at full resolution, as the frame is.
 pub struct RegionTarget {
     _page: plx_base::surface::PageTarget,
     scissor: Option<[c_int; 4]>,
@@ -6808,9 +6812,10 @@ impl FrostBake {
 }
 
 /// **The glass program for this draw, bound, with its uniform locations**, and whether it is the
-/// frost variant: the variant when `frost` asks for it and it linked, else the plain program. The
-/// ONLY way a draw obtains the glass program's locations (a draw that wrote the plain program's
-/// locations while the variant is bound would be a silent miss).
+/// frost variant: `GLASS_FROST` when `frost` asks for it and it linked (`true`), else `GLASS_RCUT`
+/// when `rcut()` is live and it linked (`false`), else the plain `GPROG` (`false`). The ONLY way a
+/// draw obtains the glass program's locations (a draw that wrote the plain program's locations
+/// while a variant is bound would be a silent miss).
 #[inline]
 unsafe fn glass_program(frost: bool) -> (GlassUniforms, bool) {
     if frost {

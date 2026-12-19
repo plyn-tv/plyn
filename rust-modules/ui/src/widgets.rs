@@ -3421,6 +3421,18 @@ fn band_label_alpha(e: f32) -> f32 {
     ((e - 0.55) / 0.45).clamp(0.0, 1.0)
 }
 
+/// Capsule cutout strength for the profile chip's notice dot: punches cleanly through the closed
+/// outer glass rim (`1.0`), fading out only as the capsule actually widens to hold a profile name
+/// (`name_w > 0.0`) so focusing a closed chip (`name_w == 0.0`, e.g. signed out or tight bar)
+/// keeps its outer rim punched behind the dot's crescent gap.
+fn capsule_cut_strength(expand: f32, name_w: f32) -> f32 {
+    if name_w > 0.0 {
+        1.0 - expand.clamp(0.0, 1.0)
+    } else {
+        1.0
+    }
+}
+
 /// [`profile_chip_with`] on a chosen ground for its capsule: `stand` is what the chip is lifted over
 /// ([`lift_profile_chip`]), `None` the live tab-strip glass.
 fn profile_chip_on(
@@ -3452,10 +3464,10 @@ fn profile_chip_on(
         // [`chip_name_budget`] keeps clear of the track — see there.
         let cap = chip_cap(e, name_w);
         // Punch through the closed capsule's outer glass rim to show the pure page backdrop; fade
-        // the capsule cutout out as the pill unfurls so the pill body stays unbroken under the
-        // crescent biting into the avatar (`ref-closed.png` / `ref-open.png`).
+        // the capsule cutout out only while the pill actually widens (`name_w > 0.0`) so the pill
+        // body stays unbroken under the crescent biting into the avatar (`ref-closed.png` / `ref-open.png`).
         {
-            let _cap_cut = cut.map(|c| CutScope::enter(p, c, 1.0 - e));
+            let _cap_cut = cut.map(|c| CutScope::enter(p, c, capsule_cut_strength(e, name_w)));
             // the tab track's own material — literally the same material: glass when the track
             // resolved glass this frame, the flat capsule when it did not.
             band_capsule(p, cap, bar_material, stand);
@@ -10490,6 +10502,21 @@ fn profile_chip_notice_dot_sits_on_avatar_rim_and_stays_when_unfurled() {
     assert!(
         dist > avatar_r && dist < glass_r,
         "dot center sits between avatar rim and outer glass rim: dist={dist}, r_av={avatar_r}, r_glass={glass_r}"
+    );
+    assert_eq!(
+        capsule_cut_strength(0.0, 80.0),
+        1.0,
+        "resting capsule punches through outer glass rim"
+    );
+    assert_eq!(
+        capsule_cut_strength(1.0, 80.0),
+        0.0,
+        "unfurled pill with a name keeps its glass capsule unbroken"
+    );
+    assert_eq!(
+        capsule_cut_strength(1.0, 0.0),
+        1.0,
+        "focused chip with no name stays closed and keeps the outer glass rim punched"
     );
     let dot_outer_r = dist + NOTICE_DOT_D * 0.5;
     let cut_outer_r = dist + cut_rect.h * 0.5;

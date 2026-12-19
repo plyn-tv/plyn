@@ -12,8 +12,12 @@
 //! and preserving the app icon in `AppList::getIcon`). `Identity::Anonymous` remains a direct
 //! anonymous LS2 probe for `devtriggers`.
 //!
-//! **Blocking.** One LS2 round trip, so [`plx_os::tv::toast::toast`] must run on a worker, never on
-//! the frame thread; `plx_os::tv::toast::send` asserts that itself (`plx_base::task::assert_may_block`).
+//! **Blocking.** `Identity::AsApp` blocks on a `storage.sock` IPC round trip to `<app_id>.storage`
+//! (which may cold-start the helper, `START_DEADLINE` = 12 s, `IO_DEADLINE` = 8 s) plus the
+//! helper's LS2 `createToast` call; `Identity::Anonymous` (`devtriggers`) blocks on one direct
+//! LS2 round trip (`BUDGET` = 3 s). [`plx_os::tv::toast::toast`] must therefore run on a worker,
+//! never on the frame thread; `plx_os::tv::toast::send` asserts that itself
+//! (`plx_base::task::assert_may_block`).
 //!
 //! **Off-device** there is no bus and nothing here touches one: `go_home`'s precedent, a log line
 //! and [`Outcome::NoBus`].

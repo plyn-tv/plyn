@@ -18570,7 +18570,7 @@ mod companion_coderabbit_tests {
         let tok6 = plx_os::tv::sound::next_watch_token();
         assert_eq!(plx_os::tv::sound::start_watch(tok6), WatchStart::Active("external_arc".into()));
         let mut native_dts_caps = Caps::assumed();
-        native_dts_caps.audio.insert("dts".into());
+        native_dts_caps.audio.push_str(",dts");
         native_dts_caps.audio_channels.insert("dts".into(), 8);
         let mut ps_esc = PlaybackSession::IDLE;
         begin_attempt_for_test(&mut ps_esc, std::sync::Arc::new(native_dts_caps));

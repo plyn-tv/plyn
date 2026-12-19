@@ -731,6 +731,21 @@ fn an_outbox_whose_connection_is_gone_says_so() {
 }
 
 #[test]
+fn pool_take_refills_and_rejects_oversized() {
+    let mut pool = Pool::open().expect("/dev/urandom pool");
+    let first = pool.take::<16>().expect("16-byte nonce");
+    let mut saw_distinct = false;
+    for _ in 0..70 {
+        let next = pool.take::<4>().expect("4-byte mask across refill");
+        if next != first[..4] {
+            saw_distinct = true;
+        }
+    }
+    assert!(saw_distinct, "pool must yield fresh bytes across refill");
+    assert!(pool.take::<257>().is_none(), "oversized request must return None instead of panicking");
+}
+
+#[test]
 #[ignore = "needs the Autobahn fuzzing server, AUTOBAHN=ws://127.0.0.1:9001"]
 fn autobahn_client_cases() {
     let _serial = plx_base::testlock::serial();

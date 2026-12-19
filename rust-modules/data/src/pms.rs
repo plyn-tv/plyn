@@ -2052,6 +2052,13 @@ fn wanted_reloads(srcs: &[Src], scope: &BrowseScope, published_rows: usize, hold
 /// rows it stopped on and never for the ones it passed.
 fn pump_reloads(state: &mut PmsState, adapter: &PmsAdapter, scope: &BrowseScope,
     launch: &mut dyn FnMut(HubRequest)) -> crate::stores::EndpointRefreshSet {
+    let needs_check = state.srcs.iter().any(|s| {
+        s.page.as_ref().is_some_and(|p| p.reload)
+            || s.last.as_ref().is_some_and(|b| b.shelves.iter().any(Shelf::released))
+    });
+    if !needs_check {
+        return crate::stores::EndpointRefreshSet::default();
+    }
     let mut endpoints = crate::stores::EndpointRefreshSet::default();
     let wanted = wanted_reloads(&state.srcs, &scope, published_home(state).hubs.len(), state.hold);
     let mut srcs = std::mem::take(&mut state.srcs);

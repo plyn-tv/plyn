@@ -2583,7 +2583,7 @@ fn captured_caption_independent_hosts_keep_labels_bands_and_document_geometry_co
             let policy = crate::registry::caption_policy_of(setting);
             let expected = plx_ui::caption_policy::band_h(&policy);
             assert_eq!(page.grid.shelves[row].band_h(), expected, "independent owner band");
-            let source = HomeCards { home: page, view: snapshot.view(), live: None, wall: None, row, hover: Hover::Focus, paging: false };
+            let source = HomeCards { home: page, view: snapshot.view(), live: None, wall: None, row, hover: Hover::Focus, paging: false, known_elem: None, known_focus: None };
             let label = <HomeCards<'_, '_, '_> as CardSource<TestHost>>::label(&source, 0);
             assert_eq!(label.title.is_some(), setting.title, "label and band use the same capture");
             let open = page.band_open_at(Some(row));
@@ -2617,7 +2617,7 @@ fn captured_caption_controlled_home_ignores_ambient_label_and_band_changes() {
         page.layout_grid();
         let row = page.rows.iter().position(|r| r.identity != HomeHubIdentity::ContinueWatching).unwrap();
         assert_eq!(page.grid.shelves[row].band_h(), 0.0, "controlled owner, not ambient policy");
-        let source = HomeCards { home: &page, view: snapshot.view(), live: None, wall: None, row, hover: Hover::Focus, paging: false };
+        let source = HomeCards { home: &page, view: snapshot.view(), live: None, wall: None, row, hover: Hover::Focus, paging: false, known_elem: None, known_focus: None };
         let label = <HomeCards<'_, '_, '_> as CardSource<TestHost>>::label(&source, 0);
         assert!(label.title.is_none() && label.caption.is_none());
     }

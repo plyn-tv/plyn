@@ -1235,11 +1235,11 @@ impl HomeScreen {
             for (row, projection) in rows.iter().enumerate() {
                 // a shelf stays with its identity, wherever the row went, while its tile style matches
                 let want = kind_style(projection.kind());
-                let kept = matched[row]
-                    .and_then(|old| old_shelves.get_mut(old)?.take())
-                    .filter(|shelf| shelf_matches_style(shelf, want));
-                let shelf = kept.unwrap_or_else(|| Shelf::new(self.entry, *want).cull_margin(GLOW_PAD)
-                    .animate_landings(projection.identity == HomeHubIdentity::ContinueWatching));
+                let prev = matched[row].and_then(|old| old_shelves.get_mut(old)?.take());
+                let shelf = match prev {
+                    Some(shelf) if shelf_matches_style(&shelf, want) => shelf,
+                    prev => rebuild_shelf(self.entry, projection, want, prev.map(|s| s.scroll()), cx.focus.current),
+                };
                 self.grid.shelves.push(shelf);
             }
         } else {
@@ -1247,8 +1247,7 @@ impl HomeScreen {
                 let want = kind_style(projection.kind());
                 if let Some(shelf) = self.grid.shelves.get_mut(row) {
                     if !shelf_matches_style(shelf, want) {
-                        *shelf = Shelf::new(self.entry, *want).cull_margin(GLOW_PAD)
-                            .animate_landings(projection.identity == HomeHubIdentity::ContinueWatching);
+                        *shelf = rebuild_shelf(self.entry, projection, want, Some(shelf.scroll()), cx.focus.current);
                     }
                 }
             }
@@ -4432,6 +4431,30 @@ fn kind_style(kind: HomeRowKind) -> &'static RowStyle {
 
 fn shelf_matches_style(shelf: &Shelf, style: &RowStyle) -> bool {
     shelf.style().w == style.w && shelf.style().h == style.h && shelf.style().gap == style.gap
+}
+fn rebuild_shelf(
+    entry: EntryId,
+    projection: &HubProjection,
+    want: &RowStyle,
+    old_scroll: Option<f32>,
+    focus: Option<FocusKey<u32>>,
+) -> Shelf {
+    let mut shelf = Shelf::new(entry, *want)
+        .cull_margin(GLOW_PAD)
+        .animate_landings(projection.identity == HomeHubIdentity::ContinueWatching);
+    let count = projection.elems.len();
+    let focused_col = focus
+        .filter(|k| k.entry == entry)
+        .and_then(|k| projection.elems.iter().position(|e| *e == k.elem));
+    if let Some(col) = focused_col {
+        let scroll = ui_cards::scroll_into_view(
+            old_scroll.unwrap_or(0.0), col, count, want.w, want.gap, SCR_W - 2.0 * MARGIN_X,
+        );
+        shelf.restore_scroll(scroll, count);
+    } else if let Some(scroll) = old_scroll {
+        shelf.restore_scroll(scroll, count);
+    }
+    shelf
 }
 fn heading_y(row_y: f32, lift: f32) -> f32 {
     row_y - TITLE_DY - lift

@@ -9018,3 +9018,52 @@ fn an_all_episodes_home_row_renders_as_landscape_episode_stills() {
     assert_eq!(s.grid.shelves[1].style().w, RowStyle::HOME.w,
         "a shelf whose shape flips on refresh rebuilds with the new RowStyle");
 }
+
+/// **Rebuilding a scrolled shelf whose shape flips keeps the focused card on screen** (never
+/// resetting scroll to 0 and stranding focus beyond the first screenful).
+#[test]
+fn flipping_a_scrolled_shelf_shape_keeps_the_focused_card_visible() {
+    let _guard = plx_base::testlock::serial();
+    let mut state = plx_data::pms::PmsState::default();
+    let adapter = std::sync::Arc::new(plx_data::pms::PmsAdapter::default());
+    let ep_meta = |i: usize| format!(
+        r#"{{"ratingKey":"{}","librarySectionID":"2","type":"episode","title":"Ep {i}","grandparentTitle":"Show","grandparentRatingKey":"50","grandparentThumb":"/show/poster.jpg","thumb":"/ep/{i}.jpg","art":"/show/art.jpg","parentIndex":1,"index":{i}}}"#,
+        300 + i
+    );
+    let ten_eps = (1..=10).map(&ep_meta).collect::<Vec<_>>().join(",");
+    let body1 = format!(r#"{{"MediaContainer":{{"Hub":[{{"type":"episode","hubIdentifier":"tv.recentlyviewedepisodes.2","title":"Recently Watched Episodes","key":"/hubs/sections/2/recentlyViewedEpisodes","Metadata":[{ten_eps}]}}]}}}}"#);
+    let mc1 = serde_json::from_str::<plx_plex::plex::Envelope>(&body1).unwrap().media_container;
+    plx_data::pms::seed_hubs_response_for_test(&mut state, &adapter, &mc1);
+    let snap1 = plx_data::pms::hubs_snapshot(&state);
+    let view1 = snap1.view();
+    let mut s = screen(view1);
+    s.snap.jump(1.0);
+    s.snap_target = 1.0;
+    s.layout_grid();
+    assert_eq!(s.grid.shelves[0].style().w, RowStyle::EPISODE.w);
+
+    // Focus card 8 (well past the first screenful of 420 px landscape tiles) and scroll to it.
+    let col = 8;
+    let key = FocusKey { entry: s.entry, elem: s.rows[0].elems[col] };
+    let initial_scroll = ui_cards::scroll_into_view(0.0, col, 10, RowStyle::EPISODE.w, RowStyle::EPISODE.gap, SCR_W - 2.0 * MARGIN_X);
+    assert!(initial_scroll > 0.0, "premise: card {col} is beyond the first screenful");
+    s.grid.shelves[0].restore_scroll(initial_scroll, 10);
+
+    // Refresh adds a season at the end of the same hub -> flips from Episode (landscape) to Poster (portrait) while card 8 stays focused.
+    let season = r#"{"ratingKey":"399","librarySectionID":"2","type":"season","title":"Season 1","parentTitle":"Show","thumb":"/season/399.jpg","art":"/show/art.jpg"}"#;
+    let body2 = format!(r#"{{"MediaContainer":{{"Hub":[{{"type":"mixed","hubIdentifier":"tv.recentlyviewedepisodes.2","title":"Recently Watched Episodes","key":"/hubs/sections/2/recentlyViewedEpisodes","Metadata":[{ten_eps},{season}]}}]}}}}"#);
+    let mc2 = serde_json::from_str::<plx_plex::plex::Envelope>(&body2).unwrap().media_container;
+    plx_data::pms::seed_hubs_response_for_test(&mut state, &adapter, &mc2);
+    let snap2 = plx_data::pms::hubs_snapshot(&state);
+    let view2 = snap2.view();
+    let cx2 = cx(view2, Some(key));
+    s.sync_catalog(&cx2);
+    assert_eq!(s.grid.shelves[0].style().w, RowStyle::HOME.w);
+    let scroll_after = s.grid.shelves[0].scroll();
+    let left = card_x(&RowStyle::HOME, col, scroll_after);
+    let right = left + RowStyle::HOME.w;
+    assert!(
+        left >= MARGIN_X - 1.0 && right <= SCR_W - MARGIN_X + 1.0,
+        "focused card {col} must stay on screen after shape-flip rebuild (left={left}, right={right}, scroll={scroll_after})"
+    );
+}

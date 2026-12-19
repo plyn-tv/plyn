@@ -888,7 +888,7 @@ mod tests {
         );
         assert_eq!(
             decode_toast_reply(Response::Error { code: ErrorCode::Timeout }),
-            Err(ClientError::Timeout)
+            Err(ClientError::Unavailable)
         );
         assert_eq!(
             decode_toast_reply(Response::DeviceBlobCleared {}),

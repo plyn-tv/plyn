@@ -247,40 +247,25 @@ impl<'a> QrLink<'a> {
     pub fn layout(&self, frame: Rect, measure: &dyn Measure) -> QrLinkLayout {
         let side = frame.w.min(frame.h * 0.60).max(0.0);
         let code = Rect::new(frame.cx() - side / 2.0, frame.y, side, side);
-        let mut flow = VFlow::new(code.y, self.gap);
+        let text = self.text_layout(code.w, measure);
+        let mut flow = VFlow::new(code.y, theme::space::MD);
         flow.push(Item::new(code.h));
-        let push = |flow: &mut VFlow, h: f32| {
-            let span = flow.push(if h > 0.0 { Item::new(h) } else { Item::absent() });
-            span.map_or_else(|| flow.next_y(), |s| s.y)
-        };
-        let caption_h = text_block_height(
-            self.caption,
-            code.w,
-            self.caption_color,
-            self.align,
-            false,
-            measure,
-        );
-        let caption_y = push(&mut flow, caption_h);
-        let address_h = text_block_height(
-            self.address,
-            code.w,
-            theme::TEXT_READING,
-            self.align,
-            self.wrap_slashes,
-            measure,
-        );
-        let address_y = push(&mut flow, address_h);
+        let text_top = flow
+            .push(if text.height > 0.0 { Item::new(text.height) } else { Item::absent() })
+            .map_or_else(|| flow.next_y(), |s| s.y);
+        let caption_y = if text.caption_h > 0.0 { text_top + text.caption_y } else { text_top };
+        let address_y = if text.address_h > 0.0 { text_top + text.address_y } else { flow.next_y() };
         QrLinkLayout {
             code,
-            caption: Rect::new(code.x, caption_y, code.w, caption_h),
-            address: Rect::new(code.x, address_y, code.w, address_h),
+            caption: Rect::new(code.x, caption_y, code.w, text.caption_h),
+            address: Rect::new(code.x, address_y, code.w, text.address_h),
             height: flow.end() - frame.y,
         }
     }
 
-    /// Both runs are centred on the QR square, inside its allocated width.
-    /// Measuring and painting share the same text view, explicit line breaks, and line pitch.
+    /// Draw caption and address under the QR square inside its allocated width, using the
+    /// configured alignment (`Center` by default). Measuring and painting share the same text
+    /// view, explicit line breaks, and line pitch.
     pub fn draw(&self, painter: Painter, frame: Rect, measure: &dyn Measure) -> QrLinkLayout {
         let layout = self.layout(frame, measure);
         if layout.height <= 0.0 {

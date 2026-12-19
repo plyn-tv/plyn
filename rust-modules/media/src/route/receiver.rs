@@ -2,13 +2,13 @@
 //! single-writer session lifecycle machine ([`ReceiverMachine`]).
 //!
 //! No IO, no globals, no `cfg(test)` forks: the resolve worker supplies the initial
-//! `WatchStart` answer and the pump supplies each `WatchStatus` poll; this module
-//! decides `ReceiverAdmission`, `ReceiverAudioPlan`, withdrawal reasons, and
-//! [`ReceiverEffect::StopWatch`] effects once.
+//! `WatchStart` answer (and HBR lease/seam probe result) and the pump supplies each
+//! `WatchStatus` poll; this module decides `ReceiverAdmission`, `ReceiverAudioPlan`,
+//! withdrawal/downgrade transitions, and [`ReceiverEffect::StopWatch`] effects once.
 #![deny(clippy::wildcard_enum_match_arm)]
 
 use plx_os::devcaps::{ReceiverAdmission, AUDIO_RATE_CEILING, DTS_HD_CHANNELS};
-use plx_os::tv::sound::{receiver_output, ReceiverOffer, WatchStart, WatchStatus};
+use plx_os::tv::sound::{arc_output, receiver_output, ReceiverOffer, WatchStart, WatchStatus};
 use plx_playback_contract::feed::ReceiverAudioPlan;
 use plx_playback_contract::RATE_NORMAL;
 use plx_plex::plex::session::{DirectPlayMode, PlaybackQuality, ReceiverAudio, UriEngine};
@@ -26,6 +26,9 @@ pub struct AdmissionGates {
     pub direct_play_mode: DirectPlayMode,
     pub quality: PlaybackQuality,
     pub rate_permille: i32,
+    /// Resolve-time IO result: `/dev/earc_route` validated (and `es_*` not wrong) AND
+    /// `KADP_AUDIO_FeedRenderer` seam resolved `libkadaptor.so.2`.
+    pub hbr_ready: bool,
 }
 
 /// Pure check of all non-IO press gates for receiver passthrough admission.
@@ -41,9 +44,16 @@ pub fn eligible_for_admission(gates: AdmissionGates) -> bool {
         && gates.rate_permille == RATE_NORMAL
 }
 
+/// Whether the resolve worker should probe `/dev/earc_route` and the KADP seam once the
+/// sound-output watch confirms an ARC/eARC output.
+pub fn eligible_for_hbr_probe(gates: AdmissionGates) -> bool {
+    eligible_for_admission(gates) && gates.pref.allows_hbr() && gates.offer.supports_hbr()
+}
+
 /// Combine the press gates with the sound-output watch's initial reply to produce the
 /// session's typed [`ReceiverAdmission`] and confirmed receiver output name.
-/// Fails closed on any non-receiver output or watch failure/refusal.
+/// Fails closed on any non-receiver output or watch failure/refusal; HBR requires `arc_output`
+/// plus `hbr_ready` (optical and unready HBR still admit `dts_core` for plain DTS / fallback).
 pub fn admit_from_watch(
     gates: AdmissionGates,
     watch: &WatchStart,
@@ -53,7 +63,11 @@ pub fn admit_from_watch(
     }
     match watch {
         WatchStart::Active(output) if receiver_output(output) => {
-            (ReceiverAdmission { dts_core: true }, Some(output.clone()))
+            let hbr = gates.pref.allows_hbr()
+                && gates.offer.supports_hbr()
+                && gates.hbr_ready
+                && arc_output(output);
+            (ReceiverAdmission { dts_core: true, hbr }, Some(output.clone()))
         }
         WatchStart::Active(_)
         | WatchStart::Refused
@@ -67,6 +81,7 @@ pub fn admit_from_watch(
 pub struct PlanInput<'a> {
     pub pref: ReceiverAudio,
     pub offer: ReceiverOffer,
+    pub hbr_admitted: bool,
     pub output: Option<&'a str>,
     pub feed_engine: bool,
     pub direct_play: bool,
@@ -75,6 +90,7 @@ pub struct PlanInput<'a> {
     pub codec: &'a str,
     pub channels: i64,
     pub sample_rate: i64,
+    pub dts_extension: bool,
 }
 
 /// Decide the receiver passthrough plan for one chosen audio track.
@@ -91,10 +107,25 @@ pub fn plan(input: PlanInput<'_>) -> ReceiverAudioPlan {
     let Some(output) = input.output.filter(|o| receiver_output(o)) else {
         return ReceiverAudioPlan::Standard;
     };
-    if plx_os::devcaps::audio_codec_id(input.codec) == "dts"
-        && input.sample_rate == i64::from(AUDIO_RATE_CEILING)
-        && (0..=i64::from(DTS_HD_CHANNELS)).contains(&input.channels)
+    if !(0..=i64::from(DTS_HD_CHANNELS)).contains(&input.channels) {
+        return ReceiverAudioPlan::Standard;
+    }
+    let id = plx_os::devcaps::audio_codec_id(input.codec);
+    let hbr_allowed = input.hbr_admitted
+        && input.pref.allows_hbr()
+        && input.offer.supports_hbr()
+        && arc_output(output);
+    if hbr_allowed && id == "truehd" {
+        return ReceiverAudioPlan::HbrTrueHd { output: output.to_string() };
+    }
+    if hbr_allowed
+        && id == "dts"
+        && input.dts_extension
+        && matches!(input.sample_rate, 48_000 | 96_000 | 192_000)
     {
+        return ReceiverAudioPlan::HbrDts { output: output.to_string() };
+    }
+    if id == "dts" && input.sample_rate == i64::from(AUDIO_RATE_CEILING) {
         ReceiverAudioPlan::DtsCore { output: output.to_string() }
     } else {
         ReceiverAudioPlan::Standard
@@ -109,13 +140,14 @@ pub enum ReceiverState {
     #[default]
     Off,
     /// Receiver passthrough was admitted for this session and a sound-output watch is active.
-    /// `plan` tracks the currently playing audio track (`DtsCore` for 48 kHz DTS, `Standard`
-    /// for e.g. AC-3 so native AC-3 <-> DTS switches re-plan cleanly).
+    /// `plan` tracks the currently playing audio track (`HbrTrueHd`, `HbrDts`, `DtsCore`, or
+    /// `Standard` for e.g. AC-3 so native AC-3 <-> DTS/TrueHD switches re-plan cleanly).
     Planned {
         plan: ReceiverAudioPlan,
         output: String,
         pref: ReceiverAudio,
         offer: ReceiverOffer,
+        hbr_admitted: bool,
         watch_token: Option<u64>,
     },
     /// Withdrawal triggered while a native `Load` thread was still running (`!load_thread_finished`).
@@ -135,7 +167,10 @@ pub enum ReceiverState {
 impl ReceiverState {
     pub fn admission(&self) -> ReceiverAdmission {
         match self {
-            Self::Planned { .. } => ReceiverAdmission { dts_core: true },
+            Self::Planned { output, hbr_admitted, .. } => ReceiverAdmission {
+                dts_core: true,
+                hbr: *hbr_admitted && arc_output(output),
+            },
             Self::Off | Self::PendingWithdraw { .. } | Self::Refused { .. } => {
                 ReceiverAdmission::NONE
             }
@@ -183,8 +218,15 @@ pub enum ReceiverEvent {
     Reset,
     /// Update the active receiver output name while staying on a valid receiver output.
     UpdateOutput(String),
-    /// Update the per-track plan (`DtsCore` vs `Standard`) while `Planned`.
+    /// Update the per-track plan (`HbrTrueHd` / `HbrDts` / `DtsCore` / `Standard`) while `Planned`.
     SetPlan(ReceiverAudioPlan),
+    /// Strip HBR admission while keeping `dts_core` and the live sound-output watch (e.g.
+    /// runtime HBR refusal on a 48 kHz DTS-HD track or ARC -> optical output switch).
+    DowngradeHbr {
+        why: &'static str,
+        output: String,
+        next_plan: ReceiverAudioPlan,
+    },
     /// Defer withdrawal while an in-flight native `Load` thread has not finished yet.
     /// Stops the watch immediately and strips receiver admission.
     DeferWithdraw {
@@ -213,6 +255,10 @@ pub enum ReceiverEffect {
     Withdrawn {
         why: &'static str,
         was_passthrough: bool,
+    },
+    /// HBR was downgraded to core passthrough (`DtsCore`) without stopping the sound-output watch.
+    Downgraded {
+        why: &'static str,
     },
 }
 
@@ -248,10 +294,10 @@ impl ReceiverMachine {
         self.state.watch_token()
     }
 
-    pub fn planned_config(&self) -> Option<(&str, ReceiverAudio, ReceiverOffer)> {
+    pub fn planned_config(&self) -> Option<(&str, ReceiverAudio, ReceiverOffer, bool)> {
         match &self.state {
-            ReceiverState::Planned { output, pref, offer, .. } => {
-                Some((output.as_str(), *pref, *offer))
+            ReceiverState::Planned { output, pref, offer, hbr_admitted, .. } => {
+                Some((output.as_str(), *pref, *offer, *hbr_admitted))
             }
             ReceiverState::Off
             | ReceiverState::PendingWithdraw { .. }
@@ -290,11 +336,27 @@ impl ReceiverMachine {
                         output: _,
                         pref,
                         offer,
+                        hbr_admitted,
                         watch_token,
                     } => {
+                        let next_hbr = hbr_admitted && arc_output(&new_output);
                         let next_plan = match plan {
                             ReceiverAudioPlan::DtsCore { output: _ } => {
                                 ReceiverAudioPlan::DtsCore { output: new_output.clone() }
+                            }
+                            ReceiverAudioPlan::HbrDts { output: _ } => {
+                                if next_hbr {
+                                    ReceiverAudioPlan::HbrDts { output: new_output.clone() }
+                                } else {
+                                    ReceiverAudioPlan::DtsCore { output: new_output.clone() }
+                                }
+                            }
+                            ReceiverAudioPlan::HbrTrueHd { output: _ } => {
+                                if next_hbr {
+                                    ReceiverAudioPlan::HbrTrueHd { output: new_output.clone() }
+                                } else {
+                                    ReceiverAudioPlan::Standard
+                                }
                             }
                             ReceiverAudioPlan::Standard => ReceiverAudioPlan::Standard,
                         };
@@ -303,6 +365,7 @@ impl ReceiverMachine {
                             output: new_output,
                             pref,
                             offer,
+                            hbr_admitted: next_hbr,
                             watch_token,
                         }
                     }
@@ -318,14 +381,41 @@ impl ReceiverMachine {
                         output,
                         pref,
                         offer,
+                        hbr_admitted,
                         watch_token,
                     } => ReceiverState::Planned {
                         plan: next_plan,
                         output,
                         pref,
                         offer,
+                        hbr_admitted,
                         watch_token,
                     },
+                    other @ (ReceiverState::Off
+                    | ReceiverState::PendingWithdraw { .. }
+                    | ReceiverState::Refused { .. }) => other,
+                };
+            }
+            ReceiverEvent::DowngradeHbr { why, output, next_plan } => {
+                self.state = match std::mem::replace(&mut self.state, ReceiverState::Off) {
+                    ReceiverState::Planned {
+                        plan: _,
+                        output: _,
+                        pref,
+                        offer,
+                        hbr_admitted: _,
+                        watch_token,
+                    } => {
+                        fx.push(ReceiverEffect::Downgraded { why });
+                        ReceiverState::Planned {
+                            plan: next_plan,
+                            output,
+                            pref,
+                            offer,
+                            hbr_admitted: false,
+                            watch_token,
+                        }
+                    }
                     other @ (ReceiverState::Off
                     | ReceiverState::PendingWithdraw { .. }
                     | ReceiverState::Refused { .. }) => other,
@@ -408,13 +498,15 @@ pub fn classify_watch_status(status: WatchStatus) -> WatchAction {
     }
 }
 
-/// What the player pump should do after [`super::withdraw_receiver`] withdraws passthrough.
+/// What the player pump should do after [`super::withdraw_receiver`] withdraws or downgrades passthrough.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReceiverWithdrawal {
     /// Session was not in `Planned` state; nothing changed.
     NotActive,
     /// Session was `Planned` but current track was already `Standard` (e.g. AC-3); no reload needed.
     Quiet,
+    /// HBR was downgraded to `DtsCore` (watch stays active): tear down HBR and reload locally as `DtsCore`.
+    ReloadDtsCore,
     /// Current track was passthrough and still direct-plays under stripped caps (native or app-decode):
     /// tear down and reload locally as `Standard`.
     ReloadStandard,
@@ -438,6 +530,7 @@ mod tests {
             direct_play_mode: DirectPlayMode::Auto,
             quality: PlaybackQuality::Original,
             rate_permille: RATE_NORMAL,
+            hbr_ready: false,
         }
     }
 
@@ -445,6 +538,7 @@ mod tests {
     fn admission_gates_require_every_precondition_and_confirmed_receiver_output() {
         let base = eligible_gates();
         assert!(eligible_for_admission(base));
+        assert!(!eligible_for_hbr_probe(base));
         assert!(eligible_for_admission(AdmissionGates { quality: PlaybackQuality::Auto, ..base }));
 
         assert!(!eligible_for_admission(AdmissionGates { pref: ReceiverAudio::Off, ..base }));
@@ -459,12 +553,30 @@ mod tests {
         assert!(!eligible_for_admission(AdmissionGates { rate_permille: 1250, ..base }));
 
         let (admit, out) = admit_from_watch(base, &WatchStart::Active("external_arc".into()));
-        assert!(admit.dts_core);
+        assert_eq!(admit, ReceiverAdmission { dts_core: true, hbr: false });
         assert_eq!(out.as_deref(), Some("external_arc"));
 
         let (admit_opt, out_opt) = admit_from_watch(base, &WatchStart::Active("external_optical".into()));
-        assert!(admit_opt.dts_core);
+        assert_eq!(admit_opt, ReceiverAdmission { dts_core: true, hbr: false });
         assert_eq!(out_opt.as_deref(), Some("external_optical"));
+
+        // HBR requires pref==Hbr, offer==DtsCoreAndHbr, hbr_ready, and arc_output (not optical).
+        let hbr_gates = AdmissionGates {
+            pref: ReceiverAudio::Hbr,
+            offer: ReceiverOffer::DtsCoreAndHbr,
+            hbr_ready: true,
+            ..base
+        };
+        assert!(eligible_for_hbr_probe(hbr_gates));
+        let (admit_hbr, _) = admit_from_watch(hbr_gates, &WatchStart::Active("external_arc_sound_alive".into()));
+        assert_eq!(admit_hbr, ReceiverAdmission { dts_core: true, hbr: true });
+        let (admit_opt_hbr, _) = admit_from_watch(hbr_gates, &WatchStart::Active("external_optical".into()));
+        assert_eq!(admit_opt_hbr, ReceiverAdmission { dts_core: true, hbr: false });
+        let (admit_unready, _) = admit_from_watch(
+            AdmissionGates { hbr_ready: false, ..hbr_gates },
+            &WatchStart::Active("external_arc".into()),
+        );
+        assert_eq!(admit_unready, ReceiverAdmission { dts_core: true, hbr: false });
 
         for fail in [
             WatchStart::Active("tv_speaker".into()),
@@ -474,17 +586,18 @@ mod tests {
             WatchStart::Disconnected,
             WatchStart::Unavailable,
         ] {
-            let (admit, out) = admit_from_watch(base, &fail);
-            assert!(!admit.dts_core, "{fail:?} must fail closed");
+            let (admit, out) = admit_from_watch(hbr_gates, &fail);
+            assert_eq!(admit, ReceiverAdmission::NONE, "{fail:?} must fail closed");
             assert!(out.is_none());
         }
     }
 
     #[test]
-    fn planner_picks_dts_core_only_for_48k_dts_on_feed_auto_direct_play() {
-        let base = PlanInput {
+    fn planner_matrix_covers_dts_core_plain_dts_under_hbr_hbr_dts_and_truehd() {
+        let core_base = PlanInput {
             pref: ReceiverAudio::DtsCore,
             offer: ReceiverOffer::DtsCore,
+            hbr_admitted: false,
             output: Some("external_arc_bno"),
             feed_engine: true,
             direct_play: true,
@@ -493,25 +606,70 @@ mod tests {
             codec: "dca",
             channels: 8,
             sample_rate: 48_000,
+            dts_extension: false,
         };
         assert_eq!(
-            plan(base),
+            plan(core_base),
             ReceiverAudioPlan::DtsCore { output: "external_arc_bno".into() }
         );
         assert_eq!(
-            plan(PlanInput { codec: "dts", channels: 6, ..base }),
+            plan(PlanInput { codec: "dts", channels: 6, ..core_base }),
             ReceiverAudioPlan::DtsCore { output: "external_arc_bno".into() }
         );
-        assert_eq!(plan(PlanInput { sample_rate: 44_100, ..base }), ReceiverAudioPlan::Standard);
-        assert_eq!(plan(PlanInput { sample_rate: 96_000, ..base }), ReceiverAudioPlan::Standard);
-        assert_eq!(plan(PlanInput { channels: 10, ..base }), ReceiverAudioPlan::Standard);
-        assert_eq!(plan(PlanInput { codec: "ac3", ..base }), ReceiverAudioPlan::Standard);
-        assert_eq!(plan(PlanInput { codec: "truehd", ..base }), ReceiverAudioPlan::Standard);
-        assert_eq!(plan(PlanInput { direct_play: false, ..base }), ReceiverAudioPlan::Standard);
-        assert_eq!(plan(PlanInput { feed_engine: false, ..base }), ReceiverAudioPlan::Standard);
-        assert_eq!(plan(PlanInput { direct_play_mode: DirectPlayMode::Forced, ..base }), ReceiverAudioPlan::Standard);
-        assert_eq!(plan(PlanInput { rate_permille: 1500, ..base }), ReceiverAudioPlan::Standard);
-        assert_eq!(plan(PlanInput { output: Some("tv_speaker_optical_arc"), ..base }), ReceiverAudioPlan::Standard);
+        assert_eq!(plan(PlanInput { sample_rate: 44_100, ..core_base }), ReceiverAudioPlan::Standard);
+        assert_eq!(plan(PlanInput { sample_rate: 96_000, ..core_base }), ReceiverAudioPlan::Standard);
+        assert_eq!(plan(PlanInput { channels: 10, ..core_base }), ReceiverAudioPlan::Standard);
+        assert_eq!(plan(PlanInput { codec: "ac3", ..core_base }), ReceiverAudioPlan::Standard);
+        assert_eq!(plan(PlanInput { codec: "truehd", ..core_base }), ReceiverAudioPlan::Standard);
+        assert_eq!(plan(PlanInput { direct_play: false, ..core_base }), ReceiverAudioPlan::Standard);
+        assert_eq!(plan(PlanInput { feed_engine: false, ..core_base }), ReceiverAudioPlan::Standard);
+        assert_eq!(plan(PlanInput { direct_play_mode: DirectPlayMode::Forced, ..core_base }), ReceiverAudioPlan::Standard);
+        assert_eq!(plan(PlanInput { rate_permille: 1500, ..core_base }), ReceiverAudioPlan::Standard);
+        assert_eq!(plan(PlanInput { output: Some("tv_speaker_optical_arc"), ..core_base }), ReceiverAudioPlan::Standard);
+
+        // HBR admitted on ARC:
+        let hbr_base = PlanInput {
+            pref: ReceiverAudio::Hbr,
+            offer: ReceiverOffer::DtsCoreAndHbr,
+            hbr_admitted: true,
+            output: Some("external_arc"),
+            ..core_base
+        };
+        // Plain DTS under HBR pref -> DtsCore (Davc0m fix 1: one setting covers everything).
+        assert_eq!(
+            plan(PlanInput { dts_extension: false, ..hbr_base }),
+            ReceiverAudioPlan::DtsCore { output: "external_arc".into() }
+        );
+        // DTS-HD MA / DTS:X (48/96/192 kHz) -> HbrDts.
+        for rate in [48_000, 96_000, 192_000] {
+            assert_eq!(
+                plan(PlanInput { dts_extension: true, sample_rate: rate, ..hbr_base }),
+                ReceiverAudioPlan::HbrDts { output: "external_arc".into() }
+            );
+        }
+        // TrueHD / Atmos -> HbrTrueHd on ARC, Standard on optical.
+        assert_eq!(
+            plan(PlanInput { codec: "truehd", channels: 8, ..hbr_base }),
+            ReceiverAudioPlan::HbrTrueHd { output: "external_arc".into() }
+        );
+        assert_eq!(
+            plan(PlanInput { codec: "truehd", output: Some("external_optical"), ..hbr_base }),
+            ReceiverAudioPlan::Standard
+        );
+        // DTS-HD on optical -> falls back to DtsCore for 48 kHz, Standard for 96 kHz.
+        assert_eq!(
+            plan(PlanInput { dts_extension: true, output: Some("external_optical"), ..hbr_base }),
+            ReceiverAudioPlan::DtsCore { output: "external_optical".into() }
+        );
+        assert_eq!(
+            plan(PlanInput {
+                dts_extension: true,
+                sample_rate: 96_000,
+                output: Some("external_optical"),
+                ..hbr_base
+            }),
+            ReceiverAudioPlan::Standard
+        );
     }
 
     #[test]
@@ -542,10 +700,12 @@ mod tests {
     #[test]
     fn session_receiver_state_drives_pcm_plan_attempt_caps_and_withdrawal() {
         use crate::route::{
-            audio_track_direct_plays, begin_attempt_for_test, receiver_plan, receiver_watch_active,
-            set_carried_audio_for_test, set_direct_play_mode_for_test, set_receiver_state_for_test,
-            stream_pcm, stream_pcm_is_lossy, update_receiver_output, withdraw_receiver, CarriedAudio,
-            DirectPlayMode, PcmFormat, PlaybackSession,
+            audio_track_direct_plays, audio_track_direct_plays_ext, begin_attempt_for_test,
+            receiver_plan, receiver_watch_active, set_carried_audio_for_test,
+            set_direct_play_mode_for_test, set_receiver_state_for_test, stream_pcm,
+            stream_pcm_is_lossy, update_receiver_output, withdraw_receiver,
+            withdraw_receiver_with_fallback, CarriedAudio, DirectPlayMode, PcmFormat,
+            PlaybackSession,
         };
         use plx_os::devcaps::Caps;
 
@@ -562,6 +722,7 @@ mod tests {
             immersive: false,
             sample_rate: 48_000,
             bit_depth: 0,
+            dts_extension: false,
         };
         set_carried_audio_for_test(&mut ps, dts_48k.clone());
         assert!(!audio_track_direct_plays(&ps, "dca", 6, 48_000), "without receiver admission, DTS is not direct-playable");
@@ -574,6 +735,7 @@ mod tests {
                 output: "external_arc".into(),
                 pref: ReceiverAudio::DtsCore,
                 offer: ReceiverOffer::DtsCore,
+                hbr_admitted: false,
                 watch_token: None,
             },
         );
@@ -596,6 +758,34 @@ mod tests {
         assert_eq!(stream_pcm(&ps), None);
         assert_eq!(withdraw_receiver(&mut ps, "second call"), ReceiverWithdrawal::NotActive);
 
+        // HBR DTS-HD on ARC -> runtime refusal downgrades to DtsCore while keeping watch alive!
+        let dts_hd_48k = CarriedAudio { dts_extension: true, channels: 8, ..dts_48k.clone() };
+        crate::route::set_stream_acodec(&mut ps, "dca");
+        set_carried_audio_for_test(&mut ps, dts_hd_48k);
+        set_receiver_state_for_test(
+            &mut ps,
+            ReceiverState::Planned {
+                plan: ReceiverAudioPlan::HbrDts { output: "external_arc".into() },
+                output: "external_arc".into(),
+                pref: ReceiverAudio::Hbr,
+                offer: ReceiverOffer::DtsCoreAndHbr,
+                hbr_admitted: true,
+                watch_token: None,
+            },
+        );
+        assert_eq!(stream_pcm(&ps), None, "HBR carrier must NOT set fake PCM");
+        assert!(!stream_pcm_is_lossy(&ps));
+        assert!(audio_track_direct_plays_ext(&ps, "dca", 8, 96_000, true));
+        assert_eq!(
+            withdraw_receiver_with_fallback(&mut ps, "HBR lease refused", None, true),
+            ReceiverWithdrawal::ReloadDtsCore
+        );
+        assert!(receiver_watch_active(&ps), "watch stays active after HBR -> DtsCore downgrade");
+        assert_eq!(receiver_plan(&ps), ReceiverAudioPlan::DtsCore { output: "external_arc".into() });
+        assert_eq!(stream_pcm(&ps), Some(Ok(PcmFormat::STEREO_48K)));
+        assert!(!audio_track_direct_plays_ext(&ps, "dca", 8, 96_000, true), "HBR stripped");
+        assert!(audio_track_direct_plays_ext(&ps, "dca", 8, 48_000, true), "core still admitted");
+
         // Withdrawing while playing an AC-3 track (Planned with Standard plan) is quiet (no reload).
         let ac3_48k = CarriedAudio { codec: "ac3".into(), ..dts_48k.clone() };
         crate::route::set_stream_acodec(&mut ps, "ac3");
@@ -607,6 +797,7 @@ mod tests {
                 output: "external_arc".into(),
                 pref: ReceiverAudio::DtsCore,
                 offer: ReceiverOffer::DtsCore,
+                hbr_admitted: false,
                 watch_token: None,
             },
         );
@@ -627,6 +818,7 @@ mod tests {
                 output: "external_arc".into(),
                 pref: ReceiverAudio::DtsCore,
                 offer: ReceiverOffer::DtsCore,
+                hbr_admitted: false,
                 watch_token: None,
             },
         );
@@ -640,15 +832,29 @@ mod tests {
         assert_eq!(m.watch_token(), None);
         assert_eq!(
             m.step(ReceiverEvent::Install(ReceiverState::Planned {
-                plan: ReceiverAudioPlan::DtsCore { output: "external_arc".into() },
+                plan: ReceiverAudioPlan::HbrDts { output: "external_arc".into() },
                 output: "external_arc".into(),
-                pref: ReceiverAudio::DtsCore,
-                offer: ReceiverOffer::DtsCore,
+                pref: ReceiverAudio::Hbr,
+                offer: ReceiverOffer::DtsCoreAndHbr,
+                hbr_admitted: true,
                 watch_token: Some(7),
             })),
             Vec::new()
         );
         assert_eq!(m.watch_token(), Some(7));
+        assert_eq!(m.admission(), ReceiverAdmission { dts_core: true, hbr: true });
+
+        // Downgrading HBR keeps token 7 alive and strips hbr while moving to DtsCore.
+        assert_eq!(
+            m.step(ReceiverEvent::DowngradeHbr {
+                why: "lease refused",
+                output: "external_arc".into(),
+                next_plan: ReceiverAudioPlan::DtsCore { output: "external_arc".into() },
+            }),
+            vec![ReceiverEffect::Downgraded { why: "lease refused" }]
+        );
+        assert_eq!(m.watch_token(), Some(7));
+        assert_eq!(m.admission(), ReceiverAdmission { dts_core: true, hbr: false });
 
         // Installing a new token stops the displaced watch token.
         assert_eq!(
@@ -657,6 +863,7 @@ mod tests {
                 output: "external_arc".into(),
                 pref: ReceiverAudio::DtsCore,
                 offer: ReceiverOffer::DtsCore,
+                hbr_admitted: false,
                 watch_token: Some(9),
             })),
             vec![ReceiverEffect::StopWatch(7)]

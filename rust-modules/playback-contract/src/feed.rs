@@ -84,8 +84,12 @@ pub enum ReceiverAudioPlan {
     /// Normal pipeline playback (hardware decode or app PCM decode).
     #[default]
     Standard,
-    /// Wrap the 48 kHz DTS core into IEC 61937 type-I bursts inside a 48 kHz S16 stereo PCM Load.
+    /// Wrap the 48 kHz DTS core into IEC 61937 type-I/II/III bursts inside a 48 kHz S16 stereo PCM Load.
     DtsCore { output: String },
+    /// Pack DTS-HD MA / HRA / DTS:X into IEC 61937 Type IV HBR carrier chunks over eARC.
+    HbrDts { output: String },
+    /// Pack TrueHD / Atmos into MAT IEC 61937 Type 22 HBR carrier chunks over eARC.
+    HbrTrueHd { output: String },
 }
 
 impl ReceiverAudioPlan {
@@ -97,10 +101,16 @@ impl ReceiverAudioPlan {
         matches!(self, Self::DtsCore { .. })
     }
 
+    pub fn declares_hbr_carrier(&self) -> bool {
+        matches!(self, Self::HbrDts { .. } | Self::HbrTrueHd { .. })
+    }
+
     pub fn label(&self) -> &'static str {
         match self {
             Self::Standard => "standard",
             Self::DtsCore { .. } => "dts_core",
+            Self::HbrDts { .. } => "hbr_dts",
+            Self::HbrTrueHd { .. } => "hbr_truehd",
         }
     }
 }

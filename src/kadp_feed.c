@@ -31,6 +31,12 @@
  *     24576-byte E-AC-3 carrier burst is fed in one call (`0x16e5a`), and the feed helper (`0x1095c`)
  *     returns `param+0x08` (`0x109c6 ldr r5, [r6, #0x8]`).
  *
+ * - Live capture verification (W19H webOS 4.10.2, >3885 calls, E-AC-3 + AAC direct play):
+ *     `RTLD_NEXT` resolves `/usr/lib/libkadaptor.so.2` (`0xf3f92399`, Thumb `0x9d398`); every call
+ *     showed `r04=0`, `r18_lo=0`, `r18_hi=0`, `r24=0`, `depth=1` (no re-entry), `ret=0`,
+ *     distinct `type=0` (PCM) and `type=1` (ES) renderer handles, and exact nanosecond `timestamp`
+ *     with 0 ns shift relative to fed `sink_pts`.
+ *
  * # Forwarding contract
  *
  * Because this export preempts `KADP_AUDIO_FeedRenderer` on every 2016-2024 firmware where
@@ -104,6 +110,8 @@ int plx_kadp_feed_renderer_interposer(uintptr_t a0, uintptr_t a1, uintptr_t a2, 
     __asm__(KADP_FEED_RENDERER_SYMBOL);
 int plx_kadp_feed_available(void);
 void plx_kadp_feed_set_armed(int armed);
+extern int plx_receiver_feed(uintptr_t handle, struct plx_lx_aud_render_feed *param,
+                             uintptr_t a2, uintptr_t a3, KADP_FeedRendererFn real);
 
 #ifdef PLX_DEVTRIGGERS
 extern int plx_runtime_path(const char *name, char *out, size_t cap);
@@ -292,13 +300,17 @@ int plx_kadp_feed_renderer_interposer(uintptr_t a0, uintptr_t a1, uintptr_t a2, 
             memcpy(&snap, (const void *)a1, sizeof snap);
         }
         unsigned int depth = ++t_reentry_depth;
-        int ret = real(a0, a1, a2, a3);
+        int ret = ((flags & KADP_FLAG_ARMED) && has_param)
+                      ? plx_receiver_feed(a0, (struct plx_lx_aud_render_feed *)a1, a2, a3, real)
+                      : real(a0, a1, a2, a3);
         --t_reentry_depth;
         kadp_log_capture(a0, has_param ? &snap : NULL, depth, ret);
         return ret;
     }
 #endif
 
-    /* Step 1 is read-only; Step 2 hooks armed HBR carrier substitution here. */
+    if ((flags & KADP_FLAG_ARMED) && a1 != 0) {
+        return plx_receiver_feed(a0, (struct plx_lx_aud_render_feed *)a1, a2, a3, real);
+    }
     return real(a0, a1, a2, a3);
 }

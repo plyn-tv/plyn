@@ -163,10 +163,10 @@ pub fn hold_band((lo, hi): (usize, usize), len: usize) -> (usize, usize) {
     (lo.saturating_sub(HOLD_MARGIN), (hi + HOLD_MARGIN).min(len - 1))
 }
 
-/// The hold band a screen sends its store (`HubsCmd::Hold`, `LibraryWork::HubHold`), with
-/// hysteresis. The store gives the cards of every row outside the band up and reads the ones that
-/// enter it again, so a band that follows the view row by row costs a release, a rebuild of the
-/// catalog and a read per press. This one speaks only when the rows the store KEPT of the band it
+/// The active viewport hold band a screen sends its store (`HubsCmd::Hold`, `LibraryWork::HubHold`),
+/// with hysteresis. The store retains already-loaded row metadata in memory and uses this clamped
+/// band for view-state re-reads (`held_keys`), quiet-publish gating, and prioritizing any descriptor
+/// reload. This type speaks only when the rows the store kept of the band it
 /// last sent no longer cover [`hold_band`] of the rows in view, and then asks for [`HOLD_SLACK`]
 /// rows more each side, so a walk down a long page sends one band per [`HOLD_SLACK`] rows. The rows
 /// in view have [`HOLD_MARGIN`] held beyond them whenever they fit the store's bound (the rule

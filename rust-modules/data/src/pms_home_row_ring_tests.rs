@@ -6,8 +6,6 @@ use super::test_support::*;
 
 const ROWS: usize = 400;
 const CARDS: usize = 12;
-/// 16 held rows of 24 cards: the bound the ring states.
-const HELD_CARDS_MAX: usize = HOLD_ROWS * MAX_SHELF_ITEMS;
 
 fn pageable_shelf(slot: u16, row: usize) -> Shelf {
     let keys: Vec<String> = (0..CARDS).map(|c| format!("{row}-{c}")).collect();
@@ -34,8 +32,8 @@ fn unprobed_shelf(slot: u16, row: usize) -> Shelf {
     sh
 }
 
-/// A Home of `rows` pageable rows from one registered server, with the ring applied as a landing
-/// would apply it.
+/// A Home of `rows` pageable rows from one registered server, published as a landing publishes it
+/// (retaining all fetched row metadata in memory).
 fn ring_home(rows: usize, make: fn(u16, usize) -> Shelf) -> (Owner, ServerId) {
     plx_plex::plex::reset_servers_for_test();
     let id = plx_plex::plex::register_for_test("ring", "127.0.0.1", 9, "synthetic", "cid");
@@ -45,11 +43,21 @@ fn ring_home(rows: usize, make: fn(u16, usize) -> Shelf) -> (Owner, ServerId) {
     source.key = plx_plex::plex::client_for(id).map(plx_plex::plex::ClientKey::of);
     o.state.srcs = vec![source];
     let scope = BrowseScope::standalone();
+    let build = merge_with_scope(&o.state.srcs, &scope);
+    remember_roster(&mut o.state, &scope);
+    o.state.seen_facts = facts_key(&scope);
+    commit(&mut o.state, build, None);
+    (o, id)
+}
+
+/// A Home whose rows outside `state.hold` were explicitly released to descriptors (e.g. a legacy
+/// recording), for tests that verify descriptor reload cancellation and bounded reload queueing.
+fn ring_home_released(rows: usize, make: fn(u16, usize) -> Shelf) -> (Owner, ServerId) {
+    let (mut o, id) = ring_home(rows, make);
+    let scope = BrowseScope::standalone();
     let mut srcs = std::mem::take(&mut o.state.srcs);
     let (build, _) = merge_held(&mut srcs, &scope, o.state.hold);
     o.state.srcs = srcs;
-    remember_roster(&mut o.state, &scope);
-    o.state.seen_facts = facts_key(&scope);
     commit(&mut o.state, build, None);
     (o, id)
 }
@@ -100,6 +108,10 @@ impl Ring {
         let (o, _) = ring_home(rows, make);
         Self { o, launched: Vec::new(), pending: Vec::new() }
     }
+    fn released(rows: usize) -> Self {
+        let (o, _) = ring_home_released(rows, pageable_shelf);
+        Self { o, launched: Vec::new(), pending: Vec::new() }
+    }
     fn hold(&mut self, lo: usize, hi: usize) {
         let scope = BrowseScope::standalone();
         let (pending, launched) = (&mut self.pending, &mut self.launched);
@@ -128,25 +140,23 @@ impl Ring {
 }
 
 #[test]
-fn a_400_row_home_holds_few_cards_at_every_step_and_leaves_no_row_off() {
+fn a_400_row_home_retains_loaded_cards_at_every_step_and_leaves_no_row_off() {
     let _g = plx_base::testlock::serial();
     let mut ring = Ring::new(ROWS);
     assert_eq!(hub_count(&ring.o.state), ROWS, "no row is left off");
-    assert!(held_cards(&ring.o.state) <= HELD_CARDS_MAX, "the first publication holds the ring only");
+    assert_eq!(held_cards(&ring.o.state), ROWS * CARDS, "all fetched rows retain their cards");
     let walk: Vec<usize> = (0..ROWS).chain((0..ROWS).rev()).collect();
     for &row in &walk {
         ring.hold(row.saturating_sub(2), (row + 2).min(ROWS - 1));
-        assert!(held_cards(&ring.o.state) <= HELD_CARDS_MAX, "row {row}: {} cards held", held_cards(&ring.o.state));
-        ring.settle();
-        assert!(held_cards(&ring.o.state) <= HELD_CARDS_MAX, "row {row} after landings: {} cards held", held_cards(&ring.o.state));
+        assert!(ring.launched.is_empty(), "row {row}: retained rows trigger zero reloads");
         assert_eq!(hub_count(&ring.o.state), ROWS);
-        assert!(row_has_cards(&ring.o.state, row), "row {row} has its cards once the reads landed");
+        assert!(row_has_cards(&ring.o.state, row), "row {row} already has its cards");
     }
     plx_plex::plex::reset_servers_for_test();
 }
 
 #[test]
-fn a_row_that_left_the_ring_returns_at_its_window_offset() {
+fn a_row_outside_hold_retains_its_cards_and_window_offset_without_reloading() {
     let _g = plx_base::testlock::serial();
     let mut ring = Ring::new(ROWS);
     {
@@ -154,33 +164,35 @@ fn a_row_that_left_the_ring_returns_at_its_window_offset() {
         shelf.offset = 12;
         shelf.end = 24;
     }
+    let scope = BrowseScope::standalone();
+    let build = merge_with_scope(&ring.o.state.srcs, &scope);
+    commit(&mut ring.o.state, build, None);
+    let before_first = hubs_snapshot(&ring.o.state).view().hub(5).unwrap().items[0].rk.clone();
     ring.hold(100, 110);
     ring.settle();
     let hub = hubs_snapshot(&ring.o.state);
-    assert!(hub.view().hub(5).unwrap().items.iter().all(|m| m.rk.is_empty()), "row 5 gave its cards up");
+    assert!(!hub.view().hub(5).unwrap().items[0].rk.is_empty(), "row 5 retained its cards outside hold");
     assert_eq!(hub.view().hub(5).unwrap().offset, 12, "and kept its window offset");
-    ring.launched.clear();
     ring.hold(3, 8);
     ring.settle();
-    let asked = ring.launched.iter().find(|(id, _, _)| id == "x.5").expect("row 5 was read again");
-    assert_eq!((asked.1, asked.2), (12, 12), "from the offset its window began at");
+    assert!(ring.launched.is_empty(), "returning to row 5 issues zero reloads: {:?}", ring.launched);
     let hub = hubs_snapshot(&ring.o.state);
     let row = hub.view().hub(5).unwrap();
     assert_eq!(row.offset, 12);
-    assert_eq!(row.items[0].rk, "fresh-5-12", "the first card is the one at the window offset");
+    assert_eq!(row.items[0].rk, before_first, "the original card at the window offset is retained");
     plx_plex::plex::reset_servers_for_test();
 }
 
 #[test]
 fn reads_are_bounded_and_none_is_asked_for_a_row_no_longer_held() {
     let _g = plx_base::testlock::serial();
-    let mut ring = Ring::new(ROWS);
+    let mut ring = Ring::released(ROWS);
     // held Down through every row without a single landing in between
     for row in 0..ROWS { ring.hold(row.saturating_sub(2), (row + 2).min(ROWS - 1)); }
     assert_eq!(ring.launched.len(), 1, "one source, one read out: not {ROWS} queued");
     ring.settle();
     let asked: Vec<usize> = ring.launched.iter().map(|(id, _, _)| id.trim_start_matches("x.").parse().unwrap()).collect();
-    assert!(asked.iter().all(|&r| r < 5 || r >= ROWS - 5), "rows the key passed were never asked for: {asked:?}");
+    assert!(asked.iter().all(|&r| r == HOLD_ROWS || r >= ROWS - 5), "rows the key passed were never asked for: {asked:?}");
     plx_plex::plex::reset_servers_for_test();
 }
 
@@ -199,7 +211,7 @@ fn hold_that_does_not_move_does_nothing() {
 #[test]
 fn a_queued_read_for_a_row_that_left_the_ring_is_dropped_before_it_starts() {
     let _g = plx_base::testlock::serial();
-    let mut ring = Ring::new(ROWS);
+    let mut ring = Ring::released(ROWS);
     // the fan-out gate had no room for row 5's read, so it waits in the queue, deferred
     let source = &mut ring.o.state.srcs[0];
     source.page = Some(PageQuery { id: "x.5".into(), key: "/hubs/sections/1/5".into(), start: 0, before: false, hidden: Vec::new(), reload: true });
@@ -223,32 +235,29 @@ fn the_cards_every_row_showed(rows: usize) -> impl Fn(usize) -> Vec<String> {
 }
 
 #[test]
-fn rows_with_no_pageable_key_are_released_and_return_with_the_same_cards_in_order() {
+fn rows_with_no_pageable_key_are_retained_and_return_with_the_same_cards_in_order() {
     let _g = plx_base::testlock::serial();
     let mut ring = Ring::of(ROWS, opaque_shelf);
-    assert!(held_cards(&ring.o.state) <= HELD_CARDS_MAX, "{} cards held by the first publication", held_cards(&ring.o.state));
     let showed = the_cards_every_row_showed(ROWS);
     let walk: Vec<usize> = (0..ROWS).chain((0..ROWS).rev()).collect();
     for &row in &walk {
         ring.hold(row.saturating_sub(2), (row + 2).min(ROWS - 1));
-        assert!(held_cards(&ring.o.state) <= HELD_CARDS_MAX, "row {row}: {} cards held", held_cards(&ring.o.state));
-        ring.settle();
-        assert!(held_cards(&ring.o.state) <= HELD_CARDS_MAX, "row {row} after landings: {} cards held", held_cards(&ring.o.state));
+        assert!(ring.launched.is_empty(), "row {row}: retained unpaged rows trigger zero reloads");
         assert_eq!(card_keys(&ring.o.state, row), showed(row), "row {row} came back with the cards it showed, in order");
     }
     plx_plex::plex::reset_servers_for_test();
 }
 
 #[test]
-fn a_released_random_row_returns_with_the_cards_the_user_saw_not_a_fresh_sample() {
+fn an_unprobed_random_row_keeps_the_cards_the_user_saw_not_a_fresh_sample() {
     let _g = plx_base::testlock::serial();
     let mut ring = Ring::of(ROWS, unprobed_shelf);
     let showed = the_cards_every_row_showed(ROWS);
     ring.hold(100, 104);
     ring.settle();
-    assert!(held_cards(&ring.o.state) <= HELD_CARDS_MAX);
     ring.hold(1, 5);
     ring.settle();
+    assert!(ring.launched.is_empty(), "returning to unprobed rows triggers zero reloads");
     for row in 1..=5 {
         assert_eq!(card_keys(&ring.o.state, row), showed(row), "row {row}");
     }
@@ -273,7 +282,7 @@ fn walked_shelf(slot: u16, row: usize) -> Shelf {
 #[test]
 fn a_released_row_keeps_a_ledger_only_when_its_window_cannot_be_read_without_it() {
     let _guard = plx_base::testlock::serial();
-    let (o, _) = ring_home(ROWS, walked_shelf);
+    let (o, _) = ring_home_released(ROWS, walked_shelf);
     let build = o.state.srcs[0].last.as_ref().unwrap();
     let (mut released, mut kept) = (0, 0);
     for (row, shelf) in build.shelves.iter().enumerate().filter(|(_, shelf)| shelf.released()) {
@@ -491,5 +500,74 @@ fn released_unpinned_shelf_is_excluded_on_cold_load_after_unpinning_and_restored
     let (after_repin, _) = merge_held(&mut live_srcs, &scope_pinned, (0, 5));
     assert!(after_repin.1.iter().any(|h| h.hub_id == "movie.row18"), "re-pinning section 5 restores its released row");
 
+    plx_plex::plex::reset_servers_for_test();
+}
+
+#[test]
+fn walking_a_400_row_home_past_hold_rows_and_back_issues_zero_reloads_and_keeps_original_cards() {
+    let _g = plx_base::testlock::serial();
+    let mut ring = Ring::new(ROWS);
+    let showed = the_cards_every_row_showed(ROWS);
+    assert_eq!(hub_count(&ring.o.state), ROWS, "every row is published");
+    let walk: Vec<usize> = (0..ROWS).chain((0..ROWS).rev()).collect();
+    for &row in &walk {
+        ring.hold(row.saturating_sub(2), (row + 2).min(ROWS - 1));
+        assert!(ring.launched.is_empty(), "row {row}: retained Home rows must trigger zero reloads, got {:?}", ring.launched);
+        assert!(row_has_cards(&ring.o.state, row), "row {row} stays loaded with no blank placeholders");
+        assert_eq!(card_keys(&ring.o.state, row), showed(row), "row {row} keeps its exact original cards");
+    }
+    plx_plex::plex::reset_servers_for_test();
+}
+
+#[test]
+fn refresh_preserves_already_fetched_rows_outside_hold_rows() {
+    let _g = plx_base::testlock::serial();
+    let mut server = crate::stores::paging::hub_list_tests::HubServer::new(60);
+    let sid = ServerId::from_raw(0);
+    // Initial projection while holding rows 0..16: rows outside HOLD_ROWS must keep their cards.
+    let initial = project_hubs(sid, &[], |req| server.answer(req)).expect("initial hub list reads");
+    assert_eq!(initial.shelves.len(), 60);
+    assert!(initial.shelves.iter().all(|shelf| !shelf.released() && shelf.items.len() == CARDS),
+        "initial projection must retain cards for all rows including those outside HOLD_ROWS");
+
+    // Refresh while holding rows 40..56: rows 0..40 outside the hold band must also remain populated.
+    let held: Vec<(String, String)> = (40..56)
+        .map(|row| (format!("movie.row{row}"), format!("/hubs/sections/1/row{row}")))
+        .collect();
+    let mut refreshed = project_hubs(sid, &held, |req| server.answer(req)).expect("refresh hub list reads");
+    assert!(refreshed.shelves.iter().all(|shelf| !shelf.released() && shelf.items.len() == CARDS),
+        "refresh projection must not drop rows outside HOLD_ROWS");
+
+    // If an incoming refresh ever carries a released descriptor for a row already retained in `old`,
+    // `carry_descriptors` / `admit` must preserve the already-fetched cards instead of dropping them.
+    refreshed.shelves[5].shown = refreshed.shelves[5].items.len();
+    refreshed.shelves[5].items.clear();
+    refreshed.shelves[5].positions.clear();
+    admit(Some(&initial), &mut refreshed);
+    assert!(!refreshed.shelves[5].released(), "admit must preserve already-fetched cards outside HOLD_ROWS");
+    let expected: Vec<&str> = initial.shelves[5].items.iter().map(|m| m.rk.as_str()).collect();
+    let got: Vec<&str> = refreshed.shelves[5].items.iter().map(|m| m.rk.as_str()).collect();
+    assert_eq!(got, expected);
+}
+
+#[test]
+fn deep_row_page_request_does_not_stall_behind_eviction_reloads() {
+    let _g = plx_base::testlock::serial();
+    let mut ring = Ring::new(ROWS);
+    // Jump directly past HOLD_ROWS to row 200.
+    ring.hold(198, 202);
+    assert!(ring.launched.is_empty(), "scrolling to row 200 must not start eviction reloads: {:?}", ring.launched);
+    assert!(row_has_cards(&ring.o.state, 200), "row 200 is immediately populated");
+    // Request the next horizontal page of deep row 200 right away: it must launch immediately
+    // rather than stalling behind serial eviction reloads on the source's single flight.
+    let sid = ring.o.state.srcs[0].sid;
+    let scope = BrowseScope::standalone();
+    let mut paged = Vec::new();
+    let _ = request_page(&mut ring.o.state, &ring.o.adapter, sid, "x.200", "/hubs/sections/1/200", false, &scope,
+        &mut |req| paged.push(req));
+    assert_eq!(paged.len(), 1, "deep row page request must launch immediately");
+    let page = paged[0].page.as_ref().expect("page query");
+    assert_eq!(page.id, "x.200");
+    assert!(!page.reload, "the launched request is the user's page ask, not an eviction reload");
     plx_plex::plex::reset_servers_for_test();
 }

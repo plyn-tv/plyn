@@ -389,19 +389,14 @@ impl SecHubs {
         }
     }
 
-    /// The page holds rows `lo..=hi`: rows that left the range give their cards up, rows that
-    /// entered it are read again. Returns whether anything the page can see changed.
+    /// Records the active viewport hold band `lo..=hi` (used by [`held_items`] and
+    /// [`wanted_reload`]) and clears stalled reload markers. Already-loaded rows stay retained in
+    /// memory instead of being evicted, so nothing published changes here.
     fn set_hold(&mut self, lo: usize, hi: usize) -> bool {
         if self.hold == Some((lo, hi)) { return false; }
         self.hold = Some((lo, hi));
         self.stalled.clear();
-        let range = self.held();
-        let outside = |shelves: &[Shelf]| shelves.iter().enumerate().any(|(row, shelf)|
-            !(range.0..=range.1).contains(&row) && !shelf.released());
-        if !outside(&self.committed) { return false; }
-        settle(Arc::make_mut(&mut self.committed).as_mut_slice(), range);
-        self.revised();
-        true
+        false
     }
 
     /// A row read has landed. `None` is a failed read. A page replaces the row's window (a page that
@@ -591,11 +586,10 @@ impl SecHubs {
         }
         match self.staged.take() {
             Some(mut s) => {
-                // A refresh brings every row's preview. A row the reader had walked, or whose cards
-                // the ring had taken, keeps its window and descriptor and takes only the fresh total,
-                // so it comes back where it was.
+                // A refresh brings every row's preview. A row the reader had walked keeps its
+                // window and takes the fresh metadata, and any row already retained in memory
+                // stays populated across the commit without eviction outside `HOLD_ROWS`.
                 carry_windows(&self.committed, Arc::make_mut(&mut s).as_mut_slice());
-                settle(Arc::make_mut(&mut s).as_mut_slice(), self.held());
                 self.committed = s;
                 self.published = true;
                 self.revised();
@@ -944,16 +938,25 @@ impl super::BrowseState {
     }
 }
 
-/// A refresh's rows, with the windows the old rows had walked to or given up carried over them.
+/// A refresh's rows, preserving walked windows and any already-retained cards if a staged row
+/// arrived as a released descriptor.
 fn carry_windows(old: &[Shelf], new: &mut [Shelf]) {
     for shelf in new {
-        let Some(was) = old.iter().find(|was| was.is(&shelf.id, &shelf.key))
-            .filter(|was| was.released() || was.offset > 0 || was.end > HUB_FETCH_COUNT as usize
-                || was.row != RowState::default() && !matches!(was.row.mode, RowMode::Unprobed)) else { continue };
+        let Some(was) = old.iter().find(|was| was.is(&shelf.id, &shelf.key)) else { continue };
         let total = shelf.total;
         let (title, link, landscape) = (shelf.title.clone(), shelf.link.clone(), shelf.landscape);
+        if shelf.released() && !was.released() {
+            *shelf = was.clone();
+            (shelf.title, shelf.link, shelf.landscape, shelf.total) = (title, link, landscape, total);
+            continue;
+        }
+        let walked = was.offset > 0 || was.end > HUB_FETCH_COUNT as usize
+            || (was.row != RowState::default() && !matches!(was.row.mode, RowMode::Unprobed));
+        if !walked {
+            continue;
+        }
         if was.released() && !plx_plex::plex::is_pageable_hub_key(&shelf.key) {
-            // nothing but the refresh's own preview says what the row shows now; the ring gives it up again
+            // nothing but the refresh's own preview says what the row shows now
             continue;
         }
         *shelf = was.clone();
@@ -1114,6 +1117,18 @@ pub fn released_rows_for_owner_test(state: &super::BrowseState, sec: usize) -> (
     let Some(st) = state.states().get(sec) else { return (Vec::new(), (0, 0)) };
     let released = st.hubs.committed.iter().enumerate().filter(|(_, shelf)| shelf.released()).map(|(row, _)| row).collect();
     (released, st.hubs.held())
+}
+
+/// TEST ONLY: release rows outside `(lo, hi)` to placeholders so screen-level placeholder layout
+/// and focus-reconciliation tests can exercise released rows while production retains all rows.
+#[cfg(any(test, feature = "test-support"))]
+pub fn release_outside_hold_for_owner_test(state: &mut super::BrowseState, sec: usize, lo: usize, hi: usize) {
+    let Some(st) = state.state_mut(sec) else { return };
+    st.hubs.hold = Some((lo, hi));
+    let range = st.hubs.held();
+    if settle(Arc::make_mut(&mut st.hubs.committed).as_mut_slice(), range) {
+        st.hubs.revised();
+    }
 }
 
 /// A read of row `row` of section `sec` lands through [`SecHubs::land_row`], the real landing: the
@@ -1471,11 +1486,11 @@ pub(super) fn read_shelf(sid: ServerId, window: &Shelf, ask: &RowAsk,
 /// answered with 6 hubs of which 5 were empty), so this is required rather than tidy: a client
 /// that draws what it is given draws five headings over nothing.
 ///
-/// Every hub the server sends is published, each as a descriptor (heading, key, total, the count of
-/// cards it showed) and, for the rows in `hold`, its preview cards; the ring ([`settle`]) gives the
-/// others' cards up here so a 400-row library never holds 4,800 of them. Each row is its preview
-/// and then its listing: a row whose key the pager reads starts `Unprobed` and its first forward
-/// ask compares the preview with the listing ([`paging::read_row`]).
+/// Every hub the server sends is published and retains its preview cards in memory (bounded to
+/// `HUB_FETCH_COUNT` / `MAX_SHELF_ITEMS` cards per row), so scrolling past `HOLD_ROWS` and back up
+/// needs no serial re-fetches. Each row is its preview and then its listing: a row whose key the
+/// pager reads starts `Unprobed` and its first forward ask compares the preview with the listing
+/// ([`paging::read_row`]).
 pub fn parse_hubs(mc: &plx_plex::plex::MediaContainer, sid: ServerId, section: i64) -> Parsed {
     parse_hubs_held(mc, sid, section, (0, HOLD_ROWS - 1))
 }
@@ -1485,7 +1500,7 @@ pub struct Parsed {
     pub shelves: Vec<Shelf>,
 }
 
-/// [`parse_hubs`] with the rows the page holds cards for named.
+/// [`parse_hubs`] with the active viewport hold band named (all fetched rows retain their cards).
 pub fn parse_hubs_held(
     mc: &plx_plex::plex::MediaContainer,
     sid: ServerId,
@@ -1497,10 +1512,9 @@ pub fn parse_hubs_held(
     Parsed { shelves: out }
 }
 
-/// A section's hub list read in windows of hubs ([`paging::read_hub_list`]), each window parsed into
-/// `out` as it arrives and its rows outside `hold` given up before the next is read: a long list
-/// holds the held rows and one window of previews at once. `read(Some(req))` is one window and
-/// `read(None)` the whole list, for a server that ignores the window.
+/// A section's hub list read in windows of hubs ([`paging::read_hub_list`]) so each HTTP response
+/// stays bounded, retaining each parsed row's preview cards in `out`. `read(Some(req))` is one
+/// window and `read(None)` the whole list, for a server that ignores the window.
 pub fn parse_hub_list(
     sid: ServerId,
     section: i64,
@@ -1511,9 +1525,9 @@ pub fn parse_hub_list(
         .map(|shelves| Parsed { shelves })
 }
 
-/// One run of the hub list appended to `out`, which holds the rows before it: a row's number is its
-/// place in `out`, so the held range is exact however the list was cut into windows.
-fn parse_window(out: &mut Vec<Shelf>, hubs: &[plx_plex::plex::Hub], sid: ServerId, section: i64, hold: (usize, usize)) {
+/// One run of the hub list appended to `out`, retaining each parsed row's preview cards in memory.
+fn parse_window(out: &mut Vec<Shelf>, hubs: &[plx_plex::plex::Hub], sid: ServerId, section: i64, _hold: (usize, usize)) {
+    #[cfg(test)]
     let base = out.len();
     #[cfg(test)]
     let before: usize = out.iter().map(|shelf| shelf.items.len()).sum();
@@ -1561,22 +1575,21 @@ fn parse_window(out: &mut Vec<Shelf>, hubs: &[plx_plex::plex::Hub], sid: ServerI
     }
     #[cfg(test)]
     PEAK_CARDS.with(|peak| peak.set(peak.get().max(before + out[base..].iter().map(|shelf| shelf.items.len()).sum::<usize>())));
-    settle_from(out, base, hold);
 }
 
 // The most cards a read has held at once, as a test reads it back.
 #[cfg(test)]
 thread_local! { pub(crate) static PEAK_CARDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
-/// Gives the cards of every row outside the held range up to its descriptor. A row the pager reads
-/// comes back from its listing; any other comes back through the rating keys it showed
-/// ([`paging::release_row`]), and a row that shows a card with no rating key has no way back and
-/// keeps its cards. Returns whether any row changed.
+/// TEST ONLY: gives the cards of every row outside the held range up to its descriptor.
+/// Production retains already-loaded row metadata in memory.
+#[cfg(any(test, feature = "test-support"))]
 fn settle(shelves: &mut [Shelf], hold: (usize, usize)) -> bool {
     settle_from(shelves, 0, hold)
 }
 
-/// [`settle`] for the rows from `base` on, which are the only ones a window just appended.
+/// TEST ONLY: [`settle`] for the rows from `base` on.
+#[cfg(any(test, feature = "test-support"))]
 fn settle_from(shelves: &mut [Shelf], base: usize, hold: (usize, usize)) -> bool {
     let (lo, hi) = clamp_hold(hold);
     let mut changed = false;

@@ -559,12 +559,24 @@ impl ReceiverMachine {
             }
             ReceiverEvent::DeferWithdraw { why, was_passthrough } => {
                 match &self.state {
-                    ReceiverState::Planned { watch_token, .. }
-                    | ReceiverState::PendingDowngrade { watch_token, .. } => {
+                    ReceiverState::Planned { watch_token, .. } => {
                         if let Some(token) = *watch_token {
                             fx.push(ReceiverEffect::StopWatch(token));
                         }
                         self.state = ReceiverState::PendingWithdraw { why, was_passthrough };
+                    }
+                    ReceiverState::PendingDowngrade { watch_token, .. } => {
+                        if let Some(token) = *watch_token {
+                            fx.push(ReceiverEffect::StopWatch(token));
+                        }
+                        // `PendingDowngrade` only exists while an in-flight HBR passthrough Load
+                        // is still running (its `plan()` returns `Standard` solely to stop further
+                        // HBR feeds), so escalating to `PendingWithdraw` must always keep
+                        // `was_passthrough = true` to tear down and replace the armed HBR engine.
+                        self.state = ReceiverState::PendingWithdraw {
+                            why,
+                            was_passthrough: true,
+                        };
                     }
                     ReceiverState::Off
                     | ReceiverState::PendingWithdraw { .. }
@@ -588,13 +600,22 @@ impl ReceiverMachine {
             }
             ReceiverEvent::Withdraw { why, was_passthrough } => {
                 match &self.state {
-                    ReceiverState::Planned { watch_token, .. }
-                    | ReceiverState::PendingDowngrade { watch_token, .. } => {
+                    ReceiverState::Planned { watch_token, .. } => {
                         if let Some(token) = *watch_token {
                             fx.push(ReceiverEffect::StopWatch(token));
                         }
                         self.state = ReceiverState::Refused { why };
                         fx.push(ReceiverEffect::Withdrawn { why, was_passthrough });
+                    }
+                    ReceiverState::PendingDowngrade { watch_token, .. } => {
+                        if let Some(token) = *watch_token {
+                            fx.push(ReceiverEffect::StopWatch(token));
+                        }
+                        self.state = ReceiverState::Refused { why };
+                        fx.push(ReceiverEffect::Withdrawn {
+                            why,
+                            was_passthrough: true,
+                        });
                     }
                     ReceiverState::PendingWithdraw {
                         why: orig_why,
@@ -1088,7 +1109,9 @@ mod tests {
         assert_eq!(m.pending_downgrade(), None);
 
         // Escalation: if DeferWithdraw arrives during PendingDowngrade (e.g. switched to
-        // tv_speaker before Load returns), watch token 15 is stopped immediately.
+        // tv_speaker before Load returns), watch token 15 is stopped immediately AND
+        // `was_passthrough = true` is preserved even if the caller passed `false` (because
+        // `PendingDowngrade::plan()` returns `Standard`).
         assert_eq!(
             m.step(ReceiverEvent::DeferDowngrade {
                 why: "missing EXSS",
@@ -1099,7 +1122,7 @@ mod tests {
         assert_eq!(
             m.step(ReceiverEvent::DeferWithdraw {
                 why: "switched to tv_speaker",
-                was_passthrough: true,
+                was_passthrough: false,
             }),
             vec![ReceiverEffect::StopWatch(15)]
         );
@@ -1107,5 +1130,15 @@ mod tests {
         assert_eq!(m.watch_token(), None);
         assert_eq!(m.pending_downgrade(), None);
         assert_eq!(m.pending_withdrawal(), Some("switched to tv_speaker"));
+        assert_eq!(
+            m.step(ReceiverEvent::Withdraw {
+                why: "after load",
+                was_passthrough: false,
+            }),
+            vec![ReceiverEffect::Withdrawn {
+                why: "switched to tv_speaker",
+                was_passthrough: true,
+            }]
+        );
     }
 }

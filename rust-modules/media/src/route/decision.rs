@@ -8809,7 +8809,8 @@ pub fn defer_receiver_withdrawal(ps: &mut PlaybackSession, why: &'static str) {
     if !ps.receiver.is_watch_active() {
         return;
     }
-    let was_passthrough = receiver_plan(ps).is_passthrough();
+    let was_passthrough =
+        receiver_plan(ps).is_passthrough() || ps.receiver.pending_downgrade().is_some();
     let _ = step_receiver(
         ps,
         super::receiver::ReceiverEvent::DeferWithdraw { why, was_passthrough },
@@ -18561,6 +18562,53 @@ mod companion_coderabbit_tests {
         );
         retire_stopped_playback(&mut ps_dts_fast, StopKind::Visit);
         assert_eq!(spy.counts(), (5, 5));
-        reset_player_control_for_test(&ps_dts_fast);
+
+        // Case 5 (Greptile P1): On a set that ALSO decodes DTS natively, escalating
+        // PendingDowngrade -> PendingWithdraw (e.g. TV speaker switch while Load is running) must
+        // preserve `was_passthrough = true` so withdrawal returns `ReloadStandard` (NOT `Quiet`)
+        // and tears down the armed HBR engine.
+        let tok6 = plx_os::tv::sound::next_watch_token();
+        assert_eq!(plx_os::tv::sound::start_watch(tok6), WatchStart::Active("external_arc".into()));
+        let mut native_dts_caps = Caps::assumed();
+        native_dts_caps.audio.insert("dts".into());
+        native_dts_caps.audio_channels.insert("dts".into(), 8);
+        let mut ps_esc = PlaybackSession::IDLE;
+        begin_attempt_for_test(&mut ps_esc, std::sync::Arc::new(native_dts_caps));
+        ps_esc.direct_play_mode = DirectPlayMode::Auto;
+        ps_esc.src_acodec = "dca".into();
+        ps_esc.stream_acodec = "dca".into();
+        ps_esc.cur_audio = Some(CarriedAudio {
+            sid: 45,
+            ordinal: 0,
+            codec: "dca".into(),
+            channels: 8,
+            can_normalize_loudness: false,
+            immersive: false,
+            sample_rate: 48_000,
+            bit_depth: 0,
+            dts_extension: true,
+        });
+        set_receiver_state_for_test(
+            &mut ps_esc,
+            crate::route::receiver::ReceiverState::Planned {
+                plan: ReceiverAudioPlan::HbrDts { output: "external_arc".into() },
+                output: "external_arc".into(),
+                pref: ReceiverAudio::Hbr,
+                offer: ReceiverOffer::DtsCoreAndHbr,
+                hbr_admitted: true,
+                watch_token: Some(tok6),
+            },
+        );
+        defer_receiver_downgrade(&mut ps_esc, "missing EXSS", None);
+        assert!(receiver_downgrade_pending(&ps_esc).is_some());
+        assert_eq!(receiver_plan(&ps_esc), ReceiverAudioPlan::Standard);
+        defer_receiver_withdrawal(&mut ps_esc, "switched to tv_speaker");
+        assert_eq!(spy.counts(), (6, 6), "escalation stops watch immediately");
+        assert_eq!(
+            withdraw_receiver(&mut ps_esc, "after load"),
+            crate::route::receiver::ReceiverWithdrawal::ReloadStandard,
+            "escalated PendingDowngrade must reload Standard, never Quiet over an armed HBR engine"
+        );
+        reset_player_control_for_test(&ps_esc);
     }
 }

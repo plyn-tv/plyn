@@ -3,6 +3,11 @@
 //! Works with `src/kadp_feed.c`: when armed for an HBR session, `KADP_AUDIO_FeedRenderer` calls
 //! into [`plx_receiver_feed`] (which delegates to [`SessionCarrier::intercept_feed`]). Disarmed
 //! calls never enter Rust (`src/kadp_feed.c` tail-forwards behind one relaxed atomic load).
+//!
+//! Lifecycle state lives in the pure single-writer Sans-IO [`CarrierMachine`] (data inside state
+//! variants, no loose flags or OS handles); [`SessionCarrier`] synchronizes access, owns the
+//! `/dev/earc_route` lease `File`, and executes the machine's effects.
+#![deny(clippy::wildcard_enum_match_arm)]
 
 use super::receiver::{CARRIER_BYTES, FRAME_NS};
 pub use plx_playback_contract::feed::HbrArmError;
@@ -57,28 +62,358 @@ pub(crate) struct CarrierStats {
     pub queue_full: u64,
 }
 
+#[derive(Clone, Debug)]
 struct CarrierChunk {
     seq: u64,
     ts_ns: u64,
     bytes: Arc<[u8]>,
 }
 
+/// Pure lifecycle state of the active HBR carrier queue.
 #[derive(Default)]
-struct CarrierState {
-    requested_epoch: Option<u32>,
-    epoch: u32,
-    armed: bool,
-    pinned_handle: Option<usize>,
-    next_seq: u64,
-    queued: VecDeque<CarrierChunk>,
+enum CarrierState {
+    #[default]
+    Idle,
+    /// `launch_native_open` requested HBR for `epoch`; Load thread has not yet armed.
+    Requested { epoch: u32 },
+    /// Load thread armed `epoch` and holds a live `/dev/earc_route` lease.
+    Armed {
+        epoch: u32,
+        pinned_handle: Option<usize>,
+        next_seq: u64,
+        queued: VecDeque<CarrierChunk>,
+        stats: CarrierStats,
+    },
+}
+
+/// Inputs that advance [`CarrierMachine`].
+enum CarrierEvent {
+    /// Record that `epoch` intends to arm HBR on its Load thread.
+    RequestEpoch { epoch: u32 },
+    /// Unconditionally arm `epoch` (used by unit tests / `arm_with_lease`).
+    ArmForce { epoch: u32 },
+    /// Complete Load-thread arming ONLY if `epoch` is still the active `Requested` epoch.
+    ArmIfRequested { epoch: u32 },
+    /// Stage one 98 304-byte HBR carrier chunk for `epoch` at `ts_ns`.
+    Stage {
+        epoch: u32,
+        ts_ns: u64,
+        bytes: Arc<[u8]>,
+    },
+    /// Roll back the most recently staged chunk if the paired carrier feed was rejected.
+    Reject { epoch: u32, seq: u64 },
+    /// Match an incoming qualifying ES renderer write against the staged queue.
+    MatchWrite { handle: usize, timestamp_ns: u64 },
+    /// Pop the front staged chunk after `real` returned `>= 0` if `(epoch, seq)` still match.
+    ConfirmSubstituted { epoch: u32, seq: u64 },
+    /// Unconditionally disarm, returning to `Idle` and releasing any lease.
+    Disarm,
+    /// Epoch-scoped disarm: only act if `epoch` matches the active `Requested` or `Armed` epoch.
+    DisarmIfEpoch { epoch: u32 },
+}
+
+/// Effects emitted by [`CarrierMachine::transition`] for [`SessionCarrier`] to execute.
+enum CarrierEffect {
+    /// Flip `src/kadp_feed.c`'s armed flag while `SessionCarrier`'s state lock is held.
+    SetHookArmed(bool),
+    /// Install the newly opened `/dev/earc_route` lease into `SessionCarrier`.
+    InstallLease,
+    /// Take any held `/dev/earc_route` lease to drop outside the state lock.
+    ReleaseLease,
+    /// Log non-zero disarm counters outside the state lock.
+    LogStats(CarrierStats),
+    /// Sequence number assigned to a newly staged chunk.
+    Staged(u64),
+    /// Matched staged chunk to substitute for the current ES renderer call.
+    Matched {
+        epoch: u32,
+        seq: u64,
+        bytes: Arc<[u8]>,
+    },
+}
+
+/// Pure single-writer Sans-IO machine owning the HBR carrier lifecycle and staged chunk queue.
+#[derive(Default)]
+struct CarrierMachine {
+    state: CarrierState,
+}
+
+impl CarrierMachine {
+    const fn new() -> Self {
+        Self { state: CarrierState::Idle }
+    }
+
+    fn is_requested(&self, epoch: u32) -> bool {
+        match &self.state {
+            CarrierState::Requested { epoch: req } => *req == epoch,
+            CarrierState::Idle | CarrierState::Armed { .. } => false,
+        }
+    }
+
+    #[cfg(test)]
+    fn is_armed(&self) -> bool {
+        match &self.state {
+            CarrierState::Armed { .. } => true,
+            CarrierState::Idle | CarrierState::Requested { .. } => false,
+        }
+    }
+
+    #[cfg(test)]
+    fn stats(&self) -> CarrierStats {
+        match &self.state {
+            CarrierState::Armed { stats, .. } => *stats,
+            CarrierState::Idle | CarrierState::Requested { .. } => CarrierStats::default(),
+        }
+    }
+
+    #[cfg(test)]
+    fn queued_len(&self) -> usize {
+        match &self.state {
+            CarrierState::Armed { queued, .. } => queued.len(),
+            CarrierState::Idle | CarrierState::Requested { .. } => 0,
+        }
+    }
+
+    fn step(&mut self, ev: CarrierEvent) -> Vec<CarrierEffect> {
+        let mut fx = Vec::new();
+        self.transition(ev, &mut fx);
+        fx
+    }
+
+    fn transition(&mut self, ev: CarrierEvent, fx: &mut Vec<CarrierEffect>) {
+        match ev {
+            CarrierEvent::RequestEpoch { epoch } => {
+                match std::mem::replace(&mut self.state, CarrierState::Idle) {
+                    CarrierState::Armed { stats, .. } => {
+                        fx.push(CarrierEffect::SetHookArmed(false));
+                        fx.push(CarrierEffect::ReleaseLease);
+                        if Self::has_nonzero_stats(stats) {
+                            fx.push(CarrierEffect::LogStats(stats));
+                        }
+                    }
+                    CarrierState::Idle | CarrierState::Requested { .. } => {}
+                }
+                self.state = CarrierState::Requested { epoch };
+            }
+            CarrierEvent::ArmForce { epoch } => {
+                self.state = CarrierState::Armed {
+                    epoch,
+                    pinned_handle: None,
+                    next_seq: 0,
+                    queued: VecDeque::new(),
+                    stats: CarrierStats::default(),
+                };
+                fx.push(CarrierEffect::InstallLease);
+                fx.push(CarrierEffect::SetHookArmed(true));
+            }
+            CarrierEvent::ArmIfRequested { epoch } => match &self.state {
+                CarrierState::Requested { epoch: req } if *req == epoch => {
+                    self.state = CarrierState::Armed {
+                        epoch,
+                        pinned_handle: None,
+                        next_seq: 0,
+                        queued: VecDeque::new(),
+                        stats: CarrierStats::default(),
+                    };
+                    fx.push(CarrierEffect::InstallLease);
+                    fx.push(CarrierEffect::SetHookArmed(true));
+                }
+                CarrierState::Idle
+                | CarrierState::Requested { .. }
+                | CarrierState::Armed { .. } => {}
+            },
+            CarrierEvent::Stage { epoch, ts_ns, bytes } => {
+                self.state = match std::mem::replace(&mut self.state, CarrierState::Idle) {
+                    CarrierState::Armed {
+                        epoch: armed_epoch,
+                        pinned_handle,
+                        mut next_seq,
+                        mut queued,
+                        mut stats,
+                    } if armed_epoch == epoch => {
+                        if queued.len() >= MAX_CARRIER_CHUNKS {
+                            stats.queue_full += 1;
+                        } else {
+                            next_seq = next_seq.wrapping_add(1);
+                            let seq = next_seq;
+                            queued.push_back(CarrierChunk { seq, ts_ns, bytes });
+                            fx.push(CarrierEffect::Staged(seq));
+                        }
+                        CarrierState::Armed {
+                            epoch: armed_epoch,
+                            pinned_handle,
+                            next_seq,
+                            queued,
+                            stats,
+                        }
+                    }
+                    other @ (CarrierState::Idle
+                    | CarrierState::Requested { .. }
+                    | CarrierState::Armed { .. }) => other,
+                };
+            }
+            CarrierEvent::Reject { epoch, seq } => {
+                self.state = match std::mem::replace(&mut self.state, CarrierState::Idle) {
+                    CarrierState::Armed {
+                        epoch: armed_epoch,
+                        pinned_handle,
+                        next_seq,
+                        mut queued,
+                        stats,
+                    } if armed_epoch == epoch
+                        && queued.back().is_some_and(|c| c.seq == seq) =>
+                    {
+                        queued.pop_back();
+                        CarrierState::Armed {
+                            epoch: armed_epoch,
+                            pinned_handle,
+                            next_seq,
+                            queued,
+                            stats,
+                        }
+                    }
+                    other @ (CarrierState::Idle
+                    | CarrierState::Requested { .. }
+                    | CarrierState::Armed { .. }) => other,
+                };
+            }
+            CarrierEvent::MatchWrite { handle, timestamp_ns } => {
+                self.state = match std::mem::replace(&mut self.state, CarrierState::Idle) {
+                    CarrierState::Armed {
+                        epoch,
+                        mut pinned_handle,
+                        next_seq,
+                        mut queued,
+                        mut stats,
+                    } => {
+                        let handle_ok = match pinned_handle {
+                            None => {
+                                pinned_handle = Some(handle);
+                                true
+                            }
+                            Some(pinned) => pinned == handle,
+                        };
+                        if handle_ok {
+                            while let Some(front) = queued.front() {
+                                if front.ts_ns.saturating_add(CARRIER_FRAME_NS) < timestamp_ns {
+                                    queued.pop_front();
+                                    stats.stale_dropped += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            match queued.front() {
+                                Some(front)
+                                    if front.ts_ns.abs_diff(timestamp_ns) <= CARRIER_FRAME_NS =>
+                                {
+                                    fx.push(CarrierEffect::Matched {
+                                        epoch,
+                                        seq: front.seq,
+                                        bytes: Arc::clone(&front.bytes),
+                                    });
+                                }
+                                Some(_) | None => {
+                                    stats.miss_forwarded += 1;
+                                }
+                            }
+                        }
+                        CarrierState::Armed {
+                            epoch,
+                            pinned_handle,
+                            next_seq,
+                            queued,
+                            stats,
+                        }
+                    }
+                    other @ (CarrierState::Idle | CarrierState::Requested { .. }) => other,
+                };
+            }
+            CarrierEvent::ConfirmSubstituted { epoch, seq } => {
+                self.state = match std::mem::replace(&mut self.state, CarrierState::Idle) {
+                    CarrierState::Armed {
+                        epoch: armed_epoch,
+                        pinned_handle,
+                        next_seq,
+                        mut queued,
+                        mut stats,
+                    } if armed_epoch == epoch
+                        && queued.front().is_some_and(|c| c.seq == seq) =>
+                    {
+                        queued.pop_front();
+                        stats.substituted += 1;
+                        CarrierState::Armed {
+                            epoch: armed_epoch,
+                            pinned_handle,
+                            next_seq,
+                            queued,
+                            stats,
+                        }
+                    }
+                    other @ (CarrierState::Idle
+                    | CarrierState::Requested { .. }
+                    | CarrierState::Armed { .. }) => other,
+                };
+            }
+            CarrierEvent::Disarm => {
+                match std::mem::replace(&mut self.state, CarrierState::Idle) {
+                    CarrierState::Armed { stats, .. } => {
+                        fx.push(CarrierEffect::SetHookArmed(false));
+                        fx.push(CarrierEffect::ReleaseLease);
+                        if Self::has_nonzero_stats(stats) {
+                            fx.push(CarrierEffect::LogStats(stats));
+                        }
+                    }
+                    CarrierState::Requested { .. } => {
+                        fx.push(CarrierEffect::SetHookArmed(false));
+                        fx.push(CarrierEffect::ReleaseLease);
+                    }
+                    CarrierState::Idle => {
+                        fx.push(CarrierEffect::SetHookArmed(false));
+                        fx.push(CarrierEffect::ReleaseLease);
+                    }
+                }
+            }
+            CarrierEvent::DisarmIfEpoch { epoch } => {
+                let prev = std::mem::replace(&mut self.state, CarrierState::Idle);
+                match prev {
+                    CarrierState::Requested { epoch: req } if req == epoch => {}
+                    CarrierState::Armed { epoch: armed_epoch, stats, .. }
+                        if armed_epoch == epoch =>
+                    {
+                        fx.push(CarrierEffect::SetHookArmed(false));
+                        fx.push(CarrierEffect::ReleaseLease);
+                        if Self::has_nonzero_stats(stats) {
+                            fx.push(CarrierEffect::LogStats(stats));
+                        }
+                    }
+                    other @ (CarrierState::Idle
+                    | CarrierState::Requested { .. }
+                    | CarrierState::Armed { .. }) => {
+                        self.state = other;
+                    }
+                }
+            }
+        }
+    }
+
+    fn has_nonzero_stats(stats: CarrierStats) -> bool {
+        stats.substituted > 0
+            || stats.stale_dropped > 0
+            || stats.miss_forwarded > 0
+            || stats.queue_full > 0
+    }
+}
+
+#[derive(Default)]
+struct CarrierInner {
+    machine: CarrierMachine,
     lease: Option<std::fs::File>,
-    stats: CarrierStats,
 }
 
 /// Process-wide HBR carrier queue and substitution coordinator for the active Feed session.
 #[derive(Default)]
 pub(crate) struct SessionCarrier {
-    state: Mutex<CarrierState>,
+    inner: Mutex<CarrierInner>,
     writes: Mutex<()>,
 }
 
@@ -121,32 +456,75 @@ fn set_c_hook_armed(_armed: bool) {}
 
 impl SessionCarrier {
     pub(crate) fn new() -> Self {
-        Self::default()
+        Self {
+            inner: Mutex::new(CarrierInner {
+                machine: CarrierMachine::new(),
+                lease: None,
+            }),
+            writes: Mutex::new(()),
+        }
+    }
+
+    fn execute_locked(
+        inner: &mut CarrierInner,
+        effects: Vec<CarrierEffect>,
+        mut incoming_lease: Option<std::fs::File>,
+    ) -> (Option<std::fs::File>, Option<CarrierStats>, bool) {
+        let mut drop_lease = None;
+        let mut log_stats = None;
+        let mut installed = false;
+        for fx in effects {
+            match fx {
+                CarrierEffect::SetHookArmed(armed) => set_c_hook_armed(armed),
+                CarrierEffect::InstallLease => {
+                    drop_lease = std::mem::replace(&mut inner.lease, incoming_lease.take());
+                    installed = true;
+                }
+                CarrierEffect::ReleaseLease => {
+                    drop_lease = inner.lease.take();
+                }
+                CarrierEffect::LogStats(stats) => {
+                    log_stats = Some(stats);
+                }
+                CarrierEffect::Staged(_) | CarrierEffect::Matched { .. } => {}
+            }
+        }
+        if let Some(unused) = incoming_lease {
+            drop_lease = Some(unused);
+        }
+        (drop_lease, log_stats, installed)
+    }
+
+    fn log_disarm_stats(stats: Option<CarrierStats>) {
+        if let Some(stats) = stats {
+            plx_base::eventlog::log(&format!(
+                "receiver passthrough: HBR carrier disarmed (substituted={} stale={} miss={} full={})",
+                stats.substituted, stats.stale_dropped, stats.miss_forwarded, stats.queue_full
+            ));
+        }
     }
 
     /// Record that `epoch` intends to arm HBR passthrough on its Load thread. Cleared by `disarm`
     /// or superseded by a newer `request_epoch`, so a slow Load that races teardown drops its
     /// opened `/dev/earc_route` lease immediately without arming.
     pub(crate) fn request_epoch(&self, epoch: u32) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.requested_epoch = Some(epoch);
+        let (drop_lease, log_stats) = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let effects = inner.machine.step(CarrierEvent::RequestEpoch { epoch });
+            let (lease, stats, _) = Self::execute_locked(&mut inner, effects, None);
+            (lease, stats)
+        };
+        drop(drop_lease);
+        Self::log_disarm_stats(log_stats);
     }
 
     /// Arm the carrier queue for `epoch` with an acquired kernel lease (or `None` in unit tests).
     pub(crate) fn arm_with_lease(&self, epoch: u32, lease: Option<std::fs::File>) {
         let old_lease = {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let prev = state.lease.take();
-            state.requested_epoch = Some(epoch);
-            state.epoch = epoch;
-            state.armed = true;
-            state.pinned_handle = None;
-            state.next_seq = 0;
-            state.queued.clear();
-            state.lease = lease;
-            state.stats = CarrierStats::default();
-            set_c_hook_armed(true);
-            prev
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let effects = inner.machine.step(CarrierEvent::ArmForce { epoch });
+            let (old, _, _) = Self::execute_locked(&mut inner, effects, lease);
+            old
         };
         drop(old_lease);
     }
@@ -169,8 +547,8 @@ impl SessionCarrier {
         F: FnOnce() -> std::io::Result<std::fs::File>,
     {
         {
-            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if state.requested_epoch != Some(epoch) {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if !inner.machine.is_requested(epoch) {
                 return Ok(false);
             }
         }
@@ -178,21 +556,12 @@ impl SessionCarrier {
             return Err(HbrArmError::SeamUnavailable);
         }
         let lease = open_lease().map_err(|e| HbrArmError::LeaseRefused(e.to_string()))?;
-        let (armed_now, drop_lease) = {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if state.requested_epoch != Some(epoch) {
-                (false, Some(lease))
-            } else {
-                let prev = state.lease.replace(lease);
-                state.epoch = epoch;
-                state.armed = true;
-                state.pinned_handle = None;
-                state.next_seq = 0;
-                state.queued.clear();
-                state.stats = CarrierStats::default();
-                set_c_hook_armed(true);
-                (true, prev)
-            }
+        let (drop_lease, armed_now) = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let effects = inner.machine.step(CarrierEvent::ArmIfRequested { epoch });
+            let (unused_or_prev, _, installed) =
+                Self::execute_locked(&mut inner, effects, Some(lease));
+            (unused_or_prev, installed)
         };
         drop(drop_lease);
         Ok(armed_now)
@@ -201,66 +570,28 @@ impl SessionCarrier {
     /// Disarm the C hook, clear any requested epoch, drop queued chunks, and release any held
     /// `/dev/earc_route` lease outside the lock.
     pub(crate) fn disarm(&self) {
-        let (lease, stats, was_armed) = {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            set_c_hook_armed(false);
-            let was_armed = state.armed;
-            state.requested_epoch = None;
-            state.armed = false;
-            state.epoch = state.epoch.wrapping_add(1);
-            state.pinned_handle = None;
-            state.queued.clear();
-            let stats = state.stats;
-            state.stats = CarrierStats::default();
-            (state.lease.take(), stats, was_armed)
+        let (lease, stats) = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let effects = inner.machine.step(CarrierEvent::Disarm);
+            let (lease, stats, _) = Self::execute_locked(&mut inner, effects, None);
+            (lease, stats)
         };
         drop(lease);
-        Self::log_disarm_stats(was_armed, stats);
+        Self::log_disarm_stats(stats);
     }
 
     /// Epoch-scoped disarm for `native_load`: only disarms if `epoch` is still the active or
     /// requested HBR epoch, so a slow abandoned Load from epoch `N` returning failure never
     /// tears down epoch `N+1`.
     pub(crate) fn disarm_if_epoch(&self, epoch: u32) {
-        let (lease, stats, was_armed) = {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let matches_requested = state.requested_epoch == Some(epoch);
-            let matches_armed = state.armed && state.epoch == epoch;
-            if !matches_requested && !matches_armed {
-                return;
-            }
-            if matches_requested {
-                state.requested_epoch = None;
-            }
-            if matches_armed {
-                set_c_hook_armed(false);
-                state.armed = false;
-                state.epoch = state.epoch.wrapping_add(1);
-                state.pinned_handle = None;
-                state.queued.clear();
-                let stats = state.stats;
-                state.stats = CarrierStats::default();
-                (state.lease.take(), stats, true)
-            } else {
-                (None, CarrierStats::default(), false)
-            }
+        let (lease, stats) = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let effects = inner.machine.step(CarrierEvent::DisarmIfEpoch { epoch });
+            let (lease, stats, _) = Self::execute_locked(&mut inner, effects, None);
+            (lease, stats)
         };
         drop(lease);
-        Self::log_disarm_stats(was_armed, stats);
-    }
-
-    fn log_disarm_stats(was_armed: bool, stats: CarrierStats) {
-        if was_armed
-            && (stats.substituted > 0
-                || stats.stale_dropped > 0
-                || stats.miss_forwarded > 0
-                || stats.queue_full > 0)
-        {
-            plx_base::eventlog::log(&format!(
-                "receiver passthrough: HBR carrier disarmed (substituted={} stale={} miss={} full={})",
-                stats.substituted, stats.stale_dropped, stats.miss_forwarded, stats.queue_full
-            ));
-        }
+        Self::log_disarm_stats(stats);
     }
 
     /// Stage one 98 304-byte HBR carrier chunk for `epoch` at `ts_ns` (nanoseconds).
@@ -269,57 +600,68 @@ impl SessionCarrier {
             return None;
         }
         let bytes: Arc<[u8]> = Arc::from(burst);
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if !state.armed || state.epoch != epoch {
-            return None;
-        }
-        if state.queued.len() >= MAX_CARRIER_CHUNKS {
-            state.stats.queue_full += 1;
-            return None;
-        }
-        state.next_seq = state.next_seq.wrapping_add(1);
-        let seq = state.next_seq;
-        state.queued.push_back(CarrierChunk { seq, ts_ns, bytes });
-        Some(seq)
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let effects = inner
+            .machine
+            .step(CarrierEvent::Stage { epoch, ts_ns, bytes });
+        effects.into_iter().find_map(|fx| match fx {
+            CarrierEffect::Staged(seq) => Some(seq),
+            CarrierEffect::SetHookArmed(_)
+            | CarrierEffect::InstallLease
+            | CarrierEffect::ReleaseLease
+            | CarrierEffect::LogStats(_)
+            | CarrierEffect::Matched { .. } => None,
+        })
     }
 
     /// Roll back the most recently staged chunk if pushing the paired silent E-AC-3 carrier frame
     /// to the audio queue aborted.
     pub(crate) fn reject(&self, epoch: u32, seq: u64) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.armed
-            && state.epoch == epoch
-            && state.queued.back().is_some_and(|c| c.seq == seq)
-        {
-            state.queued.pop_back();
-        }
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = inner.machine.step(CarrierEvent::Reject { epoch, seq });
     }
 
     #[cfg(test)]
     pub(crate) fn stats(&self) -> CarrierStats {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).stats
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .machine
+            .stats()
     }
 
     #[cfg(test)]
     pub(crate) fn is_armed(&self) -> bool {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).armed
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .machine
+            .is_armed()
     }
 
     #[cfg(test)]
     pub(crate) fn has_lease(&self) -> bool {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).lease.is_some()
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .lease
+            .is_some()
     }
 
     #[cfg(test)]
     pub(crate) fn queued_len(&self) -> usize {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).queued.len()
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .machine
+            .queued_len()
     }
 
     /// Substitute one qualifying ES renderer write (`data_type == 1`, `reserved_04 == 0`,
     /// `buffer_size == 24_576`, valid timestamp) with the matching staged 98 304-byte HBR chunk.
     ///
     /// Invariants:
-    /// - Only `self.writes` is held across `call_real`; `self.state` is released before calling.
+    /// - Only `self.writes` is held across `call_real`; `self.inner` is released before calling.
     /// - The chunk's `Arc<[u8]>` is cloned onto this stack frame before mutating `param` and
     ///   dropped only after `call_real` returns and `param` is restored, so a concurrent
     ///   `sf-unload` -> `disarm()` can never free `p_buffer` mid-ioctl.
@@ -346,39 +688,19 @@ impl SessionCarrier {
         }
 
         let matched = {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if !state.armed {
-                None
-            } else {
-                let handle_ok = match state.pinned_handle {
-                    None => {
-                        state.pinned_handle = Some(handle);
-                        true
-                    }
-                    Some(pinned) => pinned == handle,
-                };
-                if !handle_ok {
-                    None
-                } else {
-                    while let Some(front) = state.queued.front() {
-                        if front.ts_ns.saturating_add(CARRIER_FRAME_NS) < param.timestamp {
-                            state.queued.pop_front();
-                            state.stats.stale_dropped += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    match state.queued.front() {
-                        Some(front) if front.ts_ns.abs_diff(param.timestamp) <= CARRIER_FRAME_NS => {
-                            Some((state.epoch, front.seq, Arc::clone(&front.bytes)))
-                        }
-                        _ => {
-                            state.stats.miss_forwarded += 1;
-                            None
-                        }
-                    }
-                }
-            }
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let effects = inner.machine.step(CarrierEvent::MatchWrite {
+                handle,
+                timestamp_ns: param.timestamp,
+            });
+            effects.into_iter().find_map(|fx| match fx {
+                CarrierEffect::Matched { epoch, seq, bytes } => Some((epoch, seq, bytes)),
+                CarrierEffect::SetHookArmed(_)
+                | CarrierEffect::InstallLease
+                | CarrierEffect::ReleaseLease
+                | CarrierEffect::LogStats(_)
+                | CarrierEffect::Staged(_) => None,
+            })
         };
 
         let Some((epoch, seq, chunk)) = matched else {
@@ -398,14 +720,10 @@ impl SessionCarrier {
         drop(chunk);
 
         if ret >= 0 {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if state.armed
-                && state.epoch == epoch
-                && state.queued.front().is_some_and(|c| c.seq == seq)
-            {
-                state.queued.pop_front();
-                state.stats.substituted += 1;
-            }
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = inner
+                .machine
+                .step(CarrierEvent::ConfirmSubstituted { epoch, seq });
         }
         ret
     }

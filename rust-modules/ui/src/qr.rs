@@ -106,12 +106,29 @@ pub struct QrCode {
     code: qrcodegen::QrCode,
     texture: u32,
     pixels: i32,
+    scale: i32,
 }
 
 impl QrCode {
     pub fn new(text: &str) -> Result<Self, qrcodegen::DataTooLong> {
         qrcodegen::QrCode::encode_text(text, qrcodegen::QrCodeEcc::Medium)
-            .map(|code| Self { code, texture: 0, pixels: 0 })
+            .map(|code| Self { code, texture: 0, pixels: 0, scale: 0 })
+    }
+
+    /// Exact integer-scaled texture side (in px) this code renders at inside `max_side`.
+    pub fn pixel_side(&self, max_side: f32) -> f32 {
+        let modules = self.code.size() + 8;
+        let scale = (max_side / modules as f32).floor() as i32;
+        if scale < 1 { 0.0 } else { (modules * scale) as f32 }
+    }
+
+    /// Corner radius for the QR plate, capped strictly to the ISO 4-module quiet zone so the
+    /// rounded corners never clip a finder pattern at any version or module scale.
+    pub fn corner_radius(scale: i32) -> f32 {
+        if scale <= 0 {
+            return 0.0;
+        }
+        theme::CARD_RING_RAD.min(4.0 * scale as f32)
     }
 
     /// Main-thread GL preparation, like the sign-in screen's downloaded QR image.
@@ -133,13 +150,14 @@ impl QrCode {
         plx_gfx::gfx::delete_tex(self.texture);
         self.texture = plx_gfx::img::img_upload_rgba(rgba.as_ptr(), side, side);
         self.pixels = side;
+        self.scale = scale;
     }
 
     pub fn draw(&self, painter: Painter, frame: Rect) {
         if self.texture == 0 { return; }
         let side = self.pixels as f32;
         let square = Rect::new((frame.cx() - side / 2.0).round(), (frame.cy() - side / 2.0).round(), side, side);
-        painter.tex(self.texture, square, 0.0, theme::SURFACE_QR_PLATE);
+        painter.tex(self.texture, square, Self::corner_radius(self.scale), theme::SURFACE_QR_PLATE);
     }
 }
 
@@ -234,5 +252,16 @@ mod tests {
         assert_eq!(no_address.height, no_address.caption.y + no_address.caption.h - frame.y);
         let code_only = QrLinkLayout::new(frame, "", "", &CaptionMetrics);
         assert_eq!(code_only.height, code_bottom(&code_only) - frame.y);
+    }
+
+    #[test]
+    fn qr_code_corner_radius_stays_within_four_module_quiet_zone() {
+        assert_eq!(QrCode::corner_radius(0), 0.0);
+        assert_eq!(QrCode::corner_radius(2), 8.0);
+        assert_eq!(QrCode::corner_radius(3), 12.0);
+        assert_eq!(QrCode::corner_radius(7), theme::CARD_RING_RAD);
+        let qr = QrCode::new("https://github.com/plyn-tv/plyn/releases/tag/v9.9.9").unwrap();
+        let side = qr.pixel_side(300.0);
+        assert!(side > 250.0 && side <= 300.0, "expected crisp integer side near 300, got {side}");
     }
 }

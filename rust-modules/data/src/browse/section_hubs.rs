@@ -442,46 +442,57 @@ impl SecHubs {
         }
 
         if admit_all {
+            for shelf in self.committed.iter() {
+                if shelf.released() {
+                    let key: SecRowKey = (shelf.id.clone(), shelf.key.clone());
+                    if self.retention.contains_resident(&key) {
+                        self.retention.remove(&key);
+                    }
+                }
+            }
             self.retention.retain_keys(&|k| row_by_key.contains_key(k));
             self.stale_watch.retain(|k| row_by_key.contains_key(k));
         }
 
         let pinned = |k: &SecRowKey| pinned_set.contains(k);
-        let mut to_release: Vec<SecRowKey> = Vec::new();
+        let mut evicted_in_pass: HashSet<SecRowKey> = HashSet::new();
 
         for (row, key) in &held_rows {
             let shelf = &self.committed[*row];
             if !shelf.released() {
                 let bytes = shelf_movie_bytes(&shelf.items);
                 let out = self.retention.touch(key.clone(), bytes, &pinned);
-                to_release.extend(out.evicted);
+                evicted_in_pass.extend(out.evicted);
             }
         }
 
+        // Skip any key already evicted earlier in this same pass so an evicted later shelf cannot
+        // re-admit itself and desynchronize `retention` from the shelves released below.
         if admit_all {
             for shelf in self.committed.iter() {
                 if shelf.released() { continue; }
                 let key: SecRowKey = (shelf.id.clone(), shelf.key.clone());
-                if pinned_set.contains(&key) { continue; }
+                if pinned_set.contains(&key) || evicted_in_pass.contains(&key) { continue; }
                 let bytes = shelf_movie_bytes(&shelf.items);
                 let out = self.retention.sync_resident(key.clone(), bytes, &pinned);
                 if !out.admitted {
-                    to_release.push(key);
+                    evicted_in_pass.insert(key);
                 }
-                to_release.extend(out.evicted);
+                evicted_in_pass.extend(out.evicted);
             }
         }
 
-        to_release.extend(self.retention.enforce_budget(&pinned));
-        if to_release.is_empty() {
+        evicted_in_pass.extend(self.retention.enforce_budget(&pinned));
+        if evicted_in_pass.is_empty() {
             return false;
         }
 
+        // Reconcile shelf cards against the final ARC resident set: release ONLY shelves that are
+        // NOT resident in `self.retention`.
         let mut changed = false;
-        let mut seen = HashSet::new();
         let shelves = Arc::make_mut(&mut self.committed);
-        for key in to_release {
-            if !seen.insert(key.clone()) { continue; }
+        for key in evicted_in_pass {
+            if self.retention.contains_resident(&key) { continue; }
             self.stale_watch.remove(&key);
             if let Some(&row) = row_by_key.get(&key) {
                 if let Some(shelf) = shelves.get_mut(row) {
@@ -591,6 +602,7 @@ impl SecHubs {
         if !to_release.is_empty() {
             let shelves = Arc::make_mut(&mut self.committed);
             for ev in to_release {
+                if self.retention.contains_resident(&ev) { continue; }
                 self.stale_watch.remove(&ev);
                 if let Some(s) = shelves.iter_mut().find(|s| s.is(&ev.0, &ev.1)) {
                     let _ = release_shelf(s);

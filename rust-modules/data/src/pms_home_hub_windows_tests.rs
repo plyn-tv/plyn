@@ -113,6 +113,23 @@ fn hostile_padded_strings_are_dropped_to_descriptors_within_byte_budget_during_f
     assert!(retained_bytes <= RETAIN_BYTES_MAX, "retained bytes {retained_bytes} must stay <= RETAIN_BYTES_MAX");
     assert!(build.shelves.iter().all(|s| s.released()),
         "each unheld row exceeding RETAIN_ROW_BYTES_MAX drops straight to a descriptor");
+
+    // Same guard when the server pads `SortInfo` fields (`ratingImage` / `audienceRatingImage`),
+    // which are cloned verbatim onto every card by `SortInfo::of`.
+    let big_img = "R".repeat(45 * 1024); // 2 * 45 KiB * 12 cards > 1 MiB per row
+    let make_sort_hub = |r: usize| serde_json::json!({
+        "hubIdentifier": format!("movie.sortpad{r}"), "title": format!("SortPad {r}"), "type": "movie",
+        "key": format!("/hubs/sections/1/sortpad{r}"), "more": true, "size": 12, "totalSize": 500,
+        "Metadata": (0..12).map(|i| serde_json::json!({
+            "ratingKey": format!("sp-{r}-{i}"), "type": "movie", "title": "SortPadded",
+            "thumb": "/poster", "ratingImage": big_img, "audienceRatingImage": big_img,
+        })).collect::<Vec<_>>(),
+    });
+    let sort_page = serde_json::json!({"Hub": (0..10).map(make_sort_hub).collect::<Vec<_>>(), "totalSize": 10, "offset": 0});
+    let sort_build = project_hubs(sid(), &[], |_| serde_json::from_value(sort_page.clone()).ok()).unwrap();
+    assert_eq!(sort_build.shelves.len(), 10);
+    assert!(sort_build.shelves.iter().all(|s| s.released()),
+        "padded ratingImage/audienceRatingImage must be counted in movie_bytes and drop oversized rows to descriptors");
 }
 
 #[test]

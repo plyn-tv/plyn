@@ -641,6 +641,23 @@ fn hostile_padded_section_hubs_drop_to_descriptors_within_byte_budget() {
     for r in 4..40 {
         assert!(parsed.shelves[r].released(), "oversized unheld row {r} drops straight to descriptor");
     }
+
+    // Same guard when the server pads SortInfo strings (`ratingImage` / `audienceRatingImage`).
+    let img_pad = "Q".repeat(45 * 1024);
+    let sort_json: Vec<_> = (0..10).map(|r| serde_json::json!({
+        "hubIdentifier": format!("movie.sortpad{r}"), "title": format!("SortPad {r}"), "type": "movie",
+        "key": format!("/hubs/sections/1/sortpad{r}"), "more": true, "size": 12, "totalSize": 500,
+        "Metadata": (0..12).map(|i| serde_json::json!({
+            "ratingKey": (r * 1000 + i).to_string(), "type": "movie", "title": "SortPadded",
+            "thumb": "/poster", "ratingImage": img_pad, "audienceRatingImage": img_pad,
+        })).collect::<Vec<_>>()
+    })).collect();
+    let mc2: Container = serde_json::from_value(serde_json::json!({"Hub": sort_json})).unwrap();
+    let parsed2 = parse_hubs_held(&mc2, sid(), 1, (0, 1));
+    assert_eq!(parsed2.shelves.len(), 10);
+    for r in 2..10 {
+        assert!(parsed2.shelves[r].released(), "SortInfo-padded unheld row {r} must drop to descriptor");
+    }
 }
 
 #[test]
@@ -707,4 +724,45 @@ fn deep_section_row_page_request_does_not_stall_behind_eviction_reloads() {
     let ask = hubs.next_ask().expect("deep row page ask is due immediately");
     assert_eq!(ask.id, "movie.row150");
     assert!(!ask.reload, "next ask must be the user's page request, not an eviction reload");
+}
+
+/// Regression (Greptile P1 #4989898009): after a deep walk in a 400-row section, a refresh bringing
+/// fresh head rows while carrying deep rows must preserve an exact 1:1 bijection between
+/// `hubs.retention.contains_resident` and `!shelf.released()` (no empty descriptor counted resident).
+#[test]
+fn section_refresh_preserves_exact_bijection_between_arc_and_loaded_shelves() {
+    let rows = 400;
+    let mut hubs = published(&hub_list(rows));
+    // Walk deep so tail rows are loaded and early rows are evicted.
+    for top in (16..rows).step_by(8) {
+        hubs.set_hold(top.saturating_sub(2), (top + 2).min(rows - 1));
+        while let Some(ask) = hubs.next_ask() {
+            hubs.inflight = Some((ask.clone(), false));
+            let row: usize = ask.id.trim_start_matches("movie.row").parse().unwrap();
+            let base = row * 1000;
+            let _ = step(&mut hubs, &ask, move |start, size| Some(container(start, 500, (base + start)..(base + start + size))));
+        }
+    }
+    // Stage a refresh with fresh head rows 0..RETAIN_ROWS_MAX and released tail rows (carried over).
+    let mut refreshed = parse_hubs_held(&hub_list(rows), sid(), 1, (0, HOLD_ROWS - 1)).shelves;
+    for shelf in &mut refreshed[RETAIN_ROWS_MAX..] {
+        let _ = release_shelf(shelf);
+    }
+    hubs.land_ok(refreshed);
+    assert!(hubs.commit_staged(true));
+
+    let mut loaded_count = 0usize;
+    for shelf in hubs.committed.iter() {
+        let key: SecRowKey = (shelf.id.clone(), shelf.key.clone());
+        let resident = hubs.retention.contains_resident(&key);
+        let loaded = !shelf.released();
+        assert_eq!(
+            resident, loaded,
+            "ARC residency ({resident}) must match shelf loaded state ({loaded}) for {}",
+            shelf.id
+        );
+        if loaded { loaded_count += 1; }
+    }
+    assert_eq!(loaded_count, hubs.retention.resident_rows());
+    assert!(loaded_count <= RETAIN_ROWS_MAX);
 }

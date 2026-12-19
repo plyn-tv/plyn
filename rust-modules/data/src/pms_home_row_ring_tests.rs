@@ -681,3 +681,119 @@ fn deep_row_page_request_does_not_stall_behind_eviction_reloads() {
     assert!(!page.reload, "the launched request is the user's page ask, not an eviction reload");
     plx_plex::plex::reset_servers_for_test();
 }
+
+/// Regression (Greptile P1 #4989898009): after a deep walk, a refresh brings fresh head rows while
+/// carrying deep cached rows (`> RETAIN_ROWS_MAX` loaded rows entering `settle_arc`). Admitting an
+/// early row must never evict a later unvisited shelf, re-admit it mid-loop, and still clear its
+/// cards. Every shelf must maintain an exact 1:1 bijection with `retention.contains_resident`.
+#[test]
+fn settle_arc_refresh_preserves_exact_bijection_between_arc_and_loaded_shelves() {
+    let _g = plx_base::testlock::serial();
+    let mut ring = Ring::new(ROWS);
+    // Walk deep so rows near 350..399 are resident and some head rows are evicted.
+    for row in (16..ROWS).step_by(8) {
+        ring.hold(row.saturating_sub(2), (row + 2).min(ROWS - 1));
+        ring.settle();
+    }
+    let sid = ring.o.state.srcs[0].sid;
+    // Build a refresh with fresh head rows 0..RETAIN_ROWS_MAX and released tail rows (carried by admit).
+    let mut fresh_shelves: Vec<Shelf> = (0..ROWS).map(|r| pageable_shelf(sid.raw(), r)).collect();
+    for shelf in &mut fresh_shelves[RETAIN_ROWS_MAX..] {
+        let shown = shelf.items.len();
+        let _ = release_shelf_cards(shelf, shown);
+    }
+    let mut incoming = built(sid.raw(), &[], fresh_shelves);
+    let _ = admit(ring.o.state.srcs[0].last.as_ref(), &mut incoming);
+    ring.o.state.srcs[0].staged = Some(incoming);
+    ring.o.state.staged_gen = ring.o.state.staged_gen.wrapping_add(1);
+    let scope = BrowseScope::standalone();
+    publish_staged(&mut ring.o.state, &scope, false, None, false);
+
+    let shelves = &ring.o.state.srcs[0].last.as_ref().unwrap().shelves;
+    let mut loaded_count = 0usize;
+    for shelf in shelves {
+        let key: HomeRowKey = (sid, shelf.hub_id.clone(), shelf.key.clone());
+        let resident = ring.o.state.retention.contains_resident(&key);
+        let loaded = !shelf.released();
+        assert_eq!(
+            resident, loaded,
+            "ARC residency ({resident}) must match shelf loaded state ({loaded}) for {}",
+            shelf.hub_id
+        );
+        if loaded { loaded_count += 1; }
+    }
+    assert_eq!(loaded_count, ring.o.state.retention.resident_rows());
+    assert!(loaded_count <= RETAIN_ROWS_MAX);
+    plx_plex::plex::reset_servers_for_test();
+}
+
+/// Regression (Greptile P1 #4989898012):
+/// 1. `publish_staged` must NOT clear `stale_watch` for carried-over rows whose fresh fetch arrived
+///    released beyond the fetch budget; returning to them still queues watch-state read-back.
+/// 2. A prompted refresh landing for source 1 must NOT clear `stale_watch` markers on source 2.
+#[test]
+fn home_refresh_only_clears_stale_watch_for_freshly_fetched_rows_of_that_source() {
+    let _g = plx_base::testlock::serial();
+    plx_plex::plex::reset_servers_for_test();
+    let s1 = plx_plex::plex::register_for_test("own", "127.0.0.1", 9, "synthetic", "own-cid");
+    let s2 = plx_plex::plex::register_for_test("friend", "127.0.0.2", 9, "synthetic", "fr-cid");
+
+    let mut o = Owner::default();
+    let mut src1 = src(s1.raw(), "", HubState::Ready, Some(built(s1.raw(), &[], (0..40).map(|r| pageable_shelf(s1.raw(), r)).collect())));
+    src1.key = plx_plex::plex::client_for(s1).map(plx_plex::plex::ClientKey::of);
+    let mut src2 = src(s2.raw(), "friend", HubState::Ready, Some(built(s2.raw(), &[], (0..20).map(|r| pageable_shelf(s2.raw(), r)).collect())));
+    src2.key = plx_plex::plex::client_for(s2).map(plx_plex::plex::ClientKey::of);
+    o.state.srcs = vec![src1, src2];
+    let scope = BrowseScope::standalone();
+    let mut srcs = std::mem::take(&mut o.state.srcs);
+    let build = merge_with_arc(&mut srcs, &mut o.state.retention, &mut o.state.stale_watch, &scope, (0, 5));
+    o.state.srcs = srcs;
+    o.state.hold = (0, 5);
+    commit(&mut o.state, build, None);
+
+    // Mark both sources' unheld rows stale (rows 6..40 on s1, all 20 rows on s2).
+    mark_source_watch_stale(&mut o.state, &scope, s1);
+    mark_source_watch_stale(&mut o.state, &scope, s2);
+    let carried_key: HomeRowKey = (s1, "x.30".into(), "/hubs/sections/1/30".into());
+    let fresh_key: HomeRowKey = (s1, "x.10".into(), "/hubs/sections/1/10".into());
+    let s2_key: HomeRowKey = (s2, "x.5".into(), "/hubs/sections/1/5".into());
+    assert!(o.state.stale_watch.contains(&carried_key));
+    assert!(o.state.stale_watch.contains(&fresh_key));
+    assert!(o.state.stale_watch.contains(&s2_key));
+
+    // Part 1: quiet refresh stages for s1 where row 30 arrived released (so admit carries old cards)
+    // while row 10 arrived fresh. Committing via publish_staged clears row 10 ONLY, keeping row 30
+    // AND source 2 marked stale.
+    let mut staged_shelves: Vec<Shelf> = (0..40).map(|r| pageable_shelf(s1.raw(), r)).collect();
+    let shown30 = staged_shelves[30].items.len();
+    let _ = release_shelf_cards(&mut staged_shelves[30], shown30);
+    let mut staged = built(s1.raw(), &[], staged_shelves);
+    o.state.srcs[0].staged_carried = admit(o.state.srcs[0].last.as_ref(), &mut staged);
+    o.state.srcs[0].staged = Some(staged);
+    o.state.staged_gen = o.state.staged_gen.wrapping_add(1);
+    publish_staged(&mut o.state, &scope, false, None, false);
+
+    assert!(!o.state.stale_watch.contains(&fresh_key), "freshly fetched row 10 clears stale_watch");
+    assert!(o.state.stale_watch.contains(&carried_key), "carried-over row 30 MUST keep stale_watch");
+    assert!(o.state.stale_watch.contains(&s2_key), "uncommitted source 2 MUST keep stale_watch");
+
+    // Scrolling onto carried-over row 30 queues its items for watch-state read-back!
+    assert!(apply_hold(&mut o.state, &scope, 28, 32));
+    let reread = take_pending_reread_keys(&mut o.state);
+    assert_eq!(reread.len(), CARDS, "carried-over row 30 queues watch-state read-back on entry");
+
+    // Part 2: prompted refresh lands for s1 ONLY via step_landings_with_scope -> s2 stays stale!
+    o.state.srcs[0].fetching = true;
+    o.state.srcs[0].seq = 77;
+    let landing = Landing {
+        gen: o.state.hub_gen,
+        seq: 77,
+        sid: s1,
+        client: None,
+        token_gen: 0,
+        build: Some(built(s1.raw(), &[], (0..40).map(|r| pageable_shelf(s1.raw(), r)).collect())),
+    };
+    let _ = step_landings_with_scope(&mut o.state, &o.adapter, None, || vec![landing], &scope, &mut |_| {});
+    assert!(o.state.stale_watch.contains(&s2_key), "prompted landing on s1 must NOT clear s2 stale_watch");
+    plx_plex::plex::reset_servers_for_test();
+}

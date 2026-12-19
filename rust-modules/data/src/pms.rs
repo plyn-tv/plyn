@@ -1110,6 +1110,7 @@ fn request_refetch_hubs_with_scope(state: &mut PmsState, adapter: &Arc<PmsAdapte
         s.adoptable = false;
         s.page = None;
         s.staged = None; // a prompted read supersedes what a quiet one brought
+        s.staged_carried.clear();
         s.quiet = false;
         s.quiet_owed = false;
     }
@@ -1887,20 +1888,26 @@ fn adopt_window(shelf: &mut Shelf, mut refreshed: Shelf, old: &Shelf) {
 /// again (a quiet read's is admitted when it lands and when it is published) changes nothing either,
 /// whatever the ring released in between. Then what the build replaces hands its rows' descriptors on
 /// ([`carry_descriptors`]); a row's library is the fresh projection's.
-fn admit(old: Option<&SourceBuild>, new: &mut SourceBuild) {
+fn admit(old: Option<&SourceBuild>, new: &mut SourceBuild) -> std::collections::HashSet<(String, String)> {
     for shelf in &mut new.shelves {
         shelf.decide_library();
         shelf.decide_shape();
     }
-    if let Some(old) = old { carry_descriptors(old, new); }
+    match old {
+        Some(old) => carry_descriptors(old, new),
+        None => std::collections::HashSet::new(),
+    }
 }
 
 /// A refresh brings every row's first page. Already-fetched rows stay retained in memory across
 /// refreshes: if an incoming build carries a released descriptor for a row `old` already holds
 /// cards for, `old`'s retained cards are preserved (with the fresh projection's title, total and
-/// library). A previously released row (e.g. from a legacy recording) keeps its descriptor only
-/// when it had walked off its preview; an unwalked preview takes the refresh's fresh cards.
-fn carry_descriptors(old: &SourceBuild, new: &mut SourceBuild) {
+/// library) and the row's `(hub_id, key)` is returned so callers know its watch state was NOT
+/// freshly fetched from the server. A previously released row (e.g. from a legacy recording) keeps
+/// its descriptor only when it had walked off its preview; an unwalked preview takes the refresh's
+/// fresh cards.
+fn carry_descriptors(old: &SourceBuild, new: &mut SourceBuild) -> std::collections::HashSet<(String, String)> {
+    let mut carried = std::collections::HashSet::new();
     for shelf in &mut new.shelves {
         let Some(was) = find_shelf(&old.shelves, &shelf.hub_id, &shelf.key) else { continue };
         if shelf.released() && !was.released() {
@@ -1908,6 +1915,7 @@ fn carry_descriptors(old: &SourceBuild, new: &mut SourceBuild) {
             *shelf = was.clone();
             (shelf.title, shelf.total, shelf.library) = (title, total, library);
             if !shape.is_unknown() { shelf.shape = shape; }
+            carried.insert((shelf.hub_id.clone(), shelf.key.clone()));
             continue;
         }
         if !was.released() { continue; }
@@ -1937,6 +1945,7 @@ fn carry_descriptors(old: &SourceBuild, new: &mut SourceBuild) {
         shelf.more = was.more;
         shelf.row = was.row.clone();
     }
+    carried
 }
 
 /// One entry in [`HomeOrder`]: a library section on a server, or Live TV.
@@ -2140,7 +2149,13 @@ fn settle_arc(
         for s in srcs.iter() {
             if let Some(build) = s.last.as_ref() {
                 for shelf in &build.shelves {
-                    live.insert((s.sid, shelf.hub_id.clone(), shelf.key.clone()));
+                    let key = (s.sid, shelf.hub_id.clone(), shelf.key.clone());
+                    // A row that is already a released descriptor must not occupy resident ARC
+                    // budget (ghost entries stay via `retain_keys` below).
+                    if shelf.released() && retention.contains_resident(&key) {
+                        retention.remove(&key);
+                    }
+                    live.insert(key);
                 }
             }
         }
@@ -2149,7 +2164,7 @@ fn settle_arc(
     }
 
     let pinned = |k: &HomeRowKey| pinned_set.contains(k);
-    let mut to_release: Vec<HomeRowKey> = Vec::new();
+    let mut evicted_in_pass: std::collections::HashSet<HomeRowKey> = std::collections::HashSet::new();
 
     // 1. Touch every loaded row in the active hold band (promotes revisited rows T1 -> T2).
     for &(_, i, j, ref key) in &held_order {
@@ -2159,11 +2174,13 @@ fn settle_arc(
             .map(|s| shelf_arc_bytes(&s.items));
         if let Some(bytes) = bytes {
             let out = retention.touch(key.clone(), bytes, &pinned);
-            to_release.extend(out.evicted);
+            evicted_in_pass.extend(out.evicted);
         }
     }
 
     // 2. Sync/admit every other loaded row across all sources without falsely promoting T1 -> T2.
+    //    Skip any key already evicted earlier in this same pass so an evicted later shelf cannot
+    //    re-admit itself and desynchronize `retention` from the shelves released below.
     if admit_all {
         for s in srcs.iter() {
             let sid = s.sid;
@@ -2171,23 +2188,25 @@ fn settle_arc(
             for shelf in &build.shelves {
                 if shelf.released() { continue; }
                 let key: HomeRowKey = (sid, shelf.hub_id.clone(), shelf.key.clone());
-                if pinned_set.contains(&key) { continue; }
+                if pinned_set.contains(&key) || evicted_in_pass.contains(&key) { continue; }
                 let bytes = shelf_arc_bytes(&shelf.items);
                 let out = retention.sync_resident(key.clone(), bytes, &pinned);
                 if !out.admitted {
-                    to_release.push(key);
+                    evicted_in_pass.insert(key);
                 }
-                to_release.extend(out.evicted);
+                evicted_in_pass.extend(out.evicted);
             }
         }
     }
 
-    to_release.extend(retention.enforce_budget(&pinned));
+    evicted_in_pass.extend(retention.enforce_budget(&pinned));
 
+    // 3. Reconcile shelf cards against the final ARC resident set: release ONLY shelves that are
+    //    NOT resident in `retention`, guaranteeing an exact bijection between resident ARC entries
+    //    and loaded shelves.
     let mut released = Vec::new();
-    let mut seen_released = std::collections::HashSet::new();
-    for key in to_release {
-        if !seen_released.insert(key.clone()) { continue; }
+    for key in evicted_in_pass {
+        if retention.contains_resident(&key) { continue; }
         stale_watch.remove(&key);
         if let Some(&(row, i, j)) = row_pos.get(&key) {
             let shown = hubs.get(row).map_or(0, |h| h.len);
@@ -2357,6 +2376,7 @@ pub fn has_staged(state: &PmsState) -> bool { state.srcs.iter().any(|s| s.staged
 /// land as an ordinary full read, which would publish at its own time.
 fn drop_staged(s: &mut Src) {
     s.staged = None;
+    s.staged_carried.clear();
     s.quiet_owed = false;
     if std::mem::take(&mut s.quiet) {
         s.fetching = false;
@@ -2368,6 +2388,7 @@ fn drop_staged(s: &mut Src) {
 /// Drops the answer a quiet read staged because something moved under it (a page or the deck), and
 /// owes the read again: the update it carried must not be lost.
 fn drop_staging(s: &mut Src) {
+    s.staged_carried.clear();
     if s.staged.take().is_some() { s.quiet_owed = true; }
 }
 
@@ -2480,11 +2501,12 @@ fn publish_staged(state: &mut PmsState, scope: &BrowseScope, home_top_visible: b
     let lanes: Vec<Option<deck::Lane>> = srcs.iter().map(|s| s.last.as_ref().map(|b| b.lane.clone())).collect();
     let copies: Vec<_> = srcs.iter().map(|s| s.copies.clone()).collect();
     // swap the staged answers in; `olds` is what goes back if the commit waits
-    let mut olds: Vec<(usize, Option<SourceBuild>)> = Vec::new();
+    let mut olds: Vec<(usize, Option<SourceBuild>, std::collections::HashSet<(String, String)>)> = Vec::new();
     for (i, s) in srcs.iter_mut().enumerate() {
         let Some(mut new) = s.staged.take() else { continue };
-        admit(s.last.as_ref(), &mut new);
-        olds.push((i, s.last.replace(new)));
+        let mut carried = std::mem::take(&mut s.staged_carried);
+        carried.extend(admit(s.last.as_ref(), &mut new));
+        olds.push((i, s.last.replace(new), carried));
         s.copies.clear(); // a fresh answer, as `landed_ok` takes one
         s.deck_read = DeckRead::Answered;
     }
@@ -2503,8 +2525,9 @@ fn publish_staged(state: &mut PmsState, scope: &BrowseScope, home_top_visible: b
         }),
     };
     if waits {
-        for (i, old) in olds {
+        for (i, old, carried) in olds {
             srcs[i].staged = std::mem::replace(&mut srcs[i].last, old);
+            srcs[i].staged_carried = carried;
         }
         for (s, lane) in srcs.iter_mut().zip(lanes) {
             if let (Some(build), Some(lane)) = (s.last.as_mut(), lane) { build.lane = lane; }
@@ -2515,9 +2538,18 @@ fn publish_staged(state: &mut PmsState, scope: &BrowseScope, home_top_visible: b
         return;
     }
     state.publish_memo = None;
-    let mut committed_sids: Vec<ServerId> = olds.iter().map(|&(i, _)| srcs[i].sid).collect();
-    for sid in committed_sids.drain(..) {
-        state.stale_watch.retain(|k| k.0 != sid);
+    // Clear `stale_watch` ONLY for rows whose cards came back fresh from the server; rows whose
+    // old cached cards were carried forward beyond the fetch budget stay marked stale so entering
+    // the hold band still triggers a watch-state read-back.
+    for (i, _, carried) in olds {
+        let sid = srcs[i].sid;
+        if let Some(build) = srcs[i].last.as_ref() {
+            for shelf in &build.shelves {
+                if !shelf.released() && !carried.contains(&(shelf.hub_id.clone(), shelf.key.clone())) {
+                    state.stale_watch.remove(&(sid, shelf.hub_id.clone(), shelf.key.clone()));
+                }
+            }
+        }
     }
     let mut candidate = candidate;
     let released = settle_arc(&mut srcs, &mut state.retention, &mut state.stale_watch, scope, &candidate.1, state.hold, true);
@@ -2987,26 +3019,49 @@ fn placeholder_slot(sid: ServerId) -> Arc<PmsMovie> {
     Arc::new(PmsMovie { sid, ..PmsMovie::default() })
 }
 
-/// Approximate resident bytes of one [`PmsMovie`]: the struct plus the heap capacity owned by its
-/// strings and version entries. Shared by [`catalog_bytes`], Home's ARC retention budget, and
-/// Library Recommended's ARC retention budget.
+/// Approximate resident bytes of one [`PmsMovie`]: the struct plus the heap capacity owned by
+/// every string, sort-info string, and version entry. Shared by [`catalog_bytes`], Home's ARC
+/// retention budget, and Library Recommended's ARC retention budget.
+///
+/// Exhaustively destructures [`PmsMovie`], [`SortInfo`], and [`MediaVersion`] without `..` so any
+/// future heap-bearing field causes a compile error here until it is accounted for.
 pub(crate) fn movie_bytes(m: &PmsMovie) -> usize {
     let opt = |s: &Option<String>| s.as_ref().map_or(0, String::capacity);
-    let versions = m.versions.capacity() * std::mem::size_of::<MediaVersion>()
-        + m.versions.iter().map(|v| {
-            v.resolution.capacity() + v.vcodec.capacity() + v.acodec.capacity() + v.container.capacity()
+    let PmsMovie {
+        sid: _, sec: _, title, edition, year: _, rating, dur_ns: _, part, thumb, still, art, logo,
+        summary, rk, vcodec, acodec, blur: _, has_blur: _, kind: _, resume_ms: _, show_rk, guid: _,
+        show_guid: _, season_index: _, show_title, ep_index: _, unwatched: _, watched: _, aired,
+        child_count: _, subtype, smart: _, genre, secondary_genre, video_resolution, hdr: _,
+        dolby_vision: _, audience_rating: _, leaf_count: _, viewed_leaf_count: _, added_at: _,
+        versions, sort_info,
+    } = m;
+    let versions_bytes = versions.capacity() * std::mem::size_of::<MediaVersion>()
+        + versions.iter().map(|v| {
+            let MediaVersion {
+                id: _, kbps: _, video_kbps: _, resolution, width: _, height: _, vcodec, acodec,
+                channels: _, container, size: _, hdr: _, dovi: _,
+            } = v;
+            resolution.capacity() + vcodec.capacity() + acodec.capacity() + container.capacity()
         }).sum::<usize>();
+    let sort_info_bytes = sort_info.as_ref().map_or(0, |si| {
+        let SortInfo {
+            rating: _, rating_image, audience_image, user_rating: _, view_count: _,
+            last_viewed_at: _, bitrate_kbps: _, width: _, height: _, media_count: _,
+        } = si;
+        rating_image.capacity() + audience_image.capacity()
+    });
     std::mem::size_of::<PmsMovie>()
         + [
-            &m.title, &m.edition, &m.rating, &m.part, &m.thumb, &m.still, &m.art, &m.summary,
-            &m.rk, &m.vcodec, &m.acodec, &m.show_rk, &m.show_title, &m.aired,
+            title, edition, rating, part, thumb, still, art, summary,
+            rk, vcodec, acodec, show_rk, show_title, aired,
         ]
         .iter()
         .map(|s| s.capacity())
         .sum::<usize>()
-        + opt(&m.logo) + opt(&m.subtype) + opt(&m.genre) + opt(&m.secondary_genre)
-        + opt(&m.video_resolution)
-        + versions
+        + opt(logo) + opt(subtype) + opt(genre) + opt(secondary_genre)
+        + opt(video_resolution)
+        + versions_bytes
+        + sort_info_bytes
 }
 
 /// Estimated metadata bytes of a Home shelf's card slice.
@@ -3301,6 +3356,10 @@ struct Src {
     /// What a QUIET read ([`HubsCmd::RefetchSourceQuiet`](crate::stores::hubs::HubsCmd)) brought,
     /// held back from `last` until [`HubsCmd::Publish`](crate::stores::hubs::HubsCmd) lets it land.
     staged: Option<SourceBuild>,
+    /// `(hub_id, key)` rows inside `staged` whose old cached cards were carried over by
+    /// [`carry_descriptors`] (i.e. NOT freshly fetched from the server). Kept so `publish_staged`
+    /// never clears `stale_watch` for carried-over rows.
+    staged_carried: std::collections::HashSet<(String, String)>,
     /// The read this source has out, or is owed by the fan-out gate, is a quiet one: its landing is
     /// staged, and a failure leaves the source exactly as it was. Kept here, not on the request or
     /// the landing, so a quiet ask the gate deferred is still quiet when a tick launches it and so
@@ -3349,6 +3408,7 @@ impl Src {
             // its one-shelf answer must never be staged as the source's whole. The quiet read is
             // owed again.
             self.staged = None;
+            self.staged_carried.clear();
             self.quiet_owed = true;
         }
         // A read is going out for this source, so the gate's refusal of it is answered. `kick_gated`
@@ -3420,6 +3480,7 @@ impl Src {
             copies: Default::default(),
             deck_read: DeckRead::Cached,
             staged: None,
+            staged_carried: std::collections::HashSet::new(),
             quiet: false,
             quiet_owed: false,
             quiet_after: 0.0,
@@ -3448,6 +3509,7 @@ fn refresh_src_lifecycle(s: &mut Src, clients: &ClientKeys) -> bool {
     s.adoptable = false;
     s.page = None;
     s.staged = None;
+    s.staged_carried.clear();
     s.quiet = false;
     s.quiet_owed = false;
     // Retained cards may still paint during the new profile's fetch, but its request must
@@ -4057,7 +4119,7 @@ fn commit(state: &mut PmsState, build: HubBuild, live_tv_at: Option<usize>) -> c
 
 /// Record one source's success: it answers with this build from now on, and the backoff retires so
 /// its next failure starts at the bottom of the ladder instead of inheriting a 30 s wait.
-fn landed_ok(s: &mut Src, b: SourceBuild) {
+fn landed_ok(s: &mut Src, b: SourceBuild) -> Vec<HomeRowKey> {
     // The success twin of `landed_fail`'s line. Without it a source that fetched and answered was
     // indistinguishable in the log from one still in flight — "hubs: source 1 fetching" with
     // nothing after it says only that the step emitted the request: the runner may still have
@@ -4070,16 +4132,22 @@ fn landed_ok(s: &mut Src, b: SourceBuild) {
         b.cw.len()
     ));
     let mut b = b;
-    admit(s.last.as_ref(), &mut b);
+    let carried = admit(s.last.as_ref(), &mut b);
+    let fresh: Vec<HomeRowKey> = b.shelves.iter()
+        .filter(|shelf| !shelf.released() && !carried.contains(&(shelf.hub_id.clone(), shelf.key.clone())))
+        .map(|shelf| (s.sid, shelf.hub_id.clone(), shelf.key.clone()))
+        .collect();
     s.last = Some(b);
     s.copies.clear(); // a fresh answer: what was remembered deeper than its preview may be gone
     s.feed_copies();
     s.deck_read = DeckRead::Answered;
     s.staged = None; // this answer is newer than anything a quiet read held
+    s.staged_carried.clear();
     s.quiet_owed = false;
     s.state = HubState::Ready;
     s.retry_n = 0;
     s.retry_s = 0.0;
+    fresh
 }
 
 /// Record one source's failure: keep whatever it last answered with and arm ITS next attempt.
@@ -4567,6 +4635,7 @@ fn step_landings_with_scope(state: &mut PmsState, adapter: &PmsAdapter, dt: Opti
     let mut dirty = false;
     let mut paged = false;
     let mut refreshed = false;
+    let mut fresh_watch: Vec<HomeRowKey> = Vec::new();
     for l in landed {
         // A landing from before the last authoritative fetch describes a server (or an account) we
         // have since moved off, and one whose seq has been superseded describes an attempt this
@@ -4585,6 +4654,7 @@ fn step_landings_with_scope(state: &mut PmsState, adapter: &PmsAdapter, dt: Opti
         if l.gen != cur || l.seq != s.seq || !lifecycle_matches {
             if l.gen == cur && l.seq == s.seq && !lifecycle_matches {
                 s.staged = None;
+                s.staged_carried.clear();
                 s.quiet = false;
                 s.quiet_owed = false;
                 s.fetching = false;
@@ -4605,7 +4675,7 @@ fn step_landings_with_scope(state: &mut PmsState, adapter: &PmsAdapter, dt: Opti
             match l.build {
                 Some(mut b) => {
                     replay_since_request(s, &mut b);
-                    admit(s.last.as_ref(), &mut b);
+                    s.staged_carried = admit(s.last.as_ref(), &mut b);
                     s.staged = Some(b);
                     s.quiet_fails = 0;
                     state.staged_gen = state.staged_gen.wrapping_add(1);
@@ -4621,12 +4691,23 @@ fn step_landings_with_scope(state: &mut PmsState, adapter: &PmsAdapter, dt: Opti
                 replay_since_request(s, &mut b);
                 if let Some(page) = s.page.take() {
                     drop_staging(s); // the window moved under it
-                    dirty |= if page.id == DECK_ID { land_lane(s, b) } else if page.reload { land_reload(s, &page, b) } else { land_page(s, &page, b) };
+                    let landed = if page.id == DECK_ID {
+                        land_lane(s, b)
+                    } else if page.reload {
+                        let ok = land_reload(s, &page, b);
+                        if ok {
+                            fresh_watch.push((s.sid, page.id.clone(), page.key.clone()));
+                        }
+                        ok
+                    } else {
+                        land_page(s, &page, b)
+                    };
+                    dirty |= landed;
                     paged = true;
                     s.retry_n = 0;
                     s.retry_s = 0.0;
                 } else {
-                    landed_ok(s, b);
+                    fresh_watch.extend(landed_ok(s, b));
                     dirty = true;
                     refreshed = true;
                 }
@@ -4687,12 +4768,8 @@ fn step_landings_with_scope(state: &mut PmsState, adapter: &PmsAdapter, dt: Opti
     // predict which changes matter.
     let scope_moved = browse_scope_moved(state, scope);
     if dirty || scope_moved { settle_deck(&mut srcs, refreshed); }
-    if refreshed {
-        for s in &srcs {
-            if s.last.is_some() {
-                state.stale_watch.retain(|k| k.0 != s.sid);
-            }
-        }
+    for key in fresh_watch {
+        state.stale_watch.remove(&key);
     }
     let (build, live_tv_at) = if dirty || scope_moved {
         let t0 = crate::instruments::start();
@@ -5383,6 +5460,7 @@ pub fn stage_test_item(state: &mut PmsState, rk: &str, edit: &dyn Fn(&mut PmsMov
     }
     for card in staged.cw.iter_mut().filter(|card| card.m.rk == rk) { edit(Arc::make_mut(&mut card.m)); }
     source.staged = Some(staged);
+    source.staged_carried.clear();
     state.staged_gen = state.staged_gen.wrapping_add(1);
 }
 

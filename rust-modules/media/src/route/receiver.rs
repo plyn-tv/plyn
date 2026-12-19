@@ -779,10 +779,16 @@ mod tests {
             plan(PlanInput { dts_extension: false, ..hbr_base }),
             ReceiverAudioPlan::DtsCore { output: "external_arc".into() }
         );
-        // DTS-HD MA / DTS:X (48/96/192 kHz) -> HbrDts.
+        // DTS-HD MA / DTS:X (48/96/192 kHz, including `dtshd`/`dtsma` codec aliases) -> HbrDts.
         for rate in [48_000, 96_000, 192_000] {
             assert_eq!(
                 plan(PlanInput { dts_extension: true, sample_rate: rate, ..hbr_base }),
+                ReceiverAudioPlan::HbrDts { output: "external_arc".into() }
+            );
+        }
+        for alias in ["dtshd", "dtsma"] {
+            assert_eq!(
+                plan(PlanInput { codec: alias, dts_extension: true, sample_rate: 96_000, ..hbr_base }),
                 ReceiverAudioPlan::HbrDts { output: "external_arc".into() }
             );
         }

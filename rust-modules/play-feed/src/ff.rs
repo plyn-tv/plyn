@@ -7948,6 +7948,7 @@ pub fn demux(
                         pcm_dec.is_some(),
                         speed_permille == crate::shared::RATE_NORMAL,
                         speed_dec.is_some(),
+                        receiver_mode,
                     ) {
                         let channels = u32::try_from((*acp).ch_layout.nb_channels).unwrap_or(0);
                         session.media().record(&format!(
@@ -8754,7 +8755,8 @@ mod packet_framing_tests;
 mod hls_live_tests;
 
 /// Pure gate deciding whether a demuxed audio stream is natively fed to Starfish (`Opus` / `Dts`)
-/// rather than decoded to PCM by the app (`pcm_out` / `pcm_dec`) or time-stretched off 1x.
+/// rather than decoded to PCM by the app (`pcm_out` / `pcm_dec`), time-stretched off 1x, or
+/// carried via receiver passthrough (`DtsCore` / `HbrDts` / `HbrTrueHd`).
 fn native_audio_fed_for(
     codec_name: &str,
     feed_audio: bool,
@@ -8762,8 +8764,15 @@ fn native_audio_fed_for(
     has_pcm_dec: bool,
     normal_rate: bool,
     has_speed_dec: bool,
+    receiver_mode: ReceiverMode,
 ) -> Option<native_audio::Kind> {
-    if !feed_audio || pcm_declared || has_pcm_dec || !normal_rate || has_speed_dec {
+    if !feed_audio
+        || pcm_declared
+        || has_pcm_dec
+        || !normal_rate
+        || has_speed_dec
+        || receiver_mode.is_passthrough()
+    {
         return None;
     }
     native_audio::Kind::from_ffmpeg_name(codec_name)
@@ -8771,29 +8780,36 @@ fn native_audio_fed_for(
 
 #[cfg(test)]
 mod native_audio_fed_tests {
-    use super::{native_audio, native_audio_fed_for};
+    use super::{native_audio, native_audio_fed_for, ReceiverMode};
 
     #[test]
-    fn native_audio_fed_for_gates_on_pcm_rate_and_codec() {
+    fn native_audio_fed_for_gates_on_pcm_rate_receiver_and_codec() {
         assert_eq!(
-            native_audio_fed_for("opus", true, false, false, true, false),
+            native_audio_fed_for("opus", true, false, false, true, false, ReceiverMode::Standard),
             Some(native_audio::Kind::Opus)
         );
         assert_eq!(
-            native_audio_fed_for("dts", true, false, false, true, false),
+            native_audio_fed_for("dts", true, false, false, true, false, ReceiverMode::Standard),
             Some(native_audio::Kind::Dts)
         );
         for other in ["ac3", "eac3", "aac", "flac", "pcm_s16le", "dca", ""] {
             assert_eq!(
-                native_audio_fed_for(other, true, false, false, true, false),
+                native_audio_fed_for(other, true, false, false, true, false, ReceiverMode::Standard),
                 None,
                 "{other:?}"
             );
         }
-        assert_eq!(native_audio_fed_for("dts", false, false, false, true, false), None);
-        assert_eq!(native_audio_fed_for("dts", true, true, false, true, false), None);
-        assert_eq!(native_audio_fed_for("dts", true, false, true, true, false), None);
-        assert_eq!(native_audio_fed_for("dts", true, false, false, false, false), None);
-        assert_eq!(native_audio_fed_for("dts", true, false, false, true, true), None);
+        assert_eq!(native_audio_fed_for("dts", false, false, false, true, false, ReceiverMode::Standard), None);
+        assert_eq!(native_audio_fed_for("dts", true, true, false, true, false, ReceiverMode::Standard), None);
+        assert_eq!(native_audio_fed_for("dts", true, false, true, true, false, ReceiverMode::Standard), None);
+        assert_eq!(native_audio_fed_for("dts", true, false, false, false, false, ReceiverMode::Standard), None);
+        assert_eq!(native_audio_fed_for("dts", true, false, false, true, true, ReceiverMode::Standard), None);
+        for mode in [ReceiverMode::DtsCore, ReceiverMode::HbrDts, ReceiverMode::HbrTrueHd] {
+            assert_eq!(
+                native_audio_fed_for("dts", true, false, false, true, false, mode),
+                None,
+                "receiver passthrough ({mode:?}) feeds PCM/AC3-PLUS carrier, never native DTS"
+            );
+        }
     }
 }

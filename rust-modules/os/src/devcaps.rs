@@ -1296,7 +1296,7 @@ pub fn audio_codec_id(codec: &str) -> Cow<'_, str> {
         return Cow::Owned(audio_codec_id(&codec.to_ascii_lowercase()).into_owned());
     }
     match codec {
-        "dca" => Cow::Borrowed("dts"),
+        "dca" | "dtshd" | "dtsma" => Cow::Borrowed("dts"),
         "ec-3" => Cow::Borrowed("eac3"),
         // Every LPCM flavour the bundled FFmpeg decodes is one codec to the planner: PMS names the
         // media's `pcm` and the stream's `pcm_s16le`, `pcm_s24le`, … The flavour is the demuxer's
@@ -3452,6 +3452,10 @@ mod tests {
         assert!(!hbr.receiver_takes("truehd", 10, 48_000, false));
         assert!(hbr.receiver_takes("dca", 8, 96_000, true));
         assert!(hbr.receiver_takes("dts", 8, 192_000, true));
+        assert!(hbr.receiver_takes("dtshd", 8, 96_000, true));
+        assert!(hbr.receiver_takes("dtsma", 8, 48_000, true));
+        assert_eq!(audio_codec_id("dtshd"), "dts");
+        assert_eq!(audio_codec_id("DTSMA"), "dts");
         assert!(!hbr.receiver_takes("dca", 8, 96_000, false), "96 kHz plain DTS without EXSS stays refused");
         assert!(hbr.receiver_takes("dca", 6, 48_000, false), "plain 48 kHz DTS falls back to core");
         assert!(!hbr.receiver_takes("ac3", 6, 48_000, false));

@@ -732,17 +732,40 @@ fn an_outbox_whose_connection_is_gone_says_so() {
 
 #[test]
 fn pool_take_refills_and_rejects_oversized() {
-    let mut pool = Pool::open().expect("/dev/urandom pool");
-    let first = pool.take::<16>().expect("16-byte nonce");
-    let mut saw_distinct = false;
-    for _ in 0..70 {
-        let next = pool.take::<4>().expect("4-byte mask across refill");
-        if next != first[..4] {
-            saw_distinct = true;
-        }
+    let path = std::env::temp_dir().join(format!(
+        "plxnative-ws-pool-{}-{:?}.bin",
+        std::process::id(),
+        thread::current().id()
+    ));
+    let _guard = Pem(path.clone());
+    let mut contents = Vec::with_capacity(768);
+    contents.extend(0..=255u8);
+    contents.extend((0..=255u8).map(|i| i ^ 0xA5));
+    contents.extend((0..=255u8).map(|i| i.wrapping_add(0x3C)));
+    std::fs::write(&path, &contents).unwrap();
+
+    let file = File::open(&path).unwrap();
+    let mut pool = Pool { file, bytes: [0; 256], at: 256 };
+
+    assert_eq!(pool.take::<16>().unwrap(), contents[0..16]);
+    for i in 0..60 {
+        let start = 16 + i * 4;
+        assert_eq!(pool.take::<4>().unwrap(), contents[start..start + 4]);
     }
-    assert!(saw_distinct, "pool must yield fresh bytes across refill");
-    assert!(pool.take::<257>().is_none(), "oversized request must return None instead of panicking");
+    // Exact-end boundary (at == 256): must refill from block 2.
+    assert_eq!(pool.take::<4>().unwrap(), contents[256..260]);
+    assert_eq!(pool.take::<16>().unwrap(), contents[260..276]);
+    // Oversized request returns None without panicking or advancing the pool.
+    assert!(pool.take::<257>().is_none());
+    assert_eq!(pool.take::<4>().unwrap(), contents[276..280]);
+    // Partial-remainder boundary (at == 248, 8 bytes left < 16): must refill from block 3.
+    assert_eq!(pool.take::<224>().unwrap(), contents[280..504]);
+    assert_eq!(pool.take::<16>().unwrap(), contents[512..528]);
+    // Refill past EOF returns None.
+    assert_eq!(pool.take::<240>().unwrap(), contents[528..768]);
+    assert!(pool.take::<4>().is_none());
+
+    assert!(Pool::open().and_then(|mut p| p.take::<16>()).is_some());
 }
 
 #[test]

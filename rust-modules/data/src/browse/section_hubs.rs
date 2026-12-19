@@ -68,11 +68,18 @@
 use plx_machine::job::{Job, Port};
 use plx_machine::machine::{Addr, MachineId, RequestId};
 use plx_plex::plex::{Client, ClientKey, ClientKeys, ServerId};
-use crate::pms::{clamp_hold, PmsMovie, HOLD_ROWS, MAX_SHELF_ITEMS};
+use crate::pms::{
+    clamp_hold, shelf_movie_bytes, ArcCache, PmsMovie, HOLD_ROWS, MAX_SHELF_ITEMS, RETAIN_BYTES_MAX,
+    RETAIN_ROWS_MAX, RETAIN_ROW_BYTES_MAX,
+};
 use crate::stores::paging::{self, Ask, PageInfo, Row, RowMode, RowState};
 use crate::stores::StoreJob;
+use std::collections::{HashMap, HashSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
+
+/// Stable ARC cache key for a section shelf row.
+type SecRowKey = (String, String);
 
 /// Items asked for per hub. The server defaults to 6 and honours at least 24 (§3a); it is
 /// items-per-hub and never changes how many hubs come back.
@@ -294,6 +301,14 @@ pub struct SecHubs {
     /// The row read a worker is out on, and whether the page withdrew it since: a withdrawn read is
     /// discarded when it lands, so its slide never reaches a window the reader has left.
     inflight: Option<(RowAsk, bool)>,
+    /// Adaptive Replacement Cache bounding this section's retained row metadata by row count
+    /// ([`RETAIN_ROWS_MAX`]) and estimated bytes ([`RETAIN_BYTES_MAX`]).
+    retention: ArcCache<SecRowKey>,
+    /// Retained rows outside the active hold band whose watch facts may be stale after a
+    /// foreground resume or cover re-read only read back `held_items()`.
+    stale_watch: HashSet<SecRowKey>,
+    /// Bounded watch-state read-back keys queued when stale retained rows enter the active band.
+    pending_reread: crate::stores::HeldKeys,
 }
 
 /// One read of a row's listing: a page the user walked to, or the row's window re-read because it
@@ -391,14 +406,119 @@ impl SecHubs {
         }
     }
 
-    /// Records the active viewport hold band `lo..=hi` (used by [`held_items`] and
-    /// [`wanted_reload`]) and clears stalled reload markers. Already-loaded rows stay retained in
-    /// memory instead of being evicted, so nothing published changes here.
+    /// Mark every retained shelf outside the active `held()` band as having missed a watch-state
+    /// read-back (e.g. foreground resume or cover re-read). When any of those rows later enters
+    /// the active hold band, [`Self::set_hold`] queues its keys in `pending_reread` without
+    /// blanking or reloading the shelf's cards.
+    pub(super) fn mark_watch_stale(&mut self) {
+        let (lo, hi) = self.held();
+        for (row, shelf) in self.committed.iter().enumerate() {
+            if (lo..=hi).contains(&row) || shelf.released() { continue; }
+            self.stale_watch.insert((shelf.id.clone(), shelf.key.clone()));
+        }
+    }
+
+    /// Drain bounded watch-state read-back keys queued when stale retained rows entered `held()`.
+    pub(super) fn take_pending_reread_keys(&mut self) -> crate::stores::HeldKeys {
+        std::mem::take(&mut self.pending_reread)
+    }
+
+    /// Apply this section's [`ArcCache`] policy, pinning rows inside `self.held()`, promoting
+    /// revisited held rows `T1 -> T2`, and releasing any evicted/refused unpinned rows back to
+    /// descriptors. Returns `true` iff at least one shelf in `self.committed` was released.
+    fn settle_arc(&mut self, admit_all: bool) -> bool {
+        let (lo, hi) = self.held();
+        let mut pinned_set: HashSet<SecRowKey> = HashSet::with_capacity(HOLD_ROWS);
+        let mut row_by_key: HashMap<SecRowKey, usize> = HashMap::with_capacity(self.committed.len());
+        let mut held_rows: Vec<(usize, SecRowKey)> = Vec::with_capacity(HOLD_ROWS);
+
+        for (row, shelf) in self.committed.iter().enumerate() {
+            let key: SecRowKey = (shelf.id.clone(), shelf.key.clone());
+            row_by_key.insert(key.clone(), row);
+            if (lo..=hi).contains(&row) {
+                pinned_set.insert(key.clone());
+                held_rows.push((row, key));
+            }
+        }
+
+        if admit_all {
+            self.retention.retain_keys(&|k| row_by_key.contains_key(k));
+            self.stale_watch.retain(|k| row_by_key.contains_key(k));
+        }
+
+        let pinned = |k: &SecRowKey| pinned_set.contains(k);
+        let mut to_release: Vec<SecRowKey> = Vec::new();
+
+        for (row, key) in &held_rows {
+            let shelf = &self.committed[*row];
+            if !shelf.released() {
+                let bytes = shelf_movie_bytes(&shelf.items);
+                let out = self.retention.touch(key.clone(), bytes, &pinned);
+                to_release.extend(out.evicted);
+            }
+        }
+
+        if admit_all {
+            for shelf in self.committed.iter() {
+                if shelf.released() { continue; }
+                let key: SecRowKey = (shelf.id.clone(), shelf.key.clone());
+                if pinned_set.contains(&key) { continue; }
+                let bytes = shelf_movie_bytes(&shelf.items);
+                let out = self.retention.sync_resident(key.clone(), bytes, &pinned);
+                if !out.admitted {
+                    to_release.push(key);
+                }
+                to_release.extend(out.evicted);
+            }
+        }
+
+        to_release.extend(self.retention.enforce_budget(&pinned));
+        if to_release.is_empty() {
+            return false;
+        }
+
+        let mut changed = false;
+        let mut seen = HashSet::new();
+        let shelves = Arc::make_mut(&mut self.committed);
+        for key in to_release {
+            if !seen.insert(key.clone()) { continue; }
+            self.stale_watch.remove(&key);
+            if let Some(&row) = row_by_key.get(&key) {
+                if let Some(shelf) = shelves.get_mut(row) {
+                    if release_shelf(shelf) {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        changed
+    }
+
+    /// Records the active viewport hold band `lo..=hi`, updates ARC recency/frequency for the held
+    /// rows, evicts any over-budget unpinned rows back to descriptors, and queues bounded
+    /// watch-state read-backs for any stale retained rows entering the band. Returns whether
+    /// anything published changed.
     fn set_hold(&mut self, lo: usize, hi: usize) -> bool {
         if self.hold == Some((lo, hi)) { return false; }
         self.hold = Some((lo, hi));
         self.stalled.clear();
-        false
+        let changed = self.settle_arc(false);
+        if !self.stale_watch.is_empty() {
+            let (clamped_lo, clamped_hi) = self.held();
+            for (row, shelf) in self.committed.iter().enumerate() {
+                if !(clamped_lo..=clamped_hi).contains(&row) || shelf.released() { continue; }
+                let key: SecRowKey = (shelf.id.clone(), shelf.key.clone());
+                if self.stale_watch.remove(&key) {
+                    for item in &shelf.items {
+                        crate::stores::push_held(&mut self.pending_reread, item.sid, &item.rk);
+                    }
+                }
+            }
+        }
+        if changed {
+            self.revised();
+        }
+        changed
     }
 
     /// A row read has landed. `None` is a failed read. A page replaces the row's window (a page that
@@ -451,6 +571,32 @@ impl SecHubs {
         shelf.row = next.row;
         shelf.shown = 0;
         shelf.epoch = shelf.epoch.wrapping_add(1);
+        let key: SecRowKey = (shelf.id.clone(), shelf.key.clone());
+        self.stale_watch.remove(&key);
+        let bytes = shelf_movie_bytes(&shelf.items);
+        let (lo, hi) = self.held();
+        let mut pinned_set: HashSet<SecRowKey> = HashSet::with_capacity(HOLD_ROWS);
+        for (row, s) in self.committed.iter().enumerate() {
+            if (lo..=hi).contains(&row) {
+                pinned_set.insert((s.id.clone(), s.key.clone()));
+            }
+        }
+        let pinned = |k: &SecRowKey| pinned_set.contains(k);
+        let out = self.retention.touch(key.clone(), bytes, &pinned);
+        let mut to_release = out.evicted;
+        if !out.admitted {
+            to_release.push(key);
+        }
+        to_release.extend(self.retention.enforce_budget(&pinned));
+        if !to_release.is_empty() {
+            let shelves = Arc::make_mut(&mut self.committed);
+            for ev in to_release {
+                self.stale_watch.remove(&ev);
+                if let Some(s) = shelves.iter_mut().find(|s| s.is(&ev.0, &ev.1)) {
+                    let _ = release_shelf(s);
+                }
+            }
+        }
         self.revised();
         true
     }
@@ -590,9 +736,18 @@ impl SecHubs {
             Some(mut s) => {
                 // A refresh brings every row's preview. A row the reader had walked keeps its
                 // window and takes the fresh metadata, and any row already retained in memory
-                // stays populated across the commit without eviction outside `HOLD_ROWS`.
-                carry_windows(&self.committed, Arc::make_mut(&mut s).as_mut_slice());
+                // stays populated across the commit subject to the section's ARC retention budget.
+                let preserved = carry_windows(&self.committed, Arc::make_mut(&mut s).as_mut_slice());
                 self.committed = s;
+                // Any row whose cards came fresh from the server has current watch state; rows
+                // whose old cached cards were carried over keep any pending stale_watch flag.
+                for shelf in self.committed.iter() {
+                    let key: SecRowKey = (shelf.id.clone(), shelf.key.clone());
+                    if !preserved.contains(&key) {
+                        self.stale_watch.remove(&key);
+                    }
+                }
+                let _ = self.settle_arc(true);
                 self.published = true;
                 self.revised();
                 true
@@ -884,9 +1039,49 @@ impl super::BrowseState {
     }
 
     pub(super) fn hubs_commit_staged(&mut self, sec: usize, may_move: bool) -> bool {
-        self.state_mut(sec)
+        let committed = self.state_mut(sec)
             .map(|s| s.hubs.commit_staged(may_move))
-            .unwrap_or(false)
+            .unwrap_or(false);
+        if committed {
+            self.enforce_cross_section_budget(sec);
+        }
+        committed
+    }
+
+    /// Keep total retained metadata bytes across all loaded Library sections within
+    /// [`RETAIN_BYTES_MAX`] by releasing inactive sections' non-held rows to descriptors if
+    /// multiple large or hostile sections are opened in the same session.
+    fn enforce_cross_section_budget(&mut self, active_sec: usize) {
+        let total: usize = self.states().iter().map(|st| st.hubs.retention.resident_bytes()).sum();
+        if total <= RETAIN_BYTES_MAX {
+            return;
+        }
+        let mut remaining = total;
+        for (idx, st) in self.states_mut().iter_mut().enumerate() {
+            if idx == active_sec || remaining <= RETAIN_BYTES_MAX { continue; }
+            let before = st.hubs.retention.resident_bytes();
+            if before == 0 { continue; }
+            let range = st.hubs.held();
+            let changed = {
+                let shelves = Arc::make_mut(&mut st.hubs.committed);
+                let mut any = false;
+                for (row, shelf) in shelves.iter_mut().enumerate() {
+                    if (range.0..=range.1).contains(&row) || shelf.released() { continue; }
+                    let key: SecRowKey = (shelf.id.clone(), shelf.key.clone());
+                    if release_shelf(shelf) {
+                        st.hubs.retention.remove(&key);
+                        st.hubs.stale_watch.remove(&key);
+                        any = true;
+                    }
+                }
+                any
+            };
+            if changed {
+                st.hubs.revised();
+                let after = st.hubs.retention.resident_bytes();
+                remaining = remaining.saturating_sub(before.saturating_sub(after));
+            }
+        }
     }
 
     pub(super) fn hubs_set_watched_local(&mut self, at: &crate::viewstate::ViewAt, on: bool) -> bool {
@@ -941,8 +1136,10 @@ impl super::BrowseState {
 }
 
 /// A refresh's rows, preserving walked windows and any already-retained cards if a staged row
-/// arrived as a released descriptor.
-fn carry_windows(old: &[Shelf], new: &mut [Shelf]) {
+/// arrived as a released descriptor. Returns the set of `(id, key)` pairs whose old cards were
+/// carried over rather than replaced by fresh server cards.
+fn carry_windows(old: &[Shelf], new: &mut [Shelf]) -> HashSet<SecRowKey> {
+    let mut preserved = HashSet::new();
     for shelf in new {
         let Some(was) = old.iter().find(|was| was.is(&shelf.id, &shelf.key)) else { continue };
         let total = shelf.total;
@@ -950,6 +1147,7 @@ fn carry_windows(old: &[Shelf], new: &mut [Shelf]) {
         if shelf.released() && !was.released() {
             *shelf = was.clone();
             (shelf.title, shelf.link, shelf.landscape, shelf.total) = (title, link, landscape, total);
+            preserved.insert((shelf.id.clone(), shelf.key.clone()));
             continue;
         }
         let walked = was.offset > 0 || was.end > HUB_FETCH_COUNT as usize
@@ -963,7 +1161,9 @@ fn carry_windows(old: &[Shelf], new: &mut [Shelf]) {
         }
         *shelf = was.clone();
         (shelf.title, shelf.link, shelf.landscape, shelf.total) = (title, link, landscape, total);
+        preserved.insert((shelf.id.clone(), shelf.key.clone()));
     }
+    preserved
 }
 
 /// The read describes the server from when it was requested: the view-state edits published since
@@ -1502,20 +1702,23 @@ pub struct Parsed {
     pub shelves: Vec<Shelf>,
 }
 
-/// [`parse_hubs`] with the active viewport hold band named (all fetched rows retain their cards).
+/// [`parse_hubs`] with the active viewport hold band named; rows beyond the shared ARC fetch
+/// budget ([`RETAIN_ROWS_MAX`] rows, [`RETAIN_BYTES_MAX`] bytes, [`RETAIN_ROW_BYTES_MAX`] per
+/// unheld row) drop straight to descriptors during parsing so worker memory stays strictly bounded.
 pub fn parse_hubs_held(
     mc: &plx_plex::plex::MediaContainer,
     sid: ServerId,
     section: i64,
     hold: (usize, usize),
 ) -> Parsed {
-    let mut out = Vec::new();
-    parse_window(&mut out, &mc.hub, sid, section, hold);
-    Parsed { shelves: out }
+    let mut state = ParseState::default();
+    parse_window(&mut state, &mc.hub, sid, section, hold);
+    Parsed { shelves: state.shelves }
 }
 
 /// A section's hub list read in windows of hubs ([`paging::read_hub_list`]) so each HTTP response
-/// stays bounded, retaining each parsed row's preview cards in `out`. `read(Some(req))` is one
+/// stays bounded, retaining parsed preview cards up to the shared ARC fetch budget and releasing
+/// excess unheld rows straight to descriptors as each window arrives. `read(Some(req))` is one
 /// window and `read(None)` the whole list, for a server that ignores the window.
 pub fn parse_hub_list(
     sid: ServerId,
@@ -1523,16 +1726,26 @@ pub fn parse_hub_list(
     hold: (usize, usize),
     read: impl FnMut(Option<plx_plex::plex::PageReq>) -> Option<plx_plex::plex::MediaContainer>,
 ) -> Option<Parsed> {
-    paging::read_hub_list(read, Vec::new, |out, hubs| parse_window(out, hubs, sid, section, hold))
-        .map(|shelves| Parsed { shelves })
+    paging::read_hub_list(read, ParseState::default, |state, hubs| parse_window(state, hubs, sid, section, hold))
+        .map(|state| Parsed { shelves: state.shelves })
 }
 
-/// One run of the hub list appended to `out`, retaining each parsed row's preview cards in memory.
-fn parse_window(out: &mut Vec<Shelf>, hubs: &[plx_plex::plex::Hub], sid: ServerId, section: i64, _hold: (usize, usize)) {
+#[derive(Default)]
+struct ParseState {
+    shelves: Vec<Shelf>,
+    retained_rows: usize,
+    retained_bytes: usize,
+}
+
+/// One run of the hub list appended to `state.shelves`, enforcing the shared ARC fetch budget so
+/// an oversized or hostile hub list never spikes memory while parsing.
+fn parse_window(state: &mut ParseState, hubs: &[plx_plex::plex::Hub], sid: ServerId, section: i64, hold: (usize, usize)) {
+    let (lo, hi) = clamp_hold(hold);
     #[cfg(test)]
-    let base = out.len();
+    let base = state.shelves.len();
     #[cfg(test)]
-    let before: usize = out.iter().map(|shelf| shelf.items.len()).sum();
+    let before: usize = state.shelves.iter().map(|shelf| shelf.items.len()).sum();
+    let mut window = Vec::new();
     for hub in hubs {
         let (positions, items): (Vec<usize>, Vec<PmsMovie>) = hub
             .metadata
@@ -1551,7 +1764,7 @@ fn parse_window(out: &mut Vec<Shelf>, hubs: &[plx_plex::plex::Hub], sid: ServerI
         if !pageable && (hub.more || hub.total() > hub.metadata.len()) {
             if let Some(line) = paging::unpaged_line(&hub.hub_identifier, &hub.key) { plx_base::eventlog::log(&line); }
         }
-        out.push(Shelf { epoch: 0,
+        window.push(Shelf { epoch: 0,
             is_continue: shelf_is_continue(&hub.hub_identifier, &hub.key),
             landscape: is_episode_shelf(&hub.hub_identifier, &items),
             id: hub.hub_identifier.clone(),
@@ -1576,7 +1789,41 @@ fn parse_window(out: &mut Vec<Shelf>, hubs: &[plx_plex::plex::Hub], sid: ServerI
         });
     }
     #[cfg(test)]
-    PEAK_CARDS.with(|peak| peak.set(peak.get().max(before + out[base..].iter().map(|shelf| shelf.items.len()).sum::<usize>())));
+    PEAK_CARDS.with(|peak| peak.set(peak.get().max(before + window.iter().map(|shelf| shelf.items.len()).sum::<usize>())));
+    #[cfg(test)]
+    let _ = base;
+    for mut shelf in window {
+        let row = state.shelves.len();
+        let in_hold = (lo..=hi).contains(&row);
+        let bytes = shelf_movie_bytes(&shelf.items);
+        let keep = if in_hold {
+            true
+        } else {
+            bytes <= RETAIN_ROW_BYTES_MAX
+                && state.retained_rows < RETAIN_ROWS_MAX
+                && state.retained_bytes.saturating_add(bytes) <= RETAIN_BYTES_MAX
+        };
+        if keep {
+            state.retained_rows += 1;
+            state.retained_bytes = state.retained_bytes.saturating_add(bytes);
+        } else {
+            let _ = release_shelf(&mut shelf);
+        }
+        state.shelves.push(shelf);
+    }
+}
+
+/// Release one shelf's card payload back to a lightweight descriptor if reloadable.
+fn release_shelf(shelf: &mut Shelf) -> bool {
+    if shelf.released() { return false; }
+    let pageable = plx_plex::plex::is_pageable_hub_key(&shelf.key);
+    if !paging::release_row(pageable, &mut shelf.row, shelf.items.iter().map(|item| item.rk.as_str())) {
+        return false;
+    }
+    shelf.shown = shelf.items.len();
+    shelf.items = Vec::new();
+    shelf.positions = Vec::new();
+    true
 }
 
 // The most cards a read has held at once, as a test reads it back.
@@ -1584,7 +1831,7 @@ fn parse_window(out: &mut Vec<Shelf>, hubs: &[plx_plex::plex::Hub], sid: ServerI
 thread_local! { pub(crate) static PEAK_CARDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
 /// TEST ONLY: gives the cards of every row outside the held range up to its descriptor.
-/// Production retains already-loaded row metadata in memory.
+/// Production retains row metadata through [`SecHubs::settle_arc`].
 #[cfg(any(test, feature = "test-support"))]
 fn settle(shelves: &mut [Shelf], hold: (usize, usize)) -> bool {
     settle_from(shelves, 0, hold)
@@ -1597,12 +1844,9 @@ fn settle_from(shelves: &mut [Shelf], base: usize, hold: (usize, usize)) -> bool
     let mut changed = false;
     for (row, shelf) in shelves.iter_mut().enumerate().skip(base) {
         if (lo..=hi).contains(&row) || shelf.released() { continue; }
-        let pageable = plx_plex::plex::is_pageable_hub_key(&shelf.key);
-        if !paging::release_row(pageable, &mut shelf.row, shelf.items.iter().map(|item| item.rk.as_str())) { continue; }
-        shelf.shown = shelf.items.len();
-        shelf.items = Vec::new();
-        shelf.positions = Vec::new();
-        changed = true;
+        if release_shelf(shelf) {
+            changed = true;
+        }
     }
     changed
 }

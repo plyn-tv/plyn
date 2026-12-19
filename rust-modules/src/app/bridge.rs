@@ -2250,6 +2250,7 @@ impl Bridge<'_> {
         super::adapters::stores::refill_client_keys(&mut self.retained.client_keys);
         let session = self.browse_session();
         let outcome = self.stores.browse_run_outcome(cmd, &session.input(&self.retained.client_keys));
+        self.stores.drain_browse_reread_keys();
         self.start_store_jobs_of(StoreId::Browse);
         outcome
     }
@@ -3042,6 +3043,15 @@ fn start_jobs(&mut self, jobs: Vec<plx_data::stores::StoreJob>) -> usize {
         }
     }
 
+    /// [`Self::held_keys`] for a foreground resume or cover re-read: for the Library family, also
+    /// marks retained shelves outside the hold band as needing watch-state read-back on scroll-back.
+    pub(crate) fn reread_held_keys(&mut self, arg: &AppArg) -> plx_data::stores::HeldKeys {
+        match arg {
+            arg if arg.is_library_family() => self.stores.library_reread_held_keys(),
+            _ => self.held_keys(arg),
+        }
+    }
+
     /// The Home sources, in display order: what a Home re-read asks one quiet refetch of each.
     pub(crate) fn hub_source_ids(&self) -> Vec<plx_plex::plex::ServerId> {
         self.stores.hubs.source_ids()
@@ -3145,6 +3155,7 @@ fn start_jobs(&mut self, jobs: Vec<plx_data::stores::StoreJob>) -> usize {
         super::adapters::stores::refill_client_keys(&mut self.retained.client_keys);
         let directory = self.retained.directory.view();
         let out = { let _step = plx_base::step::StepScope::enter(); self.stores.hubs.run_with_directory(cmd, directory, &self.retained.client_keys) };
+        self.stores.drain_hubs_reread_keys();
         self.start_store_jobs_of(StoreId::Hubs);
         out
     }
@@ -3618,6 +3629,7 @@ impl Bridge<'_> {
                 super::adapters::stores::refill_client_keys(&mut self.retained.client_keys);
                 let directory = self.retained.directory.view();
                 let outcome = { let _step = plx_base::step::StepScope::enter(); self.stores.hubs.run_with_directory(c.clone(), directory, &self.retained.client_keys) };
+                self.stores.drain_hubs_reread_keys();
                 if outcome.changed { fx.invalidate(plx_machine::present::Provenance::Landing(to)); }
                 let due = outcome.endpoints;
                 self.start_store_jobs_of(StoreId::Hubs);

@@ -359,6 +359,18 @@ impl BrowseStore {
         self.state.held_keys(target)
     }
 
+    /// Mark retained shelves outside `target`'s active hold band as needing watch-state read-back
+    /// when they next enter the band.
+    pub fn mark_hubs_watch_stale(&mut self, target: SectionAddress) {
+        self.state.mark_hubs_watch_stale(target);
+    }
+
+    /// Drain bounded watch-state read-back keys queued when stale retained shelves entered a
+    /// section's active hold band.
+    pub fn take_hubs_reread_keys(&mut self) -> super::HeldKeys {
+        self.state.take_hubs_reread_keys()
+    }
+
     /// Is any shelf of the addressed section committed (see [`BrowseState::hubs_committed`])?
     pub fn hubs_committed(&self, target: SectionAddress) -> bool {
         self.state.hubs_committed(target)

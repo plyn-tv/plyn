@@ -36,10 +36,15 @@ use std::sync::{Arc, LazyLock, Mutex};
 pub mod record;
 pub mod initial;
 
-/// The rows a paged store keeps cards for, and the cut applied to what a screen asks: defined in
-/// `plx_base::hold`, because `ui::cards::HoldBand` applies the very same cut to know what the
-/// store kept (the store and `ui` cannot name each other).
-pub(crate) use plx_base::hold::{clamp_hold, HOLD_ROWS};
+/// The rows a paged store holds in its active viewport band, the cut applied to what a screen
+/// asks, and the shared Adaptive Replacement Cache (`ArcCache`) bounding retained row metadata:
+/// defined in `plx_base::hold` so `ui` and `data` share one cut and one retention policy.
+pub(crate) use plx_base::hold::{
+    arc::ArcCache, clamp_hold, HOLD_ROWS, RETAIN_BYTES_MAX, RETAIN_ROWS_MAX, RETAIN_ROW_BYTES_MAX,
+};
+
+/// Stable ARC cache key for a Home shelf row across all registered sources.
+type HomeRowKey = (ServerId, String, String);
 
 /// Cards one shelf holds at once: the size of a WINDOW over the row's listing, which the grid can
 /// address (the owned Home's `MAX_ITEMS` is this constant). It is not a limit on the row: past it
@@ -392,6 +397,15 @@ pub struct PmsState {
     deck_epoch: u32,
     /// The rows (catalog order, inclusive) the screen holds cards for; see [`HOLD_ROWS`].
     hold: (usize, usize),
+    /// Shared Adaptive Replacement Cache across all registered Home sources (own + shared),
+    /// bounding retained row metadata by both row count ([`RETAIN_ROWS_MAX`]) and estimated byte
+    /// weight ([`RETAIN_BYTES_MAX`]). Rows outside the ARC budget drop back to descriptors.
+    retention: ArcCache<HomeRowKey>,
+    /// Retained rows outside the active hold band whose watch progress may be stale after a
+    /// quiet refetch was requested (cleared when fresh cards commit or when read back on entry).
+    stale_watch: std::collections::HashSet<HomeRowKey>,
+    /// Bounded watch-state read-back keys queued when stale retained rows re-enter the hold band.
+    pending_reread: crate::stores::HeldKeys,
     /// Moves whenever a quiet read stages an answer, so a held verdict is keyed on what it judged.
     staged_gen: u32,
     /// The last [`HubsCmd::Publish`] verdict that was to WAIT, and what it was a verdict on: the
@@ -445,6 +459,9 @@ impl Default for PmsState {
             deck_ask: None,
             deck_epoch: 0,
             hold: (0, HOLD_ROWS - 1),
+            retention: ArcCache::default(),
+            stale_watch: std::collections::HashSet::new(),
+            pending_reread: crate::stores::HeldKeys::new(),
             staged_gen: 0,
             publish_memo: None,
             jobs: Vec::new(),
@@ -2057,17 +2074,175 @@ fn live_tv_slot(srcs: &[Src], scope: &BrowseScope, hubs: &[HubRow]) -> Option<us
     Some((deck + before).min(hubs.len()))
 }
 
-/// TEST ONLY: whether `shelf` can give its cards up, and what it keeps to ask for them again.
-/// Production retains fetched row metadata in memory instead of evicting outside `HOLD_ROWS`;
-/// this helper remains for descriptor/placeholder test fixtures (`seed_ring_for_test`).
-#[cfg(any(test, feature = "test-support"))]
+/// Whether `shelf` can give its cards up, and what it keeps to ask for them again. A row the pager
+/// reads comes back from its listing at its window, except one not yet compared with its listing
+/// (its preview may be a random sample, which a second read would replace): that one, and a row
+/// with no key the pager reads, come back through the rating keys they showed. A row that shows a
+/// card with no rating key has no way back and keeps its cards.
 fn give_up_cards(shelf: &mut Shelf) -> bool {
     paging::release_row(pages(&shelf.key), &mut shelf.row, shelf.items.iter().map(|item| item.rk.as_str()))
 }
 
+/// Release `shelf`'s cards back to a lightweight descriptor if it is not already released and can
+/// be reloaded. Returns `true` when the shelf changed from loaded to released.
+fn release_shelf_cards(shelf: &mut Shelf, shown: usize) -> bool {
+    if shelf.released() || !give_up_cards(shelf) { return false; }
+    shelf.shown = shown;
+    shelf.items = Vec::new();
+    shelf.positions = Vec::new();
+    true
+}
+
+/// Apply the shared cross-source [`ArcCache`] policy across all Home sources (`srcs`), pinning
+/// rows inside `clamp_hold(hold)` so the active viewport band is never evicted.
+///
+/// - Touches held rows in `retention` (promoting revisited rows `T1 -> T2` and adapting `p` on
+///   ghost hits) and updates `Src::pinned` so refreshes protect the active band during fetch.
+/// - When `admit_all` is true (landings, refreshes, roster changes), prunes removed keys and
+///   syncs/admits every non-released row across all sources against the global
+///   `(RETAIN_ROWS_MAX, RETAIN_BYTES_MAX, RETAIN_ROW_BYTES_MAX)` ARC budget.
+/// - Releases any evicted or refused row back to its lightweight descriptor and returns
+///   `(catalog_row, src_idx)` pairs for in-place patching of `HubBuild`.
+fn settle_arc(
+    srcs: &mut [Src],
+    retention: &mut ArcCache<HomeRowKey>,
+    stale_watch: &mut std::collections::HashSet<HomeRowKey>,
+    scope: &BrowseScope,
+    hubs: &[HubRow],
+    hold: (usize, usize),
+    admit_all: bool,
+) -> Vec<(usize, usize)> {
+    let order = published_order(srcs, scope);
+    let deck = hubs.len().saturating_sub(order.len());
+    let (lo, hi) = clamp_hold(hold);
+
+    for s in srcs.iter_mut() { s.pinned.clear(); }
+    let mut pinned_set = std::collections::HashSet::with_capacity(HOLD_ROWS);
+    let mut row_pos: std::collections::HashMap<HomeRowKey, (usize, usize, usize)> =
+        std::collections::HashMap::with_capacity(order.len());
+    let mut held_order: Vec<(usize, usize, usize, HomeRowKey)> = Vec::with_capacity(HOLD_ROWS);
+
+    for (k, &(i, j)) in order.iter().enumerate() {
+        let row = k + deck;
+        let sid = srcs[i].sid;
+        let Some(shelf) = srcs[i].last.as_ref().and_then(|b| b.shelves.get(j)) else { continue };
+        let key: HomeRowKey = (sid, shelf.hub_id.clone(), shelf.key.clone());
+        row_pos.insert(key.clone(), (row, i, j));
+        if (lo..=hi).contains(&row) {
+            srcs[i].pinned.push((shelf.hub_id.clone(), shelf.key.clone()));
+            pinned_set.insert(key.clone());
+            held_order.push((row, i, j, key));
+        }
+    }
+
+    if admit_all {
+        let mut live = std::collections::HashSet::with_capacity(row_pos.len());
+        for s in srcs.iter() {
+            if let Some(build) = s.last.as_ref() {
+                for shelf in &build.shelves {
+                    live.insert((s.sid, shelf.hub_id.clone(), shelf.key.clone()));
+                }
+            }
+        }
+        retention.retain_keys(&|k| live.contains(k));
+        stale_watch.retain(|k| live.contains(k));
+    }
+
+    let pinned = |k: &HomeRowKey| pinned_set.contains(k);
+    let mut to_release: Vec<HomeRowKey> = Vec::new();
+
+    // 1. Touch every loaded row in the active hold band (promotes revisited rows T1 -> T2).
+    for &(_, i, j, ref key) in &held_order {
+        let bytes = srcs[i].last.as_ref()
+            .and_then(|b| b.shelves.get(j))
+            .filter(|s| !s.released())
+            .map(|s| shelf_arc_bytes(&s.items));
+        if let Some(bytes) = bytes {
+            let out = retention.touch(key.clone(), bytes, &pinned);
+            to_release.extend(out.evicted);
+        }
+    }
+
+    // 2. Sync/admit every other loaded row across all sources without falsely promoting T1 -> T2.
+    if admit_all {
+        for s in srcs.iter() {
+            let sid = s.sid;
+            let Some(build) = s.last.as_ref() else { continue };
+            for shelf in &build.shelves {
+                if shelf.released() { continue; }
+                let key: HomeRowKey = (sid, shelf.hub_id.clone(), shelf.key.clone());
+                if pinned_set.contains(&key) { continue; }
+                let bytes = shelf_arc_bytes(&shelf.items);
+                let out = retention.sync_resident(key.clone(), bytes, &pinned);
+                if !out.admitted {
+                    to_release.push(key);
+                }
+                to_release.extend(out.evicted);
+            }
+        }
+    }
+
+    to_release.extend(retention.enforce_budget(&pinned));
+
+    let mut released = Vec::new();
+    let mut seen_released = std::collections::HashSet::new();
+    for key in to_release {
+        if !seen_released.insert(key.clone()) { continue; }
+        stale_watch.remove(&key);
+        if let Some(&(row, i, j)) = row_pos.get(&key) {
+            let shown = hubs.get(row).map_or(0, |h| h.len);
+            if let Some(shelf) = srcs[i].last.as_mut().and_then(|b| b.shelves.get_mut(j)) {
+                let shown = if shown > 0 { shown } else { shelf.items.len() };
+                if release_shelf_cards(shelf, shown) {
+                    released.push((row, i));
+                }
+            }
+        } else {
+            // Row is loaded on a source that is currently filtered out of published_order (e.g. unpinned library).
+            if let Some(src) = srcs.iter_mut().find(|s| s.sid == key.0) {
+                if let Some(shelf) = src.last.as_mut().and_then(|b| b.shelves.iter_mut().find(|s| s.is(&key.1, &key.2))) {
+                    let shown = shelf.items.len();
+                    let _ = release_shelf_cards(shelf, shown);
+                }
+            }
+        }
+    }
+    released
+}
+
+/// Patch `build` in place for any rows released by [`settle_arc`] (preserving the hero pool built
+/// from the full merge before release).
+fn patch_released_build(srcs: &[Src], build: &mut HubBuild, released: Vec<(usize, usize)>) -> bool {
+    if released.is_empty() { return false; }
+    let pool: Vec<(Arc<PmsMovie>, String, usize)> = build.2.iter()
+        .map(|hero| (Arc::clone(&build.0[hero.idx]), hero.source.clone(), hero.idx)).collect();
+    let mut slots: Vec<Option<Arc<PmsMovie>>> = vec![None; srcs.len()];
+    for (row, i) in released {
+        let hub = &build.1[row];
+        let slot = slots[i].get_or_insert_with(|| placeholder_slot(srcs[i].sid));
+        for card in &mut build.0[hub.start..hub.start + hub.len] { *card = Arc::clone(slot); }
+    }
+    place_heroes(pool, build);
+    true
+}
+
+/// [`merge_with_scope`] with the shared cross-source ARC retention policy applied.
+fn merge_with_arc(
+    srcs: &mut [Src],
+    retention: &mut ArcCache<HomeRowKey>,
+    stale_watch: &mut std::collections::HashSet<HomeRowKey>,
+    scope: &BrowseScope,
+    hold: (usize, usize),
+) -> HubBuild {
+    let mut build = merge_with_scope(srcs, scope);
+    let released = settle_arc(srcs, retention, stale_watch, scope, &build.1, hold, true);
+    patch_released_build(srcs, &mut build, released);
+    build
+}
+
 /// TEST ONLY: gives the cards of every row outside the held range up to its descriptor.
-/// Production retains fetched row metadata; this helper exists only to synthesize descriptor
-/// fixtures for placeholder-reconciliation tests (`seed_ring_for_test`).
+/// Production uses [`settle_arc`]; this helper exists only to synthesize descriptor fixtures for
+/// placeholder-reconciliation tests (`seed_ring_for_test`).
 #[cfg(any(test, feature = "test-support"))]
 fn settle_ring(srcs: &mut [Src], scope: &BrowseScope, hubs: &[HubRow], hold: (usize, usize)) -> Vec<(usize, usize)> {
     let order = published_order(srcs, scope);
@@ -2078,34 +2253,21 @@ fn settle_ring(srcs: &mut [Src], scope: &BrowseScope, hubs: &[HubRow], hold: (us
         let row = k + deck;
         if (lo..=hi).contains(&row) { continue; }
         let Some(shelf) = srcs[i].last.as_mut().and_then(|build| build.shelves.get_mut(j)) else { continue };
-        if shelf.released() { continue; }
-        if !give_up_cards(shelf) { continue; }
-        shelf.shown = hubs[row].len;
-        shelf.items = Vec::new();
-        shelf.positions = Vec::new();
-        released.push((row, i));
+        if release_shelf_cards(shelf, hubs[row].len) {
+            released.push((row, i));
+        }
     }
     released
 }
 
 /// TEST ONLY: [`merge_with_scope`] with rows outside `hold` released to placeholders.
-/// Production retains fetched row metadata in memory and merges via [`merge_with_scope`].
+/// Production retains fetched row metadata via [`merge_with_arc`].
 #[cfg(any(test, feature = "test-support"))]
 fn merge_held(srcs: &mut [Src], scope: &BrowseScope, hold: (usize, usize)) -> (HubBuild, bool) {
     let mut build = merge_with_scope(srcs, scope);
     let released = settle_ring(srcs, scope, &build.1, hold);
-    if released.is_empty() { return (build, false); }
-    // the pool's cards, before the slices they sit in are overwritten
-    let pool: Vec<(Arc<PmsMovie>, String, usize)> = build.2.iter()
-        .map(|hero| (Arc::clone(&build.0[hero.idx]), hero.source.clone(), hero.idx)).collect();
-    let mut slots: Vec<Option<Arc<PmsMovie>>> = vec![None; srcs.len()];
-    for (row, i) in released {
-        let hub = &build.1[row];
-        let slot = slots[i].get_or_insert_with(|| placeholder_slot(srcs[i].sid));
-        for card in &mut build.0[hub.start..hub.start + hub.len] { *card = Arc::clone(slot); }
-    }
-    place_heroes(pool, &mut build);
-    (build, true)
+    let changed = patch_released_build(srcs, &mut build, released);
+    (build, changed)
 }
 
 /// The rows to read again: held, a descriptor, not stalled. Per source, in catalog order.
@@ -2225,6 +2387,9 @@ fn quiet_failed(s: &mut Src) {
 /// two are owed (`Src::quiet_owed`) and made by a later tick.
 fn refetch_source_quiet(state: &mut PmsState, adapter: &PmsAdapter, scope: &BrowseScope, sid: ServerId,
     launch: &mut dyn FnMut(HubRequest)) -> crate::stores::EndpointRefreshSet {
+    // Any retained row of `sid` currently outside the active hold band may have stale watch
+    // progress if the user scrolls back to it before this quiet refetch commits.
+    mark_source_watch_stale(state, scope, sid);
     let mut endpoints = crate::stores::EndpointRefreshSet::default();
     let mut srcs = std::mem::take(&mut state.srcs);
     let prompted_out = srcs.iter().any(|s| (s.fetching || s.deferred) && !s.quiet && s.page.is_none());
@@ -2350,7 +2515,14 @@ fn publish_staged(state: &mut PmsState, scope: &BrowseScope, home_top_visible: b
         return;
     }
     state.publish_memo = None;
-    let build = (!matches!(change, Shift::None)).then_some(candidate);
+    let mut committed_sids: Vec<ServerId> = olds.iter().map(|&(i, _)| srcs[i].sid).collect();
+    for sid in committed_sids.drain(..) {
+        state.stale_watch.retain(|k| k.0 != sid);
+    }
+    let mut candidate = candidate;
+    let released = settle_arc(&mut srcs, &mut state.retention, &mut state.stale_watch, scope, &candidate.1, state.hold, true);
+    let arc_changed = patch_released_build(&srcs, &mut candidate, released);
+    let build = (!matches!(change, Shift::None) || arc_changed).then_some(candidate);
     let live_tv_at = build.as_ref().and_then(|b| live_tv_slot(&srcs, scope, &b.1));
     state.srcs = srcs;
     if let Some(mut build) = build {
@@ -2359,22 +2531,75 @@ fn publish_staged(state: &mut PmsState, scope: &BrowseScope, home_top_visible: b
     }
 }
 
-/// `HubsCmd::Hold`: the screen reports its active viewport band `lo..=hi`. Already-loaded rows
-/// stay retained in memory (no eviction or catalog rebuild); only any still-released descriptor
-/// entering the band is reloaded.
+/// Mark every retained shelf of `sid` outside the active `clamp_hold(state.hold)` band as having
+/// potentially stale watch state until either fresh cards commit for `sid` or the row enters the
+/// hold band and triggers a bounded watch-state read-back.
+fn mark_source_watch_stale(state: &mut PmsState, scope: &BrowseScope, sid: ServerId) {
+    let Some(src_idx) = state.srcs.iter().position(|s| s.sid == sid) else { return };
+    let order = published_order(&state.srcs, scope);
+    let deck = published_home(state).hubs.len().saturating_sub(order.len());
+    let (lo, hi) = clamp_hold(state.hold);
+    for (k, &(i, j)) in order.iter().enumerate() {
+        if i != src_idx { continue; }
+        if (lo..=hi).contains(&(k + deck)) { continue; }
+        let Some(shelf) = state.srcs[i].last.as_ref().and_then(|b| b.shelves.get(j)) else { continue };
+        if !shelf.released() {
+            state.stale_watch.insert((sid, shelf.hub_id.clone(), shelf.key.clone()));
+        }
+    }
+}
+
+/// Drain any watch-state read-back keys queued when stale retained Home rows entered the hold band.
+pub fn take_pending_reread_keys(state: &mut PmsState) -> crate::stores::HeldKeys {
+    std::mem::take(&mut state.pending_reread)
+}
+
+/// `HubsCmd::Hold`: the screen reports its active viewport band `lo..=hi`. Touches the held rows
+/// in ARC (promoting revisited rows `T1 -> T2` and enforcing budgets for rows that left the band),
+/// queues bounded watch-state read-backs for any newly-held stale retained rows, and reloads any
+/// evicted descriptor entering the band.
 fn run_hold(state: &mut PmsState, adapter: &PmsAdapter, scope: &BrowseScope, lo: usize, hi: usize,
     launch: &mut dyn FnMut(HubRequest)) -> crate::stores::EndpointRefreshSet {
     if !apply_hold(state, scope, lo, hi) { return Default::default(); }
     pump_reloads(state, adapter, scope, launch)
 }
 
-/// The store's half of a hold that moved: records the active viewport band (used by [`held_keys`],
-/// [`publish_staged`], and [`wanted_reloads`]) and clears stalled reload markers without evicting
-/// already-loaded rows. False when the band is unchanged.
-fn apply_hold(state: &mut PmsState, _scope: &BrowseScope, lo: usize, hi: usize) -> bool {
+/// The store's half of a hold that moved: records the active viewport band, updates ARC recency /
+/// frequency for the held rows, evicts any unpinned over-budget rows back to descriptors, and
+/// queues watch-state read-backs for stale retained rows entering the band. False when unchanged.
+fn apply_hold(state: &mut PmsState, scope: &BrowseScope, lo: usize, hi: usize) -> bool {
     if state.hold == (lo, hi) { return false; }
     state.hold = (lo, hi);
     for source in &mut state.srcs { source.stalled.clear(); }
+    let mut srcs = std::mem::take(&mut state.srcs);
+    let hubs_snapshot = published_home(state).hubs.clone();
+    let released = settle_arc(&mut srcs, &mut state.retention, &mut state.stale_watch, scope, &hubs_snapshot, state.hold, false);
+    if !state.stale_watch.is_empty() {
+        let order = published_order(&srcs, scope);
+        let deck = hubs_snapshot.len().saturating_sub(order.len());
+        let (clamped_lo, clamped_hi) = clamp_hold(state.hold);
+        for (k, &(i, j)) in order.iter().enumerate() {
+            if !(clamped_lo..=clamped_hi).contains(&(k + deck)) { continue; }
+            let sid = srcs[i].sid;
+            let Some(shelf) = srcs[i].last.as_ref().and_then(|b| b.shelves.get(j)) else { continue };
+            if shelf.released() { continue; }
+            let key: HomeRowKey = (sid, shelf.hub_id.clone(), shelf.key.clone());
+            if state.stale_watch.remove(&key) {
+                for item in &shelf.items {
+                    crate::stores::push_held(&mut state.pending_reread, item.sid, &item.rk);
+                }
+            }
+        }
+    }
+    if !released.is_empty() {
+        let mut build = merge_with_scope(&srcs, scope);
+        let live_tv_at = live_tv_slot(&srcs, scope, &build.1);
+        state.srcs = srcs;
+        preserve_heroes(state, &mut build);
+        commit(state, build, live_tv_at);
+    } else {
+        state.srcs = srcs;
+    }
     true
 }
 
@@ -2422,10 +2647,10 @@ fn place_heroes(pool: Vec<(Arc<PmsMovie>, String, usize)>, build: &mut HubBuild)
 /// than after it (`plx_base::task::beside`). The read-ahead behind its preview is NOT: it starts
 /// once both answered, so a source whose hub list fails costs one extra request (the deck's), not
 /// the deck's and its look-ahead pages on every retry.
-fn fetch_source(c: &plx_plex::plex::Client, sid: ServerId) -> Option<SourceBuild> {
+fn fetch_source(c: &plx_plex::plex::Client, sid: ServerId, held: &[(String, String)]) -> Option<SourceBuild> {
     let (build, cw) = std::thread::scope(|s| {
         let cw = plx_base::task::beside(s, "hubs-deck", move || c.continue_watching(HUB_FETCH_COUNT));
-        let build = project_hubs(sid, &[], |req| match req {
+        let build = project_hubs(sid, held, |req| match req {
             Some(req) => c.home_hubs_page(HUB_FETCH_COUNT, req),
             None => c.home_hubs(HUB_FETCH_COUNT),
         });
@@ -2522,16 +2747,18 @@ fn project_deck(out: &mut SourceBuild, cw: &plx_plex::plex::MediaContainer, sid:
 }
 
 /// The shelves of a source's hub list, read in windows of hubs and projected as each arrives.
-/// Every fetched row retains its parsed preview cards in memory (bounded to `HUB_FETCH_COUNT`
-/// cards per row), so scrolling past `HOLD_ROWS` and back up needs no server reloads. The
-/// Continue Watching deck is not part of the list: [`project_deck`] reads it from its own hub.
-fn project_hubs(sid: ServerId, _held: &[(String, String)],
+/// Retains parsed preview cards up to the shared ARC fetch budget ([`RETAIN_ROWS_MAX`] rows,
+/// [`RETAIN_BYTES_MAX`] bytes, [`RETAIN_ROW_BYTES_MAX`] per unheld row) plus any active `held`
+/// band rows, releasing rows beyond that budget straight to lightweight descriptors as each window
+/// is parsed so a hostile or oversized server cannot spike memory during fetch. The Continue
+/// Watching deck is not part of the list: [`project_deck`] reads it from its own hub.
+fn project_hubs(sid: ServerId, held: &[(String, String)],
     read: impl FnMut(Option<plx_plex::plex::PageReq>) -> Option<plx_plex::plex::MediaContainer>) -> Option<SourceBuild> {
-    paging::read_hub_list(read, || Projection::new(sid, None), Projection::take).map(Projection::finish)
+    paging::read_hub_list(read, || Projection::new(sid, Some(held)), Projection::take).map(Projection::finish)
 }
 
 /// A refresh's shelves as they are projected, one window of hubs at a time.
-struct Projection {
+struct Projection<'a> {
     sid: ServerId,
     out: SourceBuild,
     /// Hubs per identifier over the WHOLE list: a heading is worded per library only when two hubs
@@ -2539,16 +2766,56 @@ struct Projection {
     counts: std::collections::HashMap<String, usize>,
     /// Each shelf's library and the hub's own heading, parallel to `out.shelves`.
     titled: Vec<(String, String)>,
+    /// Active viewport band rows (`<= HOLD_ROWS`) that always keep their cards on refresh, or
+    /// `None` when every row keeps its cards (`project` test/sync path).
+    held: Option<&'a [(String, String)]>,
+    /// Rows and estimated metadata bytes retained so far in this fetch against the shared ARC
+    /// budgets (`RETAIN_ROWS_MAX`, `RETAIN_BYTES_MAX`, `RETAIN_ROW_BYTES_MAX`).
+    retained_rows: usize,
+    retained_bytes: usize,
+    /// Cards the hero pool may still take from Recently Added rows beyond the budget before
+    /// `settle_arc` trims the steady-state cache.
+    hero_left: usize,
 }
 
-impl Projection {
-    fn new(sid: ServerId, _held: Option<&[(String, String)]>) -> Self {
-        Self { sid, out: SourceBuild::default(), counts: Default::default(), titled: Vec::new() }
+impl<'a> Projection<'a> {
+    fn new(sid: ServerId, held: Option<&'a [(String, String)]>) -> Self {
+        Self {
+            sid,
+            out: SourceBuild::default(),
+            counts: Default::default(),
+            titled: Vec::new(),
+            held,
+            retained_rows: 0,
+            retained_bytes: 0,
+            hero_left: HERO_MAX,
+        }
     }
 
-    /// Every fetched row retains its parsed card metadata in memory.
-    fn keeps(&mut self, _shelf: &Shelf) -> bool {
-        true
+    /// Whether a freshly parsed row keeps its preview cards during streaming fetch, or drops
+    /// immediately to a lightweight descriptor to keep worker memory bounded.
+    fn keeps(&mut self, shelf: &Shelf) -> bool {
+        let Some(held) = self.held else { return true };
+        let bytes = shelf_arc_bytes(&shelf.items);
+        if held.iter().any(|(id, key)| shelf.is(id, key)) {
+            self.retained_rows += 1;
+            self.retained_bytes = self.retained_bytes.saturating_add(bytes);
+            return true;
+        }
+        if bytes <= RETAIN_ROW_BYTES_MAX
+            && self.retained_rows < RETAIN_ROWS_MAX
+            && self.retained_bytes.saturating_add(bytes) <= RETAIN_BYTES_MAX
+        {
+            self.retained_rows += 1;
+            self.retained_bytes = self.retained_bytes.saturating_add(bytes);
+            return true;
+        }
+        if shelf.hub_id.contains("recent") && self.hero_left > 0 && bytes <= RETAIN_ROW_BYTES_MAX {
+            let eligible = shelf.items.iter().filter(|m| !m.art.is_empty() && m.kind != 2).count();
+            self.hero_left = self.hero_left.saturating_sub(eligible);
+            return true;
+        }
+        false
     }
 
     /// One run of the hub list, in list order.
@@ -2602,8 +2869,11 @@ impl Projection {
             let parsed: usize = window.iter().map(|(shelf, _)| shelf.items.len()).sum();
             PEAK_CARDS.with(|peak| peak.set(peak.get().max(held + parsed)));
         }
-        for (shelf, titled) in window {
-            let _ = self.keeps(&shelf);
+        for (mut shelf, titled) in window {
+            if !self.keeps(&shelf) {
+                let shown = shelf.items.len();
+                let _ = release_shelf_cards(&mut shelf, shown);
+            }
             self.out.shelves.push(shelf);
             self.titled.push(titled);
         }
@@ -2717,6 +2987,38 @@ fn placeholder_slot(sid: ServerId) -> Arc<PmsMovie> {
     Arc::new(PmsMovie { sid, ..PmsMovie::default() })
 }
 
+/// Approximate resident bytes of one [`PmsMovie`]: the struct plus the heap capacity owned by its
+/// strings and version entries. Shared by [`catalog_bytes`], Home's ARC retention budget, and
+/// Library Recommended's ARC retention budget.
+pub(crate) fn movie_bytes(m: &PmsMovie) -> usize {
+    let opt = |s: &Option<String>| s.as_ref().map_or(0, String::capacity);
+    let versions = m.versions.capacity() * std::mem::size_of::<MediaVersion>()
+        + m.versions.iter().map(|v| {
+            v.resolution.capacity() + v.vcodec.capacity() + v.acodec.capacity() + v.container.capacity()
+        }).sum::<usize>();
+    std::mem::size_of::<PmsMovie>()
+        + [
+            &m.title, &m.edition, &m.rating, &m.part, &m.thumb, &m.still, &m.art, &m.summary,
+            &m.rk, &m.vcodec, &m.acodec, &m.show_rk, &m.show_title, &m.aired,
+        ]
+        .iter()
+        .map(|s| s.capacity())
+        .sum::<usize>()
+        + opt(&m.logo) + opt(&m.subtype) + opt(&m.genre) + opt(&m.secondary_genre)
+        + opt(&m.video_resolution)
+        + versions
+}
+
+/// Estimated metadata bytes of a Home shelf's card slice.
+pub(crate) fn shelf_arc_bytes(items: &[Arc<PmsMovie>]) -> usize {
+    items.iter().map(|m| movie_bytes(m)).sum()
+}
+
+/// Estimated metadata bytes of a Library Recommended shelf's card slice.
+pub(crate) fn shelf_movie_bytes(items: &[PmsMovie]) -> usize {
+    items.iter().map(movie_bytes).sum()
+}
+
 /// Approximate resident bytes of a catalog: each card's struct plus the heap its strings own.
 /// Counted per catalog entry, so a card two shelves share is counted twice — a ceiling on what the
 /// catalog holds, which is the side a memory bound wants to err on.
@@ -2727,15 +3029,7 @@ fn catalog_bytes(cat: &[Arc<PmsMovie>]) -> usize {
     while let Some(m) = run.next() {
         let mut copies = 1;
         while run.next_if(|next| Arc::ptr_eq(next, m)).is_some() { copies += 1; }
-        total += copies
-            * (std::mem::size_of::<PmsMovie>()
-                + [
-                    &m.title, &m.rating, &m.part, &m.thumb, &m.still, &m.art, &m.summary, &m.rk,
-                    &m.vcodec, &m.acodec, &m.show_rk, &m.show_title, &m.aired,
-                ]
-                .iter()
-                .map(|s| s.capacity())
-                .sum::<usize>());
+        total += copies * movie_bytes(m);
     }
     total
 }
@@ -3020,6 +3314,10 @@ struct Src {
     /// back-off after a failed one.
     quiet_after: f32,
     quiet_fails: u32,
+    /// Rows of this source currently inside the active `HOLD_ROWS` band (`<= 16` entries), passed
+    /// to [`Projection`] so refreshes protect the visible band even when a server sends more than
+    /// `RETAIN_ROWS_MAX` hubs.
+    pinned: Vec<(String, String)>,
 }
 
 /// What the process knows of one source's Continue Watching deck.
@@ -3073,6 +3371,7 @@ impl Src {
                 .filter(|shelf| pages(&shelf.key) && !shelf.released()
                     && (shelf.offset > 0 || shelf.end > HUB_FETCH_COUNT as usize))
                 .map(|shelf| (PageQuery { id: shelf.hub_id.clone(), key: shelf.key.clone(), start: shelf.offset, before: false, hidden: Vec::new(), reload: false }, shelf.end, shelf.clone())).collect()),
+            held: self.pinned.clone(),
         };
         self.key = Some(key);
         self.fetching = true;
@@ -3125,6 +3424,7 @@ impl Src {
             quiet_owed: false,
             quiet_after: 0.0,
             quiet_fails: 0,
+            pinned: Vec::new(),
         }
     }
 }
@@ -3203,6 +3503,8 @@ pub struct HubRequest {
     /// Each row that has moved off its preview: where to reload it, how far it had read, and the row
     /// itself (a sample or ledger row cannot be re-read at an offset, so the refresh keeps it).
     windows: Vec<(PageQuery, usize, Shelf)>,
+    /// Active viewport band rows (`<= HOLD_ROWS`) for this source so refresh projection keeps them.
+    held: Vec<(String, String)>,
     window: Option<Shelf>,
     /// The Continue Watching lane this source holds once the deck is placed on it, and the sections
     /// the user hid: a deck page reads from it, a refresh reloads it at its own offsets.
@@ -3251,7 +3553,7 @@ impl HubRequest {
                 |start, size| client.hub_items_paged(&page.key, start as i64, size as i64),
                 |keys| many_items(client, keys)),
             None => {
-                let mut build = fetch_source(client, self.sid)?;
+                let mut build = fetch_source(client, self.sid, &self.held)?;
                 if let Some((old, hidden)) = &self.lane {
                     // A deck that has moved stays where it is: the lane is read again at its own
                     // offsets, which also brings the progress of its cards up to date.
@@ -3715,8 +4017,10 @@ fn sync_roster_with_scope(state: &mut PmsState, scope: &BrowseScope) {
     let dropped = srcs.iter().any(|x| x.last.is_some());
     state.srcs = out;
     if dropped || restamped || scope_moved {
-        let build = merge_with_scope(&state.srcs, scope);
-        let live_tv_at = live_tv_slot(&state.srcs, scope, &build.1);
+        let mut srcs = std::mem::take(&mut state.srcs);
+        let build = merge_with_arc(&mut srcs, &mut state.retention, &mut state.stale_watch, scope, state.hold);
+        let live_tv_at = live_tv_slot(&srcs, scope, &build.1);
+        state.srcs = srcs;
         commit(state, build, live_tv_at);
     }
 }
@@ -4383,9 +4687,16 @@ fn step_landings_with_scope(state: &mut PmsState, adapter: &PmsAdapter, dt: Opti
     // predict which changes matter.
     let scope_moved = browse_scope_moved(state, scope);
     if dirty || scope_moved { settle_deck(&mut srcs, refreshed); }
+    if refreshed {
+        for s in &srcs {
+            if s.last.is_some() {
+                state.stale_watch.retain(|k| k.0 != s.sid);
+            }
+        }
+    }
     let (build, live_tv_at) = if dirty || scope_moved {
         let t0 = crate::instruments::start();
-        let mut build = merge_with_scope(&srcs, scope);
+        let mut build = merge_with_arc(&mut srcs, &mut state.retention, &mut state.stale_watch, scope, state.hold);
         if paged && !refreshed && !scope_moved { preserve_heroes(state, &mut build); }
         let live_tv_at = live_tv_slot(&srcs, scope, &build.1);
         let took = crate::instruments::elapsed(t0);
@@ -4583,6 +4894,9 @@ fn reset_with_scope(state: &mut PmsState, adapter: &Arc<PmsAdapter>, scope: &Bro
     state.deck_ask = None;
     state.deck_epoch = 0;
     state.hold = (0, HOLD_ROWS - 1);
+    state.retention.clear();
+    state.stale_watch.clear();
+    state.pending_reread.clear();
     state.publish_memo = None;
     forget_roster(state);
     state.seen_facts = u32::MAX;

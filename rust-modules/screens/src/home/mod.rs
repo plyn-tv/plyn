@@ -3170,12 +3170,9 @@ impl<H: HomeLike> Focusable<H> for HomeScreen {
             elem: ElemKind::Control,
         });
         let band_row = self.band_row(cx.focus.current, 0);
-        let band_open = self.band_open_at(band_row);
-        let mut above = 0.0f32;
+        let mut tops = ui_cards::SettledTops::new(band_row, self.band_open_at(band_row));
         for (row, projection) in self.rows.iter().enumerate() {
-            let settled_top = above + if band_row.is_some_and(|f| f < row) { band_open } else { 0.0 };
-            let top = GRID_TOP_Y + settled_top - self.grid.scroll_target;
-            above += kind_style(projection.kind()).pitch_fixed() + ui_cards::LABEL_BAND_COLLAPSED;
+            let top = GRID_TOP_Y + tops.next(kind_style(projection.kind()).pitch_fixed()) - self.grid.scroll_target;
             let linked = self.linked(row).is_some();
             if linked {
                 if let Some(rect) =

@@ -5,7 +5,9 @@ use super::*;
 use super::test_support::*;
 
 const ROWS: usize = 400;
+const DEEP_ROWS: usize = 170;
 const CARDS: usize = 12;
+const RETAIN_CARDS_MAX: usize = RETAIN_ROWS_MAX * MAX_SHELF_ITEMS;
 
 fn pageable_shelf(slot: u16, row: usize) -> Shelf {
     let keys: Vec<String> = (0..CARDS).map(|c| format!("{row}-{c}")).collect();
@@ -32,8 +34,8 @@ fn unprobed_shelf(slot: u16, row: usize) -> Shelf {
     sh
 }
 
-/// A Home of `rows` pageable rows from one registered server, published as a landing publishes it
-/// (retaining all fetched row metadata in memory).
+/// A Home of `rows` pageable rows from one registered server, published through ARC retention as
+/// a real landing publishes it.
 fn ring_home(rows: usize, make: fn(u16, usize) -> Shelf) -> (Owner, ServerId) {
     plx_plex::plex::reset_servers_for_test();
     let id = plx_plex::plex::register_for_test("ring", "127.0.0.1", 9, "synthetic", "cid");
@@ -43,7 +45,9 @@ fn ring_home(rows: usize, make: fn(u16, usize) -> Shelf) -> (Owner, ServerId) {
     source.key = plx_plex::plex::client_for(id).map(plx_plex::plex::ClientKey::of);
     o.state.srcs = vec![source];
     let scope = BrowseScope::standalone();
-    let build = merge_with_scope(&o.state.srcs, &scope);
+    let mut srcs = std::mem::take(&mut o.state.srcs);
+    let build = merge_with_arc(&mut srcs, &mut o.state.retention, &mut o.state.stale_watch, &scope, o.state.hold);
+    o.state.srcs = srcs;
     remember_roster(&mut o.state, &scope);
     o.state.seen_facts = facts_key(&scope);
     commit(&mut o.state, build, None);
@@ -140,25 +144,30 @@ impl Ring {
 }
 
 #[test]
-fn a_400_row_home_retains_loaded_cards_at_every_step_and_leaves_no_row_off() {
+fn a_400_row_home_stays_bounded_by_arc_and_leaves_no_row_off() {
     let _g = plx_base::testlock::serial();
     let mut ring = Ring::new(ROWS);
     assert_eq!(hub_count(&ring.o.state), ROWS, "no row is left off");
-    assert_eq!(held_cards(&ring.o.state), ROWS * CARDS, "all fetched rows retain their cards");
+    assert!(ring.o.state.retention.resident_rows() <= RETAIN_ROWS_MAX,
+        "first publication stays within RETAIN_ROWS_MAX ({})", ring.o.state.retention.resident_rows());
+    assert!(held_cards(&ring.o.state) <= RETAIN_CARDS_MAX);
     let walk: Vec<usize> = (0..ROWS).chain((0..ROWS).rev()).collect();
     for &row in &walk {
         ring.hold(row.saturating_sub(2), (row + 2).min(ROWS - 1));
-        assert!(ring.launched.is_empty(), "row {row}: retained rows trigger zero reloads");
+        ring.settle();
+        assert!(ring.o.state.retention.resident_rows() <= RETAIN_ROWS_MAX,
+            "row {row}: {} rows resident", ring.o.state.retention.resident_rows());
+        assert!(held_cards(&ring.o.state) <= RETAIN_CARDS_MAX, "row {row}: {} cards held", held_cards(&ring.o.state));
         assert_eq!(hub_count(&ring.o.state), ROWS);
-        assert!(row_has_cards(&ring.o.state, row), "row {row} already has its cards");
+        assert!(row_has_cards(&ring.o.state, row), "row {row} has its cards once settled");
     }
     plx_plex::plex::reset_servers_for_test();
 }
 
 #[test]
-fn a_row_outside_hold_retains_its_cards_and_window_offset_without_reloading() {
+fn a_row_outside_hold_within_arc_retains_its_cards_and_window_offset_without_reloading() {
     let _g = plx_base::testlock::serial();
-    let mut ring = Ring::new(ROWS);
+    let mut ring = Ring::new(DEEP_ROWS);
     {
         let shelf = &mut ring.o.state.srcs[0].last.as_mut().unwrap().shelves[5];
         shelf.offset = 12;
@@ -235,14 +244,15 @@ fn the_cards_every_row_showed(rows: usize) -> impl Fn(usize) -> Vec<String> {
 }
 
 #[test]
-fn rows_with_no_pageable_key_are_retained_and_return_with_the_same_cards_in_order() {
+fn rows_with_no_pageable_key_stay_bounded_by_arc_and_return_with_the_same_cards_in_order() {
     let _g = plx_base::testlock::serial();
     let mut ring = Ring::of(ROWS, opaque_shelf);
     let showed = the_cards_every_row_showed(ROWS);
     let walk: Vec<usize> = (0..ROWS).chain((0..ROWS).rev()).collect();
     for &row in &walk {
         ring.hold(row.saturating_sub(2), (row + 2).min(ROWS - 1));
-        assert!(ring.launched.is_empty(), "row {row}: retained unpaged rows trigger zero reloads");
+        ring.settle();
+        assert!(ring.o.state.retention.resident_rows() <= RETAIN_ROWS_MAX);
         assert_eq!(card_keys(&ring.o.state, row), showed(row), "row {row} came back with the cards it showed, in order");
     }
     plx_plex::plex::reset_servers_for_test();
@@ -251,13 +261,13 @@ fn rows_with_no_pageable_key_are_retained_and_return_with_the_same_cards_in_orde
 #[test]
 fn an_unprobed_random_row_keeps_the_cards_the_user_saw_not_a_fresh_sample() {
     let _g = plx_base::testlock::serial();
-    let mut ring = Ring::of(ROWS, unprobed_shelf);
-    let showed = the_cards_every_row_showed(ROWS);
+    let mut ring = Ring::of(DEEP_ROWS, unprobed_shelf);
+    let showed = the_cards_every_row_showed(DEEP_ROWS);
     ring.hold(100, 104);
     ring.settle();
     ring.hold(1, 5);
     ring.settle();
-    assert!(ring.launched.is_empty(), "returning to unprobed rows triggers zero reloads");
+    assert!(ring.launched.is_empty(), "returning to retained unprobed rows triggers zero reloads");
     for row in 1..=5 {
         assert_eq!(card_keys(&ring.o.state, row), showed(row), "row {row}");
     }
@@ -504,18 +514,118 @@ fn released_unpinned_shelf_is_excluded_on_cold_load_after_unpinning_and_restored
 }
 
 #[test]
-fn walking_a_400_row_home_past_hold_rows_and_back_issues_zero_reloads_and_keeps_original_cards() {
+fn walking_a_170_row_home_past_hold_rows_and_back_issues_zero_reloads_and_keeps_original_cards() {
     let _g = plx_base::testlock::serial();
-    let mut ring = Ring::new(ROWS);
-    let showed = the_cards_every_row_showed(ROWS);
-    assert_eq!(hub_count(&ring.o.state), ROWS, "every row is published");
-    let walk: Vec<usize> = (0..ROWS).chain((0..ROWS).rev()).collect();
+    let mut ring = Ring::new(DEEP_ROWS);
+    let showed = the_cards_every_row_showed(DEEP_ROWS);
+    assert_eq!(hub_count(&ring.o.state), DEEP_ROWS, "every row is published");
+    let walk: Vec<usize> = (0..DEEP_ROWS).chain((0..DEEP_ROWS).rev()).collect();
     for &row in &walk {
-        ring.hold(row.saturating_sub(2), (row + 2).min(ROWS - 1));
-        assert!(ring.launched.is_empty(), "row {row}: retained Home rows must trigger zero reloads, got {:?}", ring.launched);
+        ring.hold(row.saturating_sub(2), (row + 2).min(DEEP_ROWS - 1));
+        assert!(ring.launched.is_empty(), "row {row}: retained Home rows within ARC budget must trigger zero reloads, got {:?}", ring.launched);
         assert!(row_has_cards(&ring.o.state, row), "row {row} stays loaded with no blank placeholders");
         assert_eq!(card_keys(&ring.o.state, row), showed(row), "row {row} keeps its exact original cards");
     }
+    plx_plex::plex::reset_servers_for_test();
+}
+
+#[test]
+fn arc_protects_frequently_visited_top_rows_across_deep_scan_and_reloads_evicted_rows() {
+    let _g = plx_base::testlock::serial();
+    let mut ring = Ring::new(ROWS);
+    // Revisit top rows 0..8 so ARC promotes them into T2 (frequency list).
+    ring.hold(20, 26);
+    ring.hold(0, 7);
+    assert!(ring.o.state.retention.t2_len() >= 8, "revisited top rows live in T2");
+    // Scan deep through rows 200..399 (one-pass scan exceeding RETAIN_ROWS_MAX = 256).
+    for row in (200..ROWS).step_by(4) {
+        ring.hold(row.saturating_sub(2), (row + 2).min(ROWS - 1));
+        ring.settle();
+        assert!(ring.o.state.retention.resident_rows() <= RETAIN_ROWS_MAX);
+        assert!(ring.o.state.retention.resident_bytes() <= RETAIN_BYTES_MAX);
+    }
+    // Top T2 rows 0..7 survived the deep scan with zero reloads on return!
+    ring.launched.clear();
+    ring.hold(0, 7);
+    assert!(ring.launched.is_empty(), "frequently visited T2 top rows survived the deep scan without reloading: {:?}", ring.launched);
+    for row in 0..8 {
+        assert!(row_has_cards(&ring.o.state, row), "T2 row {row} stayed resident");
+    }
+    // While some unvisited/one-pass rows were evicted to descriptors and reload cleanly on demand.
+    let evicted_row = (0..ROWS).find(|&r| !row_has_cards(&ring.o.state, r))
+        .expect("400-row scan must evict rows past RETAIN_ROWS_MAX to descriptors");
+    ring.hold(evicted_row.saturating_sub(1), (evicted_row + 1).min(ROWS - 1));
+    ring.settle();
+    assert!(row_has_cards(&ring.o.state, evicted_row), "evicted row {evicted_row} reloaded cleanly on scroll-back");
+    plx_plex::plex::reset_servers_for_test();
+}
+
+#[test]
+fn multi_source_shared_servers_and_padded_rows_stay_within_global_arc_budget() {
+    let _g = plx_base::testlock::serial();
+    plx_plex::plex::reset_servers_for_test();
+    let own = plx_plex::plex::register_for_test("own", "127.0.0.1", 9, "synthetic", "own-cid");
+    let friend_a = plx_plex::plex::register_for_test("friend-a", "127.0.0.2", 9, "synthetic", "fa-cid");
+    let friend_b = plx_plex::plex::register_for_test("friend-b", "127.0.0.3", 9, "synthetic", "fb-cid");
+
+    let own_shelves: Vec<Shelf> = (0..120).map(|r| pageable_shelf(own.raw(), r)).collect();
+    let fa_shelves: Vec<Shelf> = (0..120).map(|r| pageable_shelf(friend_a.raw(), r)).collect();
+    // Friend B sends padded 64 KiB summaries per card (~768 KiB/row > RETAIN_ROW_BYTES_MAX).
+    let pad = "P".repeat(64 * 1024);
+    let fb_shelves: Vec<Shelf> = (0..120).map(|r| {
+        let mut sh = pageable_shelf(friend_b.raw(), r);
+        for item in &mut sh.items {
+            Arc::make_mut(item).summary = pad.clone();
+        }
+        sh
+    }).collect();
+
+    let mut o = Owner::default();
+    let mut s_own = src(own.raw(), "", HubState::Ready, Some(built(own.raw(), &[], own_shelves)));
+    s_own.key = plx_plex::plex::client_for(own).map(plx_plex::plex::ClientKey::of);
+    let mut s_fa = src(friend_a.raw(), "friend-a", HubState::Ready, Some(built(friend_a.raw(), &[], fa_shelves)));
+    s_fa.key = plx_plex::plex::client_for(friend_a).map(plx_plex::plex::ClientKey::of);
+    let mut s_fb = src(friend_b.raw(), "friend-b", HubState::Ready, Some(built(friend_b.raw(), &[], fb_shelves)));
+    s_fb.key = plx_plex::plex::client_for(friend_b).map(plx_plex::plex::ClientKey::of);
+    o.state.srcs = vec![s_own, s_fa, s_fb];
+
+    let scope = BrowseScope::standalone();
+    let mut srcs = std::mem::take(&mut o.state.srcs);
+    let build = merge_with_arc(&mut srcs, &mut o.state.retention, &mut o.state.stale_watch, &scope, o.state.hold);
+    o.state.srcs = srcs;
+    commit(&mut o.state, build, None);
+
+    assert_eq!(hub_count(&o.state), 360, "all 360 hubs across 3 servers stay addressable");
+    assert!(o.state.retention.resident_rows() <= RETAIN_ROWS_MAX,
+        "global resident rows {} must stay <= RETAIN_ROWS_MAX across all sources", o.state.retention.resident_rows());
+    assert!(o.state.retention.resident_bytes() <= RETAIN_BYTES_MAX,
+        "global resident bytes {} must stay <= RETAIN_BYTES_MAX across all sources", o.state.retention.resident_bytes());
+    let fb_loaded = o.state.srcs[2].last.as_ref().unwrap().shelves.iter().filter(|s| !s.released()).count();
+    assert_eq!(fb_loaded, 0, "oversized unheld shared-server rows drop straight to descriptors");
+    plx_plex::plex::reset_servers_for_test();
+}
+
+#[test]
+fn home_quiet_refetch_marks_unheld_retained_rows_for_watch_readback_on_scroll_back() {
+    let _g = plx_base::testlock::serial();
+    let mut ring = Ring::new(60);
+    // Scroll down to rows 40..48.
+    ring.hold(40, 48);
+    assert!(take_pending_reread_keys(&mut ring.o.state).is_empty());
+    // Trigger RefetchSourceQuiet (as foreground resume does) while scrolled away; do not land yet.
+    let sid = ring.o.state.srcs[0].sid;
+    let scope = BrowseScope::standalone();
+    let _ = refetch_source_quiet(&mut ring.o.state, &ring.o.adapter, &scope, sid, &mut |_| {});
+    // Scroll back up to retained rows 0..4 before the quiet refetch lands:
+    // cards stay loaded (0 blanks, 0 hub reloads) AND bounded watch-state read-back keys are queued.
+    ring.hold(0, 4);
+    assert!(ring.launched.is_empty(), "retained rows issue zero hub reloads");
+    for row in 0..=4 {
+        assert!(row_has_cards(&ring.o.state, row), "row {row} stays loaded with zero blanks");
+    }
+    let reread = take_pending_reread_keys(&mut ring.o.state);
+    assert_eq!(reread.len(), 5 * CARDS, "all 5 newly-entered retained rows queued for watch-state read-back");
+    assert!(take_pending_reread_keys(&mut ring.o.state).is_empty(), "read-back queue drains once");
     plx_plex::plex::reset_servers_for_test();
 }
 
@@ -553,21 +663,21 @@ fn refresh_preserves_already_fetched_rows_outside_hold_rows() {
 #[test]
 fn deep_row_page_request_does_not_stall_behind_eviction_reloads() {
     let _g = plx_base::testlock::serial();
-    let mut ring = Ring::new(ROWS);
-    // Jump directly past HOLD_ROWS to row 200.
-    ring.hold(198, 202);
-    assert!(ring.launched.is_empty(), "scrolling to row 200 must not start eviction reloads: {:?}", ring.launched);
-    assert!(row_has_cards(&ring.o.state, 200), "row 200 is immediately populated");
-    // Request the next horizontal page of deep row 200 right away: it must launch immediately
+    let mut ring = Ring::new(DEEP_ROWS);
+    // Jump directly past HOLD_ROWS to row 150 (within ARC budget).
+    ring.hold(148, 152);
+    assert!(ring.launched.is_empty(), "scrolling to row 150 must not start eviction reloads: {:?}", ring.launched);
+    assert!(row_has_cards(&ring.o.state, 150), "row 150 is immediately populated");
+    // Request the next horizontal page of deep row 150 right away: it must launch immediately
     // rather than stalling behind serial eviction reloads on the source's single flight.
     let sid = ring.o.state.srcs[0].sid;
     let scope = BrowseScope::standalone();
     let mut paged = Vec::new();
-    let _ = request_page(&mut ring.o.state, &ring.o.adapter, sid, "x.200", "/hubs/sections/1/200", false, &scope,
+    let _ = request_page(&mut ring.o.state, &ring.o.adapter, sid, "x.150", "/hubs/sections/1/150", false, &scope,
         &mut |req| paged.push(req));
     assert_eq!(paged.len(), 1, "deep row page request must launch immediately");
     let page = paged[0].page.as_ref().expect("page query");
-    assert_eq!(page.id, "x.200");
+    assert_eq!(page.id, "x.150");
     assert!(!page.reload, "the launched request is the user's page ask, not an eviction reload");
     plx_plex::plex::reset_servers_for_test();
 }

@@ -725,7 +725,7 @@ fn a_failing_hub_list_costs_no_read_ahead() {
         let sid = plx_plex::plex::register_for_test("refresh-deck", "127.0.0.1", port, "synthetic", "fixture");
         let client = plx_plex::plex::client_for(sid).unwrap();
         client.set_link(plx_plex::plex::probe::Location::Local);
-        let build = fetch_source(client, sid);
+        let build = fetch_source(client, sid, &[]);
         stop.store(true, std::sync::atomic::Ordering::Release);
         thread.join().unwrap();
         plx_plex::plex::reset_servers_for_test();

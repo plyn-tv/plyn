@@ -2435,7 +2435,7 @@ impl PlaybackSession {
     /// The capability value the current attempt plans and profiles from (the
     /// [`recovery`](Self::recovery) machine's [`attempt`](crate::player::recovery::OpenRecovery::attempt)).
     /// A cheap `Arc` clone, so a worker or a flight can own it.
-    fn attempt_caps(&self) -> std::sync::Arc<plx_os::devcaps::Caps> {
+    pub(crate) fn attempt_caps(&self) -> std::sync::Arc<plx_os::devcaps::Caps> {
         let base = self.recovery.as_ref().map_or_else(plx_os::devcaps::assumed_shared, |r| r.attempt());
         // Receiver passthrough is 1x-only; off 1x, receiver-only DTS must not be treated as
         // direct-playable without native decoding or server conversion.

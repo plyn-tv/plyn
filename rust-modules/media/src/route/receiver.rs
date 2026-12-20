@@ -158,10 +158,11 @@ pub enum ReceiverState {
         watch_token: Option<u64>,
     },
     /// HBR downgrade to `DtsCore` deferred while a native `Load` thread is still running
-    /// (`!load_thread_finished`). Keeps the sound-output watch alive and strips HBR admission
-    /// (keeping `dts_core` only) so once `Load` returns, the pump downgrades to `DtsCore`
-    /// (`ReloadDtsCore`) — or escalates to `PendingWithdraw` if the watch leaves receiver output
-    /// before `Load` finishes.
+    /// (`!load_thread_finished`) after an ARC -> optical output switch. Keeps the sound-output
+    /// watch alive, strips HBR admission, and enables `dts_core` on optical so once `Load`
+    /// returns, the pump downgrades to `DtsCore` (`ReloadDtsCore`) — or escalates to
+    /// `PendingWithdraw` if the watch leaves optical (e.g. TV speakers or back to ARC) before
+    /// `Load` finishes.
     PendingDowngrade {
         why: &'static str,
         output: String,
@@ -272,8 +273,9 @@ pub enum ReceiverEvent {
     UpdateOutput(String),
     /// Update the per-track plan (`HbrTrueHd` / `HbrDts` / `DtsCore` / `Standard`) while `Planned`.
     SetPlan(ReceiverAudioPlan),
-    /// Strip HBR admission while keeping `dts_core` and the live sound-output watch (e.g.
-    /// runtime HBR refusal on a 48 kHz DTS-HD track or ARC -> optical output switch).
+    /// Strip HBR admission while enabling `dts_core` on a non-ARC receiver output and keeping
+    /// the live sound-output watch (ARC -> optical output switch; runtime HBR refusals while
+    /// still on ARC/eARC withdraw instead).
     DowngradeHbr {
         why: &'static str,
         output: String,

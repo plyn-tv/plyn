@@ -8733,6 +8733,27 @@ pub fn receiver_downgrade_pending(ps: &PlaybackSession) -> Option<(&'static str,
         .map(|(why, out)| (why, out.to_string()))
 }
 
+/// Whether switching the active sound output to `next_output` leaves an optical `DtsCore`
+/// (or pending optical downgrade) behind and enters ARC/eARC under `ReceiverAudio::Hbr`,
+/// where PCM-wrapped `DtsCore` must not be carried over eARC (#1784).
+pub fn receiver_optical_to_arc_needs_withdrawal(ps: &PlaybackSession, next_output: &str) -> bool {
+    if !plx_os::tv::sound::arc_output(next_output) {
+        return false;
+    }
+    if ps.receiver.pending_downgrade().is_some() {
+        return true;
+    }
+    matches!(
+        ps.receiver.planned_config(),
+        Some((
+            prev_output,
+            plx_plex::plex::session::ReceiverAudio::Hbr,
+            plx_os::tv::sound::ReceiverOffer::DtsCoreAndHbr,
+            false,
+        )) if !plx_os::tv::sound::arc_output(prev_output)
+    )
+}
+
 /// Whether an ARC -> optical switch while `Load` is still running can defer into
 /// `PendingDowngrade` (preserving the live watch for a `ReloadDtsCore` once `Load` returns).
 /// Never downgrades into `DtsCore` while remaining on an ARC/eARC output (#1784).
@@ -18342,7 +18363,7 @@ mod companion_coderabbit_tests {
         let tok1 = plx_os::tv::sound::next_watch_token();
         assert_eq!(plx_os::tv::sound::start_watch(tok1), WatchStart::Active("external_arc".into()));
 
-        // Case 1: 48 kHz DTS-HD MA downgrades cleanly to DtsCore on runtime refusal or ARC -> optical,
+        // Case 1: 48 kHz DTS-HD MA downgrades cleanly to DtsCore on ARC -> optical,
         // keeping the sound-output watch alive and flipping stream_pcm from None (AC3 PLUS carrier)
         // to STEREO_48K (DTS core PCM).
         let mut ps = PlaybackSession::IDLE;

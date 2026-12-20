@@ -621,7 +621,9 @@ fn maybe_withdraw_receiver(
         match crate::route::receiver::classify_watch_status(plx_os::tv::sound::poll_watch()) {
             crate::route::receiver::WatchAction::Keep => None,
             crate::route::receiver::WatchAction::UpdateOutput(output) => {
-                if !plx_os::tv::sound::arc_output(&output)
+                if crate::route::receiver_optical_to_arc_needs_withdrawal(ps, &output) {
+                    Some(("sound output switched from optical to ARC", None, false))
+                } else if !plx_os::tv::sound::arc_output(&output)
                     && (crate::route::receiver_plan(ps).declares_hbr_carrier()
                         || crate::route::receiver_hbr_admitted(ps))
                 {
@@ -636,6 +638,7 @@ fn maybe_withdraw_receiver(
     } else {
         None
     };
+    let pending_downgrade = crate::route::receiver_downgrade_pending(ps);
 
     // Priority: existing full withdrawal > watch full withdrawal > demux/load receiver fault >
     // watch ARC->optical downgrade > existing pending downgrade.
@@ -6602,6 +6605,168 @@ mod flight_tests {
         assert!(crate::route::flight_outstanding(), "must rebuild via server, never DtsCore on eARC");
         rig.flight.release_answers();
         rig.frames_until("deferred hbr pack refusal landing", |_| !crate::route::flight_outstanding());
+    }
+
+    #[test]
+    fn optical_to_arc_return_during_pending_downgrade_withdraws_not_dts_core() {
+        use plx_os::devcaps::{Caps, ReceiverAdmission};
+        use plx_os::tv::sound::{PollMock, ReceiverOffer, StartMock, WatchSpyGuard};
+        use plx_playback_contract::feed::ReceiverAudioPlan;
+        use plx_plex::plex::session::ReceiverAudio;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        // ARC -> optical during Load enters PendingDowngrade, then returning to external_arc
+        // before Load finishes must escalate to PendingWithdraw and rebuild on the server, never
+        // reloading DtsCore over eARC (#1784).
+        let mut rig = Rig::direct(150);
+        let spy = WatchSpyGuard::install(
+            StartMock::Active("external_arc"),
+            PollMock::Active("external_optical"),
+        );
+        let tok = plx_os::tv::sound::next_watch_token();
+        assert_eq!(
+            plx_os::tv::sound::start_watch(tok),
+            plx_os::tv::sound::WatchStart::Active("external_arc".into())
+        );
+        let start_caps = Arc::new(Caps::assumed());
+        rig.flight.begin_attempt(&rig.ps);
+        FlightRig::plan_on(&mut rig.ps, start_caps);
+        FlightRig::declare_audio(&mut rig.ps, "dca", 8);
+        crate::route::set_carried_audio_for_test(
+            &mut rig.ps,
+            crate::route::CarriedAudio {
+                sid: 53,
+                ordinal: 0,
+                codec: "dca".into(),
+                channels: 8,
+                can_normalize_loudness: false,
+                immersive: false,
+                sample_rate: 48_000,
+                bit_depth: 0,
+                dts_extension: true,
+            },
+        );
+        crate::route::set_receiver_state_for_test(
+            &mut rig.ps,
+            crate::route::receiver::ReceiverState::Planned {
+                plan: ReceiverAudioPlan::HbrDts { output: "external_arc".into() },
+                output: "external_arc".into(),
+                pref: ReceiverAudio::Hbr,
+                offer: ReceiverOffer::DtsCoreAndHbr,
+                hbr_admitted: true,
+                watch_token: Some(tok),
+            },
+        );
+
+        struct ReleaseOnDrop(Arc<AtomicBool>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let release_load = Arc::new(AtomicBool::new(false));
+        let _release_guard = ReleaseOnDrop(Arc::clone(&release_load));
+        let release_worker = Arc::clone(&release_load);
+        {
+            let mut eng = rig.pa.engine().expect("live engine");
+            eng.stage = plx_play_feed::shared::Stage::Loading;
+            eng.load_th = Some(std::thread::spawn(move || {
+                while !release_worker.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }));
+        }
+
+        // Frame 1: ARC -> optical enters PendingDowngrade.
+        rig.frame();
+        assert!(crate::route::receiver_downgrade_pending(&rig.ps).is_some());
+        assert_eq!(spy.counts(), (1, 0));
+
+        // Frame 2: optical -> external_arc while Load is still running escalates to PendingWithdraw.
+        spy.set_poll(PollMock::Active("external_arc"));
+        rig.frame();
+        spy.set_poll(PollMock::Unchanged);
+        assert!(crate::route::receiver_downgrade_pending(&rig.ps).is_none());
+        assert!(crate::route::receiver_withdrawal_pending(&rig.ps).is_some());
+        assert_eq!(spy.counts(), (1, 1));
+        assert_eq!(rig.ps.attempt_caps().receiver, ReceiverAdmission::NONE);
+
+        // Once Load finishes, rebuilds on the server instead of reloading DtsCore over eARC.
+        rig.flight.hold_answers();
+        release_load.store(true, Ordering::Release);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !rig.pa.engine().unwrap().load_th.as_ref().unwrap().is_finished() {
+            assert!(std::time::Instant::now() < deadline, "blocked load_th did not finish");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        rig.frame();
+        assert_eq!(crate::route::receiver_plan(&rig.ps), ReceiverAudioPlan::Standard);
+        assert!(crate::route::flight_outstanding(), "must rebuild on server, never DtsCore on eARC");
+        rig.flight.release_answers();
+        rig.frames_until("pending downgrade return-to-arc landing", |_| !crate::route::flight_outstanding());
+    }
+
+    #[test]
+    fn optical_to_arc_switch_after_hbr_downgrade_withdraws_not_dts_core() {
+        use plx_os::devcaps::{Caps, ReceiverAdmission};
+        use plx_os::tv::sound::{PollMock, ReceiverOffer, StartMock, WatchSpyGuard};
+        use plx_playback_contract::feed::ReceiverAudioPlan;
+        use plx_plex::plex::session::ReceiverAudio;
+
+        // After landing in optical DtsCore under High-bitrate eARC, switching output back to
+        // external_arc must withdraw instead of rewriting DtsCore onto eARC (#1784).
+        let mut rig = Rig::direct(150);
+        let spy = WatchSpyGuard::install(
+            StartMock::Active("external_optical"),
+            PollMock::Active("external_arc"),
+        );
+        let tok = plx_os::tv::sound::next_watch_token();
+        assert_eq!(
+            plx_os::tv::sound::start_watch(tok),
+            plx_os::tv::sound::WatchStart::Active("external_optical".into())
+        );
+        let start_caps = std::sync::Arc::new(Caps::assumed());
+        rig.flight.begin_attempt(&rig.ps);
+        FlightRig::plan_on(&mut rig.ps, start_caps);
+        FlightRig::declare_audio(&mut rig.ps, "dca", 8);
+        crate::route::set_carried_audio_for_test(
+            &mut rig.ps,
+            crate::route::CarriedAudio {
+                sid: 54,
+                ordinal: 0,
+                codec: "dca".into(),
+                channels: 8,
+                can_normalize_loudness: false,
+                immersive: false,
+                sample_rate: 48_000,
+                bit_depth: 0,
+                dts_extension: true,
+            },
+        );
+        crate::route::set_receiver_state_for_test(
+            &mut rig.ps,
+            crate::route::receiver::ReceiverState::Planned {
+                plan: ReceiverAudioPlan::DtsCore { output: "external_optical".into() },
+                output: "external_optical".into(),
+                pref: ReceiverAudio::Hbr,
+                offer: ReceiverOffer::DtsCoreAndHbr,
+                hbr_admitted: false,
+                watch_token: Some(tok),
+            },
+        );
+
+        rig.flight.hold_answers();
+        rig.frame();
+
+        assert_eq!(crate::route::receiver_plan(&rig.ps), ReceiverAudioPlan::Standard);
+        assert_eq!(rig.ps.attempt_caps().receiver, ReceiverAdmission::NONE);
+        assert!(!crate::route::receiver_watch_active(&rig.ps));
+        assert_eq!(spy.counts(), (1, 1));
+        assert!(crate::route::flight_outstanding(), "must withdraw instead of moving DtsCore onto eARC");
+        rig.flight.release_answers();
+        rig.frames_until("optical-to-arc withdrawal landing", |_| !crate::route::flight_outstanding());
     }
 }
 

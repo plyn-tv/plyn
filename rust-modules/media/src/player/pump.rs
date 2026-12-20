@@ -640,8 +640,14 @@ fn maybe_withdraw_receiver(
     };
     let pending_downgrade = crate::route::receiver_downgrade_pending(ps);
 
-    // Priority: existing full withdrawal > watch full withdrawal > demux/load receiver fault >
+    // Priority: existing full withdrawal > watch full withdrawal > demux/load receiver fault
+    // (preserving any pending or same-frame ARC -> optical downgrade target) >
     // watch ARC->optical downgrade > existing pending downgrade.
+    let optical_downgrade_target = watch_trigger
+        .as_ref()
+        .filter(|(_, _, allow)| *allow)
+        .and_then(|(_, out, _)| out.clone())
+        .or_else(|| pending_downgrade.as_ref().map(|(_, out)| out.clone()));
     let trigger: Option<(&'static str, Option<String>, bool)> = if let Some(reason) = pending_why {
         Some((reason, None, false))
     } else if matches!(watch_trigger, Some((_, _, false))) {
@@ -652,19 +658,22 @@ fn maybe_withdraw_receiver(
                 plx_playback_contract::demux::DemuxFault::ReceiverPackRefused,
             )
         {
-            Some(("demuxer refused receiver passthrough packing", None, false))
+            let allow = optical_downgrade_target.is_some();
+            Some(("demuxer refused receiver passthrough packing", optical_downgrade_target, allow))
         } else if latch
             == super::demux_session::demux_exit_latch(
                 plx_playback_contract::demux::DemuxFault::ReceiverLeaseRefused,
             )
         {
-            Some(("HBR earc_route lease refused", None, false))
+            let allow = optical_downgrade_target.is_some();
+            Some(("HBR earc_route lease refused", optical_downgrade_target, allow))
         } else if latch
             == super::demux_session::demux_exit_latch(
                 plx_playback_contract::demux::DemuxFault::ReceiverSeamUnavailable,
             )
         {
-            Some(("KADP_AUDIO_FeedRenderer seam unavailable", None, false))
+            let allow = optical_downgrade_target.is_some();
+            Some(("KADP_AUDIO_FeedRenderer seam unavailable", optical_downgrade_target, allow))
         } else {
             watch_trigger.or_else(|| {
                 pending_downgrade.map(|(reason, out)| (reason, Some(out), true))
@@ -6767,6 +6776,114 @@ mod flight_tests {
         assert!(crate::route::flight_outstanding(), "must withdraw instead of moving DtsCore onto eARC");
         rig.flight.release_answers();
         rig.frames_until("optical-to-arc withdrawal landing", |_| !crate::route::flight_outstanding());
+    }
+
+    #[test]
+    fn pending_optical_downgrade_survives_hbr_lease_refusal_during_load() {
+        use plx_os::devcaps::{Caps, ReceiverAdmission};
+        use plx_os::tv::sound::{PollMock, ReceiverOffer, StartMock, WatchSpyGuard};
+        use plx_playback_contract::demux::DemuxFault;
+        use plx_playback_contract::feed::ReceiverAudioPlan;
+        use plx_plex::plex::session::ReceiverAudio;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        // ARC -> optical enters PendingDowngrade while Load is running; if the in-flight HBR Load
+        // then latches ReceiverLeaseRefused before finishing, the pending optical DtsCore target
+        // must be preserved instead of dropping to a server conversion.
+        let mut rig = Rig::direct(150);
+        let spy = WatchSpyGuard::install(
+            StartMock::Active("external_arc"),
+            PollMock::Active("external_optical"),
+        );
+        let tok = plx_os::tv::sound::next_watch_token();
+        assert_eq!(
+            plx_os::tv::sound::start_watch(tok),
+            plx_os::tv::sound::WatchStart::Active("external_arc".into())
+        );
+        let start_caps = Arc::new(Caps::assumed());
+        rig.flight.begin_attempt(&rig.ps);
+        FlightRig::plan_on(&mut rig.ps, start_caps);
+        FlightRig::declare_audio(&mut rig.ps, "dca", 8);
+        crate::route::set_carried_audio_for_test(
+            &mut rig.ps,
+            crate::route::CarriedAudio {
+                sid: 55,
+                ordinal: 0,
+                codec: "dca".into(),
+                channels: 8,
+                can_normalize_loudness: false,
+                immersive: false,
+                sample_rate: 48_000,
+                bit_depth: 0,
+                dts_extension: true,
+            },
+        );
+        crate::route::set_receiver_state_for_test(
+            &mut rig.ps,
+            crate::route::receiver::ReceiverState::Planned {
+                plan: ReceiverAudioPlan::HbrDts { output: "external_arc".into() },
+                output: "external_arc".into(),
+                pref: ReceiverAudio::Hbr,
+                offer: ReceiverOffer::DtsCoreAndHbr,
+                hbr_admitted: true,
+                watch_token: Some(tok),
+            },
+        );
+
+        struct ReleaseOnDrop(Arc<AtomicBool>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let release_load = Arc::new(AtomicBool::new(false));
+        let _release_guard = ReleaseOnDrop(Arc::clone(&release_load));
+        let release_worker = Arc::clone(&release_load);
+        {
+            let mut eng = rig.pa.engine().expect("live engine");
+            eng.stage = plx_play_feed::shared::Stage::Loading;
+            eng.load_th = Some(std::thread::spawn(move || {
+                while !release_worker.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }));
+        }
+
+        // Frame 1: ARC -> optical enters PendingDowngrade.
+        rig.frame();
+        spy.set_poll(PollMock::Unchanged);
+        assert!(crate::route::receiver_downgrade_pending(&rig.ps).is_some());
+
+        // Frame 2: In-flight HBR Load fails to acquire the eARC lease (no longer needed on optical).
+        FEED_SHARED.fail_demux_latch(crate::player::demux_session::demux_exit_latch(
+            DemuxFault::ReceiverLeaseRefused,
+        ));
+        FEED_SHARED.demux_failed.store(true, Ordering::Release);
+        rig.frame();
+        assert!(crate::route::receiver_downgrade_pending(&rig.ps).is_some());
+        assert!(crate::route::receiver_withdrawal_pending(&rig.ps).is_none());
+        assert_eq!(spy.counts(), (1, 0), "watch stays active for optical DtsCore");
+
+        // Once Load finishes, downgrades locally to DtsCore on optical rather than server rebuild.
+        release_load.store(true, Ordering::Release);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !rig.pa.engine().unwrap().load_th.as_ref().unwrap().is_finished() {
+            assert!(std::time::Instant::now() < deadline, "blocked load_th did not finish");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        rig.frame();
+        assert_eq!(
+            crate::route::receiver_plan(&rig.ps),
+            ReceiverAudioPlan::DtsCore { output: "external_optical".into() }
+        );
+        assert_eq!(
+            rig.ps.attempt_caps().receiver,
+            ReceiverAdmission { dts_core: true, hbr: false }
+        );
+        assert_eq!(spy.counts(), (1, 0), "downgrade keeps sound-output watch alive");
+        assert!(!crate::route::flight_outstanding(), "downgrade reloads locally, not via server");
     }
 }
 

@@ -1885,11 +1885,12 @@ pub extern "C" fn read_cb(op: *mut c_void, dst: *mut u8, n: c_int) -> c_int {
                         owner: BlockingDeadlineOwner::Reserve,
                     })
                 });
-            // A direct-play socket read has no other clock, so a server that stops sending without
-            // closing would block it forever. Silence this long is answered like a cut: a reopen.
-            // Sized bodies only: a progressive transcode (`start.mkv`) has no length, may be
-            // silent that long while the PMS catches up, and cannot be reopened at a byte (its
-            // restart would answer 200 from the head). It keeps the pre-heal behaviour.
+            // A direct-play read (HTTP socket or HTTPS curl) has no acquisition clock, so a server
+            // that stops sending without closing would stall until teardown or libcurl's low-speed
+            // timeout. Silence this long is answered like a cut: a reopen. Sized bodies only: a
+            // progressive transcode (`start.mkv`) has no length, may be silent that long while PMS
+            // catches up, and cannot be reopened at a byte (its restart would answer 200 from the
+            // head). It keeps the pre-heal behaviour.
             let direct_play = s.acquisition.is_none();
             let silence_deadline = (s.may_heal_at_offset() && blocking_deadline.is_none()).then(|| std::time::Instant::now() + s.body_silence);
             let live_deadline = blocking_deadline.map(|deadline| deadline.at).or(silence_deadline);
@@ -1981,16 +1982,19 @@ pub extern "C" fn read_cb(op: *mut c_void, dst: *mut u8, n: c_int) -> c_int {
                 continue;
             }
             if r < 0 {
-                // A server that drops the connection mid-body (a PMS that reaps the socket while
-                // the viewer is paused, a reset from the LAN) is answered by reopening at the byte
-                // we stopped at. libavformat only heals through `seek_cb` when the demuxer itself
-                // seeks; a plain read failure reaches `av_read_frame` as EIO and ends the session,
-                // which is how pausing for the subtitle menu stopped playback on a webOS 3.4 set.
-                // Stall timeouts (rc=28) stay with the stall guard; only cut transfers heal here.
-                // Direct play only: an HLS segment read carries an acquisition runtime whose
-                // checkpoint and deadlines bound the transfer, but `cs.seek` reopens through
-                // `start()` with neither, and a failed segment is the HLS retry policy's to answer.
-                // The plaintext socket heals sized bodies only (see the silence deadline above).
+                // A server that drops or stalls the connection mid-body (a PMS that reaps the
+                // socket while the viewer is paused, a reset from the LAN, or a silence/low-speed
+                // timeout) is answered by reopening at the byte we stopped at. libavformat only
+                // heals through `seek_cb` when the demuxer itself seeks; a plain read failure
+                // reaches `av_read_frame` as EIO and ends the session, which is how pausing for
+                // the subtitle menu stopped playback on a webOS 3.4 set.
+                //
+                // Sized direct-play streams only (`may_heal_at_offset`, covering both `Src::Socket`
+                // and `Src::Curl`, including curl timeout `rc=28` within `BODY_HEAL_ATTEMPTS`):
+                // an HLS segment read carries an acquisition runtime (`acquisition.is_some()`), so
+                // `may_heal_at_offset` excludes it and its stalls/timeouts stay with the HLS stall
+                // guard and retry policy rather than reopening through `seek_cb`. Unsized
+                // progressive transcodes (`size <= 0`) are excluded as well.
                 if s.may_heal_at_offset() {
                     if s.heal.take(s.off) && heal_at_offset(s) {
                         continue;

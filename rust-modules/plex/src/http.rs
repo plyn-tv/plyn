@@ -348,6 +348,20 @@ pub fn request_bulk_bounded(
     max_body: usize,
     pin: Option<&ResolvePin>,
 ) -> Option<Reply> {
+    request_bulk_bounded_outcome(origin, path, method, headers, max_body, pin).response()
+}
+
+/// [`request_bulk_bounded`] preserving [`RequestOutcome`] so callers can tell a local body-limit
+/// abort (`RequestFailure::too_large()`) apart from a transient transport failure.
+#[track_caller]
+pub fn request_bulk_bounded_outcome(
+    origin: &Origin,
+    path: &str,
+    method: Method,
+    headers: &[&str],
+    max_body: usize,
+    pin: Option<&ResolvePin>,
+) -> RequestOutcome {
     request_with(
         origin,
         path,
@@ -359,7 +373,6 @@ pub fn request_bulk_bounded(
         None,
         pin,
     )
-    .response()
 }
 
 /// A small control-plane request inside an already-running transaction reserve. Plaintext composes

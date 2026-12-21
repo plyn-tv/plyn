@@ -2253,57 +2253,58 @@ pub fn load_audio_with_receiver(
 
 
 
+/// Build a streamed BUFFERSTREAM Load payload through the shared [`crate::build_av_payload`].
+///
+/// `crate::build_av_payload` lives in `play-feed/src/lib.rs`, which is certificate-pinned in
+/// `ci/proofs/serde-json-immutable.json`. Rather than copying any video-building rules (codec,
+/// sink envelope, source frame-rate rational, `adaptiveResolution`, `DolbyHdrInfo`), a video-only
+/// Load (`audio == None`) delegates straight to `crate::build_av_payload` with audio facts cleared
+/// and then strips only the four audio-lane fields that distinguish [`crate::PAYLOAD_V`] from
+/// [`crate::PAYLOAD_AV`].
+pub fn build_stream_payload_from_facts(
+    facts: &crate::PayloadFacts, video: &str, audio: Option<&str>, env: crate::SinkEnvelope,
+    rate: i32, options: crate::PayloadOptions,
+) -> String {
+    let video_only;
+    let (facts, audio_name) = match audio {
+        Some(ac) => (facts, ac),
+        None => {
+            video_only = crate::PayloadFacts {
+                pcm: None,
+                receiver: plx_playback_contract::feed::ReceiverAudioPlan::Standard,
+                max_raster: facts.max_raster,
+                fps: facts.fps,
+                dv: facts.dv,
+                immersive: false,
+                force_direct_play: facts.force_direct_play,
+            };
+            (&video_only, "")
+        }
+    };
+    let built = crate::build_av_payload(facts, video, audio_name, env, rate, options);
+    for line in built.notices {
+        plx_base::eventlog::log(&line);
+    }
+    if audio.is_some() {
+        built.json
+    } else {
+        built
+            .json
+            .replace(r#","audio":"""#, "")
+            .replace(
+                r#""srcBufferLevelAudio":{"minimum":1,"maximum":1048576}"#,
+                r#""srcBufferLevelAudio":{"minimum":1,"maximum":32768}"#,
+            )
+            .replace(r#""needAudio":true"#, r#""needAudio":false"#)
+            .replace(r#""lowDelayMode":false"#, r#""lowDelayMode":true"#)
+    }
+}
+
 pub fn build_av_payload_from_facts(
     facts: &crate::PayloadFacts, video: &str, audio: &str, env: crate::SinkEnvelope, rate: i32,
     options: crate::PayloadOptions,
 ) -> String {
-    let built = crate::build_av_payload(
-        facts, video, audio, env, rate, options,
-    );
-    for line in built.notices {
-        plx_base::eventlog::log(&line);
-    }
-    built.json
-}
-
-/// Build a streamed video-only BUFFERSTREAM Load payload from [`crate::PAYLOAD_V`] (`needAudio:false`,
-/// no `codec.audio`), applying the same video codec, sink envelope, source frame-rate rational,
-/// `adaptiveResolution`, and `DolbyHdrInfo` substitutions as [`crate::build_av_payload`].
-pub fn build_video_only_payload_from_facts(
-    facts: &crate::PayloadFacts, video: &str, env: crate::SinkEnvelope, rate: i32,
-    options: crate::PayloadOptions,
-) -> String {
-    let mut p = crate::PAYLOAD_V
-        .replace(r#""video":"H264""#, &format!(r#""video":"{video}""#))
-        .replace(r#""maxWidth":1920"#, &format!(r#""maxWidth":{}"#, env.w))
-        .replace(r#""maxHeight":1080"#, &format!(r#""maxHeight":{}"#, env.h))
-        .replace(
-            r#""maxFrameRate":30"#,
-            &format!(r#""maxFrameRate":{}"#, env.fps),
-        );
-    if options.with_fps {
-        if let Some((num, den)) = crate::fed_fps_rational(facts.fps, rate) {
-            p = p
-                .replace(
-                    r#""seperatedPTS":true}"#,
-                    &format!(r#""seperatedPTS":true,"videoFpsValue":{num},"videoFpsScale":{den}}}"#),
-                )
-                .replace(
-                    r#""audioOnly":false"#,
-                    r#""audioOnly":false,"adaptiveResolution":true"#,
-                );
-            plx_base::eventlog::log(&format!(
-                "esInfo: videoFps {num}/{den} + adaptiveResolution (src {:.3})",
-                facts.fps
-            ));
-        }
-    }
-    let (json, dv_notice) =
-        crate::with_dolby_hdr_info(&p, video, facts.dv, options.suppress_dv_node);
-    if let Some(line) = dv_notice {
-        plx_base::eventlog::log(&line);
-    }
-    json
+    build_stream_payload_from_facts(facts, video, Some(audio), env, rate, options)
 }
 
 
@@ -2448,9 +2449,10 @@ pub fn prepare_native_open(
         if no_audio {
             shared.dg_load_a.store(0, Ordering::Relaxed);
             sink_env = sink_envelope_now(&open.feed_payload, lv, session_rate);
-            stream_payload = build_video_only_payload_from_facts(
+            stream_payload = build_stream_payload_from_facts(
                 &open.feed_payload,
                 lv.payload_name(),
+                None,
                 sink_env,
                 session_rate,
                 open.payload_options,
@@ -2543,7 +2545,7 @@ pub fn prepare_native_open(
             // path and is false here for every streamed HEVC playback (device-measured 2026-09-03:
             // three HEVC cells declared FHD before this read the right flag).
             sink_env = sink_envelope_now(&open.feed_payload, lv, session_rate);
-            let av = build_av_payload_from_facts(&open.feed_payload, lv.payload_name(), ac, sink_env, session_rate, open.payload_options);
+            let av = build_stream_payload_from_facts(&open.feed_payload, lv.payload_name(), Some(ac), sink_env, session_rate, open.payload_options);
             stream_payload = if ac == "OPUS" {
                 let channels = open.audio_channels;
                 let Some(p) = crate::with_opus_info(&av, channels) else {
@@ -3442,6 +3444,30 @@ mod receiver_open_tests {
         assert_eq!(es_info["videoFpsValue"], 50);
         assert_eq!(es_info["videoFpsScale"], 1);
         assert_eq!(TEST_SHARED.dg_load_a.load(Ordering::Relaxed), 0);
+
+        // With default H.264 1080p30 static envelope and no fps/dv facts, the shared builder's
+        // video-only output matches firmware-verified `PAYLOAD_V` byte-for-byte.
+        let baseline_facts = crate::PayloadFacts {
+            pcm: None,
+            receiver: plx_playback_contract::feed::ReceiverAudioPlan::Standard,
+            max_raster: (1920, 1080),
+            fps: 0.0,
+            dv: None,
+            immersive: false,
+            force_direct_play: false,
+        };
+        assert_eq!(
+            build_stream_payload_from_facts(
+                &baseline_facts,
+                "H264",
+                None,
+                crate::static_envelope(crate::LoadVideo::H264),
+                crate::shared::RATE_NORMAL,
+                crate::PayloadOptions { with_fps: true, suppress_dv_node: false },
+            ),
+            crate::PAYLOAD_V,
+            "video-only builder must match static PAYLOAD_V byte-for-byte at the 1080p30 baseline"
+        );
         assert!(!crate::ff::FEED_AUDIO.load(Ordering::Relaxed));
         assert_eq!(crate::ff::pcm_out(), None, "stale PCM config must not leak into video-only open");
 

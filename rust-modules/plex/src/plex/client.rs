@@ -831,11 +831,12 @@ impl Client {
         // token, and this path already ends in one.
         let owned = self.pms_headers(&[]);
         let headers: Vec<&str> = owned.iter().map(String::as_str).collect();
-        match http::request_bulk(
+        match http::request_bulk_bounded(
             &self.origin,
             path_with_token,
             Method::Get,
             &headers,
+            http::MAX_ART_BODY_BYTES,
             self.resolve_pin.as_ref(),
         ) {
             Some(r) if r.ok() => ArtFetch::Bytes(r.body),

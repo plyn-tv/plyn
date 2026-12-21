@@ -383,6 +383,8 @@ pub struct DocumentPage {
 /// is its place in [`Page::ALL`].
 const WHICH_ABOUT: u8 = 0xff;
 const WHICH_CONTRIBUTE: u8 = 0xfe;
+/// The About page's own heading uses the stylized brand mark while the Settings row keeps the ASCII launcher name via `settings.about.title`.
+const ABOUT_TITLE: &str = "Płyń";
 
 struct DocState {
     which: u8,
@@ -447,7 +449,7 @@ impl DocumentPage {
             entry,
             reader: DocumentReader::new(),
             crumb: plx_os::i18n::msg::settings_title(),
-            title: plx_os::i18n::msg::settings_about_title(),
+            title: ABOUT_TITLE,
             subtitle: plx_os::i18n::msg::settings_about_subtitle(),
             body: Cow::Borrowed(&ABOUT),
             qr: None,
@@ -1392,7 +1394,7 @@ mod tests {
             let _guard = language_on_this_thread_for_test(language);
             let tag = language.tag();
             for page in Page::ALL.into_iter().map(|p| (p.title(), p.subtitle())).chain([(
-                plx_os::i18n::msg::settings_about_title(), plx_os::i18n::msg::settings_about_subtitle())])
+                ABOUT_TITLE, plx_os::i18n::msg::settings_about_subtitle())])
             {
                 let (title, subtitle) = page;
                 let h = layout.title_view(title).with_measure(&ShippedMeasure).measure_h(layout.narrative.w);
@@ -1443,5 +1445,27 @@ mod tests {
             }
         }
         assert!(out.is_empty(), "{}", out.join("\n"));
+    }
+
+    #[test]
+    fn about_page_uses_plyn_while_settings_row_keeps_ascii() {
+        use plx_os::i18n::{language_on_this_thread_for_test, SHIPPED};
+        let _serial = plx_base::testlock::serial();
+        for language in SHIPPED {
+            let _guard = language_on_this_thread_for_test(language);
+            let tag = language.tag();
+            let row_title = plx_os::i18n::msg::settings_about_title();
+            if matches!(tag, "pl" | "be") {
+                assert!(row_title.contains("Płyń"), "{tag} settings.about.title should use Płyń: {row_title:?}");
+                assert!(!row_title.contains("Plyn"), "{tag} settings.about.title should not use Plyn: {row_title:?}");
+            } else {
+                assert!(row_title.contains("Plyn"), "{tag} settings.about.title should keep Plyn: {row_title:?}");
+                assert!(!row_title.contains("Płyń"), "{tag} settings.about.title should not use Płyń: {row_title:?}");
+            }
+            let page = DocumentPage::about(EntryId(0));
+            assert_eq!(page.title, "Płyń", "{tag} About page title should be Płyń");
+            let body = plx_os::i18n::msg::settings_about_body("abc1234", "1.0.0");
+            assert!(body.contains("Płyń"), "{tag} settings.about.body should use Płyń: {body:?}");
+        }
     }
 }

@@ -485,12 +485,14 @@ mod tests {
         unsafe { *addr_of_mut!(WIN) = before };
     }
 
-    /// Minimal `Shell` spy that captures `has_focus()` at the exact moment `show_keyboard` runs,
-    /// proving that focus acquisition happens BEFORE `SDL_StartTextInput`.
+    /// Minimal `Shell` spy that captures the number of `set_window_input_focus` calls and
+    /// `has_focus()` at the exact moment `show_keyboard` runs, proving call order directly without
+    /// assuming that SDL synchronously sets `SDL_WINDOW_INPUT_FOCUS`.
     struct FocusOrderShell {
         inner: crate::app::platform::KeyboardShell,
         shows: std::sync::atomic::AtomicUsize,
         hides: std::sync::atomic::AtomicUsize,
+        focus_calls_at_show: std::sync::Mutex<Vec<usize>>,
         focus_at_show: std::sync::Mutex<Vec<Option<bool>>>,
     }
 
@@ -500,6 +502,7 @@ mod tests {
                 inner: crate::app::platform::KeyboardShell::default(),
                 shows: std::sync::atomic::AtomicUsize::new(0),
                 hides: std::sync::atomic::AtomicUsize::new(0),
+                focus_calls_at_show: std::sync::Mutex::new(Vec::new()),
                 focus_at_show: std::sync::Mutex::new(Vec::new()),
             }
         }
@@ -547,6 +550,10 @@ mod tests {
         }
         fn show_keyboard(&self) {
             self.shows.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.focus_calls_at_show
+                .lock()
+                .unwrap()
+                .push(plx_shell_sdl::text::FocusStubGuard::current_focus_calls());
             self.focus_at_show.lock().unwrap().push(has_focus());
         }
         fn hide_keyboard(&self) {
@@ -554,37 +561,52 @@ mod tests {
         }
     }
 
-    /// **Trap 2 regression:** on webOS TVs without a physical keyboard, Wayland never sends
-    /// `keyboard-enter`, so `SDL_WINDOW_INPUT_FOCUS` is clear (`focus=0`) when `start` runs.
-    /// `start` must request input focus via `SDL_SetWindowInputFocus` BEFORE `show_keyboard`, so
-    /// the window holds `SDL_WINDOW_INPUT_FOCUS` when `SDL_StartTextInput` executes.
+    /// **Trap 2 call-order regression:** when `SDL_WINDOW_INPUT_FOCUS` is clear (`focus=0`),
+    /// `start` must invoke `SDL_SetWindowInputFocus(win)` BEFORE `show_keyboard`, whether SDL
+    /// updates `SDL_WINDOW_INPUT_FOCUS` synchronously or leaves it clear (e.g. pending Wayland
+    /// dispatch inside `show_keyboard`).
+    ///
+    /// Scope: this host test uses `FocusStubGuard` and proves call order, window-handle forwarding,
+    /// and post-call flag re-reading. Whether LG's Wayland driver on a keyboardless TV actually
+    /// grants focus and raises the IME panel requires on-device verification.
     #[test]
-    fn start_acquires_window_input_focus_before_show_keyboard_when_focus_is_clear() {
+    fn start_requests_window_input_focus_before_show_keyboard_when_focus_is_clear() {
         use std::sync::atomic::Ordering::Relaxed;
         let _g = BUF.lock().unwrap_or_else(|e| e.into_inner());
         let before_win = unsafe { *addr_of!(WIN) };
         let fake_win = 0x1234usize as *mut c_void;
-        let stub = plx_shell_sdl::text::FocusStubGuard::new(0, Some(0), true);
-        let shell = FocusOrderShell::new();
 
-        unsafe {
-            *addr_of_mut!(WIN) = fake_win;
-            *addr_of_mut!(STARTED) = false;
+        // Exercise both cases: SDL returns 0 without synchronously setting the flag (no assumption
+        // that SDL grants focus immediately), and SDL returns 0 while setting SDL_WINDOW_INPUT_FOCUS.
+        for grant_synchronously in [false, true] {
+            let stub = plx_shell_sdl::text::FocusStubGuard::new(0, Some(0), grant_synchronously);
+            let shell = FocusOrderShell::new();
+
+            unsafe {
+                *addr_of_mut!(WIN) = fake_win;
+                *addr_of_mut!(STARTED) = false;
+            }
+            assert_eq!(has_focus(), Some(false));
+
+            start(&shell);
+
+            assert_eq!(stub.focus_calls(), 1, "must request input focus when focus=0");
+            assert_eq!(stub.last_focus_window(), fake_win);
+            assert_eq!(shell.shows.load(Relaxed), 1);
+            assert_eq!(
+                *shell.focus_calls_at_show.lock().unwrap(),
+                vec![1],
+                "SDL_SetWindowInputFocus must be invoked before show_keyboard"
+            );
+            assert_eq!(
+                *shell.focus_at_show.lock().unwrap(),
+                vec![Some(grant_synchronously)],
+                "has_focus() must reflect the post-request window flags"
+            );
+
+            stop(&shell);
         }
-        assert_eq!(has_focus(), Some(false));
 
-        start(&shell);
-
-        assert_eq!(stub.focus_calls(), 1, "must request input focus when focus=0");
-        assert_eq!(stub.last_focus_window(), fake_win);
-        assert_eq!(shell.shows.load(Relaxed), 1);
-        assert_eq!(
-            *shell.focus_at_show.lock().unwrap(),
-            vec![Some(true)],
-            "window must already have SDL_WINDOW_INPUT_FOCUS when show_keyboard runs"
-        );
-
-        stop(&shell);
         unsafe { *addr_of_mut!(WIN) = before_win };
     }
 
@@ -610,6 +632,7 @@ mod tests {
 
         assert_eq!(stub.focus_calls(), 0, "already focused; no focus request needed");
         assert_eq!(shell.shows.load(Relaxed), 1);
+        assert_eq!(*shell.focus_calls_at_show.lock().unwrap(), vec![0]);
         assert_eq!(*shell.focus_at_show.lock().unwrap(), vec![Some(true)]);
 
         stop(&shell);
@@ -637,11 +660,13 @@ mod tests {
             start(&shell);
             assert_eq!(stub.focus_calls(), 0);
             assert_eq!(shell.shows.load(Relaxed), 1);
+            assert_eq!(*shell.focus_calls_at_show.lock().unwrap(), vec![0]);
             assert_eq!(*shell.focus_at_show.lock().unwrap(), vec![None]);
             stop(&shell);
         }
 
-        // Missing symbol (webOS < 4.4.2) and SDL error (-1): still invokes show_keyboard.
+        // Missing symbol (webOS < 4.4.2) and SDL error (-1): still invokes show_keyboard after the
+        // focus attempt.
         for focus_result in [None, Some(-1)] {
             let stub = plx_shell_sdl::text::FocusStubGuard::new(0, focus_result, false);
             let shell = FocusOrderShell::new();
@@ -652,6 +677,7 @@ mod tests {
             start(&shell);
             assert_eq!(stub.focus_calls(), 1);
             assert_eq!(shell.shows.load(Relaxed), 1);
+            assert_eq!(*shell.focus_calls_at_show.lock().unwrap(), vec![1]);
             assert_eq!(*shell.focus_at_show.lock().unwrap(), vec![Some(false)]);
             stop(&shell);
         }

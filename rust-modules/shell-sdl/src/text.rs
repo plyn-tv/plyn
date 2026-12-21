@@ -159,6 +159,11 @@ impl FocusStubGuard {
     }
 
     pub fn focus_calls(&self) -> usize {
+        Self::current_focus_calls()
+    }
+
+    /// Number of `set_window_input_focus` calls recorded on the current thread so far.
+    pub fn current_focus_calls() -> usize {
         host_test_sdl::STATE.with(|s| s.borrow().focus_calls)
     }
 

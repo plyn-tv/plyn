@@ -2266,6 +2266,46 @@ pub fn build_av_payload_from_facts(
     built.json
 }
 
+/// Build a streamed video-only BUFFERSTREAM Load payload from [`crate::PAYLOAD_V`] (`needAudio:false`,
+/// no `codec.audio`), applying the same video codec, sink envelope, source frame-rate rational,
+/// `adaptiveResolution`, and `DolbyHdrInfo` substitutions as [`crate::build_av_payload`].
+pub fn build_video_only_payload_from_facts(
+    facts: &crate::PayloadFacts, video: &str, env: crate::SinkEnvelope, rate: i32,
+    options: crate::PayloadOptions,
+) -> String {
+    let mut p = crate::PAYLOAD_V
+        .replace(r#""video":"H264""#, &format!(r#""video":"{video}""#))
+        .replace(r#""maxWidth":1920"#, &format!(r#""maxWidth":{}"#, env.w))
+        .replace(r#""maxHeight":1080"#, &format!(r#""maxHeight":{}"#, env.h))
+        .replace(
+            r#""maxFrameRate":30"#,
+            &format!(r#""maxFrameRate":{}"#, env.fps),
+        );
+    if options.with_fps {
+        if let Some((num, den)) = crate::fed_fps_rational(facts.fps, rate) {
+            p = p
+                .replace(
+                    r#""seperatedPTS":true}"#,
+                    &format!(r#""seperatedPTS":true,"videoFpsValue":{num},"videoFpsScale":{den}}}"#),
+                )
+                .replace(
+                    r#""audioOnly":false"#,
+                    r#""audioOnly":false,"adaptiveResolution":true"#,
+                );
+            plx_base::eventlog::log(&format!(
+                "esInfo: videoFps {num}/{den} + adaptiveResolution (src {:.3})",
+                facts.fps
+            ));
+        }
+    }
+    let (json, dv_notice) =
+        crate::with_dolby_hdr_info(&p, video, facts.dv, options.suppress_dv_node);
+    if let Some(line) = dv_notice {
+        plx_base::eventlog::log(&line);
+    }
+    json
+}
+
 
 
 /// `"appId":"<this install's id>"` — the payload key, and the anchor `with_window_id` splices onto.
@@ -2407,16 +2447,15 @@ pub fn prepare_native_open(
         shared.dg_load_v.store(lv.diag_code(), Ordering::Relaxed);
         if no_audio {
             shared.dg_load_a.store(0, Ordering::Relaxed);
-            // A static payload declares its own envelope; say so on the `load:` line.
-            sink_env = crate::static_envelope(lv);
-            match lv {
-                crate::LoadVideo::H264 => crate::PAYLOAD_V,
-                crate::LoadVideo::H265 => crate::PAYLOAD_H265,
-                crate::LoadVideo::Av1 | crate::LoadVideo::Vp9 => {
-                    stream_payload = crate::renamed_static_payload(lv);
-                    stream_payload.as_str()
-                }
-            }
+            sink_env = sink_envelope_now(&open.feed_payload, lv, session_rate);
+            stream_payload = build_video_only_payload_from_facts(
+                &open.feed_payload,
+                lv.payload_name(),
+                sink_env,
+                session_rate,
+                open.payload_options,
+            );
+            &stream_payload
         } else {
             // LG's pipeline names E-AC3 "AC3 PLUS" (Dolby Digital Plus), NOT "EAC3" — the
             // wrong string leaves the audio ES unconfigured, and with audioSync the video
@@ -3365,6 +3404,8 @@ mod receiver_open_tests {
         vo_open.receiver = plx_playback_contract::feed::ReceiverAudioPlan::Standard;
         vo_open.feed_payload.pcm = None;
         vo_open.feed_payload.receiver = plx_playback_contract::feed::ReceiverAudioPlan::Standard;
+        vo_open.feed_payload.max_raster = (1920, 1080);
+        vo_open.feed_payload.fps = 50.0;
 
         TEST_SHARED.reset_session();
         let prepared = prepare_native_open(
@@ -3388,9 +3429,18 @@ mod receiver_open_tests {
         let parsed: serde_json::Value = serde_json::from_str(load_json).expect("valid Load JSON");
         let option = &parsed["args"][0]["option"];
         assert_eq!(option["needAudio"], false, "video-only Load must declare needAudio:false");
-        let codec = &option["externalStreamingInfo"]["contents"]["codec"];
+        let contents = &option["externalStreamingInfo"]["contents"];
+        let codec = &contents["codec"];
         assert_eq!(codec["video"], "H264");
         assert!(codec.get("audio").is_none(), "video-only Load must omit codec.audio");
+        let adaptive = &option["adaptiveStreaming"];
+        assert_eq!(adaptive["maxWidth"], 1920);
+        assert_eq!(adaptive["maxHeight"], 1080);
+        assert_eq!(adaptive["maxFrameRate"], 50, "1080p50 video-only stream must keep 50 fps ceiling");
+        assert_eq!(adaptive["adaptiveResolution"], true);
+        let es_info = &contents["esInfo"];
+        assert_eq!(es_info["videoFpsValue"], 50);
+        assert_eq!(es_info["videoFpsScale"], 1);
         assert_eq!(TEST_SHARED.dg_load_a.load(Ordering::Relaxed), 0);
         assert!(!crate::ff::FEED_AUDIO.load(Ordering::Relaxed));
         assert_eq!(crate::ff::pcm_out(), None, "stale PCM config must not leak into video-only open");

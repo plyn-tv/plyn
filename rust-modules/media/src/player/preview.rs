@@ -1163,48 +1163,42 @@ mod tests {
     #[test]
     fn expects_landing_query_is_silent_when_idle() {
         let _serial = plx_base::testlock::serial();
-        reset_for_test();
-        let before = std::fs::read_to_string(plx_base::eventlog::events_log())
-            .unwrap_or_default()
-            .len();
-        assert!(!expects_landing());
-        let after = std::fs::read_to_string(plx_base::eventlog::events_log()).unwrap_or_default();
-        let delta = &after[before.min(after.len())..];
-        assert!(
-            !delta.contains("preview: landing discarded"),
-            "pure expects_landing() query must not log a discarded landing: {delta:?}"
-        );
+        plx_base::eventlog::with_private_log(|| {
+            reset_for_test();
+            assert!(!expects_landing());
+            let log = std::fs::read_to_string(plx_base::eventlog::events_log()).unwrap_or_default();
+            assert!(
+                !log.contains("preview: landing discarded"),
+                "pure expects_landing() query must not log a discarded landing: {log:?}"
+            );
+        });
     }
 
     #[test]
     fn accept_landing_logs_discard_only_when_not_fetching() {
         let _serial = plx_base::testlock::serial();
-        reset_for_test();
-        let before_idle = std::fs::read_to_string(plx_base::eventlog::events_log())
-            .unwrap_or_default()
-            .len();
-        assert!(!accept_landing());
-        let after_idle =
-            std::fs::read_to_string(plx_base::eventlog::events_log()).unwrap_or_default();
-        assert!(
-            after_idle[before_idle.min(after_idle.len())..]
-                .contains("preview: landing discarded phase=Idle"),
-            "unexpected landing must still record the discard diagnostic"
-        );
+        plx_base::eventlog::with_private_log(|| {
+            reset_for_test();
+            assert!(!accept_landing());
+            let after_idle =
+                std::fs::read_to_string(plx_base::eventlog::events_log()).unwrap_or_default();
+            assert!(
+                after_idle.contains("preview: landing discarded phase=Idle"),
+                "unexpected landing must still record the discard diagnostic"
+            );
 
-        set_phase_for_test(Phase::Fetching);
-        let before_fetching = std::fs::read_to_string(plx_base::eventlog::events_log())
-            .unwrap_or_default()
-            .len();
-        assert!(accept_landing());
-        let after_fetching =
-            std::fs::read_to_string(plx_base::eventlog::events_log()).unwrap_or_default();
-        assert!(
-            !after_fetching[before_fetching.min(after_fetching.len())..]
-                .contains("preview: landing discarded"),
-            "accepted Fetching landing must not log a discard"
-        );
-        reset_for_test();
+            set_phase_for_test(Phase::Fetching);
+            let before_fetching = after_idle.len();
+            assert!(accept_landing());
+            let after_fetching =
+                std::fs::read_to_string(plx_base::eventlog::events_log()).unwrap_or_default();
+            assert!(
+                !after_fetching[before_fetching.min(after_fetching.len())..]
+                    .contains("preview: landing discarded"),
+                "accepted Fetching landing must not log a discard"
+            );
+            reset_for_test();
+        });
     }
 
     #[test]

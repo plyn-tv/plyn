@@ -369,18 +369,17 @@ mod tests {
         let pa = PlayerAdapter::new(unsafe { plx_base::task::MainThread::assume() });
         let mut ctl = ThemeMusicController::stub();
 
-        let before = std::fs::read_to_string(plx_base::eventlog::events_log())
-            .unwrap_or_default()
-            .len();
-        for _ in 0..10 {
-            ctl.tick(&d, rig.stores.metadata_view(), &ps, &pa, true);
-        }
-        let after = std::fs::read_to_string(plx_base::eventlog::events_log()).unwrap_or_default();
-        let delta = &after[before.min(after.len())..];
-        assert!(
-            !delta.contains("preview: landing discarded"),
-            "idle theme_music ticks must not log preview discards: {delta:?}"
-        );
+        plx_base::eventlog::with_private_log(|| {
+            for _ in 0..10 {
+                ctl.tick(&d, rig.stores.metadata_view(), &ps, &pa, true);
+            }
+            let log =
+                std::fs::read_to_string(plx_base::eventlog::events_log()).unwrap_or_default();
+            assert!(
+                !log.contains("preview: landing discarded"),
+                "idle theme_music ticks must not log preview discards: {log:?}"
+            );
+        });
         ctl.shutdown();
     }
 }

@@ -323,7 +323,7 @@
    "test": "plxnative_modules::app::bridge::home_retention_tests::home_worker_results_cross_the_addressed_dispatcher_ingest_once"
   }
  ],
- "generated": "2026-12-21T05:43:30Z",
+ "generated": "2026-12-21T07:20:33Z",
  "metrics": [
   {
    "change30_pct": 31.4,
@@ -347,19 +347,19 @@
    "unit": "s"
   },
   {
-   "change30_pct": 16.6,
-   "change7_pct": 4.8,
-   "d30": 415.5,
-   "delta30": 69.0,
-   "delta7": 22.0,
+   "change30_pct": 15.9,
+   "change7_pct": 4.5,
+   "d30": 417.5,
+   "delta30": 66.5,
+   "delta7": 21,
    "group": "ci",
    "id": "pr_wait",
    "kind": "wait",
    "label": "PR CI wait",
-   "n_now": 80,
-   "n_prev": 46,
-   "now": 484.5,
-   "prev7": 462.5,
+   "n_now": 81,
+   "n_prev": 45,
+   "now": 484,
+   "prev7": 463,
    "shown": true,
    "state": "flat",
    "state30": "flat",
@@ -368,10 +368,10 @@
    "unit": "s"
   },
   {
-   "change30_pct": 16.0,
+   "change30_pct": 15.7,
    "change7_pct": 6.5,
-   "d30": 409.5,
-   "delta30": 65.5,
+   "d30": 410.5,
+   "delta30": 64.5,
    "delta7": 29,
    "group": "ci",
    "id": "push_wait",
@@ -496,8 +496,8 @@
   {
    "change30_pct": 13.0,
    "change7_pct": 2.9,
-   "d30": 1159,
-   "delta30": 151.0,
+   "d30": 1159.5,
+   "delta30": 150.5,
    "delta7": 36.5,
    "group": "ci",
    "id": "nightly|ARM build + gates / build + verify",
@@ -515,10 +515,10 @@
    "unit": "s"
   },
   {
-   "change30_pct": 2.8,
+   "change30_pct": 2.5,
    "change7_pct": -6.5,
-   "d30": 399,
-   "delta30": 11,
+   "d30": 400,
+   "delta30": 10,
    "delta7": -28.5,
    "group": "ci",
    "id": "ci|armv7 cross-build and artifact assertions",
@@ -536,10 +536,10 @@
    "unit": "s"
   },
   {
-   "change30_pct": 25.8,
+   "change30_pct": 25.0,
    "change7_pct": 5.0,
-   "d30": 326,
-   "delta30": 84,
+   "d30": 328,
+   "delta30": 82,
    "delta7": 19.5,
    "group": "ci",
    "id": "ci|host unit tests (default features)",
@@ -727,7 +727,7 @@
   {
    "change30_pct": 36.2,
    "change7_pct": -13.2,
-   "d30": 29,
+   "d30": 29.0,
    "delta30": 10.5,
    "delta7": -6.0,
    "group": "ci",
@@ -746,10 +746,10 @@
    "unit": "s"
   },
   {
-   "change30_pct": 34.0,
+   "change30_pct": 31.4,
    "change7_pct": 4.7,
-   "d30": 25,
-   "delta30": 8.5,
+   "d30": 25.5,
+   "delta30": 8.0,
    "delta7": 1.5,
    "group": "ci",
    "id": "nightly|plan today's nightly",

@@ -383,8 +383,6 @@ pub struct DocumentPage {
 /// is its place in [`Page::ALL`].
 const WHICH_ABOUT: u8 = 0xff;
 const WHICH_CONTRIBUTE: u8 = 0xfe;
-/// The About page's own heading uses the stylized brand mark while the Settings row keeps the ASCII launcher name via `settings.about.title`.
-const ABOUT_TITLE: &str = "Płyń";
 
 struct DocState {
     which: u8,
@@ -449,7 +447,7 @@ impl DocumentPage {
             entry,
             reader: DocumentReader::new(),
             crumb: plx_os::i18n::msg::settings_title(),
-            title: ABOUT_TITLE,
+            title: plx_os::i18n::msg::settings_about_heading(),
             subtitle: plx_os::i18n::msg::settings_about_subtitle(),
             body: Cow::Borrowed(&ABOUT),
             qr: None,
@@ -1394,7 +1392,7 @@ mod tests {
             let _guard = language_on_this_thread_for_test(language);
             let tag = language.tag();
             for page in Page::ALL.into_iter().map(|p| (p.title(), p.subtitle())).chain([(
-                ABOUT_TITLE, plx_os::i18n::msg::settings_about_subtitle())])
+                plx_os::i18n::msg::settings_about_heading(), plx_os::i18n::msg::settings_about_subtitle())])
             {
                 let (title, subtitle) = page;
                 let h = layout.title_view(title).with_measure(&ShippedMeasure).measure_h(layout.narrative.w);
@@ -1448,7 +1446,7 @@ mod tests {
     }
 
     #[test]
-    fn about_page_uses_plyn_while_settings_row_keeps_ascii() {
+    fn about_page_uses_plyn_while_non_pl_be_row_keeps_ascii() {
         use plx_os::i18n::{language_on_this_thread_for_test, SHIPPED};
         let _serial = plx_base::testlock::serial();
         for language in SHIPPED {

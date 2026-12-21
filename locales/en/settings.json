@@ -103,6 +103,10 @@
     "value": "About Plyn",
     "description": "Settings, account, onboarding or privacy UI: settings.about.title"
   },
+  "settings.about.heading": {
+    "value": "Płyń",
+    "description": "Heading of the About page. Uses the stylized brand name Płyń in every language; the Settings row uses settings.about.title."
+  },
   "settings.about.detail": {
     "value": "Version, copyright and project information.",
     "description": "Settings, account, onboarding or privacy UI: settings.about.detail"

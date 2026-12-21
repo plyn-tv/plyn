@@ -25,6 +25,7 @@
   "settings.resolution.detail": "Niedriger läuft flüssiger. Gilt nach dem Neustart.",
   "settings.resolution.auto": "Automatisch",
   "settings.about.title": "Über Plyn",
+  "settings.about.heading": "Płyń",
   "settings.about.detail": "Version, Urheberrecht und Projektinformationen.",
   "settings.root.copy": "Verwalte diesen Fernseher und dein Plex-Profil. Audio- und Untertitelsprache werden mit deinem Plex-Konto synchronisiert; Wiedergabeeinstellungen gehören zum jeweiligen Profil, und die App-Sprache gilt für diesen Fernseher.",
   "settings.libraries.count": {

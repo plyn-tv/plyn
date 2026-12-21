@@ -25,6 +25,7 @@
   "settings.resolution.detail": "Niža razlučivost omogućuje fluidniji rad. Primjenjuje se nakon ponovnog pokretanja.",
   "settings.resolution.auto": "Automatski",
   "settings.about.title": "O aplikaciji Plyn",
+  "settings.about.heading": "Płyń",
   "settings.about.detail": "Verzija, autorska prava i informacije o projektu.",
   "settings.root.copy": "Upravljajte ovim televizorom i svojim Plex profilom. Jezične postavke zvuka i titlova sinkroniziraju se s vašim Plex računom; postavke reprodukcije pripadaju svakom profilu, a jezik aplikacije primjenjuje se na ovaj televizor.",
   "settings.libraries.count": {

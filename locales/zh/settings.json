@@ -25,6 +25,7 @@
   "settings.resolution.detail": "越低越流畅，重启后生效。",
   "settings.resolution.auto": "自动",
   "settings.about.title": "关于 Plyn",
+  "settings.about.heading": "Płyń",
   "settings.about.detail": "版本、版权和项目信息。",
   "settings.root.copy": "管理此电视和你的 Plex 个人资料。音频和字幕语言偏好会与你的 Plex 账户同步；播放设置属于每个个人资料，应用语言则适用于此电视。",
   "settings.libraries.count": {

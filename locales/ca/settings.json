@@ -25,6 +25,7 @@
   "settings.resolution.detail": "Més baixa, més fluida. S'aplica en reiniciar.",
   "settings.resolution.auto": "Automàtica",
   "settings.about.title": "Quant a Plyn",
+  "settings.about.heading": "Płyń",
   "settings.about.detail": "Versió, drets d'autor i informació del projecte.",
   "settings.root.copy": "Gestiona aquest televisor i el teu perfil de Plex. Els idiomes d'àudio i dels subtítols se sincronitzen amb el teu compte de Plex; els ajustos de reproducció són propis de cada perfil i l'idioma de l'aplicació s'aplica a aquest televisor.",
   "settings.libraries.count": {

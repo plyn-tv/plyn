@@ -25,6 +25,7 @@
   "settings.resolution.detail": "Kisebb felbontás simább. Újraindítás után él.",
   "settings.resolution.auto": "Automatikus",
   "settings.about.title": "A Plyn névjegye",
+  "settings.about.heading": "Płyń",
   "settings.about.detail": "Verzió, szerzői jog és projektinformációk.",
   "settings.root.copy": "Itt kezelheti ezt a TV-t és a Plex-profilját. A hang- és feliratnyelvi beállítások szinkronizálódnak a Plex-fiókjával; a lejátszási beállítások profilonként külön tárolódnak, az alkalmazás nyelve pedig erre a TV-re vonatkozik.",
   "settings.libraries.count": {

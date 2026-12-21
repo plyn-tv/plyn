@@ -25,6 +25,7 @@
   "settings.resolution.detail": "Niższa działa płynniej. Wymaga restartu.",
   "settings.resolution.auto": "Automatyczna",
   "settings.about.title": "O Płyń",
+  "settings.about.heading": "Płyń",
   "settings.about.detail": "Wersja, prawa autorskie i informacje o projekcie.",
   "settings.root.copy": "Zarządzaj tym telewizorem i swoim profilem Plex. Preferencje języka dźwięku i napisów synchronizują się z kontem Plex. Ustawienia odtwarzania należą do poszczególnych profili, a język aplikacji dotyczy tego telewizora.",
   "settings.libraries.count": {
@@ -119,7 +120,7 @@
   "settings.legal.section": "Informacje prawne",
   "settings.legal.copy": "Przeczytaj informacje dotyczące tej kompilacji, jej składników open source i relacji z Plex oraz LG.",
   "settings.about.subtitle": "Natywny klient multimedialny dla LG webOS.",
-  "settings.legal.privacy.responsible": "ODPOWIEDZIALNOŚĆ ZA DANE PLYN",
+  "settings.legal.privacy.responsible": "ODPOWIEDZIALNOŚĆ ZA DANE PŁYŃ",
   "settings.legal.privacy.responsible_body": "Gleb Linnik odpowiada wyłącznie za dane przechowywane lokalnie przez Płyń i dobrowolne raporty, na których udostępnianie wyrażasz zgodę.",
   "settings.legal.privacy.plex": "USŁUGI PLEX",
   "settings.legal.privacy.plex_body": "Płyń jest niezależnym klientem Plex. Aby umożliwić logowanie, wykrywanie serwerów i korzystanie z funkcji konta Plex, aplikacja łączy się bezpośrednio z usługami Plex. Plex przetwarza otrzymane przez nie informacje zgodnie z własną Polityką prywatności. Twórca Płyń nie otrzymuje tych informacji.\n\nGrafiki „Kontynuuj oglądanie”. Dla każdego tytułu w rzędzie „Kontynuuj oglądanie” Płyń pyta katalog Plex (discover.provider.plex.tv) o własną okładkę tytułu. Zapytanie zawiera identyfikator katalogowy Plex tytułu (który Twój Plex Media Server podaje przy tytule), język aplikacji, identyfikator klienta aplikacji oraz, tylko jeśli profil go ma, token konta Plex; informuje więc Plex, jakie tytuły znajdują się w „Kontynuuj oglądanie” używanego profilu. Twój Plex Media Server pobiera następnie obraz samodzielnie z hosta obrazów wskazanego w odpowiedzi Plex. Zapytanie jest wysyłane, gdy karta tytułu pojawia się po raz pierwszy, a ten telewizor nie ma dla niej zapisanej odpowiedzi; ponownie, gdy zapisana odpowiedź ma ponad dobę, a karta jest wyświetlana; ponownie przy późniejszym uruchomieniu lub po zmianie profilu, jeśli wcześniejsza próba niczego nie zapisała, a także gdy karta jest wyświetlana ponownie po tym, jak katalog Plex był nieosiągalny (najwyżej raz na 45 sekund, dopóki jest nieosiągalny); oraz ponownie po usunięciu zapisanych grafik w celu zwolnienia miejsca, po wylogowaniu lub po zmianie języka aplikacji. Twórca Płyń nie otrzymuje tych zapytań.",

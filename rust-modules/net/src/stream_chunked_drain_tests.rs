@@ -527,7 +527,7 @@ fn hs_next_chunk_rejects_oversized_hex_chunk_size_without_overflow() {
 fn oversized_chunk_size_line_fails_read_and_drain_and_closes_stream() {
     let malformed = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nfffffffffffffffff\r\nABCDEFGH\r\n0\r\n\r\n";
 
-    // Blocking read path.
+    // Blocking read path: rejection discards unread framing and stays failed across repeat reads/drains.
     with_keepalive_listener(
         |port, _, _| {
             let host = std::ffi::CString::new("127.0.0.1").unwrap();
@@ -542,12 +542,23 @@ fn oversized_chunk_size_line_fails_read_and_drain_and_closes_stream() {
             assert_eq!(n, -1, "oversized chunk-size line must fail http_read");
             assert_eq!(hs.keep_alive, 0, "malformed chunk framing must disable keep-alive");
             assert!(hs.fd() < 0, "malformed chunk framing must close the stream");
+            assert_eq!(hs.bpos, hs.blen, "unread buffered framing must be discarded");
+            assert_eq!(
+                http_read(&mut *hs, dst.as_mut_ptr(), dst.len() as c_int),
+                -1,
+                "repeat http_read after framing rejection must keep failing"
+            );
+            assert_eq!(
+                http_drain_available(&mut *hs, &mut dst),
+                -1,
+                "subsequent http_drain_available after framing rejection must keep failing"
+            );
             http_close(&mut *hs);
         },
         malformed,
     );
 
-    // Non-blocking drain path.
+    // Non-blocking drain path: rejection discards unread framing and stays failed across repeat drains/reads.
     with_keepalive_listener(
         |port, _, _| {
             let host = std::ffi::CString::new("127.0.0.1").unwrap();
@@ -562,9 +573,61 @@ fn oversized_chunk_size_line_fails_read_and_drain_and_closes_stream() {
             assert_eq!(n, -1, "oversized chunk-size line must fail http_drain_available");
             assert_eq!(hs.keep_alive, 0, "malformed chunk framing must disable keep-alive");
             assert!(hs.fd() < 0, "malformed chunk framing must close the stream");
+            assert_eq!(hs.bpos, hs.blen, "unread buffered framing must be discarded");
+            assert_eq!(
+                http_drain_available(&mut *hs, &mut dst),
+                -1,
+                "repeat http_drain_available after framing rejection must not parse leftover hex"
+            );
+            assert_eq!(
+                http_read(&mut *hs, dst.as_mut_ptr(), dst.len() as c_int),
+                -1,
+                "subsequent http_read after framing rejection must keep failing"
+            );
             http_close(&mut *hs);
         },
         malformed,
     );
+
+    // Reopening the same HttpStream after framing rejection clears the latch.
+    use std::io::{Read, Write};
+    let srv = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = srv.local_addr().unwrap().port();
+    std::thread::scope(|sc| {
+        sc.spawn(|| {
+            let (mut s1, _) = accept_client(&srv, CLIENT_WAIT);
+            let _ = s1.set_read_timeout(Some(CLIENT_WAIT));
+            let mut buf = [0u8; 1024];
+            let _ = s1.read(&mut buf);
+            let _ = s1.write_all(malformed);
+            let _ = s1.shutdown(std::net::Shutdown::Write);
+
+            let (mut s2, _) = accept_client(&srv, CLIENT_WAIT);
+            let _ = s2.set_read_timeout(Some(CLIENT_WAIT));
+            let _ = s2.read(&mut buf);
+            let _ = s2.write_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nGOOD\r\n0\r\n\r\n",
+            );
+        });
+        let host = std::ffi::CString::new("127.0.0.1").unwrap();
+        let path = std::ffi::CString::new("/reopen").unwrap();
+        let mut hs = http_stream_boxed();
+        assert_eq!(
+            http_open(&mut *hs, host.as_ptr(), port as c_int, path.as_ptr(), std::ptr::null(), "GET"),
+            0
+        );
+        let mut dst = [0u8; 32];
+        assert_eq!(http_drain_available(&mut *hs, &mut dst), -1);
+        assert_eq!(http_drain_available(&mut *hs, &mut dst), -1);
+        assert_eq!(
+            http_open(&mut *hs, host.as_ptr(), port as c_int, path.as_ptr(), std::ptr::null(), "GET"),
+            0,
+            "a subsequent http_open on the same HttpStream must clear framing_failed"
+        );
+        let got = http_read(&mut *hs, dst.as_mut_ptr(), dst.len() as c_int);
+        assert_eq!(got, 4);
+        assert_eq!(&dst[..4], b"GOOD");
+        http_close(&mut *hs);
+    });
 }
 

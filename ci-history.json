@@ -1,4 +1,4 @@
-{"updated":"2026-12-21T21:38:27Z",
+{"updated":"2026-12-21T21:39:40Z",
 "ci":[
 {"id":35671494283,"at":"2026-09-22T00:19:51Z","sha":"e55fcc23d","title":"Session: serve the fallback sign-in while the storage helper is unreachable","pr":199,"event":"pull_request","conclusion":"success","attempt":1,"jobs":{"host checks (NOT a device gate)":591,"cross-build (armv7) + artifact assertions":248}},
 {"id":35672240904,"at":"2026-09-22T00:30:27Z","sha":"aa823c792","title":"Session: serve the fallback sign-in while the storage helper is unreachable","jobs":{"cross-build (armv7) + artifact assertions":237,"host checks (NOT a device gate)":725},"pr":199,"conclusion":"success","attempt":1},
@@ -6603,7 +6603,8 @@
 {"id":50827464536,"at":"2026-12-21T14:54:45Z","sha":"9e62244de","title":"Use P\u0142y\u0144 on About page, pl/be copy, and update stale nightly titles","pr":1809,"event":"pull_request","conclusion":"success","attempt":1,"jobs":{"Linux simulator build + launch":442,"which macOS simulator gates apply":6,"Windows launcher syntax":21,"Linux tests against bundled FFmpeg and ASS":145}},
 {"id":50898742251,"at":"2026-12-21T21:04:34Z","sha":"76414602b","title":"docs: tighten v0.11.0 audit test-count and backport wording","pr":1810,"event":"pull_request","conclusion":"success","attempt":1,"jobs":{"Windows launcher syntax":21,"Linux tests against bundled FFmpeg and ASS":142,"Linux simulator build + launch":404,"which macOS simulator gates apply":6}},
 {"id":50900513439,"at":"2026-12-21T21:13:44Z","sha":"e831f496a","title":"webos: gate LSCall extern for STORE=1 builds and record v0.11.0 RC.3 device audit","pr":1810,"conclusion":"success","attempt":1,"jobs":{"which macOS simulator gates apply":5,"Linux simulator build + launch":411,"Linux tests against bundled FFmpeg and ASS":156,"Windows launcher syntax":20,"macOS simulator build + launch":221}},
-{"id":50900671576,"at":"2026-12-21T21:14:33Z","sha":"0da93dda2","title":"webos: gate LSCall extern for STORE=1 builds and record v0.11.0 RC.3 device audit","pr":1811,"event":"pull_request","conclusion":"failure","attempt":1,"jobs":{}}
+{"id":50900671576,"at":"2026-12-21T21:14:33Z","sha":"0da93dda2","title":"webos: gate LSCall extern for STORE=1 builds and record v0.11.0 RC.3 device audit","pr":1811,"event":"pull_request","conclusion":"failure","attempt":1,"jobs":{}},
+{"id":50903711552,"at":"2026-12-21T21:30:25Z","sha":"0da93dda2","title":"webos: gate LSCall extern for STORE=1 builds and record v0.11.0 RC.3 device audit","pr":1811,"event":"pull_request","conclusion":"success","attempt":1,"jobs":{"Linux simulator build + launch":535,"which macOS simulator gates apply":6,"Windows launcher syntax":16,"Linux tests against bundled FFmpeg and ASS":157}}
 ],
 "nightly":[
 {"id":35786954684,"at":"2026-09-22T21:29:30Z","sha":"1d4923d95","title":"Storage diagnostics start after the install preamble; log records are one write","pr":208,"event":"pull_request","conclusion":"success","attempt":1,"jobs":{"plan today's nightly":14,"ARM build + gates / build + verify":637,"publish nightly prerelease":19}},

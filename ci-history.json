@@ -1,4 +1,4 @@
-{"updated":"2026-12-21T22:13:25Z",
+{"updated":"2026-12-21T23:27:44Z",
 "ci":[
 {"id":35671494283,"at":"2026-09-22T00:19:51Z","sha":"e55fcc23d","title":"Session: serve the fallback sign-in while the storage helper is unreachable","pr":199,"event":"pull_request","conclusion":"success","attempt":1,"jobs":{"host checks (NOT a device gate)":591,"cross-build (armv7) + artifact assertions":248}},
 {"id":35672240904,"at":"2026-09-22T00:30:27Z","sha":"aa823c792","title":"Session: serve the fallback sign-in while the storage helper is unreachable","jobs":{"cross-build (armv7) + artifact assertions":237,"host checks (NOT a device gate)":725},"pr":199,"conclusion":"success","attempt":1},
@@ -3492,7 +3492,9 @@
 {"id":50903711503,"at":"2026-12-21T21:30:25Z","sha":"0da93dda2","title":"webos: gate LSCall extern for STORE=1 builds and record v0.11.0 RC.3 device audit","pr":1811,"event":"pull_request","conclusion":"success","attempt":1,"jobs":{"which gates apply":5,"host unit tests (default features)":412,"host lint + type-checks":309,"host python/shell/C gates":369,"host harness tests":341,"armv7 cross-build and artifact assertions":430,"host unit tests (hostsim)":214,"host checks (NOT a device gate)":6,"cross-build (armv7) + artifact assertions":5}},
 {"id":50911001619,"at":"2026-12-21T22:09:04Z","sha":"f86dd3f8b","title":"docs: add missing contributor credits to v0.11.0 release notes","pr":1812,"event":"pull_request","conclusion":"success","attempt":1,"jobs":{"which gates apply":6,"cross-build (armv7) + artifact assertions":4,"host checks (NOT a device gate)":4}},
 {"id":50911496826,"at":"2026-12-21T22:11:43Z","sha":"4fb1723c0","title":"docs: add missing contributor credits to v0.11.0 release notes","pr":1813,"event":"pull_request","conclusion":"failure","attempt":1,"jobs":{}},
-{"id":50911656044,"at":"2026-12-21T22:12:33Z","sha":"4fb1723c0","title":"docs: add missing contributor credits to v0.11.0 release notes","pr":1813,"event":"pull_request","conclusion":"success","attempt":1,"jobs":{"which gates apply":5,"host checks (NOT a device gate)":3,"cross-build (armv7) + artifact assertions":3}}
+{"id":50911656044,"at":"2026-12-21T22:12:33Z","sha":"4fb1723c0","title":"docs: add missing contributor credits to v0.11.0 release notes","pr":1813,"event":"pull_request","conclusion":"success","attempt":1,"jobs":{"which gates apply":5,"host checks (NOT a device gate)":3,"cross-build (armv7) + artifact assertions":3}},
+{"id":50924854918,"at":"2026-12-21T23:25:33Z","sha":"175c9dc1a","title":"docs: the completed release audit for v0.11.0","pr":1814,"event":"pull_request","conclusion":"failure","attempt":1,"jobs":{}},
+{"id":50925131002,"at":"2026-12-21T23:27:10Z","sha":"175c9dc1a","title":"docs: the completed release audit for v0.11.0","pr":1814,"event":"pull_request","conclusion":"success","attempt":1,"jobs":{"which gates apply":5,"cross-build (armv7) + artifact assertions":4,"host checks (NOT a device gate)":2}}
 ],
 "sim":[
 {"id":35671494288,"at":"2026-09-22T00:19:51Z","sha":"e55fcc23d","title":"Session: serve the fallback sign-in while the storage helper is unreachable","pr":199,"event":"pull_request","conclusion":"success","attempt":1,"jobs":{"Windows launcher syntax":15,"Linux simulator build + launch":133,"macOS simulator build + launch":59}},

@@ -3722,6 +3722,7 @@ fn live_plan(
     live: &plx_plex::plex::livetv::LiveSession, session: &str,
 ) {
     use plx_playback_contract::demux::hls_accepts_codecs;
+    use plx_plex::plex::livetv::LiveAudio;
     let Some(play) = client.live_part(off, live, session) else {
         crate::player::log("livetv: the decision named no playlist");
         return;
@@ -3729,16 +3730,23 @@ fn live_plan(
     let video = video_direct_plays(&play.vcodec, play.width, play.height,
         plx_data::metadata::DvPresentation::NotDv, &env.caps)
         && hls_accepts_codecs(&play.vcodec, None);
-    let has_audio = !play.acodec.is_empty();
-    let audio = !has_audio
-        || audio_direct_plays_with(&env.caps, env.direct_play_mode,
-            &play.acodec, play.channels, 0);
-    // A playlist no decision described (`session_playlist`, or a Media with neither codec) has
-    // unknown codecs: not `source_decodable`; who may still read it as recorded is the mode's
-    // call, below. A decision that named the video codec with an empty audio codec is a
-    // video-only broadcast (zero audio streams), not an undescribed playlist.
-    let unknown = play.vcodec.is_empty() && play.acodec.is_empty();
-    let hls_audio = has_audio.then_some(play.acodec.as_str());
+    let audio = match play.audio {
+        LiveAudio::Absent => true,
+        LiveAudio::Named => audio_direct_plays_with(
+            &env.caps,
+            env.direct_play_mode,
+            &play.acodec,
+            play.channels,
+            0,
+        ),
+        LiveAudio::Unknown => false,
+    };
+    // A playlist whose video codec or audio presence was not stated (`session_playlist`, or a
+    // decision with missing metadata) is `unknown` and not `source_decodable`; who may still read
+    // it as recorded is the mode's call, below. Only a confirmed `LiveAudio::Absent` decision
+    // (`Part.Stream` listing video and zero audio streams) direct-plays as video-only.
+    let unknown = play.vcodec.is_empty() || play.audio == LiveAudio::Unknown;
+    let hls_audio = (play.audio == LiveAudio::Named).then_some(play.acodec.as_str());
     plan.source_decodable = !unknown && video && audio && hls_accepts_codecs(&play.vcodec, hls_audio);
     plan.src_vcodec = play.vcodec.clone();
     plan.src_acodec = play.acodec.clone();

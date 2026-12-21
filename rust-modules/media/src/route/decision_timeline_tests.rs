@@ -1545,7 +1545,10 @@ fn live_pms(decision_refused: bool) -> (i32, std::sync::mpsc::Receiver<String>) 
 
 fn live_pms_with_codecs(decision_refused: bool, video: &str, audio: &str)
     -> (i32, std::sync::mpsc::Receiver<String>) {
-    live_pms_custom(decision_refused, video, audio, Some(LIVE_TRANSCODED))
+    let live_decided = String::from_utf8_lossy(LIVE_DECIDED)
+        .replace("\"h264\"", &format!("\"{video}\""))
+        .replace("\"aac\"", &format!("\"{audio}\""));
+    live_pms_custom(decision_refused, live_decided, Some(LIVE_TRANSCODED))
 }
 
 fn assert_live_conversion(video: &str, audio: &str, no_video_copy: bool) {
@@ -2148,15 +2151,17 @@ const LIVE_TRANSCODED_EMPTY_AUDIO_CODEC: &[u8] = br#"{"MediaContainer":{"Metadat
     "decision":"transcode","Stream":[{"streamType":1,"codec":"h264"},{"streamType":2,"codec":""}]
     }]}]}]}}"#;
 
+fn live_decided_video_only(video: &str) -> String {
+    format!(
+        r#"{{"MediaContainer":{{"Metadata":[{{"Media":[{{"videoCodec":"{video}","Part":[{{"key":"/livetv/sessions/9b9fe727-0000-46db-b94c-ef512e3e61d2/cid-live/index.m3u8?offset=-1.000000","decision":"directplay","Stream":[{{"streamType":1,"codec":"{video}"}}]}}]}}]}}]}}}}"#
+    )
+}
+
 fn live_pms_custom(
     decision_refused: bool,
-    video: &str,
-    audio: &str,
+    live_decided: String,
     transcoded_body: Option<&'static [u8]>,
 ) -> (i32, std::sync::mpsc::Receiver<String>) {
-    let live_decided = String::from_utf8_lossy(LIVE_DECIDED)
-        .replace("\"h264\"", &format!("\"{video}\""))
-        .replace("\"aac\"", &format!("\"{audio}\""));
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     listener.set_nonblocking(true).unwrap();
     let port = listener.local_addr().unwrap().port() as i32;
@@ -2195,16 +2200,15 @@ fn live_pms_custom(
     (port, rx)
 }
 
-fn live_plan_with_transcode(
+fn live_plan_with_decided(
     mode: plx_plex::plex::session::DirectPlayMode,
     decision_refused: bool,
-    video: &str,
-    audio: &str,
+    live_decided: String,
     transcoded_body: Option<&'static [u8]>,
 ) -> (Plan, Vec<String>) {
     let mut ps = PlaybackSession::IDLE;
     let _guard = fresh_registry(&mut ps);
-    let (port, rx) = live_pms_custom(decision_refused, video, audio, transcoded_body);
+    let (port, rx) = live_pms_custom(decision_refused, live_decided, transcoded_body);
     let sid = plx_plex::plex::register_for_test("live-video-only", "127.0.0.1", port, "tok", "cid");
     let mut env = ResolveEnv::snapshot(&ps, plx_data::stores::metadata::MetadataStore::default().view(), sid, "");
     let mut caps = (*env.caps).clone();
@@ -2222,15 +2226,17 @@ fn live_plan_with_transcode(
 }
 
 /// Regression for Live TV video-only channels (e.g. broadcast MPEG-TS with H.264 video and zero
-/// audio streams): direct-playable H.264 plays directly with empty `acodec` under Auto and Forced,
-/// and converts cleanly with empty `acodec` under Disabled or when video requires transcoding.
+/// audio streams): confirmed video-only H.264 plays directly with empty `acodec` under Auto and
+/// Forced, converts cleanly with empty `acodec` under Disabled or when video requires transcoding,
+/// and missing audio metadata (no `Part.Stream` or an unnamed audio stream) never falsely opens
+/// as video-only.
 #[test]
 fn a_video_only_live_channel_direct_plays_or_converts_without_fabricating_audio() {
     use plx_plex::plex::session::DirectPlayMode;
 
-    // Auto + decodable H.264 video-only -> direct play, no second /decision, empty acodec.
-    let (plan, requests) = live_plan_with_transcode(
-        DirectPlayMode::Auto, false, "h264", "", Some(LIVE_TRANSCODED_VIDEO_ONLY),
+    // Auto + confirmed H.264 video-only -> direct play, no second /decision, empty acodec.
+    let (plan, requests) = live_plan_with_decided(
+        DirectPlayMode::Auto, false, live_decided_video_only("h264"), Some(LIVE_TRANSCODED_VIDEO_ONLY),
     );
     assert!(plan.source_decodable, "H.264 video-only live channel is direct-playable");
     assert!(plan.url.contains("/cid-live/index.m3u8?"), "{}", plan.url);
@@ -2240,9 +2246,9 @@ fn a_video_only_live_channel_direct_plays_or_converts_without_fabricating_audio(
     assert!(plan.verdict.is_none());
     assert_eq!(requests.len(), 2, "tune + directPlay=1 decision only: {requests:?}");
 
-    // Forced + decodable H.264 video-only -> direct play with empty acodec (not as_recorded's aac).
-    let (plan, requests) = live_plan_with_transcode(
-        DirectPlayMode::Forced, false, "h264", "", Some(LIVE_TRANSCODED_VIDEO_ONLY),
+    // Forced + confirmed H.264 video-only -> direct play with empty acodec (not as_recorded's aac).
+    let (plan, requests) = live_plan_with_decided(
+        DirectPlayMode::Forced, false, live_decided_video_only("h264"), Some(LIVE_TRANSCODED_VIDEO_ONLY),
     );
     assert!(plan.source_decodable);
     assert!(plan.url.contains("/cid-live/index.m3u8?"), "{}", plan.url);
@@ -2250,9 +2256,9 @@ fn a_video_only_live_channel_direct_plays_or_converts_without_fabricating_audio(
     assert!(plan.verdict.is_none());
     assert_eq!(requests.len(), 2, "tune + directPlay=1 decision only: {requests:?}");
 
-    // Disabled + H.264 video-only -> converts via directPlay=0 and keeps empty acodec.
-    let (plan, requests) = live_plan_with_transcode(
-        DirectPlayMode::Disabled, false, "h264", "", Some(LIVE_TRANSCODED_VIDEO_ONLY),
+    // Disabled + confirmed H.264 video-only -> converts via directPlay=0 and keeps empty acodec.
+    let (plan, requests) = live_plan_with_decided(
+        DirectPlayMode::Disabled, false, live_decided_video_only("h264"), Some(LIVE_TRANSCODED_VIDEO_ONLY),
     );
     assert!(plan.source_decodable);
     assert!(plan.url.contains("/start.m3u8?"), "{}", plan.url);
@@ -2261,9 +2267,9 @@ fn a_video_only_live_channel_direct_plays_or_converts_without_fabricating_audio(
     assert!(plan.verdict.is_none());
     assert_eq!(requests.len(), 3, "tune + directPlay=1 + directPlay=0: {requests:?}");
 
-    // Disabled + H.264 video-only when conversion is refused -> DirectPlayDisabled verdict.
-    let (plan, requests) = live_plan_with_transcode(
-        DirectPlayMode::Disabled, false, "h264", "", None,
+    // Disabled + confirmed H.264 video-only when conversion is refused -> DirectPlayDisabled verdict.
+    let (plan, requests) = live_plan_with_decided(
+        DirectPlayMode::Disabled, false, live_decided_video_only("h264"), None,
     );
     assert!(plan.source_decodable);
     assert!(plan.url.is_empty(), "must not fall back to direct play while Disabled: {}", plan.url);
@@ -2271,10 +2277,24 @@ fn a_video_only_live_channel_direct_plays_or_converts_without_fabricating_audio(
     assert!(plan.live.is_some(), "refused plan still owns the recording it tuned");
     assert_eq!(requests.len(), 3, "tune + directPlay=1 + refused directPlay=0: {requests:?}");
 
+    // Missing metadata (H.264 with omitted audioCodec and NO Part.Stream, or an unnamed audio
+    // stream) must NOT direct-play as video-only: convert instead of opening needAudio:false.
+    let no_streams = String::from_utf8_lossy(LIVE_DECIDED).replace("\"aac\"", "\"\"");
+    let unnamed_audio = r#"{"MediaContainer":{"Metadata":[{"Media":[{"videoCodec":"h264","Part":[{"key":"/livetv/sessions/9b9fe727-0000-46db-b94c-ef512e3e61d2/cid-live/index.m3u8?offset=-1.000000","decision":"directplay","Stream":[{"streamType":1,"codec":"h264"},{"streamType":2,"codec":""}]}]}]}]}}"#.to_owned();
+    for (label, decided) in [("no Part.Stream", no_streams), ("unnamed audio stream", unnamed_audio)] {
+        let (plan, requests) = live_plan_with_decided(
+            DirectPlayMode::Auto, false, decided, Some(LIVE_TRANSCODED),
+        );
+        assert!(!plan.source_decodable, "{label} must stay unknown, not video-only");
+        assert!(plan.url.contains("/start.m3u8?"), "{label}: {}", plan.url);
+        assert_eq!((plan.vcodec.as_str(), plan.acodec.as_str()), ("h264", "aac"), "{label}");
+        assert_eq!(requests.len(), 3, "{label} must ask for conversion: {requests:?}");
+    }
+
     // Auto + non-HLS video codec (HEVC / MPEG-2) video-only -> converts to H.264 with empty acodec.
     for vcodec in ["hevc", "mpeg2video"] {
-        let (plan, requests) = live_plan_with_transcode(
-            DirectPlayMode::Auto, false, vcodec, "", Some(LIVE_TRANSCODED_VIDEO_ONLY),
+        let (plan, requests) = live_plan_with_decided(
+            DirectPlayMode::Auto, false, live_decided_video_only(vcodec), Some(LIVE_TRANSCODED_VIDEO_ONLY),
         );
         assert!(!plan.source_decodable, "{vcodec} video-only requires conversion");
         assert!(plan.contract.no_video_copy);
@@ -2286,8 +2306,8 @@ fn a_video_only_live_channel_direct_plays_or_converts_without_fabricating_audio(
 
     // Malformed transcode decision with a streamType=2 audio stream whose codec is empty must fail
     // closed (not be mistaken for a video-only broadcast).
-    let (plan, _) = live_plan_with_transcode(
-        DirectPlayMode::Auto, false, "hevc", "", Some(LIVE_TRANSCODED_EMPTY_AUDIO_CODEC),
+    let (plan, _) = live_plan_with_decided(
+        DirectPlayMode::Auto, false, live_decided_video_only("hevc"), Some(LIVE_TRANSCODED_EMPTY_AUDIO_CODEC),
     );
     assert!(plan.url.is_empty(), "empty codec on an existing audio stream must not resolve");
 
@@ -2306,7 +2326,7 @@ fn a_video_only_live_channel_refusal_conversion_keeps_empty_acodec() {
     use std::time::Duration;
     let mut ps = PlaybackSession::IDLE;
     let _g = fresh_registry(&mut ps);
-    let (port, rx) = live_pms_custom(false, "h264", "", Some(LIVE_TRANSCODED_VIDEO_ONLY));
+    let (port, rx) = live_pms_custom(false, live_decided_video_only("h264"), Some(LIVE_TRANSCODED_VIDEO_ONLY));
     let sid = plx_plex::plex::register_for_test("route-live-vo-conv", "127.0.0.1", port, "tok-live", "cid-live");
     let mut meta = plx_data::stores::metadata::MetadataStore::default();
     assert!(request_live(&mut ps, &mut meta, plx_os::devcaps::caps(), sid, "7",

@@ -1203,15 +1203,18 @@ class ReleaseLines(unittest.TestCase):
 
     def test_backport_never_runs_pull_request_code(self):
         body = code("backport.yml")
-        self.assertIn("pull_request_target:", body)
-        # the checkout is the base branch (the event's default), never the pull request's head
+        self.assertNotIn("pull_request_target:", body)
+        self.assertRegex(body, r"(?m)^  push:\n    branches: \[main\]")
+        self.assertIn("workflow_dispatch:", body)
+        # the checkout is always `main`, never any pull request's head
+        self.assertIn("ref: main", body)
         self.assertNotIn("head.sha", body)
         self.assertNotIn("head.ref", body)
-        self.assertIn("github.event.pull_request.merged == true", body)
+        self.assertIn('.merged_at != null and .base.ref == "main"', body)
         self.assertIn('git cherry-pick -x "$SHA"', body)
-        # untrusted text reaches the script through env only
-        run = body[body.index("run: |"):]
-        self.assertNotIn("${{", run)
+        # untrusted text reaches the script through env/files only, never `${{` inside `run:`
+        for run in re.findall(r"(?m)^        run: \|\n((?:          .*\n|\n)+)", body):
+            self.assertNotIn("${{", run)
 
     def test_bot_pull_requests_start_ci_themselves(self):
         script = (ROOT / "ci/bot-pr.sh").read_text(encoding="utf-8")

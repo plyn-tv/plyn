@@ -512,6 +512,10 @@ unsafe fn hs_getb(
     }
 }
 
+/// Maximum hex digits accepted in one HTTP/1.1 chunk-size line (`0x000f_ffff_ffff_ffff`, ~4 PiB).
+/// Bounds the accumulator against `i64` overflow and malformed/oversized chunk-size headers.
+const MAX_CHUNK_HEX_DIGITS: usize = 13;
+
 /// next chunk-size line (skips trailing CRLF + extensions). Some(0)=last chunk.
 unsafe fn hs_next_chunk(
     hs: &mut HttpStream,
@@ -529,7 +533,7 @@ unsafe fn hs_next_chunk(
         }
     }
     let mut sz: i64 = 0;
-    let mut any = false;
+    let mut digits: usize = 0;
     loop {
         let d = match b {
             b'0'..=b'9' => (b - b'0') as i64,
@@ -537,11 +541,21 @@ unsafe fn hs_next_chunk(
             b'A'..=b'F' => (b - b'A' + 10) as i64,
             _ => break,
         };
-        sz = sz * 16 + d;
-        any = true;
+        digits += 1;
+        if digits > MAX_CHUNK_HEX_DIGITS {
+            hs.keep_alive = 0;
+            close_owned(hs);
+            return Err(-1);
+        }
+        let Some(next_sz) = sz.checked_mul(16).and_then(|v| v.checked_add(d)) else {
+            hs.keep_alive = 0;
+            close_owned(hs);
+            return Err(-1);
+        };
+        sz = next_sz;
         match hs_getb(hs, deadline, pacer)? {
             Some(x) => b = x,
-            None => return Ok(if any { Some(sz) } else { None }),
+            None => return Ok(if digits > 0 { Some(sz) } else { None }),
         }
     }
     while b != b'\n' {
@@ -550,7 +564,7 @@ unsafe fn hs_next_chunk(
             None => break,
         }
     }
-    Ok(if any { Some(sz) } else { None })
+    Ok(if digits > 0 { Some(sz) } else { None })
 }
 
 /// After the last-chunk size line, consume trailer fields and the terminating CRLF so the next

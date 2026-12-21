@@ -1012,6 +1012,39 @@ pub(super) fn decision_codecs(mc: &plx_plex::plex::MediaContainer) -> Option<(St
     }
 }
 
+/// Output codecs of a Live TV `/decision` response that may be video-only (zero `streamType == 2`
+/// streams). Returns `Some((v, Some(a)))` when both lanes are named, `Some((v, None))` when a
+/// video stream is named and no audio stream exists at all, and `None` when video is absent or an
+/// audio stream is present without a codec name.
+pub(super) fn decision_live_codecs(
+    mc: &plx_plex::plex::MediaContainer,
+) -> Option<(String, Option<String>)> {
+    let streams = mc
+        .metadata
+        .first()
+        .and_then(|m| m.decided_media())
+        .and_then(|md| md.part.first())
+        .map(|p| &p.stream)?;
+    let video = streams
+        .iter()
+        .find(|s| s.stream_type == 1 && !s.codec.is_empty())
+        .map(|s| s.codec.to_lowercase())?;
+    let mut saw_audio = false;
+    let mut audio = None;
+    for s in streams {
+        if s.stream_type == 2 {
+            saw_audio = true;
+            if audio.is_none() && !s.codec.is_empty() {
+                audio = Some(s.codec.to_lowercase());
+            }
+        }
+    }
+    if saw_audio && audio.is_none() {
+        return None;
+    }
+    Some((video, audio))
+}
+
 fn decision_pms_output(mc: &plx_plex::plex::MediaContainer, source_has_audio: bool)
     -> Option<(String, super::uri_preflight::PmsAudioOutput, Option<plx_data::metadata::Dovi>)> {
     use super::uri_preflight::PmsAudioOutput;
@@ -3712,12 +3745,17 @@ fn live_plan(
     let video = video_direct_plays(&play.vcodec, play.width, play.height,
         plx_data::metadata::DvPresentation::NotDv, &env.caps)
         && hls_accepts_codecs(&play.vcodec, None);
-    let audio = audio_direct_plays_with(&env.caps, env.direct_play_mode,
-        &play.acodec, play.channels, 0);
-    // A playlist no decision described has unknown codecs: not `source_decodable`; who may still
-    // read it as recorded is the mode's call, below.
-    let unknown = play.vcodec.is_empty() || play.acodec.is_empty();
-    plan.source_decodable = !unknown && video && audio && hls_accepts_codecs(&play.vcodec, Some(&play.acodec));
+    let has_audio = !play.acodec.is_empty();
+    let audio = !has_audio
+        || audio_direct_plays_with(&env.caps, env.direct_play_mode,
+            &play.acodec, play.channels, 0);
+    // A playlist no decision described (`session_playlist`, or a Media with neither codec) has
+    // unknown codecs: not `source_decodable`; who may still read it as recorded is the mode's
+    // call, below. A decision that named the video codec with an empty audio codec is a
+    // video-only broadcast (zero audio streams), not an undescribed playlist.
+    let unknown = play.vcodec.is_empty() && play.acodec.is_empty();
+    let hls_audio = has_audio.then_some(play.acodec.as_str());
+    plan.source_decodable = !unknown && video && audio && hls_accepts_codecs(&play.vcodec, hls_audio);
     plan.src_vcodec = play.vcodec.clone();
     plan.src_acodec = play.acodec.clone();
     plan.vcodec = play.vcodec;
@@ -3785,9 +3823,9 @@ fn live_plan(
         return;
     }
     let Some(decision) = decision else { return };
-    let Some((video, audio)) = decision_codecs(&decision) else { return };
+    let Some((video, audio)) = decision_live_codecs(&decision) else { return };
     plan.vcodec = video;
-    plan.acodec = audio_declaration(&audio);
+    plan.acodec = audio.as_deref().map(audio_declaration).unwrap_or_default();
     plan.url = client.transcode_start_url(&spec).to_url();
 }
 

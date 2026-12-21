@@ -109,7 +109,7 @@
    },
    "last_seen": "2026-11-21T12:46:20Z",
    "new": false,
-   "status": "Active",
+   "status": "Fixed",
    "test": "plx_media::route::decision::track_memory_tests::a_menu_off_is_stored_as_off_and_beats_the_accounts_rule"
   },
   {
@@ -123,7 +123,7 @@
    },
    "last_seen": "2026-11-21T12:46:20Z",
    "new": false,
-   "status": "Active",
+   "status": "Fixed",
    "test": "plx_media::route::decision::track_memory_tests::a_pick_before_the_first_frame_ends_the_names_rematch"
   },
   {
@@ -137,7 +137,7 @@
    },
    "last_seen": "2026-11-21T12:46:20Z",
    "new": false,
-   "status": "Active",
+   "status": "Fixed",
    "test": "plx_media::route::decision::track_memory_tests::a_pick_on_one_episode_is_what_the_next_episode_resolves_to"
   },
   {
@@ -151,7 +151,7 @@
    },
    "last_seen": "2026-11-21T12:46:20Z",
    "new": false,
-   "status": "Active",
+   "status": "Fixed",
    "test": "plx_media::route::decision::track_memory_tests::mp4_forced_found_after_names_arrive"
   },
   {
@@ -165,7 +165,7 @@
    },
    "last_seen": "2026-11-21T12:46:20Z",
    "new": false,
-   "status": "Active",
+   "status": "Fixed",
    "test": "plx_media::route::decision::track_memory_tests::the_names_rematch_returns_what_it_committed"
   },
   {
@@ -179,7 +179,7 @@
    },
    "last_seen": "2026-11-21T12:46:20Z",
    "new": false,
-   "status": "Active",
+   "status": "Fixed",
    "test": "plxnative_modules::app::run::lifecycle_regression_tests::a_pick_on_one_episode_is_what_the_next_episode_plays"
   },
   {
@@ -193,7 +193,7 @@
    },
    "last_seen": "2026-11-21T12:46:20Z",
    "new": false,
-   "status": "Active",
+   "status": "Fixed",
    "test": "plxnative_modules::app::run::lifecycle_regression_tests::forced_only_on_one_episode_draws_the_next_episodes_forced_track"
   },
   {
@@ -323,22 +323,22 @@
    "test": "plxnative_modules::app::bridge::home_retention_tests::home_worker_results_cross_the_addressed_dispatcher_ingest_once"
   }
  ],
- "generated": "2026-12-21T12:35:09Z",
+ "generated": "2026-12-21T13:09:34Z",
  "metrics": [
   {
-   "change30_pct": 16.1,
-   "change7_pct": 5.0,
-   "d30": 419.5,
-   "delta30": 67.5,
-   "delta7": 23,
+   "change30_pct": 15.7,
+   "change7_pct": 4.5,
+   "d30": 420,
+   "delta30": 66.0,
+   "delta7": 21.0,
    "group": "ci",
    "id": "pr_wait",
    "kind": "wait",
    "label": "PR CI wait",
-   "n_now": 99,
-   "n_prev": 41,
-   "now": 487,
-   "prev7": 464,
+   "n_now": 100,
+   "n_prev": 40,
+   "now": 486.0,
+   "prev7": 465.0,
    "shown": true,
    "state": "flat",
    "state30": "flat",
@@ -473,10 +473,10 @@
    "unit": "s"
   },
   {
-   "change30_pct": 13.1,
+   "change30_pct": 13.3,
    "change7_pct": 2.9,
-   "d30": 1158,
-   "delta30": 152.0,
+   "d30": 1156.5,
+   "delta30": 153.5,
    "delta7": 36.5,
    "group": "ci",
    "id": "nightly|ARM build + gates / build + verify",
@@ -727,7 +727,7 @@
   {
    "change30_pct": 36.2,
    "change7_pct": -13.2,
-   "d30": 29,
+   "d30": 29.0,
    "delta30": 10.5,
    "delta7": -6.0,
    "group": "ci",
@@ -746,10 +746,10 @@
    "unit": "s"
   },
   {
-   "change30_pct": 28.8,
+   "change30_pct": 31.4,
    "change7_pct": 4.7,
-   "d30": 26,
-   "delta30": 7.5,
+   "d30": 25.5,
+   "delta30": 8.0,
    "delta7": 1.5,
    "group": "ci",
    "id": "nightly|plan today's nightly",

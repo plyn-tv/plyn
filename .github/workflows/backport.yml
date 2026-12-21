@@ -38,20 +38,19 @@ permissions:
   contents: read
 
 jobs:
-  backport:
-    name: cherry-pick onto the labelled release lines
+  resolve:
+    name: resolve merged pull request and target release lines
     runs-on: ubuntu-latest
-    timeout-minutes: 10
-    concurrency:
-      group: backport-${{ github.event_name == 'workflow_dispatch' && inputs.pr_number || github.sha }}
-      cancel-in-progress: false
+    timeout-minutes: 5
     permissions:
-      contents: write
-      pull-requests: write
-      # ci/bot-pr.sh starts CI on each pull request it opens
-      actions: write
-      # a conflict is reported as a comment on the original pull request
-      issues: write
+      contents: read
+      pull-requests: read
+    outputs:
+      has_backport: ${{ steps.resolve.outputs.has_backport }}
+      number: ${{ steps.resolve.outputs.number }}
+      sha: ${{ steps.resolve.outputs.sha }}
+      title_b64: ${{ steps.resolve.outputs.title_b64 }}
+      lines_b64: ${{ steps.resolve.outputs.lines_b64 }}
     steps:
       - name: Resolve merged pull request and target release lines
         id: resolve
@@ -121,14 +120,34 @@ jobs:
             fi
           fi
 
+          title_b64=$(base64 < "$RUNNER_TEMP/title.txt" | tr -d '\n')
+          lines_b64=$(base64 < "$RUNNER_TEMP/lines.txt" | tr -d '\n')
           {
             echo "has_backport=true"
             echo "number=$number"
             echo "sha=$sha"
+            echo "title_b64=$title_b64"
+            echo "lines_b64=$lines_b64"
           } >> "$GITHUB_OUTPUT"
 
+  backport:
+    name: cherry-pick onto the labelled release lines
+    needs: resolve
+    if: needs.resolve.outputs.has_backport == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: backport-${{ needs.resolve.outputs.number }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      pull-requests: write
+      # ci/bot-pr.sh starts CI on each pull request it opens
+      actions: write
+      # a conflict is reported as a comment on the original pull request
+      issues: write
+    steps:
       - name: Check out main
-        if: steps.resolve.outputs.has_backport == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
@@ -140,17 +159,19 @@ jobs:
           ssh-key: ${{ secrets.MAIN_PUSH_KEY }}
 
       - name: Cherry-pick and open the pull requests
-        if: steps.resolve.outputs.has_backport == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          NUMBER: ${{ steps.resolve.outputs.number }}
-          SHA: ${{ steps.resolve.outputs.sha }}
+          NUMBER: ${{ needs.resolve.outputs.number }}
+          SHA: ${{ needs.resolve.outputs.sha }}
+          TITLE_B64: ${{ needs.resolve.outputs.title_b64 }}
+          LINES_B64: ${{ needs.resolve.outputs.lines_b64 }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
           git config user.name  'github-actions[bot]'
           git config user.email 'github-actions[bot]@users.noreply.github.com'
-          TITLE="$(cat "$RUNNER_TEMP/title.txt")"
+          TITLE="$(printf '%s' "$TITLE_B64" | base64 -d)"
+          printf '%s' "$LINES_B64" | base64 -d > "$RUNNER_TEMP/lines.txt"
           # `main`'s copy, taken before the loop checks a line out: a line cut before the script
           # existed has none, and a later one may carry an older copy.
           bot_pr="$RUNNER_TEMP/bot-pr.sh"

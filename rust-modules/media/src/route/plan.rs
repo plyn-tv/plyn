@@ -982,53 +982,16 @@ pub(super) fn classify_outcome(
 }
 
 
-/// Read the transcoder's OUTPUT codecs from a /decision response and store them as the stream
-/// codecs the Load payload is built from. The decision's Part.Stream[].codec is the codec each
-/// lane will actually ARRIVE in (it equals the source codec only when that lane is copied).
-/// Assuming "a container remux copies the audio" broke mp4 items whose audio PMS re-encodes to
-/// the transcode-target's AC3: the payload said AAC, the stream carried AC3, and the
-/// configured-for-AAC pipeline played silence (the `movie_hevc_aac_mp4` harness case).
-/// PURE: the codec pair the server's /decision OUTPUT actually declares, or None if it names
-/// neither. The Load payload must match this, not the source file — a transcode changes the
-/// codec and rate, and describing the source to the decoder gives silent audio.
-pub(super) fn decision_codecs(mc: &plx_plex::plex::MediaContainer) -> Option<(String, String)> {
-    let streams = mc
-        .metadata
-        .first()
-        .and_then(|m| m.decided_media())
-        .and_then(|md| md.part.first())
-        .map(|p| &p.stream)?;
-    let (mut vc, mut ac) = (None, None);
-    for s in streams {
-        match s.stream_type {
-            1 if vc.is_none() && !s.codec.is_empty() => vc = Some(s.codec.to_lowercase()),
-            2 if ac.is_none() && !s.codec.is_empty() => ac = Some(s.codec.to_lowercase()),
-            _ => {}
-        }
-    }
-    match (vc, ac) {
-        (Some(v), Some(a)) => Some((v, a)),
-        _ => None,
-    }
-}
-
-/// Output codecs of a Live TV `/decision` response that may be video-only (zero `streamType == 2`
-/// streams). Returns `Some((v, Some(a)))` when both lanes are named, `Some((v, None))` when a
-/// video stream is named and no audio stream exists at all, and `None` when video is absent or an
-/// audio stream is present without a codec name.
-pub(super) fn decision_live_codecs(
+/// Shared stream selector for a `/decision` response's output codecs: finds the first named
+/// video stream (`streamType == 1`) and first named audio stream (`streamType == 2`). When
+/// `allow_video_only` is true, a response with zero audio streams returns `Some((video, None))`;
+/// a present audio stream with an empty codec still fails closed (`None`).
+fn parse_decision_streams(
     mc: &plx_plex::plex::MediaContainer,
-) -> Option<(String, Option<String>)> {
-    let streams = mc
-        .metadata
-        .first()
-        .and_then(|m| m.decided_media())
-        .and_then(|md| md.part.first())
-        .map(|p| &p.stream)?;
-    let video = streams
-        .iter()
-        .find(|s| s.stream_type == 1 && !s.codec.is_empty())
-        .map(|s| s.codec.to_lowercase())?;
+    allow_video_only: bool,
+) -> Option<(&plx_plex::plex::Stream, Option<String>)> {
+    let streams = &mc.metadata.first()?.decided_media()?.part.first()?.stream;
+    let video = streams.iter().find(|s| s.stream_type == 1 && !s.codec.is_empty())?;
     let mut saw_audio = false;
     let mut audio = None;
     for s in streams {
@@ -1039,23 +1002,44 @@ pub(super) fn decision_live_codecs(
             }
         }
     }
-    if saw_audio && audio.is_none() {
+    if audio.is_none() && (!allow_video_only || saw_audio) {
         return None;
     }
     Some((video, audio))
 }
 
+/// Read the transcoder's OUTPUT codecs from a /decision response and store them as the stream
+/// codecs the Load payload is built from. The decision's Part.Stream[].codec is the codec each
+/// lane will actually ARRIVE in (it equals the source codec only when that lane is copied).
+/// Assuming "a container remux copies the audio" broke mp4 items whose audio PMS re-encodes to
+/// the transcode-target's AC3: the payload said AAC, the stream carried AC3, and the
+/// configured-for-AAC pipeline played silence (the `movie_hevc_aac_mp4` harness case).
+/// PURE: the codec pair the server's /decision OUTPUT actually declares, or None if it names
+/// neither. The Load payload must match this, not the source file — a transcode changes the
+/// codec and rate, and describing the source to the decoder gives silent audio.
+pub(super) fn decision_codecs(mc: &plx_plex::plex::MediaContainer) -> Option<(String, String)> {
+    let (video, audio) = parse_decision_streams(mc, false)?;
+    Some((video.codec.to_lowercase(), audio?))
+}
+
+/// Output codecs of a Live TV `/decision` response that may be video-only (zero `streamType == 2`
+/// streams). Returns `Some((v, Some(a)))` when both lanes are named, `Some((v, None))` when a
+/// video stream is named and no audio stream exists at all, and `None` when video is absent or an
+/// audio stream is present without a codec name.
+pub(super) fn decision_live_codecs(
+    mc: &plx_plex::plex::MediaContainer,
+) -> Option<(String, Option<String>)> {
+    let (video, audio) = parse_decision_streams(mc, true)?;
+    Some((video.codec.to_lowercase(), audio))
+}
+
 fn decision_pms_output(mc: &plx_plex::plex::MediaContainer, source_has_audio: bool)
     -> Option<(String, super::uri_preflight::PmsAudioOutput, Option<plx_data::metadata::Dovi>)> {
     use super::uri_preflight::PmsAudioOutput;
-    let streams = &mc.metadata.first()?.decided_media()?.part.first()?.stream;
-    let video = streams.iter().find(|stream| stream.stream_type == 1 && !stream.codec.is_empty())?;
-    let audio = match streams.iter().find(|stream| stream.stream_type == 2) {
-        Some(stream) if !stream.codec.is_empty() =>
-            PmsAudioOutput::Codec(stream.codec.to_lowercase()),
-        Some(_) => return None,
-        None if !source_has_audio => PmsAudioOutput::Silent,
-        None => return None,
+    let (video, audio) = parse_decision_streams(mc, !source_has_audio)?;
+    let audio = match audio {
+        Some(codec) => PmsAudioOutput::Codec(codec),
+        None => PmsAudioOutput::Silent,
     };
     // A zero value can also mean the decision omitted the DOVI keys. Do not assert an
     // explicit no-DV output from that absence when the source carried DV.

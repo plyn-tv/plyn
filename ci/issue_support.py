@@ -37,7 +37,8 @@ WWW_LINK = re.compile(r"(?i)(?<![A-Za-z0-9./-])www\.[^\s<>()\"'\]]+")
 ANGLE_LINK = re.compile(r"<([a-zA-Z][a-zA-Z0-9+.-]*:[^<>\n]+)>")
 ANGLE_EMAIL = re.compile(r"<([^<>\s]+@[^<>\s]+)>")
 EMAIL = re.compile(
-    r"(?i)[A-Za-z0-9][A-Za-z0-9._%+-]*@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}(?:@[A-Za-z0-9._%+-]+)?"
+    r"(?i)[A-Za-z0-9][A-Za-z0-9._%+-]*@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*"
+    r"\.(?:[A-Za-z]{2,}|xn--[A-Za-z0-9-]+)(?:@[A-Za-z0-9._%+-]+)?"
 )
 CROSS_REPO_REF = re.compile(
     r"(?i)(?<![A-Za-z0-9./-])([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?/[A-Za-z0-9._-]+)"
@@ -58,17 +59,29 @@ SCRUB_VERB = (
     r"(?:without|leave\s+out|leaving\s+out|omit|omitting|remove|removing|redact|redacting|"
     r"strip(?:s|ped|ping)?|scrub(?:s|bed|bing)?)"
 )
-SCRUB_BEFORE = re.compile(
-    rf"(?i)\b{SCRUB_VERB}\s+(?:(?:any|the)\s+)?(?:[a-z0-9-]+(?:\s+[a-z0-9-]+)?\s+(?:or|and)\s+(?:(?:any|the)\s+)?)?$"
+NEGATED_SCRUB = re.compile(
+    rf"(?i)\b(?:without|not|no|never|don['’]t|do\s+not|doesn['’]t|does\s+not|didn['’]t|did\s+not|"
+    rf"won['’]t|will\s+not|can['’]t|cannot|must\s+not|should\s+not|avoid|stop|skip(?:ping)?)\s+"
+    rf"(?:ever\s+)?(?:to\s+)?{SCRUB_VERB}\b"
 )
-SAFE_OMIT_BEFORE = re.compile(
-    rf"(?i)\b(?:{SCRUB_VERB}|"
-    rf"(?:never|don['’]t|do\s+not|must\s+not|should\s+not|not\s+to|avoid)\s+"
-    rf"(?:ever\s+)?(?:{DISCLOSE_VERB}\s+(?:or|and|nor)\s+)*{DISCLOSE_VERB})\s+"
+SCRUB_BEFORE = re.compile(
+    rf"(?i)\b{SCRUB_VERB}\s+(?:(?:any|your|the)\s+)?(?:[a-z0-9-]+(?:\s+[a-z0-9-]+)?\s+(?:or|and)\s+(?:(?:any|your|the)\s+)?)?$"
+)
+PROHIBIT_BEFORE = re.compile(
+    rf"(?i)\b(?:never|don['’]t|do\s+not|must\s+not|should\s+not|not\s+to|avoid)\s+"
+    rf"(?:ever\s+)?(?:{DISCLOSE_VERB}\s+(?:or|and|nor)\s+)*{DISCLOSE_VERB}\s+"
     rf"(?:(?:any|your|the)\s+)?(?:[a-z0-9-]+(?:\s+[a-z0-9-]+)?\s+(?:or|and)\s+(?:(?:any|your|the)\s+)?)?$"
 )
 SAFE_TOKEN_AFTER = re.compile(
-    r"(?i)^[^.!?\n;()]{0,120}\b(?:stripped|scrubbed|removed|redacted|omitted|hidden|excluded)\b"
+    r"(?i)^([^.!?\n;()]{0,120})\b(?:stripped|scrubbed|removed|redacted|omitted|hidden|excluded)\b"
+)
+NEGATOR_IN_SPAN = re.compile(
+    r"(?i)\b(?:not|never|aren['’]t|isn['’]t|won['’]t|don['’]t|doesn['’]t|didn['’]t|can['’]t|cannot)\b"
+)
+SAFE_TOKEN_LEADIN = re.compile(
+    r"(?i)^\s*(?:(?:please\s+|just\s+)?note(?:\s+that)?|remember(?:\s+that)?|"
+    r"keep\s+in\s+mind(?:\s+that)?|fyi|by\s+default|since|because|where|as|and|so|though|that)?\s*"
+    r",?\s*(?:all|any|both)?\s*$"
 )
 SAFE_PIN_BEFORE = re.compile(
     r"(?i)\b(?:(?:entered|entering|(?:when|after|once|while)\s+you\s+enter|wrong|invalid|incorrect)\s+"
@@ -319,17 +332,19 @@ def solicits_credentials(text):
             has_token = True
             before = clause[:match.start()]
             after = clause[match.end():]
+            after_match = SAFE_TOKEN_AFTER.search(after)
             scrubbed_after = (
-                not POSSESSIVE_BEFORE.search(before) and SAFE_TOKEN_AFTER.search(after)
-                and (LOG_CONTEXT.search(before) or not before.strip()
-                     or before.strip().lower() in {"since", "because", "where", "as"})
+                not POSSESSIVE_BEFORE.search(before)
+                and bool(after_match) and not NEGATOR_IN_SPAN.search(after_match.group(1))
+                and (bool(LOG_CONTEXT.search(before)) or bool(SAFE_TOKEN_LEADIN.match(before)))
             )
-            scrubbed_before = not POSSESSIVE_BEFORE.search(before) and bool(SCRUB_BEFORE.search(before))
+            safe_scrub = bool(SCRUB_BEFORE.search(before)) and not NEGATED_SCRUB.search(before)
+            scrubbed_before = safe_scrub and not POSSESSIVE_BEFORE.search(before)
             if scrubbed_before or scrubbed_after:
                 if match.group(0).lower() != "tokens":
                     only_plural_scrubbed_tokens = False
                 continue
-            if SAFE_OMIT_BEFORE.search(before):
+            if safe_scrub or PROHIBIT_BEFORE.search(before):
                 only_plural_scrubbed_tokens = False
                 continue
             return True
@@ -337,7 +352,10 @@ def solicits_credentials(text):
             has_pin = True
             before = clause[:match.start()]
             after = clause[match.end():]
-            if SAFE_OMIT_BEFORE.search(before) or SAFE_PIN_BEFORE.search(before) or SAFE_PIN_AFTER.search(after):
+            safe_omit = (bool(SCRUB_BEFORE.search(before)) and not NEGATED_SCRUB.search(before)) or bool(
+                PROHIBIT_BEFORE.search(before)
+            )
+            if safe_omit or SAFE_PIN_BEFORE.search(before) or SAFE_PIN_AFTER.search(after):
                 continue
             return True
     pronouns = list(PRONOUN_SOLICIT.finditer(text))

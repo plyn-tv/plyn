@@ -124,7 +124,7 @@ _NOWRAP_TOKENS = re.compile(
     r"\b(?:E-AC-3|AC-3|DTS-HD MA|DTS-HD|48/44\.1 kHz|192 kHz|48 kHz|30 Mbps|os error 2|2 ch|8 ch|webOS\s+\d+(?:–\d+|\+)?)(?![\w+])"
 )
 _ALLOWED_NODE_CLS = {"", "tv", "pms", "app", "pt", "warn", "neutral"}
-_ALLOWED_PILL_CLS = {"auto", "force", "dts", "hbr", "dv"}
+_ALLOWED_PILL_CLS = {"auto", "force", "dts", "hbr", "dv", "exp"}
 _ALLOWED_CAP_CLS = {"noroot", "root", "hw", "muted"}
 
 
@@ -348,9 +348,18 @@ def _render_five_col_pipeline(spec: dict) -> str:
             )
         mob_cards.append(f'<div class="pipe-mcard">{head}<div class="pipe-msteps">{"".join(step_rows)}</div></div>')
 
+    notes = spec.get("notes", [])
+    notes_html = ""
+    if notes:
+        items = "".join(
+            f'<div class="pipe-note-card"><strong>{_esc(n["label"])}:</strong> {_esc(n["text"])}</div>'
+            for n in notes
+        )
+        notes_html = f'<div class="pipe-notes">{items}</div>'
+
     desktop_html = '<div class="pipe-wrap pipe-desktop"><div class="pipe-grid-5">' + "".join(grid_parts) + "</div></div>"
     mobile_html = '<div class="pipe-mobile">' + "".join(mob_cards) + "</div>"
-    return f'<div class="doc-wide pipe-section">{desktop_html}{mobile_html}</div>'
+    return f'<div class="doc-wide pipe-section">{desktop_html}{mobile_html}{notes_html}</div>'
 
 
 def _render_leaf(leaf: dict) -> str:
@@ -785,8 +794,10 @@ def _selftest() -> int:
     assert "PLYNPIPELINEPLACEHOLDER" not in fmt_html
     assert "<!-- pipeline:" not in fmt_html
     assert fmt_html.count('class="pipe-grid-7"') == 2, "expected 2 seven-column audio grids"
-    assert fmt_html.count('class="pipe-grid-5"') == 3, "expected 3 five-column video/DV/sub grids"
+    assert fmt_html.count('class="pipe-grid-5"') == 4, "expected 4 five-column video/DV/sub/engine grids"
     assert fmt_html.count('class="pipe-tree-grid"') == 1, "expected 1 branching fallback tree grid"
+    assert 'class="pipe-pill pipe-pill--exp"' in fmt_html
+    assert "uri: original declined" in fmt_html
     assert 'class="pipe-mobile"' in fmt_html and 'class="pipe-sound-out pipe-sound-out--mobile"' in fmt_html
     assert 'class="doc-copy-btn"' in fmt_html and 'execCommand("copy")' in fmt_html
     assert 'href="/troubleshooting/#audio-is-slow-deep-or-drifting-out-of-sync-on-a-soundbar"' in fmt_html

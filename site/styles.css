@@ -2426,6 +2426,7 @@ video::-webkit-media-controls-start-playback-button {
 .pipe-pill--dts   { background: #0f766e; }
 .pipe-pill--hbr   { background: #0284c7; }
 .pipe-pill--dv    { background: #0d9488; }
+.pipe-pill--exp   { background: #2563eb; }
 
 .pipe-cap-row {
   display: flex;
@@ -2434,8 +2435,7 @@ video::-webkit-media-controls-start-playback-button {
   margin-top: 5px;
 }
 .pipe-cap {
-  display: inline-flex;
-  align-items: center;
+  display: inline-block;
   padding: 1px 6px;
   border-radius: 5px;
   font-size: 10.5px;

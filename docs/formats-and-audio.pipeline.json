@@ -273,6 +273,69 @@
       }
     ]
   },
+  "playback_engine": {
+    "headers": ["File or setup", "Engine", "Pre-flight check", "Active player", "Result on TV"],
+    "rows": [
+      {
+        "in": ["Eligible original (MKV, MP4, M4V)", "native TV video & audio · no selected sub"],
+        "caps": [["No root / Dev Mode", "noroot"], ["webOS 4–11", "hw"]],
+        "pills": [["Experimental", "exp"]],
+        "pms": ["passes codec, audio & DV checks", "Subtitles: Off allowed even with embedded tracks", ""],
+        "app": ["TV's own URI pipeline", "multi-audio checked via sourceInfo; 1 fallback", "pt"],
+        "out": ["TV fetches & decodes directly", "Płyń keeps its own player UI & controls", "tv"]
+      },
+      {
+        "in": ["Dolby Vision MKV (before webOS 10.3), Profile 7, or DV Off", "DV rules the TV URI demuxer cannot match"],
+        "caps": [["webOS 4–10.2 / P7", "hw"]],
+        "pills": [["Experimental", "exp"]],
+        "pms": ["URI cannot match DV setting", "MKV DV needs webOS 10.3+; URI cannot convert P7", ""],
+        "app": ["stays in Standard engine", "Płyń feeds stream and applies DV rule", "app"],
+        "out": ["Correct Dolby Vision or base layer", "avoids stripped base layer or unwanted DV", "tv"]
+      },
+      {
+        "in": ["Any selected subtitle", "SRT, WebVTT, ASS / SSA, PGS, VobSub"],
+        "caps": [["No root / Dev Mode", "noroot"]],
+        "pills": [["Experimental", "exp"]],
+        "pms": ["selected subtitle stays local in Standard", "URI does not draw Płyń overlays", ""],
+        "app": ["stays in Standard engine", "Płyń renders libass or bitmap overlay", "app"],
+        "out": ["Native subtitle overlay · Direct Play", "no server burn-in needed", "app"]
+      },
+      {
+        "in": ["App-decoded audio, EDID-blocked DTS, non-1× speed, or audio enhancements", "FLAC / ALAC / LPCM stereo · Voice / Night boost"],
+        "caps": [["No root / Dev Mode", "noroot"]],
+        "pills": [["Experimental", "exp"]],
+        "pms": ["needs Płyń's audio pipeline", "TV URI cannot decode PCM, time-stretch, or keep EDID-blocked DTS", ""],
+        "app": ["stays in Standard engine", "Płyń handles PCM decode, speed, or audio path", "app"],
+        "out": ["Standard engine playback", "logged as uri: original declined (...)", "tv"]
+      },
+      {
+        "in": ["Remux, transcode, HLS, relay, trailer, or webOS 3 / 12+", "non-original stream or unadmitted firmware"],
+        "caps": [["Standard only", "muted"]],
+        "pills": [["Experimental", "exp"]],
+        "pms": ["outside URI admission rules", "also Auto quality away from LAN", ""],
+        "app": ["stays in Standard engine", "URI failure at start also falls back once", ""],
+        "out": ["Standard engine handles playback", "seamless recovery if URI fails to open", "tv"]
+      },
+      {
+        "in": ["Receiver audio passthrough (AVR)", "DTS 5.1 core or High-bitrate eARC"],
+        "caps": [["webOS 5–6 AVR", "hw"]],
+        "pills": [["Standard", "auto"]],
+        "pms": ["requires Playback engine: Standard", "Experimental disables receiver passthrough", "warn"],
+        "app": ["Standard engine + passthrough", "keeps raw AVR bitstreams active", "pt"],
+        "out": ["Keep engine on Standard for AVR", "otherwise passthrough stays inactive", "pt"]
+      }
+    ],
+    "notes": [
+      {
+        "label": "Admitted firmware",
+        "text": "webOS 4 (ACB) and webOS 5, 10, 11 (exported window) have device runs; webOS 6–9 are admitted between 5 and 10 without product runs. webOS 3 and 12+ always use Standard."
+      },
+      {
+        "label": "Why a play stayed in Standard",
+        "text": "With Experimental on, /tmp/plxnative-events.log records the exact reason in one line: uri: original declined (<reason>)."
+      }
+    ]
+  },
   "audio_fallbacks": [
     {
       "root_cls": "warn",

@@ -101,3 +101,33 @@ flowchart TD
 
     Transcode --> Burn["Video re-encode burns every selected subtitle (sidecars included) on Plex server"]
 ```
+
+## 4. Playback engine: Standard vs Experimental (URI)
+
+Mirrors `rust-modules/media/src/route/uri_preflight.rs`, `rust-modules/media/src/route/plan.rs` (`OriginalRequest`), `rust-modules/src/app/adapters/backends.rs` (`ProductQualifier`), and `rust-modules/play-uri/src/backend.rs` (`EXPORTED_STRATA`).
+
+```mermaid
+flowchart TD
+    Play["Play request"] --> OptIn{"Playback engine == Experimental?"}
+    OptIn -->|"No (Standard, default)"| Std["Standard engine (Receiver passthrough eligible)"]
+    OptIn -->|"Yes (disables Receiver passthrough)"| Fw{"Firmware admitted?"}
+
+    Fw -->|"webOS 3 or 12+ (NoDisplayEvidence)"| StdLog["Stay in Standard (logs uri: original declined)"]
+    Fw -->|"webOS 4 (ACB) or webOS 5-11 (EXPORTED_STRATA)"| Orig{"Original MKV/MP4/M4V + 1x + no relay/preview/enhancements + quality allows original?"}
+
+    Orig -->|"No"| StdLog
+    Orig -->|"Yes"| SubGate{"Any subtitle selected? (embedded, sidecar, or burn)"}
+    SubGate -->|"Yes"| StdLog
+    SubGate -->|"No (None or Subtitles: Off)"| StdVerdict{"StandardDirectPlay (TV video, TV native audio, DV, container)?"}
+
+    StdVerdict -->|"No (incl. app-decoded FLAC/ALAC/LPCM)"| StdLog
+    StdVerdict -->|"Yes"| DvDts{"DV MKV < webOS 10.3, Profile 7, DV Off, or EDID-blocked DTS?"}
+    DvDts -->|"Yes"| StdLog
+    DvDts -->|"No"| UriLoad["LG URI pipeline Load (subtitle.show=false when Off)"]
+
+    UriLoad --> MultiAudio{"Multi-audio sourceInfo match?"}
+    MultiAudio -->|"Absent / unmatched / ambiguous"| Fallback["1 automatic handoff to Standard engine"]
+    MultiAudio -->|"Matched (or single audio)"| UriErr{"URI start / playback failure?"}
+    UriErr -->|"Yes (first failure)"| Fallback
+    UriErr -->|"No"| UriPlay["TV URI pipeline active (Plyn keeps player UI & controls)"]
+```

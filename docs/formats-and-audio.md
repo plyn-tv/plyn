@@ -42,7 +42,7 @@ With **Direct Play: Auto** (the default), Płyń inspects your television's own 
 | **VP9 (8-bit and 10-bit)** (10-bit VP9 is webOS 4 only) | webOS 4 for 10-bit | `Auto` | Direct Play if supported (10-bit VP9 transcoded on webOS 5+) | Routes by webOS capability | Native 8-bit; 10-bit Direct Play on webOS 4 only |
 <!-- pipeline:video_codecs:end -->
 
-**About the Experimental playback engine:** In **Settings → Video & playback → Playback engine**, **Experimental** hands eligible original files (`MKV`, `MP4`, or `M4V` with no selected subtitle; multi-audio originals are verified against the TV's `sourceInfo` and fall back to Standard if unmatched or ambiguous) directly to LG's URI player. It is tested on webOS 4, 5, 10, and 11 (webOS 6–9 are admitted without device runs). LG's URI Matroska demuxer does not pass Dolby Vision before webOS 10.3. Turning on **Experimental** disables **Receiver audio passthrough** — keep **Playback engine** on **Standard** if you use passthrough. If URI fails to start, Płyń falls back once automatically to **Standard**. See [Playback settings](playback-settings.md#playback-engine) for the full list of conditions.
+See [Playback engine: Standard vs Experimental (URI)](#playback-engine-standard-vs-experimental-uri) below for when files go to LG's URI pipeline versus **Standard**.
 
 ### Dolby Vision
 
@@ -69,6 +69,26 @@ For profile details, Profile 7 conversion, and firmware-specific Dolby Vision qu
 <!-- pipeline:subtitles:end -->
 
 For ASS/SSA font rendering and style controls, see [ASS & SSA subtitles](ass-subtitles.md) and [Playback settings](playback-settings.md).
+
+## Playback engine: Standard vs Experimental (URI)
+
+By default, Płyń uses the **Standard** engine (Płyń fetches and feeds streams to the TV's hardware decoder). Turning on **Settings → Video & playback → Playback engine → Experimental** (per profile) lets eligible original files play directly through LG's own URI media pipeline while keeping Płyń's player screen and controls.
+
+<!-- pipeline:playback_engine:start -->
+| File or setup | Capability | Engine | Pre-flight check | Active player | Result on TV |
+| --- | --- | --- | --- | --- | --- |
+| **Eligible original (`MKV`, `MP4`, `M4V`)** (native TV video & audio, no selected sub) | No root / Dev Mode, webOS 4–11 | `Experimental` | Passes codec, audio & DV checks (`Subtitles: Off` allowed even with embedded tracks) | TV's own URI pipeline (multi-audio checked via `sourceInfo`; 1 automatic fallback) | TV fetches & decodes directly; Płyń keeps its own player UI & controls |
+| **Dolby Vision MKV (before webOS 10.3), Profile 7, or DV Off** | webOS 4–10.2 / P7 | `Experimental` | URI cannot match DV setting (MKV DV needs webOS 10.3+; URI cannot convert P7 or force base layer) | Stays in Standard engine | Correct Dolby Vision or base layer |
+| **Any selected subtitle** (SRT, WebVTT, ASS / SSA, PGS, VobSub) | No root / Dev Mode | `Experimental` | Selected subtitle stays local in Standard (URI does not draw Płyń overlays) | Stays in Standard engine (`libass` / bitmap overlay) | Native subtitle overlay; stays Direct Play |
+| **App-decoded audio, EDID-blocked DTS, non-1× speed, or audio enhancements** | No root / Dev Mode | `Experimental` | Needs Płyń's audio pipeline | Stays in Standard engine | Standard engine playback (`uri: original declined (...)`) |
+| **Remux, transcode, HLS, relay, trailer, or webOS 3 / 12+** | Standard only | `Experimental` | Outside URI admission rules (also Auto quality away from LAN) | Stays in Standard engine (URI start errors also fall back once) | Standard engine handles playback |
+| **Receiver audio passthrough (AVR)** (DTS 5.1 core / HBR eARC) | webOS 5–6 AVR | `Standard` | Requires Playback engine: Standard (Experimental disables receiver passthrough) | Standard engine + passthrough | Keep engine on Standard for AVR |
+
+- **Admitted firmware:** webOS 4 (ACB) and webOS 5, 10, 11 (exported window) have device runs; webOS 6–9 are admitted between 5 and 10 without product runs. webOS 3 and 12+ always use Standard.
+- **Why a play stayed in Standard:** With Experimental on, `/tmp/plxnative-events.log` records the exact reason in one line: `uri: original declined (<reason>)`.
+<!-- pipeline:playback_engine:end -->
+
+See [Playback settings](playback-settings.md#playback-engine) and [URI mode notes](uri-mode.md) for per-firmware test details.
 
 ## When playback falls back
 

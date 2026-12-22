@@ -3803,6 +3803,9 @@ fn uri_only_without_adaptive_hls_allows_auto_on_remote_link_but_refuses_relay() 
             env.backends = BackendSet::URI;
             env.quality = Quality::Auto;
             env.uri_preflight_port = Some(make_port(false));
+            env.uri_offers = crate::route::uri_preflight::UriOfferEligibility {
+                original: true, remux: false, encode: false, hls: false,
+            };
             plx_plex::plex::client_for(env.sid).expect("registered").set_link(Location::Relay);
         },
     );
@@ -3822,6 +3825,9 @@ fn uri_only_without_adaptive_hls_allows_auto_on_remote_link_but_refuses_relay() 
             env.backends = BackendSet::URI;
             env.quality = Quality::Auto;
             env.uri_preflight_port = Some(make_port(true));
+            env.uri_offers = crate::route::uri_preflight::UriOfferEligibility {
+                original: true, remux: false, encode: false, hls: false,
+            };
             plx_plex::plex::client_for(env.sid).expect("registered").set_link(Location::Remote);
         },
     );
@@ -3974,7 +3980,10 @@ fn uri_only_external_sidecar_qualifies_and_restores_on_landing_while_refused_pla
         "ac3",
         |env, item| {
             env.backends = BackendSet::URI;
-            env.uri_preflight_port = Some(port);
+            env.uri_preflight_port = Some(port.clone());
+            env.uri_offers = crate::route::uri_preflight::UriOfferEligibility {
+                original: true, remux: false, encode: false, hls: false,
+            };
             item.duration_ms = Some(7_200_000);
         },
     );
@@ -3994,6 +4003,118 @@ fn uri_only_external_sidecar_qualifies_and_restores_on_landing_while_refused_pla
     assert_eq!(cur_sub_sid(&ps_refused), 0);
     assert!(!ps_refused.cur_sub_sidecar);
     crate::player::sidecar::reset();
+    drop(_g_refused);
+
+    // 4. Foreground restore (`restore_uri_original` / `current_retry_context` -> `apply_retry`)
+    // carries a renderable external sidecar's positive id into `env.sub_sid` + `subtitle_override`.
+    // That retry must qualify as a client sidecar rather than refusing as `SubtitleBurn`, while
+    // a genuine burned embedded stream or unrenderable external stream still refuses as `SubtitleBurn`.
+    {
+        let mut ps = PlaybackSession::IDLE;
+        let _g = fresh_registry(&mut ps);
+        ps.install_backends(BackendSet::URI);
+        crate::player::sidecar::reset();
+        let (initial_plan, _) = cold_part_resolve_held(
+            &ps,
+            COLD_PART,
+            "uri-sidecar-bg-initial",
+            1,
+            MDE_DIRECTPLAY,
+            vec![cold_track(1, "ac3", "eng", true, "")],
+            vec![sidecar_stream("/library/streams/11782920")],
+            "ac3",
+            |env, item| {
+                env.backends = BackendSet::URI;
+                env.uri_preflight_port = Some(port.clone());
+                item.duration_ms = Some(7_200_000);
+            },
+        );
+        apply_plan(&mut ps, initial_plan, "rk-4k");
+        assert_eq!(cur_sub_sid(&ps), 11_782_920);
+        assert!(ps.cur_sub_sidecar);
+
+        // Capture the exact retry context `restore_uri_original` builds on foreground resume.
+        let retry = current_retry_context(&ps, 12_000_000_000);
+        assert_eq!(retry.selection.map(|s| s.sub_sid), Some(11_782_920));
+        clear_track_selection(&mut ps);
+        crate::player::sidecar::reset();
+
+        let (restored_plan, _) = cold_part_resolve_held(
+            &ps,
+            COLD_PART,
+            "uri-sidecar-bg-restore",
+            1,
+            MDE_DIRECTPLAY,
+            vec![cold_track(1, "ac3", "eng", true, "")],
+            vec![sidecar_stream("/library/streams/11782920")],
+            "ac3",
+            |env, item| {
+                apply_retry(env, retry);
+                assert_eq!(env.sub_sid, 11_782_920);
+                assert_eq!(env.subtitle_override, Some(11_782_920));
+                env.backends = BackendSet::URI;
+                env.uri_preflight_port = Some(port.clone());
+                item.duration_ms = Some(7_200_000);
+            },
+        );
+        assert!(
+            restored_plan.uri_original.is_some() && restored_plan.uri_source_ready,
+            "foreground restore of a sidecar play must not decline as SubtitleBurn: {:?}",
+            restored_plan.uri_decline
+        );
+        assert!(begin_playback_request().is_some());
+        let _ = seed_play_landing_for_test(
+            0,
+            desired_contract_revision(),
+            CandidatePurpose::NewCandidate,
+            restored_plan,
+            "rk-4k".to_owned(),
+        );
+        let mut meta = plx_data::stores::metadata::MetadataStore::default();
+        let start = pump_play(&mut ps, &mut meta).expect("restored sidecar play should land");
+        let offer = start.uri_offer.expect("restored sidecar play should produce QualifiedUriOffer");
+        assert_eq!(offer.selection.subtitle_sid, 11_782_920);
+        assert_eq!(offer.requirements.subtitle_track, plx_playback_contract::TrackChoice::Unspecified);
+        assert!(crate::player::sidecar::selected(), "sidecar is restored after foreground resume");
+        assert_eq!(cur_sub_sid(&ps), 11_782_920);
+        reset_player_control_for_test(&ps);
+        crate::player::sidecar::reset();
+
+        // Control: an active burned embedded subtitle (or unrenderable external PGS) still refuses as SubtitleBurn.
+        let embedded_pgs = plx_data::metadata::Stream {
+            id: 11_782_922,
+            index: 2,
+            codec: "pgs".into(),
+            lang: "English".into(),
+            lang_code: "eng".into(),
+            selected: true,
+            external: false,
+            ..Default::default()
+        };
+        let (burned_plan, _) = cold_part_resolve_held(
+            &ps,
+            COLD_PART,
+            "uri-burned-still-refused",
+            1,
+            MDE_DIRECTPLAY,
+            vec![cold_track(1, "ac3", "eng", true, "")],
+            vec![embedded_pgs],
+            "ac3",
+            |env, item| {
+                env.sub_sid = 11_782_922;
+                env.subtitle_override = Some(11_782_922);
+                env.backends = BackendSet::URI;
+                env.uri_preflight_port = Some(port);
+                env.uri_offers = crate::route::uri_preflight::UriOfferEligibility {
+                    original: true, remux: false, encode: false, hls: false,
+                };
+                item.duration_ms = Some(7_200_000);
+            },
+        );
+        assert!(burned_plan.uri_original.is_none());
+        assert_eq!(burned_plan.uri_decline, Some(UriDecline::SubtitleBurn));
+        assert!(matches!(burned_plan.verdict, Some(PlayVerdict::NoQualifiedBackend)));
+    }
 }
 
 #[test]

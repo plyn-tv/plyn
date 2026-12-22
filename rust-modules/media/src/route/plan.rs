@@ -2333,6 +2333,13 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
                 });
                 let adaptive_capable = env.backends.feed
                     || (port.evidence().callable.hls_uri && port.evidence().certified.hls_uri);
+                // An external text sidecar carried across a retry or foreground restore
+                // (`apply_retry` copies the active subtitle id into both `env.sub_sid` and
+                // `env.subtitle_override`) is drawn by the client (`requires_client_subtitle`),
+                // never a required server burn.
+                let client_drawn_sidecar = env.sub_sid > 0
+                    && source_sub_stream
+                        .is_some_and(|sub| sub.id == env.sub_sid && sub.sidecar_renderable());
                 let audio_codec = source_audio
                     .as_ref()
                     .map_or_else(|| acodec.to_owned(), |(_, codec, _)| codec.clone());
@@ -2386,7 +2393,7 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
                     auto_allows_original: quality != Quality::Auto
                         || client.link() == Some(plx_plex::plex::probe::Location::Local)
                         || (!adaptive_capable && client.link() != Some(plx_plex::plex::probe::Location::Relay)),
-                    requires_subtitle_burn: env.sub_sid > 0,
+                    requires_subtitle_burn: env.sub_sid > 0 && !client_drawn_sidecar,
                     requires_client_subtitle,
                     preview: env.preview,
                 };

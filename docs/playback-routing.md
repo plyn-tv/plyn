@@ -30,7 +30,7 @@ flowchart TD
 
     FallbackMode -->|"Auto"| PmsConv
     FallbackMode -->|"Force"| ForceCheck{"Stereo DTS?"}
-    ForceCheck -->|"Yes"| AppPcmExact
+    ForceCheck -->|"Yes"| AppPcmLossy["Plyn decodes DTS locally to stereo 48 kHz S16 PCM"]
     ForceCheck -->|"No (5.1+ DTS / TrueHD / surround PCM)"| Refuse["Refused (codec named; switch to Auto)"]
 
     PmsConv --> TvDec
@@ -43,7 +43,7 @@ flowchart TD
 
 ## 2. High-bitrate eARC pre-flight
 
-Mirrors `rust-modules/os/src/tv/sound.rs` (`probe_earc_route_logged`, `acquire_earc_route_lease`) and `rust-modules/play-feed/src/native_load.rs`.
+Mirrors `rust-modules/os/src/tv/sound.rs` (`probe_earc_route_logged`, `hbr_lease`) and `rust-modules/play-feed/src/native_load.rs`.
 
 ```mermaid
 flowchart TD
@@ -63,14 +63,13 @@ flowchart TD
 
 ## 3. Video, Dolby Vision & subtitles
 
-Mirrors `rust-modules/media/src/route/decision.rs`, `docs/dolby-vision.md`, `docs/playback-settings.md`, and `docs/ass-subtitles.md`.
+Mirrors `rust-modules/media/src/route/plan.rs`, `rust-modules/media/src/route/decision.rs`, `rust-modules/media/src/route/uri_preflight.rs`, `docs/dolby-vision.md`, `docs/playback-settings.md`, and `docs/ass-subtitles.md`.
 
 ```mermaid
 flowchart TD
     File["Video + Subtitles"] --> VideoCodec{"Video codec & profile"}
 
-    VideoCodec -->|"H.264 10-bit (Hi10P)"| Transcode["Plex transcodes video (no LG 10-bit AVC HW decoder)"]
-    VideoCodec -->|"AV1 on TV without AV1 decoder"| Transcode
+    VideoCodec -->|"AV1 on TV without AV1 decoder"| Transcode["Plex transcodes video"]
     VideoCodec -->|"VP9 10-bit on webOS 5+ (or VP9 unsupported)"| Transcode
 
     VideoCodec -->|"Dolby Vision P5"| Dv5Check{"DV-capable TV (webOS 4+) and DV = Auto?"}
@@ -87,18 +86,18 @@ flowchart TD
     Dv7Check -->|"Yes"| Dv7Conv["Plyn converts P7 -> P8.1 in app (FEL residual dropped) -> Native DV"]
     Dv7Check -->|"No"| HdrBase
 
-    VideoCodec -->|"HEVC / H.264 8-bit / HDR10 / HLG / supported AV1 or VP9 (10-bit VP9 webOS 4 only)"| Engine{"Engine = Experimental?"}
-    Engine -->|"Yes: MKV/MP4/M4V, webOS 4-11, 1 audio on 5+, 0 subtitle streams (even disabled)"| Uri["LG URI player (1 automatic fallback to Standard)"]
-    Engine -->|"No (or ineligible)"| Standard["Standard engine Direct Play"]
+    VideoCodec -->|"HEVC / H.264 / HDR10 / HLG / supported AV1 or VP9 (10-bit VP9 webOS 4 only)"| Engine{"Engine = Experimental?"}
+    Engine -->|"Yes: MKV/MP4/M4V, webOS 4-11, no selected subtitle (multi-audio verified via sourceInfo)"| Uri["LG URI player (1 automatic fallback to Standard)"]
+    Engine -->|"No (or ineligible)"| Standard["Standard engine Direct Play (runtime refusal e.g. Hi10P recovers via Plex in Auto)"]
 
-    DvNative --> Subs{"Subtitles active?"}
+    DvNative --> Subs{"Subtitles selected?"}
     Dv7Conv --> Subs
     HdrBase --> Subs
     Standard --> Subs
 
-    Subs -->|"SRT / WebVTT / ASS / SSA (Direct Play, any sidecar on remux, or local embedded remux <=30 Mbps)"| Libass["Plyn renders natively via libass (keeps Direct Play & HDR/DV)"]
+    Subs -->|"SRT / WebVTT / ASS / SSA (Direct Play, any sidecar on copy remux, or local embedded remux <=30 Mbps)"| Libass["Plyn renders natively via libass (keeps Direct Play & HDR/DV)"]
     Subs -->|"PGS / VobSub (Direct Play on Standard)"| Bitmap["Plyn renders bitmap overlay (keeps Direct Play)"]
     Subs -->|"None"| Done["Native hardware video output"]
 
-    Transcode --> Burn["Plex burns subtitles into video (except external sidecar drawn locally)"]
+    Transcode --> Burn["Video re-encode burns every selected subtitle (sidecars included) on Plex server"]
 ```

@@ -36,13 +36,13 @@ With **Direct Play: Auto** (the default), Płyń inspects your television's own 
 <!-- pipeline:video_codecs:start -->
 | Video format | TV / capability | Direct Play | Plex server | Płyń app | Result on TV |
 | --- | --- | --- | --- | --- | --- |
-| **HEVC / H.264 8-bit · HDR10 / HLG** (MKV, MP4, M4V) | No root / Dev Mode | `Auto` | Sends original file (Direct Play) | Standard or Experimental engine (Experimental on webOS 4–11: 1 audio, no subs) | Native hardware decode (full resolution with HDR10 / HLG) |
-| **H.264 10-bit (anime Hi10P)** (10-bit AVC profile) | No HW decoder | `Auto` | Transcodes to 8-bit (server re-encodes video) | Plays transcoded stream (Force cannot add a hardware decoder) | Plays via server transcode (LG TVs have no 10-bit H.264 decoder) |
+| **HEVC / H.264 8-bit · HDR10 / HLG** (MKV, MP4, M4V) | No root / Dev Mode | `Auto` | Sends original file (Direct Play) | Standard or Experimental engine (Experimental on webOS 4–11 with no selected sub) | Native hardware decode (full resolution with HDR10 / HLG) |
+| **H.264 10-bit (anime Hi10P)** (10-bit AVC profile) | No HW decoder | `Auto` | Transcodes if server or TV refuses (not pre-filtered by client profile) | Auto recovers via Plex transcode (Force cannot add a hardware decoder) | Recovers via server transcode (LG TVs lack a hardware 10-bit H.264 decoder) |
 | **AV1** (depends on TV generation) | Newer LG SoC | `Auto` | Direct Play if supported; otherwise server transcodes | Checks TV hardware capability (older LG sets lack AV1 decode) | Native on newer LG; transcoded on older |
 | **VP9 (8-bit and 10-bit)** (10-bit VP9 is webOS 4 only) | webOS 4 for 10-bit | `Auto` | Direct Play if supported (10-bit VP9 transcoded on webOS 5+) | Routes by webOS capability | Native 8-bit; 10-bit Direct Play on webOS 4 only |
 <!-- pipeline:video_codecs:end -->
 
-**About the Experimental playback engine:** In **Settings → Video & playback → Playback engine**, **Experimental** hands eligible original files (`MKV`, `MP4`, or `M4V` with one audio track on webOS 5+ and no subtitle streams, even disabled ones) directly to LG's URI player. It is tested on webOS 4, 5, 10, and 11 (webOS 6–9 are admitted without device runs). LG's URI Matroska demuxer does not pass Dolby Vision before webOS 10.3. If URI fails to start, Płyń falls back once automatically to **Standard**. See [Playback settings](playback-settings.md#playback-engine) for the full list of conditions.
+**About the Experimental playback engine:** In **Settings → Video & playback → Playback engine**, **Experimental** hands eligible original files (`MKV`, `MP4`, or `M4V` with no selected subtitle; multi-audio originals are verified against the TV's `sourceInfo` and fall back to Standard if unmatched or ambiguous) directly to LG's URI player. It is tested on webOS 4, 5, 10, and 11 (webOS 6–9 are admitted without device runs). LG's URI Matroska demuxer does not pass Dolby Vision before webOS 10.3. Turning on **Experimental** disables **Receiver audio passthrough** — keep **Playback engine** on **Standard** if you use passthrough. If URI fails to start, Płyń falls back once automatically to **Standard**. See [Playback settings](playback-settings.md#playback-engine) for the full list of conditions.
 
 ### Dolby Vision
 
@@ -64,8 +64,8 @@ For profile details, Profile 7 conversion, and firmware-specific Dolby Vision qu
 | Subtitle format | Mode | Route | Plex server | Płyń app | Result on TV |
 | --- | --- | --- | --- | --- | --- |
 | **SRT, WebVTT, ASS / SSA** (Direct Play, any sidecar on remux, or local embedded remux up to 30 Mbps) | No root / Dev Mode | `Standard` | No burn-in needed (video stays untouched) | Renders natively (`libass`); preserves ASS styles, fonts and signs | Crisp native overlay; stays Direct Play (HDR and Dolby Vision stay intact) |
-| **PGS (Blu-ray) / VobSub (DVD)** (Direct Play on Standard engine) | No root / Dev Mode | `Standard` | No burn-in needed (video stays untouched) | Renders bitmap cues on TV (Experimental engine switches to Standard with subs) | Native bitmap overlay; stays Direct Play (gray dim works; color tint is ignored) |
-| **Any subtitle during video transcode** (or remote embedded remux) | Server-side | `Transcode` | Burns subtitles into video (unless an external sidecar is drawn locally) | Displays burned stream (embedded tracks cannot ride remote remux) | Burned in by Plex server (may trigger full video re-encode remotely) |
+| **PGS (Blu-ray) / VobSub (DVD)** (Direct Play on Standard engine) | No root / Dev Mode | `Standard` | No burn-in needed (video stays untouched) | Renders bitmap cues on TV (Experimental engine switches to Standard when selected) | Native bitmap overlay; stays Direct Play (gray dim works; color tint is ignored) |
+| **Any selected subtitle on video re-encode** (or remote embedded track on remux) | Server-side | `Transcode` | Burns selected subtitle into video (sidecars stay local on Direct Play and copy remux only) | Displays burned stream (video re-encode burns all selected subtitles) | Burned in by Plex server (may trigger full video re-encode remotely) |
 <!-- pipeline:subtitles:end -->
 
 For ASS/SSA font rendering and style controls, see [ASS & SSA subtitles](ass-subtitles.md) and [Playback settings](playback-settings.md).

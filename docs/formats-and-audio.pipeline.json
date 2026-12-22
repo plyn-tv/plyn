@@ -170,16 +170,16 @@
         "caps": [["No root / Dev Mode", "noroot"]],
         "pills": [["Auto", "auto"]],
         "pms": ["sends original file", "Direct Play", ""],
-        "app": ["Standard or Experimental engine", "Experimental on webOS 4–11 (1 audio, no subs)", ""],
+        "app": ["Standard or Experimental engine", "Experimental on webOS 4–11 (no selected sub)", ""],
         "out": ["Native hardware decode", "Full resolution with HDR10 / HLG", "tv"]
       },
       {
         "in": ["H.264 10-bit (anime Hi10P)", "10-bit AVC profile"],
         "caps": [["No HW decoder", "muted"]],
         "pills": [["Auto", "auto"]],
-        "pms": ["transcodes to 8-bit", "server re-encodes video", "pms"],
-        "app": ["plays transcoded stream", "Force cannot add a hardware decoder", ""],
-        "out": ["Plays via server transcode", "LG TVs have no 10-bit H.264 decoder", "pms"]
+        "pms": ["transcodes if server or TV refuses", "not pre-filtered by client profile", "pms"],
+        "app": ["Auto recovers via Plex transcode", "Force cannot add a hardware decoder", ""],
+        "out": ["Recovers via server transcode", "LG TVs lack a hardware 10-bit H.264 decoder", "pms"]
       },
       {
         "in": ["AV1", "codec depends on TV generation"],
@@ -260,15 +260,15 @@
         "caps": [["No root / Dev Mode", "noroot"]],
         "pills": [["Standard", "auto"]],
         "pms": ["no burn-in needed", "video stays untouched", ""],
-        "app": ["renders bitmap cues on TV", "Experimental engine switches to Standard with subs", "app"],
+        "app": ["renders bitmap cues on TV", "Experimental engine switches to Standard when selected", "app"],
         "out": ["Native bitmap overlay · stays Direct Play", "Gray dim works; color tint is ignored", "app"]
       },
       {
-        "in": ["Any subtitle during video transcode", "or remote embedded remux"],
+        "in": ["Any selected subtitle on video re-encode", "or remote embedded track on remux"],
         "caps": [["Server-side", "muted"]],
         "pills": [["Transcode", "auto"]],
-        "pms": ["burns subtitles into video", "unless an external sidecar is drawn locally", "pms"],
-        "app": ["displays burned stream", "embedded tracks cannot ride remote remux", ""],
+        "pms": ["burns selected subtitle into video", "sidecars stay local on Direct Play and copy remux only", "pms"],
+        "app": ["displays burned stream", "video re-encode burns all selected subtitles", ""],
         "out": ["Burned in by Plex server", "May trigger full video re-encode remotely", "pms"]
       }
     ]

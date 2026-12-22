@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Exercise support admission, fixed replies and ownership without GitHub or a model."""
+"""Exercise support admission, validated AI replies and ownership without GitHub or a model."""
 from __future__ import annotations
 
 import unittest
 
 import issue_support
 from issue_support import (
-    GUIDE, has_exposed_credential, provided_fields, support_preview, support_turn, thread_revision,
+    GUIDE, MAX_REPLY_CHARS, has_exposed_credential, provided_fields, support_preview, support_turn,
+    thread_revision, validate_reply,
 )
 
 REPORTER = {"login": "reporter", "id": 10, "type": "User"}
@@ -25,20 +26,19 @@ def comment(number, body, user=REPORTER, association="NONE"):
     return {"id": number, "body": body, "user": user, "author_association": association}
 
 
-def asked(number, topic, user=BOT):
+def asked(number, topic="reply", user=BOT):
     return comment(number, f"<!-- plxnative-support:v1 topic={topic} -->\nQuestion", user)
 
 
 class Support(unittest.TestCase):
-    def test_intake_uses_external_open_reports_and_skips_form_fields(self):
+    def test_intake_uses_external_open_reports_and_tracks_known_form_fields(self):
         self.assertEqual(provided_fields(REPORT["body"]), {"tv_model", "app_version"})
         self.assertIsNone(support_turn(REPORT, [], "off", 0))
         for mode in ("shadow", "public"):
             turn = support_turn(REPORT, [], mode, 0)
             self.assertEqual(turn.phase, "intake")
-            self.assertIn("platform", turn.available)
-            self.assertNotIn("tv_model", turn.available)
-            self.assertNotIn("app_version", turn.available)
+            self.assertTrue(turn.can_reply)
+            self.assertEqual(turn.known_fields, ("app_version", "tv_model"))
         self.assertEqual(support_turn(dict(REPORT, state="closed"), [], "preview", 0).phase, "preview")
         for edits in ({"state": "closed"}, {"locked": True}, {"assignees": [MAINTAINER]},
                       {"type": {"name": "Feature"}}, {"type": {"name": "Task"}},
@@ -51,8 +51,8 @@ class Support(unittest.TestCase):
         forged = comment(1, prior["body"])
         for thread in ([newest], [forged, newest]):
             turn = support_turn(REPORT, thread, "public", 4)
-            self.assertEqual((turn.phase, turn.replies, turn.reporter_comment), ("intake", 0, 4))
-            self.assertIn("platform", turn.available)
+            self.assertEqual((turn.phase, turn.can_reply, turn.replies, turn.reporter_comment),
+                             ("intake", True, 0, 4))
         for bad in (
             [prior, comment(4, "Thanks!")],
             [prior, comment(4, "> quoted log\n\nSame")],
@@ -63,10 +63,10 @@ class Support(unittest.TestCase):
             self.assertIsNone(support_turn(REPORT, bad, "public", 4), bad)
         for mode in ("shadow", "public"):
             turn = support_turn(REPORT, [prior, newest], mode, 4)
-            self.assertEqual((turn.phase, turn.replies, turn.reporter_comment), ("followup", 1, 4), mode)
-            self.assertNotIn("platform", turn.available)
+            self.assertEqual((turn.phase, turn.can_reply, turn.replies, turn.reporter_comment),
+                             ("followup", True, 1, 4), mode)
         self.assertIsNone(support_turn(REPORT, [prior, newest], "off", 4))
-        self.assertIsNone(support_turn(REPORT, [prior, newest, asked(5, "playback_events")], "public", 4))
+        self.assertIsNone(support_turn(REPORT, [prior, newest, asked(5, "reply")], "public", 4))
 
     def test_maintainer_or_native_reply_takes_ownership(self):
         prior = asked(1, "platform")
@@ -76,49 +76,141 @@ class Support(unittest.TestCase):
             self.assertIsNone(support_turn(REPORT, [prior, handoff, followup], "public", 4))
             self.assertIsNone(support_turn(REPORT, [handoff], "public", 0))
 
-    def test_pullfrog_support_reply_advances_the_thread_without_repeating_topics(self):
-        history = [asked(1, "platform"), asked(2, "playback_events", NATIVE)]
-        followup = comment(3, "The event log ends at the decoder error")
+    def test_pullfrog_support_reply_advances_the_thread_and_caps_reply_budget(self):
+        limit = issue_support.MAX_SUPPORT_REPLIES
+        history = [asked(i, "reply", NATIVE if i % 2 == 0 else BOT) for i in range(1, limit + 1)]
+        followup = comment(limit + 1, "The event log ends at the decoder error")
         self.assertIsNone(support_turn(REPORT, history, "public", 0))
-        turn = support_turn(REPORT, history + [followup], "public", 3)
-        self.assertEqual((turn.phase, turn.replies, turn.available), ("followup", 2, ()))
+        turn = support_turn(REPORT, history + [followup], "public", limit + 1)
+        self.assertEqual((turn.phase, turn.replies, turn.can_reply), ("followup", limit, False))
         self.assertNotEqual(thread_revision(REPORT, history[:1]), thread_revision(REPORT, history))
 
     def test_reply_budget_allows_one_final_handoff_and_prevents_comment_floods(self):
-        history = [asked(1, "platform"), asked(2, "playback_events"), comment(3, "Failure code 100")]
-        turn = support_turn(REPORT, history, "public", 3)
-        self.assertEqual(turn.available, ())
-        self.assertEqual(support_preview(turn, {"outcome": "ask", "topic": "reproduction"}, [])["reply"], "")
-        spent = support_turn(REPORT, history + [comment(4, "It happens only when seeking")], "public", 4)
-        self.assertEqual((spent.phase, spent.available, spent.reporter_comment), ("exhausted", (), 4))
-        first = [asked(1, "platform"), comment(2, "Version 1"), comment(3, "Build 2"), comment(4, "Only in HDR")]
-        spent = support_turn(REPORT, first, "public", 4)
-        self.assertEqual((spent.phase, spent.available, spent.reporter_comment), ("exhausted", (), 4))
+        reply_limit = issue_support.MAX_SUPPORT_REPLIES
+        update_limit = issue_support.MAX_REPORTER_UPDATES
+        history = [asked(i, "reply") for i in range(1, reply_limit + 1)]
+        final_id = reply_limit + 1
+        history.append(comment(final_id, "Failure code 100"))
+        turn = support_turn(REPORT, history, "public", final_id)
+        self.assertFalse(turn.can_reply)
+        self.assertEqual(support_preview(turn, {"outcome": "ask", "reply": "Another question?"}, [])["reply"], "")
+        self.assertIn("reply budget is spent", issue_support.support_instructions(turn))
+        spent = support_turn(REPORT, history + [comment(final_id + 1, "It happens only when seeking")],
+                             "public", final_id + 1)
+        self.assertEqual((spent.phase, spent.can_reply, spent.reporter_comment), ("exhausted", False, final_id + 1))
+        first = [asked(1, "platform")] + [comment(i + 2, f"Update {i}") for i in range(update_limit + 1)]
+        last_id = first[-1]["id"]
+        spent = support_turn(REPORT, first, "public", last_id)
+        self.assertEqual((spent.phase, spent.can_reply, spent.reporter_comment), ("exhausted", False, last_id))
         # Only the comment that exhausted the thread is a turn: an older one is stale.
-        self.assertIsNone(support_turn(REPORT, first, "public", 3))
-        self.assertIsNone(support_turn(REPORT, first, "off", 4))
+        self.assertIsNone(support_turn(REPORT, first, "public", last_id - 1))
+        self.assertIsNone(support_turn(REPORT, first, "off", last_id))
 
-    def test_only_vetted_public_text_can_escape_a_model_decision(self):
+    def test_contextual_ai_reply_is_wrapped_and_unsafe_replies_are_rejected(self):
         turn = support_turn(REPORT, [], "public", 0)
         related = [{"number": 1259, "url": "https://github.com/plyn-tv/plyn/issues/1259",
-                    "reason": "malicious model prose"}]
-        decision = {"outcome": "ask", "topic": "playback_error", "category": "unclear",
+                    "reason": "private model prose"}]
+        question = (
+            "1. If you open the **Movies** tab, do `Films` and `Music Videos` show in the library bar?\n"
+            f"2. If needed, see [collecting logs]({GUIDE}#collecting-logs) "
+            f"and [what the logs contain]({GUIDE}#what-the-logs-contain)."
+        )
+        decision = {"outcome": "check", "reply": question, "category": "app_bug",
                     "handoff": "private analysis for the maintainer"}
-        reply = support_preview(turn, decision, related)["reply"]
-        self.assertIn(f"{GUIDE}#what-to-include-in-the-report", reply)
-        self.assertIn("Possibly related [#1259]", reply)
-        self.assertNotIn("malicious", reply)
+        preview = support_preview(turn, decision, related)
+        reply = preview["reply"]
+        self.assertTrue(reply.startswith("<!-- plxnative-support:v1 topic=reply -->\n"))
+        self.assertIn(question, reply)
+        self.assertIn("Possibly related [#1259](https://github.com/plyn-tv/plyn/issues/1259).", reply)
+        self.assertTrue(reply.endswith("\n\n_Płyń support assistant_"))
+        self.assertNotIn("private model prose", reply)
         self.assertNotIn("private analysis", reply)
-        for changed in ({"outcome": "quiet"}, {"outcome": "handoff"},
-                        {"topic": "give-me-a-key"}, {"topic": "tv_model"}, {"category": "feature"}):
+        self.assertNotIn("rejected_reason", preview)
+
+        for changed in ({"outcome": "quiet"}, {"outcome": "handoff"}, {"category": "feature"}):
             self.assertEqual(support_preview(turn, dict(decision, **changed), related)["reply"], "")
+
+        bad_replies = (
+            ("", "empty"),
+            (None, "empty"),
+            ("a" * (MAX_REPLY_CHARS + 1), "too_long"),
+            ("Check https://evil.example/phish for help", "disallowed_url"),
+            ("Check HTTPS://evil.example/phish for help", "disallowed_url"),
+            ("Check _https://evil.example/phish_ for help", "disallowed_url"),
+            ("Check __https://evil.example/phish__ for help", "disallowed_url"),
+            ("Check www.evil.example/phish for help", "disallowed_url"),
+            ("Check https://plyn.tv.evil.example/troubleshooting/", "disallowed_url"),
+            ("Check https://github.com/plyn-tv/plyn-evil/issues/1", "disallowed_url"),
+            ("Check https://github.com/plyn-tv/plyn/../../evil-org/evil-repo", "disallowed_url"),
+            ("Check https://github.com/plyn-tv/plyn/%2e%2e/%2e%2e/evil-org/evil-repo", "disallowed_url"),
+            ("Check https://github.com/plyn-tv/plyn/a(b)/../../evil-org/evil-repo", "disallowed_url"),
+            ("Check https://github.com/plyn-tv/plyn/'/../../../evil-org/evil-repo", "disallowed_url"),
+            ('Check https://github.com/plyn-tv/plyn/"/../../../evil-org/evil-repo', "disallowed_url"),
+            ("Check https://github.com/plyn-tv/plyn/`/../../../evil-org/evil-repo", "disallowed_url"),
+            ("Check https://github.com/plyn-tv/plyn/[/../../../evil-org/evil-repo", "disallowed_url"),
+            ("Check https://github.com/plyn-tv/plyn/..", "disallowed_url"),
+            ("See [here](https://github.com/plyn-tv/plyn/..)", "disallowed_link"),
+            ("See [x](https://github.com/plyn-tv/plyn/a(b)/../../evil-org/evil-repo)", "disallowed_link"),
+            ("See [x](https://github.com/plyn-tv/plyn/&#46;&#46;/&#46;&#46;/evil-org/evil-repo)", "disallowed_link"),
+            ("See [x](https://github.com/plyn-tv/plyn/&period;&period;/&period;&period;/evil-org/evil-repo)", "disallowed_link"),
+            ("See [help](<https://plyn.tv &#64;evil.example/phish>)", "mention_not_allowed"),
+            ("See [help][r]\n\n[r]: <https://plyn.tv &#64;evil.example/phish>", "mention_not_allowed"),
+            ("See [help](<https://github.com/plyn-tv/plyn/a /../../../evil-org/evil-repo>)", "disallowed_link"),
+            ("See [help][r]\n\n[r]: <https://github.com/plyn-tv/plyn/a /../../../evil-org/evil-repo>", "disallowed_link"),
+            ("[guide](https://plyn.tv/troubleshooting/)(https://evil.example/phish)", "disallowed_url"),
+            ("[guide](https://plyn.tv/troubleshooting/)*https://evil.example/phish*", "disallowed_url"),
+            ("[a](https://plyn.tv/a([click](//evil.example)", "disallowed_link"),
+            ("Check http://[::1]:32400", "disallowed_url"),
+            ("Check https://your-server:PORT", "disallowed_url"),
+            ("Check https://plyn.tv:99999", "disallowed_url"),
+            ("See [here](javascript:alert(1))", "disallowed_link"),
+            ("See [here](&#106;avascript:alert(1))", "disallowed_link"),
+            ("See <mailto:evil@evil.example>", "disallowed_link"),
+            ("See [ref]\n\n[ref]: //evil.example/x", "disallowed_link"),
+            ("See [ref]\n\n[ref]:\n//evil.example/x", "disallowed_link"),
+            ("See [ref]\n\n> [ref]: //evil.example/x", "disallowed_link"),
+            ("See [ref]\n\n- [ref]: //evil.example/x", "disallowed_link"),
+            (r"See [a\]b]" + "\n\n" + r"[a\]b]: //evil.example/x", "disallowed_link"),
+            ("[click][a\\ b]\n\n[a\\\nb]: //evil.example/phish", "disallowed_link"),
+            ("![pixel](https://plyn.tv/logo.png)", "image_not_allowed"),
+            ("![pixel][img]\n\n[img]: https://plyn.tv/logo.png", "image_not_allowed"),
+            ("![logo]\n\n[logo]: https://plyn.tv/logo.png", "image_not_allowed"),
+            ("![see [fig 1]](https://plyn.tv/logo.png)", "image_not_allowed"),
+            ("Try <script>alert(1)</script>", "html_not_allowed"),
+            ("<!-- plxnative-support:v1 topic=fake -->\nHello", "html_not_allowed"),
+            ("Hey @someone please look", "mention_not_allowed"),
+            ("Hey **@someone** please look", "mention_not_allowed"),
+            ("Hey _@someone_ please look", "mention_not_allowed"),
+            ('Hey "@someone" please look', "mention_not_allowed"),
+            ("Hey &#64;someone please look", "mention_not_allowed"),
+            ("Hey &commat;someone please look", "mention_not_allowed"),
+            ("Hey @&#115;omeone please look", "mention_not_allowed"),
+            (r"\`Hey @someone\`", "mention_not_allowed"),
+            ("Note ```\n\nHey @someone\n\n```", "mention_not_allowed"),
+            ("Use X-Plex-Token=abcdefgh12345678", "exposed_credential"),
+        )
+        for bad, expected_reason in bad_replies:
+            body, reason = validate_reply(bad)
+            self.assertEqual((body, reason), ("", expected_reason), bad)
+            blocked = support_preview(turn, dict(decision, reply=bad), related)
+            self.assertEqual(blocked["reply"], "", bad)
+            self.assertEqual(blocked["rejected_reason"], expected_reason, bad)
+
+        # Emails, menu arrows (including `-->`), backtick-quoted and emphasized/angle-bracketed allowed links stay valid.
+        ok_text = (
+            "Check `Settings --> Playback`, `https://plyn.tv`, "
+            "*[collecting logs](<https://plyn.tv/troubleshooting/#collecting-logs>)*, "
+            "or ([issue #1818](https://github.com/plyn-tv/plyn/issues/1818)) "
+            "(contact support@plyn.tv)."
+        )
+        self.assertEqual(validate_reply(ok_text), (ok_text, None))
 
     def test_conversation_changes_and_obvious_credentials_are_detected(self):
         original = [comment(1, "Playback failed")]
         revision = thread_revision(REPORT, original)
         for changed in ([comment(1, "Corrected playback report")], original + [comment(2, "Update")],
                         original + [comment(2, "I will take a look", MAINTAINER, "MEMBER")],
-                        original + [asked(2, "platform")]):
+                        original + [asked(2, "reply")]):
             self.assertNotEqual(revision, thread_revision(REPORT, changed))
         for benign in (comment(2, "Thanks!"), comment(2, "Playback failed"),
                        comment(2, "Happens on my TV too", MAINTAINER)):
@@ -137,22 +229,21 @@ class Support(unittest.TestCase):
             self.assertIsNone(support_turn(handed, [], mode, 0), mode)
 
     def test_a_repeated_short_answer_after_a_new_question_is_not_discarded(self):
-        thread = [asked(1, "platform"), comment(2, "No"), asked(3, "playback_scope"), comment(4, "no.")]
+        thread = [asked(1, "platform"), comment(2, "No"), asked(3, "reply"), comment(4, "no.")]
         turn = support_turn(REPORT, thread, "public", 4)
         self.assertEqual((turn.phase, turn.replies, turn.reporter_comment), ("followup", 2, 4))
         # Within one question a repeat is still the same answer.
         self.assertIsNone(support_turn(REPORT, [asked(1, "platform"), comment(2, "No"), comment(4, "no.")],
                                        "public", 4))
 
-    def test_a_renamed_topic_still_counts_as_a_support_reply(self):
+    def test_a_historical_topic_marker_still_counts_as_a_support_reply(self):
         old = "<!-- plxnative-support:v1 topic=retired_topic -->\nQuestion"
         for bot in (BOT, NATIVE):
             reply = comment(2, old, bot)
             self.assertEqual(issue_support.bot_topic(reply), "retired_topic")
             self.assertFalse(issue_support.hands_off(reply, REPORTER["id"]), bot)
             turn = support_turn(REPORT, [reply, comment(4, "webOS 25")], "public", 4)
-            self.assertEqual((turn.phase, turn.replies), ("followup", 1), bot)
-            self.assertEqual(turn.available, support_turn(REPORT, [], "public", 0).available)
+            self.assertEqual((turn.phase, turn.replies, turn.can_reply), ("followup", 1, True), bot)
         # A malformed marker, or a human, is not a support reply; native Pullfrog stays a handoff.
         self.assertIsNone(issue_support.bot_topic(comment(2, old.replace("v1", "v2"), BOT)))
         self.assertIsNone(issue_support.bot_topic(comment(2, old, MAINTAINER)))
@@ -168,7 +259,7 @@ class Support(unittest.TestCase):
         self.assertIsNone(change(REPORT, [], turn, {"outcome": "quiet"}, ""))
         swap = change(carrying(waiting), [], turn, {"outcome": "handoff"}, "")
         self.assertEqual((swap["add"], swap["remove"]), ([handoff], [waiting]))
-        spent = issue_support.Turn("exhausted", (), 2, 4)
+        spent = issue_support.Turn("exhausted", False, 2, (), 4)
         self.assertEqual(change(REPORT, [], spent, {}, "")["add"], [handoff])
         self.assertIsNone(change(carrying(handoff), [], spent, {}, ""))
         for owned, thread in ((dict(carrying(waiting), assignees=[MAINTAINER]), []),
@@ -194,28 +285,7 @@ class Support(unittest.TestCase):
         # A thread with no marker and no waiting label was never the bot's.
         self.assertIsNone(change(REPORT, [looking, comment(3, "webOS 25")], None, {}, ""))
 
-    def test_general_event_logs_topic_is_available_and_guided_for_unclear_bugs(self):
-        turn = support_turn(REPORT, [], "public", 0)
-        self.assertIn("event_logs", turn.available)
-        decision = {"outcome": "ask", "topic": "event_logs", "category": "unclear", "handoff": None}
-        reply = support_preview(turn, decision, [])["reply"]
-        self.assertTrue(reply.startswith("<!-- plxnative-support:v1 topic=event_logs -->\n"))
-        self.assertIn(f"{GUIDE}#collecting-logs", reply)
-        instructions = issue_support.support_instructions(turn)
-        self.assertIn("event_logs", instructions)
-        self.assertIn("ask for logs", instructions)
-
-    def test_public_replies_use_plyn_branding_and_match_current_and_legacy_form_headings(self):
-        turn = support_turn(REPORT, [], "public", 0)
-        decision = {"outcome": "ask", "topic": "event_logs", "category": "unclear", "handoff": None}
-        reply = support_preview(turn, decision, [])["reply"]
-        self.assertTrue(reply.endswith("\n\n_Płyń support assistant_"), reply)
-        self.assertNotIn("_PlxNative support assistant_", reply)
-        for topic in ("app_version", "install_method", "reproduction", "crash_logs"):
-            self.assertIn("Płyń", issue_support.TOPICS[topic], topic)
-            self.assertNotIn("PlxNative", issue_support.TOPICS[topic], topic)
-        self.assertIn("**Plyn**", issue_support.TOPICS["playback_error"])
-
+    def test_form_headings_match_current_plyn_and_legacy_plxnative_templates(self):
         plyn_body = (
             "### TV model\n\nOLED55C9\n\n"
             "### webOS version\n\n_Not sure_\n\n"
@@ -229,24 +299,15 @@ class Support(unittest.TestCase):
         )
         self.assertEqual(provided_fields(legacy_body), {"app_version", "install_method"})
 
-    def test_library_visibility_and_log_privacy_guidance_topics(self):
+    def test_instructions_guide_contextual_replies_and_log_privacy_links(self):
         turn = support_turn(REPORT, [], "public", 0)
-        self.assertIn("library_visibility", turn.available)
-        decision = {"outcome": "ask", "topic": "library_visibility", "category": "unclear", "handoff": None}
-        reply = support_preview(turn, decision, [])["reply"]
-        self.assertTrue(reply.startswith("<!-- plxnative-support:v1 topic=library_visibility -->\n"))
-        self.assertIn("Movies", reply)
-        self.assertIn("TV Shows", reply)
-        self.assertIn("Plex library types", reply)
-
-        for topic in ("event_logs", "playback_events", "crash_logs"):
-            text = issue_support.TOPICS[topic]
-            self.assertIn(f"{GUIDE}#collecting-logs", text, topic)
-            self.assertIn(f"{GUIDE}#what-the-logs-contain", text, topic)
-            self.assertNotIn("Leave out tokens, addresses and private identifiers", text, topic)
-        self.assertIn("automatically", issue_support.TOPICS["event_logs"])
-        self.assertIn("automatically", issue_support.TOPICS["playback_events"])
-        self.assertIn("crash logs are not", issue_support.TOPICS["crash_logs"])
+        instructions = issue_support.support_instructions(turn)
+        self.assertIn("app_version, tv_model", instructions)
+        self.assertIn(f"{GUIDE}#collecting-logs", instructions)
+        self.assertIn(f"{GUIDE}#what-the-logs-contain", instructions)
+        self.assertIn("strip tokens, addresses, titles, and server/profile names automatically", instructions)
+        self.assertIn("Crash and stderr logs are not scrubbed automatically", instructions)
+        self.assertNotIn("checked-in topic", instructions)
 
 
 if __name__ == "__main__":

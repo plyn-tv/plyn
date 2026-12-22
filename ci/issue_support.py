@@ -47,32 +47,32 @@ MD_IMAGE = re.compile(r"!\[")
 REF_LINK = re.compile(r"(?m)^[ \t]*(?:(?:>|[*+-]|\d+[.)])[ \t]*)*\[(?:\\[\s\S]|[^\]\\])+\]:\s*(<[^<>\n]+>|\S+)")
 HTML_TAG = re.compile(r"</?[a-zA-Z][a-zA-Z0-9-]*(?:[\s/>]|$)")
 MENTION = re.compile(r"(?<![A-Za-z0-9])@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:/[A-Za-z0-9-]+)?")
-CREDENTIAL_NOUN = re.compile(
+HARD_CREDENTIAL = re.compile(
     r"(?i)\b(?:x-plex-token|plex\s+token|access[\s_-]?token|auth(?:orization)?\s+(?:token|header)|"
-    r"api[\s_-]?key|secret\s+keys?|tokens?|passwords?|passphrases?|sign-?in\s+codes?|pins?|"
-    r"credentials?|account\s+details|login\s+details)\b"
+    r"api[\s_-]?key|secret\s+keys?|passwords?|passphrases?|credentials?|account\s+details|login\s+details)\b"
 )
-SOLICIT_VERB = re.compile(
-    r"(?i)\b(?:paste|post|share|send|provide|include|attach|reply\s+with|email|mail|dm|forward|"
-    r"copy(?:[\s-]+paste)?|upload|submit|write|drop|reveal|disclose|hand\s+over|"
-    r"(?:tell|give|let|message|text|pass)\s+(?:me|us)\s+(?:know\s+)?(?:your|the)|"
-    r"type\s+your|(?:i|we)\s+need\s+your|what(?:'s|\s+(?:is|are))\s+your)\b"
-)
-DIRECT_PROHIBIT = re.compile(
-    r"(?i)\b(?:never|don['’]t|do\s+not|must\s+not|should\s+not|not\s+to|avoid)\s+"
-    r"(?:ever\s+)?(?:[a-z]+\s+(?:or|and|nor)\s+)*$"
-)
-OMIT_BETWEEN = re.compile(
+SOFT_TOKEN = re.compile(r"(?i)\btokens?\b")
+SOFT_PIN = re.compile(r"(?i)\b(?:sign-?in\s+codes?|pins?)\b")
+SAFE_OMIT_BEFORE = re.compile(
     r"(?i)\b(?:without|leave\s+out|leaving\s+out|omit|omitting|remove|removing|redact|redacting|"
-    r"strip(?:s|ped|ping)?|scrub(?:s|bed|bing)?|except|"
-    r"check(?:\s+\w+){0,2}\s+for|"
-    r"(?:do\s+not|don['’]t|never)\s+(?:include|post|paste|share|send|attach))\b"
+    r"strip(?:s|ped|ping)?|scrub(?:s|bed|bing)?|check(?:\s+\w+){0,2}\s+for|"
+    r"(?:never|don['’]t|do\s+not|must\s+not|should\s+not|not\s+to|avoid)\s+"
+    r"(?:ever\s+)?(?:[a-z]+\s+(?:or|and|nor)\s+)*[a-z]+)\s+"
+    r"(?:(?:any|your|the)\s+)?(?:[a-z0-9-]+\s+(?:or|and)\s+)?$"
+)
+SAFE_TOKEN_AFTER = re.compile(
+    r"(?i)^[^.!?\n;()]{0,60}\b(?:stripped|scrubbed|removed|redacted|omitted|hidden|excluded)\b"
+)
+SAFE_PIN_BEFORE = re.compile(
+    r"(?i)\b(?:(?:enter(?:s|ed|ing)?|use(?:s|d|ing)?|need(?:s|ed)?|require(?:s|d)?|set(?:ting)?|"
+    r"wrong|invalid|incorrect)\s+(?:a\s+|your\s+|the\s+)?|"
+    r"(?:has|have|put|with)\s+a\s+)$"
+)
+SAFE_PIN_AFTER = re.compile(
+    r"(?i)^\s*(?:prompt|screen|dialog|entry|pad|lock|on\s+(?:the\s+)?(?:tv|profile|screen|plex\.tv))\b"
 )
 LOG_CONTEXT = re.compile(r"(?i)\blogs?\b")
 POSSESSIVE_BEFORE = re.compile(r"(?i)\byour\s+$")
-OMIT_AFTER = re.compile(
-    r"(?i)^[^.!?\n;()]{0,60}\b(?:stripped|scrubbed|removed|redacted|omitted|hidden|excluded)\b"
-)
 
 
 @dataclass(frozen=True)
@@ -286,22 +286,26 @@ def all_scheme_urls(text):
 
 
 def solicits_credentials(text):
-    """Return True if any clause asks the reporter to share a token, password, PIN, or credentials."""
-    for clause in re.split(
-            r"[.!?\n;():—–]+|\s+-\s+|\b(?:after|before|when|while|once|whenever|upon|since|because)\b",
-            text, flags=re.I):
-        for verb in SOLICIT_VERB.finditer(clause):
-            if DIRECT_PROHIBIT.search(clause[:verb.start()]):
+    """Default-deny credential guard: reject credential mentions outside vetted scrubbed-log or TV-UI contexts."""
+    if HARD_CREDENTIAL.search(text):
+        return True
+    for clause in re.split(r"[.!?\n;():—–]+|\s+-\s+", text):
+        for match in SOFT_TOKEN.finditer(clause):
+            before = clause[:match.start()]
+            after = clause[match.end():]
+            if SAFE_OMIT_BEFORE.search(before):
                 continue
-            rest = clause[verb.end():]
-            for noun in CREDENTIAL_NOUN.finditer(rest):
-                between = rest[:noun.start()]
-                if OMIT_BETWEEN.search(between):
-                    continue
-                if (LOG_CONTEXT.search(between) and not POSSESSIVE_BEFORE.search(between)
-                        and OMIT_AFTER.search(rest[noun.end():])):
-                    continue
-                return True
+            if (not POSSESSIVE_BEFORE.search(before) and SAFE_TOKEN_AFTER.search(after)
+                    and (LOG_CONTEXT.search(before) or not before.strip()
+                         or before.strip().lower() in {"since", "because", "where", "as"})):
+                continue
+            return True
+        for match in SOFT_PIN.finditer(clause):
+            before = clause[:match.start()]
+            after = clause[match.end():]
+            if SAFE_OMIT_BEFORE.search(before) or SAFE_PIN_BEFORE.search(before) or SAFE_PIN_AFTER.search(after):
+                continue
+            return True
     return False
 
 

@@ -16,7 +16,7 @@ MAINTAINER = {"login": "maintainer", "id": 30, "type": "User"}
 REPORT = {
     "state": "open", "locked": False, "assignees": [], "user": REPORTER,
     "author_association": "NONE", "title": "Playback sometimes fails",
-    "body": "### TV model\n\nOLED55C9\n\n### webOS version\n\n_Not sure_\n\n### PlxNative version\n\n0.10.0",
+    "body": "### TV model\n\nOLED55C9\n\n### webOS version\n\n_Not sure_\n\n### Płyń version\n\n0.11.0",
     "labels": [{"name": "user-report"}], "type": {"name": "Bug"},
 }
 
@@ -204,6 +204,30 @@ class Support(unittest.TestCase):
         instructions = issue_support.support_instructions(turn)
         self.assertIn("event_logs", instructions)
         self.assertIn("ask for logs", instructions)
+
+    def test_public_replies_use_plyn_branding_and_match_current_and_legacy_form_headings(self):
+        turn = support_turn(REPORT, [], "public", 0)
+        decision = {"outcome": "ask", "topic": "event_logs", "category": "unclear", "handoff": None}
+        reply = support_preview(turn, decision, [])["reply"]
+        self.assertTrue(reply.endswith("\n\n_Płyń support assistant_"), reply)
+        self.assertNotIn("_PlxNative support assistant_", reply)
+        for topic in ("app_version", "install_method", "reproduction", "crash_logs"):
+            self.assertIn("Płyń", issue_support.TOPICS[topic], topic)
+            self.assertNotIn("PlxNative", issue_support.TOPICS[topic], topic)
+        self.assertIn("**Plyn**", issue_support.TOPICS["playback_error"])
+
+        plyn_body = (
+            "### TV model\n\nOLED55C9\n\n"
+            "### webOS version\n\n_Not sure_\n\n"
+            "### Płyń version\n\n0.11.0\n\n"
+            "### How you installed Płyń\n\nHomebrew Channel"
+        )
+        self.assertEqual(provided_fields(plyn_body), {"tv_model", "app_version", "install_method"})
+        legacy_body = (
+            "### PlxNative version\n\n0.10.0\n\n"
+            "### How you installed PlxNative\n\nDev Manager"
+        )
+        self.assertEqual(provided_fields(legacy_body), {"app_version", "install_method"})
 
 
 if __name__ == "__main__":

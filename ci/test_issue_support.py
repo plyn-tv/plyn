@@ -229,6 +229,25 @@ class Support(unittest.TestCase):
         )
         self.assertEqual(provided_fields(legacy_body), {"app_version", "install_method"})
 
+    def test_library_visibility_and_log_privacy_guidance_topics(self):
+        turn = support_turn(REPORT, [], "public", 0)
+        self.assertIn("library_visibility", turn.available)
+        decision = {"outcome": "ask", "topic": "library_visibility", "category": "unclear", "handoff": None}
+        reply = support_preview(turn, decision, [])["reply"]
+        self.assertTrue(reply.startswith("<!-- plxnative-support:v1 topic=library_visibility -->\n"))
+        self.assertIn("Movies", reply)
+        self.assertIn("TV Shows", reply)
+        self.assertIn("Plex library types", reply)
+
+        for topic in ("event_logs", "playback_events", "crash_logs"):
+            text = issue_support.TOPICS[topic]
+            self.assertIn(f"{GUIDE}#collecting-logs", text, topic)
+            self.assertIn(f"{GUIDE}#what-the-logs-contain", text, topic)
+            self.assertNotIn("Leave out tokens, addresses and private identifiers", text, topic)
+        self.assertIn("automatically", issue_support.TOPICS["event_logs"])
+        self.assertIn("automatically", issue_support.TOPICS["playback_events"])
+        self.assertIn("crash logs are not", issue_support.TOPICS["crash_logs"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -78,13 +78,13 @@ By default, Płyń uses the **Standard** engine (Płyń fetches and feeds stream
 | File or setup | Capability | Engine | Pre-flight check | Active player | Result on TV |
 | --- | --- | --- | --- | --- | --- |
 | **Eligible original (`MKV`, `MP4`, `M4V`)** (native TV video & audio, no selected sub) | No root / Dev Mode, webOS 4–11 | `Experimental` | Passes codec, audio & DV checks (`Subtitles: Off` allowed even with embedded tracks) | TV's own URI pipeline (multi-audio checked via `sourceInfo`; 1 automatic fallback) | TV fetches & decodes directly; Płyń keeps its own player UI & controls |
-| **Dolby Vision MKV (before webOS 10.3), Profile 7, or DV Off** | webOS 4–10.2 / P7 | `Experimental` | URI cannot match DV setting (MKV DV needs webOS 10.3+; URI cannot convert P7 or force base layer) | Stays in Standard engine | Correct Dolby Vision or base layer |
+| **Dolby Vision file with MKV (before webOS 10.3), declared Profile 7, or DV Off** | webOS 4–10.2 / P7 | `Experimental` | URI cannot match DV setting (MKV DV needs webOS 10.3+; URI cannot convert P7 or force base layer) | Stays in Standard engine | Correct Dolby Vision or base layer |
 | **Any selected subtitle** (SRT, WebVTT, ASS / SSA, PGS, VobSub) | No root / Dev Mode | `Experimental` | Selected subtitle stays local in Standard (URI does not draw Płyń overlays) | Stays in Standard engine (`libass` / bitmap overlay) | Native subtitle overlay; stays Direct Play |
-| **App-decoded audio, EDID-blocked DTS, non-1× speed, or audio enhancements** | No root / Dev Mode | `Experimental` | Needs Płyń's audio pipeline | Stays in Standard engine | Standard engine playback (`uri: original declined (...)`) |
-| **Remux, transcode, HLS, relay, trailer, or webOS 3 / 12+** | Standard only | `Experimental` | Outside URI admission rules (also Auto quality away from LAN) | Stays in Standard engine (URI start errors also fall back once) | Standard engine handles playback |
+| **App-decoded audio, EDID-blocked DTS, non-1× speed, or audio enhancements** (FLAC / ALAC / LPCM stereo; Boost dialog / Normalize loudness) | No root / Dev Mode | `Experimental` | Needs Standard or server audio path | Stays in Standard engine | Standard engine playback (`uri: original declined (...)`) |
+| **Remux, transcode, HLS, relay, trailer, or webOS 12+** (or no video plane) | Standard only | `Experimental` | Outside URI admission rules (also Auto quality away from LAN) | Stays in Standard engine (URI start errors also fall back once) | Standard engine handles playback |
 | **Receiver audio passthrough (AVR)** (DTS 5.1 core / HBR eARC) | webOS 5–6 AVR | `Standard` | Requires Playback engine: Standard (Experimental disables receiver passthrough) | Standard engine + passthrough | Keep engine on Standard for AVR |
 
-- **Admitted firmware:** webOS 4 (ACB) and webOS 5, 10, 11 (exported window) have device runs; webOS 6–9 are admitted between 5 and 10 without product runs. webOS 3 and 12+ always use Standard.
+- **Admitted firmware:** webOS 4 (ACB) and webOS 5, 10, 11 (exported window) have device runs; webOS 6–9 are admitted between 5 and 10 without product runs. webOS 12+ (or sets with no video plane) stays in Standard; webOS 3 uses ACB if `libAcbAPI` is present but is untested.
 - **Why a play stayed in Standard:** With Experimental on, `/tmp/plxnative-events.log` records the exact reason in one line: `uri: original declined (<reason>)`.
 <!-- pipeline:playback_engine:end -->
 

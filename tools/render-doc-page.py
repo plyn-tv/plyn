@@ -121,7 +121,7 @@ _PIPELINE_BLOCK = re.compile(
     re.DOTALL,
 )
 _NOWRAP_TOKENS = re.compile(
-    r"\b(?:E-AC-3|AC-3|DTS-HD MA|DTS-HD|48/44\.1 kHz|192 kHz|48 kHz|30 Mbps|os error 2|2 ch|8 ch|webOS\s+\d+(?:–\d+|\+)?)(?![\w+])"
+    r"\b(?:E-AC-3|AC-3|DTS-HD MA|DTS-HD|48/44\.1 kHz|192 kHz|48 kHz|30 Mbps|os error 2|2 ch|8 ch|webOS\s+\d+(?:\.\d+)?(?:–\d+(?:\.\d+)?|\+)?)(?![\w.+])"
 )
 _ALLOWED_NODE_CLS = {"", "tv", "pms", "app", "pt", "warn", "neutral"}
 _ALLOWED_PILL_CLS = {"auto", "force", "dts", "hbr", "dv", "exp"}

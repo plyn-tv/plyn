@@ -285,10 +285,10 @@
         "out": ["TV fetches & decodes directly", "Płyń keeps its own player UI & controls", "tv"]
       },
       {
-        "in": ["Dolby Vision MKV (before webOS 10.3), Profile 7, or DV Off", "DV rules the TV URI demuxer cannot match"],
+        "in": ["Dolby Vision file with MKV (before webOS 10.3), declared Profile 7, or DV Off", "DV rules the TV URI demuxer cannot match"],
         "caps": [["webOS 4–10.2 / P7", "hw"]],
         "pills": [["Experimental", "exp"]],
-        "pms": ["URI cannot match DV setting", "MKV DV needs webOS 10.3+; URI cannot convert P7", ""],
+        "pms": ["URI cannot match DV setting", "MKV DV needs webOS 10.3+; URI cannot convert P7 or force base layer", ""],
         "app": ["stays in Standard engine", "Płyń feeds stream and applies DV rule", "app"],
         "out": ["Correct Dolby Vision or base layer", "avoids stripped base layer or unwanted DV", "tv"]
       },
@@ -301,15 +301,15 @@
         "out": ["Native subtitle overlay · Direct Play", "no server burn-in needed", "app"]
       },
       {
-        "in": ["App-decoded audio, EDID-blocked DTS, non-1× speed, or audio enhancements", "FLAC / ALAC / LPCM stereo · Voice / Night boost"],
+        "in": ["App-decoded audio, EDID-blocked DTS, non-1× speed, or audio enhancements", "FLAC / ALAC / LPCM stereo · Boost dialog / Normalize loudness"],
         "caps": [["No root / Dev Mode", "noroot"]],
         "pills": [["Experimental", "exp"]],
-        "pms": ["needs Płyń's audio pipeline", "TV URI cannot decode PCM, time-stretch, or keep EDID-blocked DTS", ""],
-        "app": ["stays in Standard engine", "Płyń handles PCM decode, speed, or audio path", "app"],
+        "pms": ["needs Standard or server audio path", "URI skips app-decoded FLAC/ALAC/LPCM, time-stretching, server enhancements & EDID-blocked DTS", ""],
+        "app": ["stays in Standard engine", "Płyń handles PCM decode, speed, enhancements, or DTS", "app"],
         "out": ["Standard engine playback", "logged as uri: original declined (...)", "tv"]
       },
       {
-        "in": ["Remux, transcode, HLS, relay, trailer, or webOS 3 / 12+", "non-original stream or unadmitted firmware"],
+        "in": ["Remux, transcode, HLS, relay, trailer, or webOS 12+", "non-original stream, unadmitted exported major, or no video plane"],
         "caps": [["Standard only", "muted"]],
         "pills": [["Experimental", "exp"]],
         "pms": ["outside URI admission rules", "also Auto quality away from LAN", ""],
@@ -328,7 +328,7 @@
     "notes": [
       {
         "label": "Admitted firmware",
-        "text": "webOS 4 (ACB) and webOS 5, 10, 11 (exported window) have device runs; webOS 6–9 are admitted between 5 and 10 without product runs. webOS 3 and 12+ always use Standard."
+        "text": "webOS 4 (ACB) and webOS 5, 10, 11 (exported window) have device runs; webOS 6–9 are admitted between 5 and 10 without product runs. webOS 12+ (or sets with no video plane) stays in Standard; webOS 3 uses ACB if libAcbAPI is present but is untested."
       },
       {
         "label": "Why a play stayed in Standard",

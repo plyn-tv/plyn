@@ -112,8 +112,8 @@ flowchart TD
     OptIn -->|"No (Standard, default)"| Std["Standard engine (Receiver passthrough eligible)"]
     OptIn -->|"Yes (disables Receiver passthrough)"| Fw{"Firmware admitted?"}
 
-    Fw -->|"webOS 3 or 12+ (NoDisplayEvidence)"| StdLog["Stay in Standard (logs uri: original declined)"]
-    Fw -->|"webOS 4 (ACB) or webOS 5-11 (EXPORTED_STRATA)"| Orig{"Original MKV/MP4/M4V + 1x + no relay/preview/enhancements + quality allows original?"}
+    Fw -->|"VP_EXPORTED major 12+ / unknown, or VP_NONE (NoDisplayEvidence)"| StdLog["Stay in Standard (logs uri: original declined)"]
+    Fw -->|"VP_ACB (webOS 4; untested on 3) or VP_EXPORTED webOS 5-11 (EXPORTED_STRATA)"| Orig{"Original MKV/MP4/M4V + 1x + no relay/preview/enhancements + quality allows original?"}
 
     Orig -->|"No"| StdLog
     Orig -->|"Yes"| SubGate{"Any subtitle selected? (embedded, sidecar, or burn)"}
@@ -121,7 +121,7 @@ flowchart TD
     SubGate -->|"No (None or Subtitles: Off)"| StdVerdict{"StandardDirectPlay (TV video, TV native audio, DV, container)?"}
 
     StdVerdict -->|"No (incl. app-decoded FLAC/ALAC/LPCM)"| StdLog
-    StdVerdict -->|"Yes"| DvDts{"DV MKV < webOS 10.3, Profile 7, DV Off, or EDID-blocked DTS?"}
+    StdVerdict -->|"Yes"| DvDts{"DV file with (DV Off, MKV < webOS 10.3, or declared P7), or EDID-blocked DTS?"}
     DvDts -->|"Yes"| StdLog
     DvDts -->|"No"| UriLoad["LG URI pipeline Load (subtitle.show=false when Off)"]
 

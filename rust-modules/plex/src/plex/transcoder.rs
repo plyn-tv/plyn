@@ -65,6 +65,10 @@ pub fn is_dp_subtitle(codec: &str) -> bool {
     DP_SUBTITLE_CODECS.split(',').any(|c| c == codec)
 }
 
+/// Tells PMS (whose built-in `Generic.xml` carries no `<Settings>`) that this client selects
+/// non-first audio and embedded subtitle streams natively during direct play (#1663).
+const DIRECT_PLAY_STREAM_SELECTION: &str = "add-settings(DirectPlayStreamSelection=true)";
+
 // ---- the relay policy: what the LINK to a server allows a plan to ask for -------------------
 
 /// What the connection tier a server is reached over lets a playback plan ask for. Both fields
@@ -298,7 +302,22 @@ fn profile_with(caps: &plx_os::devcaps::Caps, delivery: TranscodeDelivery, dts_f
             caps.vp9_bit_depth
         ));
     }
-    let dp_audio = caps.audio.split(',').map(profile_codec_name).collect::<Vec<_>>().join(",");
+    let mut dp_audio = caps.audio.split(',').map(profile_codec_name).collect::<Vec<_>>().join(",");
+    let receiver_only_dts =
+        dts_fed_as_core && (caps.receiver.dts_core || caps.receiver.hbr) && !caps.audio_has("dts");
+    if receiver_only_dts {
+        if !dp_audio.is_empty() {
+            dp_audio.push(',');
+        }
+        dp_audio.push_str("dca");
+    }
+    let receiver_only_truehd = dts_fed_as_core && caps.receiver.hbr && !caps.audio_has("truehd");
+    if receiver_only_truehd {
+        if !dp_audio.is_empty() {
+            dp_audio.push(',');
+        }
+        dp_audio.push_str("truehd");
+    }
     // ac3 first — the preferred ENCODE target — then the rest of the caps subset as copy lanes.
     // opus is only ever a copy lane: last, so it can never be the encode head. The fixed HLS
     // rendition is AAC whatever the caps list, so its rate bound below must not depend on them.
@@ -329,7 +348,7 @@ fn profile_with(caps: &plx_os::devcaps::Caps, delivery: TranscodeDelivery, dts_f
     // PCM codecs are not in it: the app resamples a faster FLAC, ALAC or LPCM track to the PCM
     // input's top rate (`devcaps::pcm_load_rate`), so only their channel limit above is sent, and a
     // PCM rate under the ceiling that is not in the PCM table is refused by the planner instead.
-    let audio_limits = audio_limits
+    let mut audio_limits = audio_limits
         + &plx_os::devcaps::PCM_AUDIO_CODECS
             .split(',')
             .filter(|c| caps.audio_has(c))
@@ -338,6 +357,23 @@ fn profile_with(caps: &plx_os::devcaps::Caps, delivery: TranscodeDelivery, dts_f
             .filter(|c| plx_os::devcaps::audio_rate_bounded(c))
             .map(|codec| audio_limit(codec, "audio.samplingRate", plx_os::devcaps::AUDIO_RATE_CEILING))
             .collect::<String>();
+    // Direct-play-only receiver passthrough: admit DTS (48 kHz for core-only, up to 192 kHz when
+    // HBR is admitted) and TrueHD (up to 8 ch when HBR is admitted) in `profile_for` without ever
+    // adding them to `add-transcode-target` (`profile_for_delivery` never enters here).
+    if receiver_only_dts {
+        audio_limits.push_str(&audio_limit("dca", "audio.channels", plx_os::devcaps::DTS_HD_CHANNELS));
+        if caps.receiver.hbr {
+            audio_limits.push_str(&audio_limit("dca", "audio.samplingRate", 192_000));
+        } else {
+            audio_limits.push_str(&format!(
+                "+add-limitation(scope=videoAudioCodec&scopeName=dca&type=match&name=audio.samplingRate&value={}&replace=true)",
+                plx_os::devcaps::AUDIO_RATE_CEILING
+            ));
+        }
+    }
+    if receiver_only_truehd {
+        audio_limits.push_str(&audio_limit("truehd", "audio.channels", plx_os::devcaps::DTS_HD_CHANNELS));
+    }
     let target = match delivery {
         TranscodeDelivery::ProgressiveMkv => format!(
             "add-transcode-target(type=videoProfile&context=streaming&protocol=http\
@@ -358,6 +394,7 @@ fn profile_with(caps: &plx_os::devcaps::Caps, delivery: TranscodeDelivery, dts_f
     format!(
         "add-direct-play-profile(type=videoProfile&container=mkv,mp4&videoCodec={dp_video}\
          &audioCodec={dp_audio}&subtitleCodec={DP_SUBTITLE_CODECS})\
+         +{DIRECT_PLAY_STREAM_SELECTION}\
          +add-limitation(scope=videoCodec&scopeName=*&type=upperBound&name=video.width&value={w}&replace=true)\
          +add-limitation(scope=videoCodec&scopeName=*&type=upperBound&name=video.height&value={h}&replace=true)\
          +add-limitation(scope=videoCodec&scopeName=*&type=upperBound&name=video.bitDepth&value=10&replace=true)\
@@ -402,7 +439,9 @@ fn forced_direct_profile_for(caps: &plx_os::devcaps::Caps) -> String {
         .map(profile_codec_name)
         .collect::<Vec<_>>()
         .join(",");
-    format!("add-direct-play-profile(type=videoProfile&container=mkv,mp4&videoCodec={video}&audioCodec={audio}&subtitleCodec={DP_SUBTITLE_CODECS})")
+    format!(
+        "add-direct-play-profile(type=videoProfile&container=mkv,mp4&videoCodec={video}&audioCodec={audio}&subtitleCodec={DP_SUBTITLE_CODECS})+{DIRECT_PLAY_STREAM_SELECTION}"
+    )
 }
 
 /// The spelling PMS reads for an audio codec in a profile: the direct-play list, the transcode
@@ -416,11 +455,29 @@ fn profile_codec_name(codec: &str) -> &str {
     }
 }
 
+/// Does a plex.tv avatar URL already carry a size (`s` or `size`)?
+fn avatar_names_a_size(source: &str) -> bool {
+    source.split_once('?').is_some_and(|(_, query)| {
+        query.split('&').any(|pair| matches!(pair.split_once('=').map_or(pair, |(k, _)| k), "s" | "size"))
+    })
+}
+
 impl Client {
     /// GET /photo/:/transcode?width&height&minSize=1&url=…[&format=png]&X-Plex-Token — returns
     /// the built PATH (the sole path-returning method): posters uses it as the LRU key AND the
     /// http_get path. `src_path` is the raw thumb/art path; encoding is centralized in enc().
     pub fn image_transcode_path(&self, src_path: &str, w: i64, h: i64, png: bool) -> String {
+        // A profile with no picture gets plex.tv's generated letter avatar, which is 80x80 unless
+        // the request names a size (`s`), and the photo transcoder never upscales: the 80 px
+        // letter reached a 220 px circle and the panel stretched it. Ask for the box.
+        let sized;
+        let src_path = if plx_os::imgcache::is_avatar(src_path) && !avatar_names_a_size(src_path) {
+            let sep = if src_path.contains('?') { '&' } else { '?' };
+            sized = format!("{src_path}{sep}s={}", w.max(h));
+            &sized
+        } else {
+            src_path
+        };
         let mut q = QueryBuilder::new("/photo/:/transcode")
             .int("width", w)
             .int("height", h)
@@ -583,8 +640,11 @@ impl Client {
     }
 
     /// Strict Original override: advertise the software feed formats without device limits.
-    /// No transcode target or direct-stream alternative is offered. The caller must still reject
-    /// any verdict other than directplay; a server refusal is not permission to transcode.
+    /// No transcode target or direct-stream alternative is offered. The caller must still never
+    /// transcode, admitting direct play only when `Part.decision == "directplay"` or when
+    /// `generalDecisionCode == 2000` with `directPlayDecisionCode == 1000` and
+    /// `transcodeDecisionCode == 4005` (no conversion profile); any other verdict or server refusal
+    /// must be rejected.
     pub fn mde_decision_forced(
         &self,
         rating_key: &str,
@@ -816,6 +876,21 @@ mod tests {
             "tok",
             "cid",
         )
+    }
+
+    /// plex.tv draws a pictureless profile's letter avatar at 80x80 unless told a size, and the
+    /// photo transcoder never upscales, so the avatar's own URL has to carry the box.
+    #[test]
+    fn a_plex_avatar_is_requested_at_the_size_it_is_drawn() {
+        let c = a_client();
+        let stamped = c.image_transcode_path("https://plex.tv/users/abc/avatar?c=1", 300, 300, false);
+        assert!(stamped.contains("avatar%3Fc%3D1%26s%3D300"), "{stamped}");
+        let bare = c.image_transcode_path("https://plex.tv/users/abc/avatar", 220, 440, false);
+        assert!(bare.contains("avatar%3Fs%3D440"), "{bare}");
+        let sized = c.image_transcode_path("https://plex.tv/users/abc/avatar?s=96", 300, 300, false);
+        assert!(sized.contains("avatar%3Fs%3D96") && !sized.contains("s%3D300"), "{sized}");
+        let poster = c.image_transcode_path("/library/metadata/1/thumb/2", 300, 300, false);
+        assert!(!poster.contains("s%3D"), "{poster}");
     }
 
     /// The caps every fixture spec carries: the assumed panel, which is what the process-wide
@@ -1275,6 +1350,8 @@ mod tests {
             app_lossy_in_force: Default::default(),
             dv_first_picture: plx_os::devcaps::DvFirstPicture::AnyIrap,
             dv_matroska: false,
+            dts_restored: false,
+            receiver: plx_os::devcaps::ReceiverAdmission::NONE,
             },
             s.contract.delivery,
         );
@@ -1709,6 +1786,8 @@ mod tests {
             app_lossy_in_force: Default::default(),
             dv_first_picture: plx_os::devcaps::DvFirstPicture::AnyIrap,
             dv_matroska: false,
+            dts_restored: false,
+            receiver: plx_os::devcaps::ReceiverAdmission::NONE,
         };
         let p = super::profile_for(&caps);
         assert!(!p.contains("hevc"), "hevc must not appear anywhere in {p}");
@@ -1746,6 +1825,8 @@ mod tests {
                 app_lossy_in_force: Default::default(),
                 dv_first_picture: plx_os::devcaps::DvFirstPicture::AnyIrap,
                 dv_matroska: false,
+                dts_restored: false,
+                receiver: plx_os::devcaps::ReceiverAdmission::NONE,
             },
         ] {
             let p = super::profile_for(&caps);
@@ -1780,6 +1861,8 @@ mod tests {
             app_lossy_in_force: Default::default(),
             dv_first_picture: plx_os::devcaps::DvFirstPicture::AnyIrap,
             dv_matroska: false,
+            dts_restored: false,
+            receiver: plx_os::devcaps::ReceiverAdmission::NONE,
         };
         let p = super::profile_for(&caps);
         let dp = p.split("add-transcode-target").next().unwrap();
@@ -1817,6 +1900,7 @@ mod tests {
             super::profile_for(&Caps::assumed()),
             "add-direct-play-profile(type=videoProfile&container=mkv,mp4&videoCodec=h264,hevc\
              &audioCodec=aac,ac3,eac3&subtitleCodec=srt,subrip,ass,ssa,mov_text,movtext,webvtt,text,pgs,hdmv_pgs_subtitle,vobsub,dvd,dvd_subtitle,dvdsub,dvb_subtitle,dvbsub)\
+             +add-settings(DirectPlayStreamSelection=true)\
              +add-limitation(scope=videoCodec&scopeName=*&type=upperBound&name=video.width&value=3840&replace=true)\
              +add-limitation(scope=videoCodec&scopeName=*&type=upperBound&name=video.height&value=2176&replace=true)\
              +add-limitation(scope=videoCodec&scopeName=*&type=upperBound&name=video.bitDepth&value=10&replace=true)\
@@ -1937,7 +2021,7 @@ mod tests {
         assert_eq!(
             super::forced_direct_profile_for(&Caps::assumed()),
             format!(
-                "add-direct-play-profile(type=videoProfile&container=mkv,mp4&videoCodec=h264,hevc&audioCodec={}&subtitleCodec={})",
+                "add-direct-play-profile(type=videoProfile&container=mkv,mp4&videoCodec=h264,hevc&audioCodec={}&subtitleCodec={})+add-settings(DirectPlayStreamSelection=true)",
                 "aac,ac3,eac3",
                 super::DP_SUBTITLE_CODECS,
             )
@@ -2162,5 +2246,66 @@ mod tests {
             assert!(!with_none.contains("boostDialog"), "{with_none}");
             assert!(!with_none.contains("normalizeLoudness"), "{with_none}");
         }
+    }
+
+    /// Both normal and forced profiles must advertise `DirectPlayStreamSelection=true` because
+    /// PMS's built-in `Generic` profile has no `<Settings>` and otherwise refuses Direct Play
+    /// on non-first audio or embedded subtitle streams (#1663).
+    #[test]
+    fn both_profiles_advertise_direct_play_stream_selection() {
+        let auto = super::profile_for(&Caps::assumed());
+        let forced = super::forced_direct_profile_for(&Caps::assumed());
+        let hls = super::profile_for_delivery(
+            &Caps::assumed(),
+            super::TranscodeDelivery::FixedHls { seconds_per_segment: 4 },
+        );
+        for p in [auto, forced, hls] {
+            assert!(p.contains("+add-settings(DirectPlayStreamSelection=true)"), "{p}");
+        }
+    }
+
+    #[test]
+    fn receiver_dts_core_admits_48k_dca_only_in_direct_play_profile() {
+        let base = Caps::assumed();
+        let admitted = base
+            .clone()
+            .with_receiver_admission(plx_os::devcaps::ReceiverAdmission { dts_core: true, hbr: false });
+        let dp = super::profile_for(&admitted);
+        let delivery = super::profile_for_delivery(&admitted, super::TranscodeDelivery::ProgressiveMkv);
+        let forced = super::forced_direct_profile_for(&admitted);
+
+        assert!(dp.contains("audioCodec=aac,ac3,eac3,dca&"), "direct play profile should include dca: {dp}");
+        assert!(!dp.contains("truehd"), "dts-core-only must not advertise truehd: {dp}");
+        assert!(dp.contains("scopeName=dca&type=upperBound&name=audio.channels&value=8"), "{dp}");
+        assert!(dp.contains("scopeName=dca&type=match&name=audio.samplingRate&value=48000"), "{dp}");
+        let target_part = dp.split("add-transcode-target(").nth(1).expect("transcode target");
+        assert!(!target_part.contains("dca"), "transcode target must never advertise receiver-only dca: {target_part}");
+
+        assert_eq!(delivery, super::profile_for_delivery(&base, super::TranscodeDelivery::ProgressiveMkv));
+        assert_eq!(forced, super::forced_direct_profile_for(&base));
+        assert!(!super::is_session_audio_track_with(&admitted, "dts", 6, 48_000));
+    }
+
+    #[test]
+    fn receiver_hbr_admits_truehd_and_hbr_dca_only_in_direct_play_profile() {
+        let base = Caps::assumed();
+        let admitted = base
+            .clone()
+            .with_receiver_admission(plx_os::devcaps::ReceiverAdmission { dts_core: false, hbr: true });
+        let dp = super::profile_for(&admitted);
+        let delivery = super::profile_for_delivery(&admitted, super::TranscodeDelivery::ProgressiveMkv);
+        let forced = super::forced_direct_profile_for(&admitted);
+
+        assert!(dp.contains("audioCodec=aac,ac3,eac3,dca,truehd&"), "direct play profile should include dca and truehd: {dp}");
+        assert!(dp.contains("scopeName=dca&type=upperBound&name=audio.channels&value=8"), "{dp}");
+        assert!(dp.contains("scopeName=dca&type=upperBound&name=audio.samplingRate&value=192000"), "{dp}");
+        assert!(dp.contains("scopeName=truehd&type=upperBound&name=audio.channels&value=8"), "{dp}");
+        let target_part = dp.split("add-transcode-target(").nth(1).expect("transcode target");
+        assert!(!target_part.contains("dca"), "transcode target must never advertise receiver-only dca: {target_part}");
+        assert!(!target_part.contains("truehd"), "transcode target must never advertise receiver-only truehd: {target_part}");
+
+        assert_eq!(delivery, super::profile_for_delivery(&base, super::TranscodeDelivery::ProgressiveMkv));
+        assert_eq!(forced, super::forced_direct_profile_for(&base));
+        assert!(!super::is_session_audio_track_with(&admitted, "truehd", 8, 48_000));
     }
 }

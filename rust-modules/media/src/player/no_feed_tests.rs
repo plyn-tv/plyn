@@ -27,7 +27,8 @@ fn the_adapter_doors_refuse_when_no_feed_is_composed() {
     let mut ps = session(BackendSet::URI);
     let mut pa = adapter();
     let audio = crate::route::CarriedAudio { sid: 9, ordinal: 0, codec: "aac".into(), channels: 2,
-        can_normalize_loudness: false, immersive: false, sample_rate: 0, bit_depth: 0 };
+        can_normalize_loudness: false, immersive: false, sample_rate: 0, bit_depth: 0,
+        dts_extension: false, };
     assert!(!pa.request_seek(&mut ps, 5_000_000_000), "no Feed, no URI attempt: no seek executor");
     assert!(!pa.set_play_rate(&mut ps, 1500));
     assert!(!pa.commit_audio_track(&mut ps, audio.clone(), None));
@@ -82,7 +83,7 @@ fn the_readouts_wording_and_offers_follow_the_composition() {
 fn the_dev_trigger_arms_the_side_reader_only_for_a_composed_feed() {
     let _serial = plx_base::testlock::serial();
     plx_base::devtrig::with_private_triggers(|| {
-        std::fs::write(plx_base::devtrig::path("subside"), "2\n").unwrap();
+        plx_base::devtrig::write_test_file("subside", "2\n");
         assert_eq!(route_fx::side_reader_dev_armed_ordinal(&session(BackendSet::URI)), None);
         assert_eq!(route_fx::side_reader_dev_armed_ordinal(&session(BackendSet::FEED)), Some(2));
     });

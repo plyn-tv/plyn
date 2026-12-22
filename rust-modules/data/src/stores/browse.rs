@@ -15,7 +15,7 @@ use super::StoreId;
 
 #[allow(unused_imports)] // Shared owner vocabulary; some members are feature/test specific.
 pub use crate::browse::{
-    Cursor, CursorAt, GenreEntry, LibraryOrderRow, LibraryType, OrderState, PinCommit, WriteState, SecFetch, SecKind, SortEntry, SourceState, SrcGroup, SrcRow,
+    Cursor, CursorAt, GenreEntry, LibraryOrderRow, LibraryType, OrderKind, OrderState, OrderTarget, PinCommit, WriteState, SecFetch, SecKind, SortEntry, SourceState, SrcGroup, SrcRow,
 };
 #[allow(unused_imports)] // Shared owner vocabulary; some members are feature/test specific.
 pub use crate::browse::section_hubs::{HubsId, HubsSnapshot, HubsView, Publication};
@@ -87,7 +87,7 @@ pub enum BrowseCmd {
     /// is a value nobody chose: it keeps re-deriving from its default rather than being frozen as
     /// though it were a decision (`plex::pins::answers`). An EMPTY list is still a commit — the
     /// question was put and every default was left alone.
-    ApplyPins(Vec<(usize, bool)>),
+    ApplyPins { libs: Vec<(usize, bool)>, live_tv: Option<bool> },
     /// Settings' Library order: the profile's WHOLE order of its favourite libraries as the page
     /// showed them, `(machine id, section key)` first shown first. An order that says nothing the
     /// server order does not deletes the profile's record instead of recording it
@@ -183,7 +183,7 @@ impl BrowseStore {
     /// discovery command is refused here, because the session it must read was never handed:
     /// those reach [`BrowseStore::run_with_session`].
     pub fn run(&mut self, cmd: BrowseCmd, keys: &ClientKeys) -> bool {
-        if matches!(cmd, BrowseCmd::ApplyPins(_) | BrowseCmd::SetLibraryOrder(_) | BrowseCmd::ResetLibraryOrder | BrowseCmd::Discovery(_) | BrowseCmd::RecheckShares | BrowseCmd::Addressed { .. }) {
+        if matches!(cmd, BrowseCmd::ApplyPins { .. } | BrowseCmd::SetLibraryOrder(_) | BrowseCmd::ResetLibraryOrder | BrowseCmd::Discovery(_) | BrowseCmd::RecheckShares | BrowseCmd::Addressed { .. }) {
             debug_assert!(false, "a pin or discovery command reached a step handed no session");
             plx_base::eventlog::log(
                 "browse: a pin or discovery command reached a step handed no session — dropped");
@@ -192,6 +192,9 @@ impl BrowseStore {
         let session = plx_plex::plex::session::Session::default();
         self.run_with_input(cmd, &BrowseRosterInput { tenure: 0,
             keys, session: &session, visible_generation: 0, settled: false, profile_key: "",
+            seat: &plx_plex::plex::session::Seat::Unseated,
+            live_tv_channels: 0,
+            live_tv_source: None,
         })
     }
 
@@ -249,11 +252,15 @@ impl BrowseStore {
     pub fn run_for_test(&mut self, cmd: BrowseCmd) -> bool {
         self.observe_pin_write();
         let session = plx_plex::plex::session::peek();
+        let seat = plx_plex::plex::session::current_seat();
         self.run_with_input(cmd, &BrowseRosterInput { tenure: plx_plex::plex::session::tenure(),
             keys: &ClientKeys::default(), session: &session,
             visible_generation: plx_plex::plex::session::visible_generation(),
             settled: plx_plex::plex::session::peek_settled().is_some(),
             profile_key: &plx_plex::plex::session::current_profile_key(),
+            seat: &seat,
+            live_tv_channels: 0,
+            live_tv_source: None,
         })
     }
 
@@ -290,6 +297,7 @@ impl BrowseStore {
     pub fn pump(&mut self) -> super::StoreOutcome {
         self.observe_pin_write();
         let session = plx_plex::plex::session::peek();
+        let seat = plx_plex::plex::session::current_seat();
         let mut keys = ClientKeys::default();
         keys.refill_roster(plx_plex::plex::current_server(), plx_plex::plex::server_roster_gen(),
             plx_plex::plex::server_facts_gen(), plx_plex::plex::server_ids(),
@@ -299,6 +307,9 @@ impl BrowseStore {
             visible_generation: plx_plex::plex::session::visible_generation(),
             settled: plx_plex::plex::session::peek_settled().is_some(),
             profile_key: &plx_plex::plex::session::current_profile_key(),
+            seat: &seat,
+            live_tv_channels: 0,
+            live_tv_source: None,
         })
     }
 
@@ -327,6 +338,7 @@ impl BrowseStore {
     pub fn discover_pump(&mut self) -> super::StoreOutcome {
         self.observe_pin_write();
         let session = plx_plex::plex::session::peek();
+        let seat = plx_plex::plex::session::current_seat();
         let mut keys = ClientKeys::default();
         keys.refill_roster(plx_plex::plex::current_server(), plx_plex::plex::server_roster_gen(),
             plx_plex::plex::server_facts_gen(), plx_plex::plex::server_ids(),
@@ -336,12 +348,27 @@ impl BrowseStore {
             visible_generation: plx_plex::plex::session::visible_generation(),
             settled: plx_plex::plex::session::peek_settled().is_some(),
             profile_key: &plx_plex::plex::session::current_profile_key(),
+            seat: &seat,
+            live_tv_channels: 0,
+            live_tv_source: None,
         })
     }
 
     /// The items the addressed Library page holds (see [`BrowseState::held_keys`]).
     pub fn held_keys(&self, target: SectionAddress) -> super::HeldKeys {
         self.state.held_keys(target)
+    }
+
+    /// Mark retained shelves outside `target`'s active hold band as needing watch-state read-back
+    /// when they next enter the band.
+    pub fn mark_hubs_watch_stale(&mut self, target: SectionAddress) {
+        self.state.mark_hubs_watch_stale(target);
+    }
+
+    /// Drain bounded watch-state read-back keys queued when stale retained shelves entered a
+    /// section's active hold band.
+    pub fn take_hubs_reread_keys(&mut self) -> super::HeldKeys {
+        self.state.take_hubs_reread_keys()
     }
 
     /// Is any shelf of the addressed section committed (see [`BrowseState::hubs_committed`])?
@@ -362,6 +389,18 @@ impl BrowseStore {
     pub fn capture_directory(&mut self, snapshot: &mut DirectorySnapshot, input: &BrowseRosterInput<'_>) {
         if self.sync_roster(input) { self.bump(); }
         snapshot.capture_from(&mut self.state, input.keys);
+    }
+
+    pub fn export_server_catalog(
+        &self,
+        live_definitive: &[(ServerId, u32)],
+        existing: &[plx_plex::plex::session::CachedServerCatalog],
+    ) -> Option<Vec<plx_plex::plex::session::CachedServerCatalog>> {
+        self.state.export_server_catalog(live_definitive, existing)
+    }
+
+    pub fn catalog_stamp(&self) -> (u32, u32, usize, usize) {
+        self.state.catalog_stamp()
     }
 
     /// Project an already-seeded table without adopting the live roster. The caller supplies
@@ -632,6 +671,13 @@ impl BrowseStore {
     #[cfg(any(test, feature = "test-support"))]
     pub fn released_rows_for_test(&self, section: usize) -> (Vec<usize>, (usize, usize)) {
         crate::browse::section_hubs::released_rows_for_owner_test(&self.state, section)
+    }
+
+    /// TEST ONLY: synthesize released placeholder rows outside `hold` for screen-level
+    /// placeholder-reconciliation tests (production retains already-loaded row metadata).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn release_outside_hold_for_test(&mut self, section: usize, lo: usize, hi: usize) {
+        crate::browse::section_hubs::release_outside_hold_for_owner_test(&mut self.state, section, lo, hi);
     }
 
     /// One row of `section` takes a fresh window of `count` cards through the store's own landing
@@ -954,10 +1000,14 @@ mod contract_tests {
         );
         let session = plx_plex::plex::session::peek();
         let profile_key = plx_plex::plex::session::current_profile_key();
+        let seat = plx_plex::plex::session::current_seat();
         let input = BrowseRosterInput { tenure: 0,
             keys: &keys, session: &session,
             visible_generation: plx_plex::plex::session::visible_generation(),
             settled: plx_plex::plex::session::peek_settled().is_some(), profile_key: &profile_key,
+            seat: &seat,
+            live_tv_channels: 0,
+            live_tv_source: None,
         };
         let mut directory = DirectorySnapshot::default();
         // Establish the captured session context before measuring an unchanged idle pass.
@@ -1206,11 +1256,15 @@ mod contract_tests {
             plx_plex::plex::client_for, plx_plex::plex::server_facts,
             plx_plex::plex::server_probe_result,
         );
+        let seat = plx_plex::plex::session::current_seat();
         let input = BrowseRosterInput { tenure: 0,
             keys: &keys, session: &plx_plex::plex::session::peek(),
             visible_generation: plx_plex::plex::session::visible_generation(),
             settled: plx_plex::plex::session::peek_settled().is_some(),
             profile_key: &plx_plex::plex::session::current_profile_key(),
+            seat: &seat,
+            live_tv_channels: 0,
+            live_tv_source: None,
         };
         stores.browse_controlled_discover(&input);
         let mut asked = 0;
@@ -1364,7 +1418,7 @@ mod contract_tests {
         let keys = ClientKeys::default();
         let session = plx_plex::plex::session::Session::default();
         let input = BrowseRosterInput { tenure: 0, keys: &keys, session: &session,
-            visible_generation: 0, settled: false, profile_key: "" };
+            visible_generation: 0, settled: false, profile_key: "", seat: &plx_plex::plex::session::Seat::Unseated, live_tv_channels: 0, live_tv_source: None };
         let ask = |store: &mut BrowseStore, target, work| store.run_with_input_outcome(
             BrowseCmd::Addressed { target, work }, &input);
         let quiet = CommandOutcome { accepted: true, changed: false };

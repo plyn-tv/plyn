@@ -100,7 +100,6 @@ struct PendingUriSubtitle {
     command: CommandId,
     ordinal: i32,
     stream_id: i64,
-    #[cfg(feature = "uri-captions")]
     sidecar: Option<(String, String)>,
     memo: Option<plx_plex::plex::session::prefs::SubtitleMemo>,
 }
@@ -1052,10 +1051,7 @@ impl PlayerAdapter {
             (sent.backend, sent.attempt, sent.operation) == (BackendKind::Uri, attempt, operation))
             .map(|sent| sent.command) else { return Some(false); };
         self.pending_uri_subtitle = Some(PendingUriSubtitle {
-            attempt, command, ordinal, stream_id,
-            #[cfg(feature = "uri-captions")]
-            sidecar,
-            memo,
+            attempt, command, ordinal, stream_id, sidecar, memo,
         });
         Some(true)
     }

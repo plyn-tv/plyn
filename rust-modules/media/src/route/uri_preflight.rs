@@ -623,6 +623,14 @@ pub trait OriginalQualifier: Send + Sync + std::panic::RefUnwindSafe {
     fn carries_source_track_change(&self) -> bool {
         true
     }
+
+    /// Whether this provider's composition draws external (client-sidecar) text subtitles over a
+    /// URI original while keeping the native pipeline's subtitles off. Defaults to `false`, so a
+    /// composition whose driver supports `subtitle_off` without app-rendered sidecars (such as
+    /// webOS opt-in) still refuses external sidecars with [`UriDecline::ClientSubtitle`].
+    fn carries_client_subtitle(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Clone)]
@@ -770,7 +778,7 @@ impl ResolvePort {
         // who opted in has also certified the URL carrier for their own playback.
         let evidence = if request.uri_opt_in { self.evidence.opted_in() } else { self.evidence };
         // The first check that says no names the reason, in this order.
-        if let Some(why) = Self::refusal(&request, &evidence) {
+        if let Some(why) = Self::refusal(&request, &evidence, self.qualifier.carries_client_subtitle()) {
             return Verdict::Refused(why);
         }
         if request.duration_ms.is_none() || request.source_url.is_empty() {
@@ -800,7 +808,8 @@ impl ResolvePort {
 
     /// The first viewer or route refusal an original meets before any qualifier is asked, in the order
     /// the checks have always run. A refusal is final for this play (`Verdict::Refused`).
-    fn refusal(request: &OriginalRequest, evidence: &ProductEvidence) -> Option<UriDecline> {
+    fn refusal(request: &OriginalRequest, evidence: &ProductEvidence,
+        carries_client_subtitle: bool) -> Option<UriDecline> {
         if request.requested_rate_permille != plx_playback_contract::RATE_NORMAL { Some(UriDecline::Rate) }
         else if !request.quality_allows_original { Some(UriDecline::QualityOrDirectPlay) }
         else if !request.link_allows_original { Some(UriDecline::Relay) }
@@ -808,7 +817,9 @@ impl ResolvePort {
         else if request.selection.audio_contract.any() { Some(UriDecline::AudioEnhancement) }
         else if request.requires_subtitle_burn { Some(UriDecline::SubtitleBurn) }
         else if request.requires_client_subtitle
-            && !(evidence.callable.subtitle_off && evidence.certified.subtitle_off) {
+            && !(carries_client_subtitle
+                && evidence.callable.subtitle_off
+                && evidence.certified.subtitle_off) {
             Some(UriDecline::ClientSubtitle)
         }
         // Off is refused only where the driver or certificate cannot carry it: a driver that
@@ -835,9 +846,10 @@ impl KnownSource {
     /// source that can supply the audio track it requires, the Dolby Vision record, the audio track the
     /// play selected, and not yet expired. Then the subtitle the play selected, if any
     /// ([`UriDecline::SubtitleNotCarried`]): an embedded subtitle must map its native track and
-    /// certify its render; an external sidecar must keep the native track off and certify the
-    /// external source. Both groups together are the one boolean this check has always been; the
-    /// split only names which group failed.
+    /// certify its render; an external sidecar must keep the native track off (or unspecified when
+    /// the Part has no embedded subtitle streams) and certify the external source. Both groups
+    /// together are the one boolean this check has always been; the split only names which group
+    /// failed.
     fn certificate_gap(&self, selected: SourceSelection, dovi: plx_data::metadata::Dovi,
         subtitle: Option<&SourceSubtitle>, subtitle_choice: TrackChoice) -> Option<UriDecline> {
         let subtitle_selected = selected.subtitle_sid > 0;
@@ -862,7 +874,7 @@ impl KnownSource {
                     && self.requirements.subtitle_track == TrackChoice::Selected(selected.subtitle_sid as u64)
                     && self.certified_subtitle_source.as_ref() == Some(sub),
             Some(sub) =>
-                self.requirements.subtitle_track == TrackChoice::Off
+                matches!(self.requirements.subtitle_track, TrackChoice::Off | TrackChoice::Unspecified)
                     && self.certified_subtitle_source.as_ref() == Some(sub),
             None => false,
         } {
@@ -1815,14 +1827,15 @@ mod tests {
 
     #[test]
     fn external_sidecar_requires_subtitle_off_and_matching_certificate() {
-        struct SidecarCert(Option<SourceSubtitle>);
+        struct SidecarCert { cert: Option<SourceSubtitle>, carries: bool }
         impl OriginalQualifier for SidecarCert {
             fn qualify(&self, _: &OffFrame, request: OriginalRequest) -> Verdict {
                 let url = request.source_url.clone();
                 let mut known = KnownSource::url_carrier(&request, url, SOURCE_VERDICT_TTL);
-                known.certified_subtitle_source = self.0.clone();
+                known.certified_subtitle_source = self.cert.clone();
                 Verdict::Known(known)
             }
+            fn carries_client_subtitle(&self) -> bool { self.carries }
         }
         let off = OffFrame::for_test();
         let srt = SourceSubtitle { codec: "srt".to_owned(), embedded: false };
@@ -1836,39 +1849,63 @@ mod tests {
         };
         let base_caps = uri_caps(true);
         let off_caps = Capabilities { subtitle_off: true, ..base_caps };
+        let off_evidence = ProductEvidence { display: READY, callable: off_caps, certified: off_caps };
 
-        // webOS (`subtitle_off: false`): external sidecar is still refused before the qualifier.
-        let webos_port = ResolvePort::new(
+        // Without `subtitle_off`, external sidecar is refused before the qualifier.
+        let no_off_port = ResolvePort::new(
             ProductEvidence { display: READY, callable: base_caps, certified: base_caps },
-            Arc::new(SidecarCert(Some(srt.clone()))),
+            Arc::new(SidecarCert { cert: Some(srt.clone()), carries: true }),
         );
         assert_eq!(
-            answer(&webos_port.qualify(&off, sidecar_request(Some(srt.clone())))),
+            answer(&no_off_port.qualify(&off, sidecar_request(Some(srt.clone())))),
             ("refused", Some(UriDecline::ClientSubtitle)),
-            "webOS keeps refusing external sidecars"
+            "external sidecar is refused when subtitle_off is unavailable"
         );
 
         // Callable alone is not enough: `subtitle_off` must also be certified.
         let uncertified_off = ResolvePort::new(
             ProductEvidence { display: READY, callable: off_caps, certified: base_caps },
-            Arc::new(SidecarCert(Some(srt.clone()))),
+            Arc::new(SidecarCert { cert: Some(srt.clone()), carries: true }),
         );
         assert_eq!(
             answer(&uncertified_off.qualify(&off, sidecar_request(Some(srt.clone())))),
             ("refused", Some(UriDecline::ClientSubtitle)),
         );
 
-        // Tizen (`subtitle_off` callable + certified): accepted when the qualifier certifies the exact external source.
-        let off_evidence = ProductEvidence { display: READY, callable: off_caps, certified: off_caps };
-        let certified_port = ResolvePort::new(off_evidence, Arc::new(SidecarCert(Some(srt.clone()))));
-        let Verdict::Known(known) = certified_port.qualify(&off, sidecar_request(Some(srt.clone()))) else {
-            panic!("external sidecar should qualify when subtitle_off and certificate match");
-        };
-        assert_eq!(known.requirements.subtitle_track, TrackChoice::Off);
-        assert_eq!(known.certified_subtitle_source.as_ref(), Some(&srt));
+        // Even with `subtitle_off` callable + certified (e.g. webOS opt-in), a qualifier that does
+        // not carry client sidecars still refuses external sidecars before qualification.
+        let non_carrying_port = ResolvePort::new(
+            off_evidence,
+            Arc::new(SidecarCert { cert: Some(srt.clone()), carries: false }),
+        );
+        assert_eq!(
+            answer(&non_carrying_port.qualify(&off, sidecar_request(Some(srt.clone())))),
+            ("refused", Some(UriDecline::ClientSubtitle)),
+            "webOS opt-in keeps refusing external sidecars when carries_client_subtitle is false"
+        );
+
+        // Tizen (`subtitle_off` callable + certified + `carries_client_subtitle`): accepted when
+        // the qualifier certifies the exact external source — both with `TrackChoice::Off`
+        // (embedded siblings present) and `TrackChoice::Unspecified` (sidecar-only Part).
+        let certified_port = ResolvePort::new(
+            off_evidence,
+            Arc::new(SidecarCert { cert: Some(srt.clone()), carries: true }),
+        );
+        for choice in [TrackChoice::Off, TrackChoice::Unspecified] {
+            let mut req = sidecar_request(Some(srt.clone()));
+            req.subtitle_choice = choice;
+            let Verdict::Known(known) = certified_port.qualify(&off, req) else {
+                panic!("external sidecar should qualify for {choice:?}");
+            };
+            assert_eq!(known.requirements.subtitle_track, choice);
+            assert_eq!(known.certified_subtitle_source.as_ref(), Some(&srt));
+        }
 
         // Uncertified external sidecar is declined with SubtitleNotCarried.
-        let uncertified_sub = ResolvePort::new(off_evidence, Arc::new(SidecarCert(None)));
+        let uncertified_sub = ResolvePort::new(
+            off_evidence,
+            Arc::new(SidecarCert { cert: None, carries: true }),
+        );
         assert_eq!(
             answer(&uncertified_sub.qualify(&off, sidecar_request(Some(srt.clone())))),
             ("unknown", Some(UriDecline::SubtitleNotCarried)),
@@ -1883,7 +1920,10 @@ mod tests {
         // A certificate claiming `embedded: true` does not satisfy an external sidecar.
         let wrong_placement = ResolvePort::new(
             off_evidence,
-            Arc::new(SidecarCert(Some(SourceSubtitle { codec: "srt".to_owned(), embedded: true }))),
+            Arc::new(SidecarCert {
+                cert: Some(SourceSubtitle { codec: "srt".to_owned(), embedded: true }),
+                carries: true,
+            }),
         );
         assert_eq!(
             answer(&wrong_placement.qualify(&off, sidecar_request(Some(srt)))),

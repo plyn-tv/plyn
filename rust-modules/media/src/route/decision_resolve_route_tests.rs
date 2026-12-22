@@ -3857,6 +3857,7 @@ fn uri_only_external_sidecar_qualifies_and_restores_on_landing_while_refused_pla
             let url = request.source_url.clone();
             Verdict::Known(KnownSource::url_carrier(&request, url, SOURCE_VERDICT_TTL))
         }
+        fn carries_client_subtitle(&self) -> bool { true }
     }
 
     let caps = Capabilities {

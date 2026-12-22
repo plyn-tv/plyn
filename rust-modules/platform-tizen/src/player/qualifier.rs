@@ -28,7 +28,8 @@
 //!     not measured, so a sibling of that kind would leave the native index of a text track unproven. Such a Part keeps
 //!     the rules it had: Off plays, a selected embedded subtitle is declined (`SubtitleNotCarried`).
 //!   - **External (PMS sidecar) TEXT subtitles** (`OriginalRequest::requires_client_subtitle`): the app fetches and draws
-//!     them itself through `player::sidecar` and `libass-plx`, keeping the host player's native text track Off. A
+//!     them itself through `player::sidecar` and `libass-plx`, leaving the host player's native text track `Unspecified`
+//!     when the Part has no embedded subtitle streams, or `Off` when it does. A
 //!     sidecar whose `subtitle_source` is external and in [`SIDECAR_TEXT_CODECS`] is certified independently of
 //!     `map_subtitles` (so a Part with only a sidecar, or with an unselected embedded picture subtitle beside a selected
 //!     text sidecar, still plays, while all-text embedded siblings are still mapped for mid-play switching). An external
@@ -145,5 +146,11 @@ impl OriginalQualifier for TizenQualifier {
     /// before the play starts.
     fn carries_source_track_change(&self) -> bool {
         false
+    }
+
+    /// External (PMS sidecar) text subtitles are fetched and drawn by the app (`player::sidecar` + `libass-plx`) while
+    /// the host player keeps its native text track Off (`subtitle_off`).
+    fn carries_client_subtitle(&self) -> bool {
+        true
     }
 }

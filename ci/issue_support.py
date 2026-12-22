@@ -55,7 +55,7 @@ SOFT_TOKEN = re.compile(r"(?i)\btokens?\b")
 SOFT_PIN = re.compile(r"(?i)\b(?:sign-?in\s+codes?|pins?)\b")
 SAFE_OMIT_BEFORE = re.compile(
     r"(?i)\b(?:without|leave\s+out|leaving\s+out|omit|omitting|remove|removing|redact|redacting|"
-    r"strip(?:s|ped|ping)?|scrub(?:s|bed|bing)?|check(?:\s+\w+){0,2}\s+for|"
+    r"strip(?:s|ped|ping)?|scrub(?:s|bed|bing)?|"
     r"(?:never|don['’]t|do\s+not|must\s+not|should\s+not|not\s+to|avoid)\s+"
     r"(?:ever\s+)?(?:[a-z]+\s+(?:or|and|nor)\s+)*[a-z]+)\s+"
     r"(?:(?:any|your|the)\s+)?(?:[a-z0-9-]+\s+(?:or|and)\s+)?$"
@@ -64,12 +64,16 @@ SAFE_TOKEN_AFTER = re.compile(
     r"(?i)^[^.!?\n;()]{0,60}\b(?:stripped|scrubbed|removed|redacted|omitted|hidden|excluded)\b"
 )
 SAFE_PIN_BEFORE = re.compile(
-    r"(?i)\b(?:(?:enter(?:s|ed|ing)?|use(?:s|d|ing)?|need(?:s|ed)?|require(?:s|d)?|set(?:ting)?|"
-    r"wrong|invalid|incorrect)\s+(?:a\s+|your\s+|the\s+)?|"
-    r"(?:has|have|put|with)\s+a\s+)$"
+    r"(?i)\b(?:(?:entered|entering|(?:when|after|once|while)\s+you\s+enter|wrong|invalid|incorrect)\s+"
+    r"(?:a\s+|your\s+|the\s+)?|"
+    r"(?:has|have|use(?:s|d|ing)?|need(?:s|ed)?|put|require(?:s|d)?|set(?:ting)?|with)\s+a\s+)$"
 )
 SAFE_PIN_AFTER = re.compile(
     r"(?i)^\s*(?:prompt|screen|dialog|entry|pad|lock|on\s+(?:the\s+)?(?:tv|profile|screen|plex\.tv))\b"
+)
+PRONOUN_SOLICIT = re.compile(
+    r"(?i)\b(?:paste|post|share|send|provide|submit|write|drop|upload|comment|reply\s+with|enter|type)\s+"
+    r"(?:it|them|that|this|those|the\s+value|the\s+code)\b"
 )
 LOG_CONTEXT = re.compile(r"(?i)\blogs?\b")
 POSSESSIVE_BEFORE = re.compile(r"(?i)\byour\s+$")
@@ -288,6 +292,8 @@ def all_scheme_urls(text):
 def solicits_credentials(text):
     """Default-deny credential guard: reject credential mentions outside vetted scrubbed-log or TV-UI contexts."""
     if HARD_CREDENTIAL.search(text):
+        return True
+    if (SOFT_TOKEN.search(text) or SOFT_PIN.search(text)) and PRONOUN_SOLICIT.search(text):
         return True
     for clause in re.split(r"[.!?\n;():—–]+|\s+-\s+", text):
         for match in SOFT_TOKEN.finditer(clause):

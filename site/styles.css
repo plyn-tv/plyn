@@ -2180,15 +2180,6 @@ video::-webkit-media-controls-start-playback-button {
 .doc-page--wide {
   max-width: 1200px;
 }
-.doc-page--wide .doc-body > :not(.doc-wide) {
-  max-width: 780px;
-  margin-left: 0;
-  margin-right: auto;
-}
-.doc-page--wide .doc-body > .doc-table-wrap,
-.doc-page--wide .doc-body > .doc-code-wrap {
-  max-width: 100%;
-}
 .doc-page--wide .doc-body td code {
   white-space: nowrap;
 }

@@ -1,4 +1,4 @@
-{"updated":"2026-12-22T19:29:13Z",
+{"updated":"2026-12-22T19:33:36Z",
 "ci":[
 {"id":35800338347,"at":"2026-09-23T00:03:51Z","sha":"28da5662a","title":"Storage: a group-readable diagnostics snapshot a Dev Mode shell can read","jobs":{"host checks (NOT a device gate)":833,"cross-build (armv7) + artifact assertions":239},"pr":208,"conclusion":"success","attempt":1},
 {"id":35856388230,"at":"2026-09-23T11:45:26Z","sha":"4b40837aa","title":"ABR: the lookahead test's doc records the bug in the past tense","pr":209,"event":"pull_request","conclusion":"success","attempt":1,"jobs":{"cross-build (armv7) + artifact assertions":271,"host checks (NOT a device gate)":599}},
@@ -6596,7 +6596,8 @@
 {"id":50900513439,"at":"2026-12-21T21:13:44Z","sha":"e831f496a","title":"webos: gate LSCall extern for STORE=1 builds and record v0.11.0 RC.3 device audit","pr":1810,"conclusion":"success","attempt":1,"jobs":{"which macOS simulator gates apply":5,"Linux simulator build + launch":411,"Linux tests against bundled FFmpeg and ASS":156,"Windows launcher syntax":20,"macOS simulator build + launch":221}},
 {"id":50900671576,"at":"2026-12-21T21:14:33Z","sha":"0da93dda2","title":"webos: gate LSCall extern for STORE=1 builds and record v0.11.0 RC.3 device audit","pr":1811,"event":"pull_request","conclusion":"failure","attempt":1,"jobs":{}},
 {"id":50903711552,"at":"2026-12-21T21:30:25Z","sha":"0da93dda2","title":"webos: gate LSCall extern for STORE=1 builds and record v0.11.0 RC.3 device audit","pr":1811,"event":"pull_request","conclusion":"success","attempt":1,"jobs":{"Linux simulator build + launch":535,"which macOS simulator gates apply":6,"Windows launcher syntax":16,"Linux tests against bundled FFmpeg and ASS":157}},
-{"id":51132879022,"at":"2026-12-22T18:23:00Z","sha":"c2391ed94","title":"Cover forced-subtitle override text fit","pr":1634,"event":"pull_request","conclusion":"failure","attempt":2,"jobs":{"which macOS simulator gates apply":5,"Windows launcher syntax":23,"Linux simulator build + launch":524},"wall":1154,"failed":["Linux tests against bundled FFmpeg and ASS"]}
+{"id":51132879022,"at":"2026-12-22T18:23:00Z","sha":"c2391ed94","title":"Cover forced-subtitle override text fit","pr":1634,"event":"pull_request","conclusion":"failure","attempt":2,"jobs":{"which macOS simulator gates apply":5,"Windows launcher syntax":23,"Linux simulator build + launch":524},"wall":1154,"failed":["Linux tests against bundled FFmpeg and ASS"]},
+{"id":51140737313,"at":"2026-12-22T19:26:06Z","sha":"b8010d5fc","title":"Keep remembered subtitle fixture alive through assertions","pr":1634,"event":"pull_request","conclusion":"success","attempt":2,"jobs":{"Windows launcher syntax":26,"which macOS simulator gates apply":7,"Linux simulator build + launch":420,"Linux tests against bundled FFmpeg and ASS":150},"wall":2644}
 ],
 "nightly":[
 {"id":35997008262,"at":"2026-09-24T12:06:39Z","sha":"710ebb132","title":"Screenshots: CREDITS.md names the command that writes it","pr":227,"event":"pull_request","conclusion":"success","attempt":1,"jobs":{"plan today's nightly":10,"ARM build + gates / build + verify":680,"publish nightly prerelease":17}},

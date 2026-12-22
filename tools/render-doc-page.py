@@ -128,8 +128,22 @@ _ALLOWED_PILL_CLS = {"auto", "force", "dts", "hbr", "dv", "exp"}
 _ALLOWED_CAP_CLS = {"noroot", "root", "hw", "muted"}
 
 
+_INLINE_CODE = re.compile(r"`([^`]+)`")
+
+
 def _esc(text: str) -> str:
     return _NOWRAP_TOKENS.sub(r'<span class="pipe-nw">\g<0></span>', html.escape(text))
+
+
+def _esc_rich(text: str) -> str:
+    out: list[str] = []
+    pos = 0
+    for m in _INLINE_CODE.finditer(text):
+        out.append(_esc(text[pos:m.start()]))
+        out.append(f"<code>{html.escape(m.group(1))}</code>")
+        pos = m.end()
+    out.append(_esc(text[pos:]))
+    return "".join(out)
 
 
 def _render_caps(caps: list[list[str]]) -> str:
@@ -260,7 +274,7 @@ def _render_audio_pipeline(spec_id: str, spec: dict) -> str:
             + "</div>"
         )
         if "warn_span" in row:
-            body = f'<div class="pipe-mstep pipe-mstep--warn">{_esc(row["warn_span"])}</div>'
+            body = f'<div class="pipe-mstep pipe-mstep--warn pipe-mstep--span">{_esc(row["warn_span"])}</div>'
         else:
             steps = [
                 (headers[2], row["pms"][0], row["pms"][1], row["pms"][2]),
@@ -294,7 +308,7 @@ def _render_audio_pipeline(spec_id: str, spec: dict) -> str:
     notes_html = ""
     if notes:
         items = "".join(
-            f'<div class="pipe-note-card"><strong>{_esc(n["label"])}:</strong> {_esc(n["text"])}</div>'
+            f'<div class="pipe-note-card"><strong>{_esc(n["label"])}:</strong> {_esc_rich(n["text"])}</div>'
             for n in notes
         )
         notes_html = f'<div class="pipe-notes">{items}</div>'
@@ -352,7 +366,7 @@ def _render_five_col_pipeline(spec: dict) -> str:
     notes_html = ""
     if notes:
         items = "".join(
-            f'<div class="pipe-note-card"><strong>{_esc(n["label"])}:</strong> {_esc(n["text"])}</div>'
+            f'<div class="pipe-note-card"><strong>{_esc(n["label"])}:</strong> {_esc_rich(n["text"])}</div>'
             for n in notes
         )
         notes_html = f'<div class="pipe-notes">{items}</div>'
@@ -797,7 +811,9 @@ def _selftest() -> int:
     assert fmt_html.count('class="pipe-grid-5"') == 4, "expected 4 five-column video/DV/sub/engine grids"
     assert fmt_html.count('class="pipe-tree-grid"') == 1, "expected 1 branching fallback tree grid"
     assert 'class="pipe-pill pipe-pill--exp"' in fmt_html
-    assert "uri: original declined" in fmt_html
+    assert "<code>uri: original declined (&lt;reason&gt;)</code>" in fmt_html
+    assert "&amp;lt;reason&amp;gt;" not in fmt_html
+    assert ">DTS 5.1 core<" in fmt_html and ">High-bitrate eARC<" in fmt_html
     assert 'class="pipe-mobile"' in fmt_html and 'class="pipe-sound-out pipe-sound-out--mobile"' in fmt_html
     assert 'class="doc-copy-btn"' in fmt_html and 'execCommand("copy")' in fmt_html
     assert 'href="/troubleshooting/#audio-is-slow-deep-or-drifting-out-of-sync-on-a-soundbar"' in fmt_html
@@ -818,11 +834,14 @@ def _selftest() -> int:
                     "out": ["d", "", "tv"],
                 }
             ],
+            "notes": [{"label": "Note", "text": "check `<tag>` and <raw>"}],
         }
     }
     rendered = render_pipeline_block("video_codecs", evil)
     assert "<script>x</script>" not in rendered and "&lt;script&gt;x&lt;/script&gt;" in rendered
     assert "<b>cap</b>" not in rendered and "&lt;b&gt;cap&lt;/b&gt;" in rendered
+    assert "<code>&lt;tag&gt;</code>" in rendered and "&amp;lt;tag&amp;gt;" not in rendered
+    assert "&lt;raw&gt;" in rendered and "<raw>" not in rendered
 
     try:
         render_pipeline_block("missing_id", evil)

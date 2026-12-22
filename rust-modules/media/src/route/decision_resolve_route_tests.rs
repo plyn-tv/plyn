@@ -3888,38 +3888,81 @@ fn uri_only_external_sidecar_qualifies_and_restores_on_landing_while_refused_pla
         ..Default::default()
     };
 
-    // 1. Renderable external `.srt` sidecar qualifies and restores the sidecar on landing.
-    let mut ps = PlaybackSession::IDLE;
-    let _g = fresh_registry(&mut ps);
-    crate::player::sidecar::reset();
-    let (plan, _) = cold_part_resolve_held(
-        &ps,
-        COLD_PART,
-        "uri-sidecar-ok",
-        1,
-        MDE_DIRECTPLAY,
-        vec![cold_track(1, "ac3", "eng", true, "")],
-        vec![sidecar_stream("/library/streams/11782920")],
-        "ac3",
-        |env, item| {
-            env.backends = BackendSet::URI;
-            env.uri_preflight_port = Some(port.clone());
-            item.duration_ms = Some(7_200_000);
-        },
-    );
-    assert!(plan.uri_original.is_some() && plan.uri_source_ready, "external SRT sidecar qualifies: {:?}", plan.uri_decline);
-    assert_eq!(plan.sub_sid, 11_782_920);
-    assert!(plan.sub_render_ordinal.is_none());
-    apply_plan(&mut ps, plan, "rk-4k");
-    assert!(crate::player::sidecar::selected(), "landing restores external sidecar for URI play");
-    assert_eq!(cur_sub_sid(&ps), 11_782_920);
-    assert!(ps.cur_sub_sidecar && ps.cur_sub_client_drawable);
-    assert_eq!(ps.cur_sub_ordinal, -1);
-    crate::player::sidecar::reset();
+    // 1. Renderable external `.srt` sidecar qualifies and lands through `pump_play` as a
+    // playable `QualifiedUriOffer` (both sidecar-only `Unspecified` and embedded-sibling `Off`)
+    // while restoring the sidecar on landing.
+    let embedded_sibling = plx_data::metadata::Stream {
+        id: 11_782_921,
+        index: 2,
+        codec: "srt".into(),
+        lang: "Spanish".into(),
+        lang_code: "spa".into(),
+        selected: false,
+        external: false,
+        ..Default::default()
+    };
+    for (label, subs, expected_choice) in [
+        (
+            "uri-sidecar-only",
+            vec![sidecar_stream("/library/streams/11782920")],
+            plx_playback_contract::TrackChoice::Unspecified,
+        ),
+        (
+            "uri-sidecar-with-embedded",
+            vec![embedded_sibling, sidecar_stream("/library/streams/11782920")],
+            plx_playback_contract::TrackChoice::Off,
+        ),
+    ] {
+        let mut ps = PlaybackSession::IDLE;
+        let _g = fresh_registry(&mut ps);
+        ps.install_backends(BackendSet::URI);
+        crate::player::sidecar::reset();
+        let (plan, _) = cold_part_resolve_held(
+            &ps,
+            COLD_PART,
+            label,
+            1,
+            MDE_DIRECTPLAY,
+            vec![cold_track(1, "ac3", "eng", true, "")],
+            subs,
+            "ac3",
+            |env, item| {
+                env.backends = BackendSet::URI;
+                env.uri_preflight_port = Some(port.clone());
+                item.duration_ms = Some(7_200_000);
+            },
+        );
+        assert!(plan.uri_original.is_some() && plan.uri_source_ready, "{label}: {:?}", plan.uri_decline);
+        assert_eq!(plan.sub_sid, 11_782_920, "{label}");
+        assert!(plan.sub_render_ordinal.is_none(), "{label}");
+
+        assert!(begin_playback_request().is_some(), "{label}: request admission");
+        let _ = seed_play_landing_for_test(
+            0,
+            desired_contract_revision(),
+            CandidatePurpose::NewCandidate,
+            plan,
+            "rk-4k".to_owned(),
+        );
+        let mut meta = plx_data::stores::metadata::MetadataStore::default();
+        let start = pump_play(&mut ps, &mut meta).expect("pump_play should land a playable URI offer");
+        let offer = start.uri_offer.expect("certified external sidecar must produce QualifiedUriOffer");
+        assert_eq!(offer.offer_id, super::super::backend_policy::OfferId::URI_ORIGINAL, "{label}");
+        assert_eq!(offer.selection.subtitle_sid, 11_782_920, "{label}");
+        assert_eq!(offer.requirements.subtitle_track, expected_choice, "{label}");
+        assert!(ps.play_verdict.is_none(), "{label}: must not fail with NoQualifiedBackend");
+        assert!(crate::player::sidecar::selected(), "{label}: landing restores external sidecar");
+        assert_eq!(cur_sub_sid(&ps), 11_782_920, "{label}");
+        assert!(ps.cur_sub_sidecar && ps.cur_sub_client_drawable, "{label}");
+        assert_eq!(ps.cur_sub_ordinal, -1, "{label}");
+        reset_player_control_for_test(&ps);
+        crate::player::sidecar::reset();
+    }
 
     // 2. Empty-key external `.srt` sidecar is not renderable, ends in NoQualifiedBackend,
     // and landing that refused plan does NOT select or fetch any sidecar.
     let mut ps_refused = PlaybackSession::IDLE;
+    let _g_refused = fresh_registry(&mut ps_refused);
     let (refused_empty_key, _) = cold_part_resolve_held(
         &ps_refused,
         COLD_PART,

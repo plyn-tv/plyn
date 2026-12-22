@@ -14129,13 +14129,11 @@ pub fn pump_play(ps: &mut PlaybackSession, meta: &mut plx_data::stores::metadata
             if known.expires_at > std::time::Instant::now() => {
             let position = u64::try_from(resume_ns / 1_000_000).ok()
                 .filter(|ms| *ms > 0).map(plx_playback_contract::ContentTime::from_millis);
-            super::uri_offer::QualifiedUriOffer::new(
-                super::backend_policy::OfferId::URI_ORIGINAL,
-                super::uri_offer::UriSourceRecipe::OriginalPart,
-                ticket, selection, known.source, known.requirements,
+            super::uri_offer::QualifiedUriOffer::new_original(
+                ticket, selection, known,
                 plx_playback_contract::InitialPlayback {
                     position, paused: ps.reconfigure_pause_goal().unwrap_or(false) },
-                duration_ms, known.expires_at,
+                duration_ms,
             ).ok()
         }
         (None, Some(known), Some(selection), Some(duration_ms), Some(ticket))
@@ -14171,6 +14169,9 @@ pub fn pump_play(ps: &mut PlaybackSession, meta: &mut plx_data::stores::metadata
     };
     if (uri_source_ready || (pms_offer_prepared && !ps.backends.feed))
         && uri_offer.is_none() {
+        if uri_source_ready {
+            crate::player::sidecar::reset();
+        }
         let retried = route_start.zip(prepared_uri_offer_id)
             .is_some_and(|(ticket, id)| retry_declined_uri_source(ps, meta, ticket, id));
         if !retried && !ps.backends.feed {

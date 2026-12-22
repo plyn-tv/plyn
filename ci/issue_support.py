@@ -54,9 +54,15 @@ HARD_CREDENTIAL = re.compile(
 SOFT_TOKEN = re.compile(r"(?i)\btokens?\b")
 SOFT_PIN = re.compile(r"(?i)\b(?:sign-?in\s+codes?|pins?)\b")
 DISCLOSE_VERB = r"(?:include|post|paste|share|send|attach|provide|submit|write|drop|upload|reveal|disclose|enter|type|give)"
+SCRUB_VERB = (
+    r"(?:without|leave\s+out|leaving\s+out|omit|omitting|remove|removing|redact|redacting|"
+    r"strip(?:s|ped|ping)?|scrub(?:s|bed|bing)?)"
+)
+SCRUB_BEFORE = re.compile(
+    rf"(?i)\b{SCRUB_VERB}\s+(?:(?:any|the)\s+)?(?:[a-z0-9-]+\s+(?:or|and)\s+)?$"
+)
 SAFE_OMIT_BEFORE = re.compile(
-    rf"(?i)\b(?:without|leave\s+out|leaving\s+out|omit|omitting|remove|removing|redact|redacting|"
-    rf"strip(?:s|ped|ping)?|scrub(?:s|bed|bing)?|"
+    rf"(?i)\b(?:{SCRUB_VERB}|"
     rf"(?:never|don['’]t|do\s+not|must\s+not|should\s+not|not\s+to|avoid)\s+"
     rf"(?:ever\s+)?(?:{DISCLOSE_VERB}\s+(?:or|and|nor)\s+)*{DISCLOSE_VERB})\s+"
     rf"(?:(?:any|your|the)\s+)?(?:[a-z0-9-]+\s+(?:or|and)\s+)?$"
@@ -71,10 +77,18 @@ SAFE_PIN_BEFORE = re.compile(
 )
 SAFE_PIN_AFTER = re.compile(r"(?i)^\s*(?:prompt|screen|dialog|entry|pad|lock)\b")
 PRONOUN_SOLICIT = re.compile(
-    r"(?i)\b(?:paste|post|share|send|provide|submit|write|drop|upload|comment|reply\s+with|enter|type)\s+"
+    r"(?i)\b(?:paste|pasting|post|posting|share|sharing|send|sending|provide|providing|"
+    r"submit|submitting|write|writing|drop|dropping|upload|uploading|attach|attaching|"
+    r"include|including|give|giving|comment|reply(?:ing)?\s+with|enter|entering|type|typing)\s+"
     r"(?:it|them|that|this|those|the\s+value|the\s+code)\b"
 )
+SAFE_LOG_PRONOUN_SOLICIT = re.compile(
+    r"(?i)^(?:paste|pasting|post|posting|share|sharing|send|sending|provide|providing|"
+    r"submit|submitting|drop|dropping|upload|uploading|attach|attaching|include|including|"
+    r"reply(?:ing)?\s+with)\s+it$"
+)
 LOG_CONTEXT = re.compile(r"(?i)\blogs?\b")
+SINGULAR_LOG_CONTEXT = re.compile(r"(?i)\blog\b")
 POSSESSIVE_BEFORE = re.compile(r"(?i)\byour\s+$")
 
 
@@ -292,26 +306,43 @@ def solicits_credentials(text):
     """Default-deny credential guard: reject credential mentions outside vetted scrubbed-log or TV-UI contexts."""
     if HARD_CREDENTIAL.search(text):
         return True
+    has_pin = False
+    has_token = False
+    only_plural_scrubbed_tokens = True
     for clause in re.split(r"\.(?:\s|$)|[!?\n;():—–]+|\s+-\s+", text):
         tokens = list(SOFT_TOKEN.finditer(clause))
         pins = list(SOFT_PIN.finditer(clause))
         if (tokens or pins) and PRONOUN_SOLICIT.search(clause):
             return True
         for match in tokens:
+            has_token = True
             before = clause[:match.start()]
             after = clause[match.end():]
-            if SAFE_OMIT_BEFORE.search(before):
+            scrubbed_after = (
+                not POSSESSIVE_BEFORE.search(before) and SAFE_TOKEN_AFTER.search(after)
+                and (LOG_CONTEXT.search(before) or not before.strip()
+                     or before.strip().lower() in {"since", "because", "where", "as"})
+            )
+            scrubbed_before = not POSSESSIVE_BEFORE.search(before) and bool(SCRUB_BEFORE.search(before))
+            if scrubbed_before or scrubbed_after:
+                if match.group(0).lower() != "tokens":
+                    only_plural_scrubbed_tokens = False
                 continue
-            if (not POSSESSIVE_BEFORE.search(before) and SAFE_TOKEN_AFTER.search(after)
-                    and (LOG_CONTEXT.search(before) or not before.strip()
-                         or before.strip().lower() in {"since", "because", "where", "as"})):
+            if SAFE_OMIT_BEFORE.search(before):
+                only_plural_scrubbed_tokens = False
                 continue
             return True
         for match in pins:
+            has_pin = True
             before = clause[:match.start()]
             after = clause[match.end():]
             if SAFE_OMIT_BEFORE.search(before) or SAFE_PIN_BEFORE.search(before) or SAFE_PIN_AFTER.search(after):
                 continue
+            return True
+    pronouns = list(PRONOUN_SOLICIT.finditer(text))
+    if pronouns and (has_pin or has_token):
+        if not (not has_pin and only_plural_scrubbed_tokens and SINGULAR_LOG_CONTEXT.search(text)
+                and all(SAFE_LOG_PRONOUN_SOLICIT.match(m.group(0)) for m in pronouns)):
             return True
     return False
 

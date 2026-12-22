@@ -63,9 +63,9 @@ For profile details, Profile 7 conversion, and firmware-specific Dolby Vision qu
 <!-- pipeline:subtitles:start -->
 | Subtitle format | Mode | Route | Plex server | Płyń app | Result on TV |
 | --- | --- | --- | --- | --- | --- |
-| **SRT, WebVTT, ASS / SSA** (Direct Play, any sidecar on remux, or local embedded remux up to 30 Mbps) | No root / Dev Mode | `Standard` | No burn-in needed (video stays untouched) | Renders natively (`libass`); preserves ASS styles, fonts and signs | Crisp native overlay; stays Direct Play (HDR and Dolby Vision stay intact) |
+| **SRT, WebVTT, ASS / SSA** (Direct Play, any sidecar on remux, or local embedded remux when LAN speed fits; 30 Mbps fallback if unmeasured) | No root / Dev Mode | `Standard` | No burn-in needed (video stays untouched) | Renders natively (`libass`); preserves ASS styles, fonts and signs | Crisp native overlay; stays Direct Play (HDR and Dolby Vision stay intact) |
 | **PGS (Blu-ray) / VobSub (DVD)** (Direct Play on Standard engine) | No root / Dev Mode | `Standard` | No burn-in needed (video stays untouched) | Renders bitmap cues on TV (Experimental engine switches to Standard when selected) | Native bitmap overlay; stays Direct Play (gray dim works; color tint is ignored) |
-| **Any selected subtitle on video re-encode** (or remote embedded track on remux) | Server-side | `Transcode` | Burns selected subtitle into video (sidecars stay local on Direct Play and copy remux only) | Displays burned stream (video re-encode burns all selected subtitles) | Burned in by Plex server (may trigger full video re-encode remotely) |
+| **Any selected subtitle on video re-encode** (or embedded track on remote / bandwidth-limited remux) | Server-side | `Transcode` | Burns selected subtitle into video (sidecars stay local on Direct Play and copy remux only) | Displays burned stream (video re-encode burns all selected subtitles) | Burned in by Plex server (may trigger full video re-encode remotely) |
 <!-- pipeline:subtitles:end -->
 
 For ASS/SSA font rendering and style controls, see [ASS & SSA subtitles](ass-subtitles.md) and [Playback settings](playback-settings.md).
@@ -77,7 +77,7 @@ When the television rejects an audio track or a passthrough requirement changes 
 <!-- pipeline:audio_fallbacks:start -->
 - **TV refuses audio track before picture appears** (for example, DTS or TrueHD rejected by the TV's decoder):
   - **`Direct Play: Auto`**
-    - *Plex server can convert:* converts audio only and playback continues. Confirmed once, so later plays ask the server first.
+    - *Plex server can convert:* converts audio only and playback continues. Remembered for the current app launch (immediately if the TV named the codec, or after 2 clean recoveries for an unnamed error like `601`).
     - *Server cannot convert (last resort, DTS only):* Płyń decodes DTS locally; surround is mixed to stereo (marked "played in stereo"). TrueHD is not decoded locally in release builds.
   - **`Force Direct Play`**
     - *Stereo DTS:* Płyń decodes locally to 2 ch PCM (48 kHz).
@@ -137,10 +137,11 @@ Check `/tmp/plxnative-events.log` (or `/tmp/com.beb.plxnative.nightly/plxnative-
 
 | Log line or symptom | Meaning & fix |
 | --- | --- |
-| `receiver passthrough: ... -> AC3 PLUS carrier` | High-bitrate eARC is active and streaming lossless TrueHD / DTS-HD MA to your AVR. |
-| `receiver passthrough: ... -> PCM 48000Hz 16bit 2ch` | DTS 5.1 core passthrough is active (optical / legacy ARC). |
+| `receiver passthrough: ... -> AC3 PLUS carrier` | Płyń requested High-bitrate eARC while preparing the stream (logged before `Load`). Check the lines that follow for any `HBR earc_route lease refused`, `KADP_AUDIO_FeedRenderer seam unavailable`, or `withdrawn` error before treating it as active. |
+| `receiver passthrough: ... -> PCM 48000Hz 16bit 2ch` | Płyń prepared DTS 5.1 core passthrough (optical / legacy ARC). Check that no later `withdrawn` line follows. |
 | `receiver passthrough: HBR unavailable — /dev/earc_route unavailable: os error 2` | `/dev/earc_route` is missing inside Płyń's sandbox jail (`/var/palm/jail/com.beb.plxnative/dev/earc_route`). Run the SSH `apps` + `refresh` commands above and reopen Płyń. |
 | `receiver passthrough: HBR refused — earc_route ...` | The kernel module is loaded with the wrong parameters. Reload `earc_route` with `es_ch=8 es_rate=192000 es_out=1`. |
+| `receiver passthrough: HBR earc_route lease refused (...)` or `KADP_AUDIO_FeedRenderer seam unavailable` | Opening the `/dev/earc_route` lease or arming the audio hook failed at `Load`; Płyń falls back to the standard path (or DTS 5.1 core on optical). |
 | `receiver passthrough: withdrawn (...)` | TV sound output is not suitable (e.g. TV speakers or simultaneous output) or changed mid-stream; Płyń switched to the standard path automatically. |
 | DD+ / E-AC-3 Atmos sounds slow, deep, or drifts on a soundbar | TV **Digital Sound Output** is set to **PCM**. Switch it to **Auto** or **Pass Through** — see [Troubleshooting](troubleshooting.md#audio-is-slow-deep-or-drifting-out-of-sync-on-a-soundbar). |
 

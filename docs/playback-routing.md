@@ -95,7 +95,7 @@ flowchart TD
     HdrBase --> Subs
     Standard --> Subs
 
-    Subs -->|"SRT / WebVTT / ASS / SSA (Direct Play, any sidecar on copy remux, or local embedded remux <=30 Mbps)"| Libass["Plyn renders natively via libass (keeps Direct Play & HDR/DV)"]
+    Subs -->|"SRT / WebVTT / ASS / SSA (Direct Play, any sidecar on copy remux, or local embedded remux when LAN speed fits; 30 Mbps fallback if unmeasured)"| Libass["Plyn renders natively via libass (keeps Direct Play & HDR/DV)"]
     Subs -->|"PGS / VobSub (Direct Play on Standard)"| Bitmap["Plyn renders bitmap overlay (keeps Direct Play)"]
     Subs -->|"None"| Done["Native hardware video output"]
 

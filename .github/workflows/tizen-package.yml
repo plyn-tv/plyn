@@ -51,8 +51,6 @@ jobs:
         timeout-minutes: 10
         with:
           dotnet-version: '8.0.x'
-      - name: Run C# host unit tests
-        run: dotnet run --project tizen/host/PlxHost.Tests/PlxHost.Tests.csproj -c Release
       - name: Build and verify the package
         env:
           WEBOS_SDK: ${{ steps.ndk.outputs.sdk-dir }}

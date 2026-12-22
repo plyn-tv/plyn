@@ -10,7 +10,7 @@ use super::test_support::land;
 fn home_group_identity_uses_provider_and_server_not_title_or_position() {
     let id = "home.movies.recent";
     let mut hub = HubRow { title: "Recent movies".into(), hub_id: id.into(),
-        key: String::new(), source: "Alice".into(), total: 0, offset: 0, more: false, start: 0, len: 1, epoch: 0 };
+        key: String::new(), source: "Alice".into(), total: 0, offset: 0, more: false, landscape: false, start: 0, len: 1, epoch: 0 };
     let items = vec![row(0, "a"), row(1, "b"), row(0, "c")];
     let want = |slot| Some(HubIdentity::Identifier { sid: sid(slot), id, key: "" });
     assert_eq!(stable_hub_identity(&hub, &items), want(0));
@@ -197,7 +197,7 @@ fn a_mixed_section_hub_keeps_its_identity_when_the_leading_library_changes() {
 #[test]
 fn merged_home_deck_identity_survives_a_different_leading_server() {
     let mut hub = HubRow { title: "Continue Watching".into(), hub_id: "home.continue".into(),
-        key: String::new(), source: String::new(), total: 0, offset: 0, more: false, start: 0, len: 1, epoch: 0 };
+        key: String::new(), source: String::new(), total: 0, offset: 0, more: false, landscape: false, start: 0, len: 1, epoch: 0 };
     let items = vec![row(0, "a"), row(1, "b")];
     assert_eq!(stable_hub_identity(&hub, &items), Some(HubIdentity::ContinueWatching));
     hub.start = 1;
@@ -890,7 +890,7 @@ fn an_unpinned_library_publishes_nothing() {
     ];
     let scope = BrowseScope {
         verdicts: &[], order: crate::pms::HomeOrder::Natural, sections_gen: 0,
-        pins: &[(sid(0), 1, true), (sid(1), 1, false)],
+        pins: &[(sid(0), 1, true), (sid(1), 1, false)], live_tv_pinned: true,
         clients: Default::default(),
     };
     let (items, hubs, _) = merge_with_scope(&srcs, &scope);
@@ -967,29 +967,132 @@ fn paging_a_recent_row_does_not_remove_other_home_rows() {
 }
 
 #[test]
-fn livetv_borrowed_shelf_composes_after_continue_watching_and_does_not_change_heroes() {
+fn livetv_borrowed_shelf_composes_at_bottom_by_default_and_does_not_change_heroes() {
     let owned = built(0, &[(10, "cw1")], vec![shelf(0, "Recent", "home.movies.recent", &["r1"])]);
     let (items, hubs, heroes) = merge(&[src(0, "", HubState::Ready, Some(owned))]);
-    let snapshot = HubsSnapshot { data: Arc::new(HomeCatalog { items, hubs, heroes }), generation: 7, state: HubState::Ready };
+    let snapshot = HubsSnapshot { data: Arc::new(HomeCatalog { items, hubs, heroes, live_tv_at: None }), generation: 7, state: HubState::Ready };
     let tiles = vec![row(0, "external")];
     let base = snapshot.view();
     let view = base.with_shelf("extra", "Independent", &tiles, 3);
     assert_eq!(view.hub_count(), base.hub_count() + 1);
     assert_eq!(view.hub(0).unwrap().identity, Some(HubIdentity::ContinueWatching));
-    assert_eq!(view.hub(1).unwrap().title, "Independent");
-    assert!(view.hub(1).unwrap().items == tiles.as_slice());
-    assert_eq!(view.hub(2).unwrap().title, "Recent");
+    assert_eq!(view.hub(1).unwrap().title, "Recent");
+    assert_eq!(view.hub(2).unwrap().title, "Independent");
+    assert!(view.hub(2).unwrap().items == tiles.as_slice());
     assert_eq!(view.hero_count(), base.hero_count());
     assert!(view.find(sid(0), "external").is_some());
     assert!(base.find(sid(0), "external").is_none());
-    assert_eq!(view.generation, 10);
-    assert_ne!(view.generation, base.with_shelf("extra", "Independent", &tiles, 4).generation);
+    assert_eq!(view.view_key(), crate::pms::HubsViewKey {
+        catalog: base.catalog_generation(),
+        extra: Some(3),
+    });
+    assert_eq!(view.hub(2).unwrap().identity, Some(HubIdentity::Identifier {
+        sid: plx_plex::plex::ServerId::UNSET,
+        id: "extra",
+        key: "",
+    }));
+    assert_ne!(view.view_key(), base.with_shelf("extra", "Independent", &tiles, 4).view_key());
     let empty = HubsSnapshot::empty_for_test();
     let view = empty.view().with_shelf("extra", "Independent", &tiles, 3);
     assert_eq!(view.hub(0).unwrap().title, "Independent");
     assert_eq!(view.hero_count(), 0);
     assert_eq!(empty.view().with_shelf("extra", "Independent", &[], 4).hub_count(), 0);
-    assert_ne!(empty.view().with_shelf("extra", "Independent", &[], 4).generation, empty.view().generation);
+    assert_ne!(empty.view().with_shelf("extra", "Independent", &[], 4).view_key(), empty.view().view_key());
+}
+
+#[test]
+fn with_shelf_preserves_catalog_generation_and_maps_catalog_indices() {
+    let owned = built(0, &[(10, "cw1")], vec![shelf(0, "Recent", "home.movies.recent", &["r1"])]);
+    let (items, hubs, heroes) = merge(&[src(0, "", HubState::Ready, Some(owned))]);
+    let snapshot = HubsSnapshot {
+        data: Arc::new(HomeCatalog { items: items.clone(), hubs: hubs.clone(), heroes: heroes.clone(), live_tv_at: None }),
+        generation: 7,
+        state: HubState::Ready,
+    };
+    let tiles = vec![row(0, "external")];
+    let base = snapshot.view();
+    let g7 = crate::pms::CatalogGen::from_raw_for_test(7);
+    let c0 = crate::pms::CatalogRow::from_index_for_test(0);
+    let c1 = crate::pms::CatalogRow::from_index_for_test(1);
+    assert_eq!(base.catalog_generation(), g7);
+    assert_eq!(base.catalog_hub_count(), 2);
+    assert_eq!((base.catalog_hub_index(0), base.catalog_hub_index(1), base.catalog_hub_index(2)), (Some(c0), Some(c1), None));
+
+    // Bottom insertion sets extra revision in view_key() without shifting catalog_generation() or catalog row indices.
+    let bottom = base.with_shelf("extra", "Independent", &tiles, 3);
+    assert_eq!(bottom.view_key(), crate::pms::HubsViewKey { catalog: g7, extra: Some(3) });
+    assert_eq!(bottom.catalog_generation(), g7);
+    assert_eq!((bottom.hub_count(), bottom.catalog_hub_count()), (3, 2));
+    assert_eq!((bottom.catalog_hub_index(0), bottom.catalog_hub_index(1), bottom.catalog_hub_index(2)), (Some(c0), Some(c1), None));
+    assert_eq!(
+        (bottom.nearest_catalog_row(0), bottom.nearest_catalog_row(2), bottom.nearest_catalog_row(60)),
+        (Some(c0), Some(c1), Some(c1)),
+    );
+    assert_eq!(bottom.catalog_hold_band((0, 10)), Some((c0, c1)));
+    assert_eq!(bottom.catalog_hold_band((5, 2)), Some((c1, c1)));
+
+    // View key product distinction prevents wrapping_add aliasing: (catalog+1, None) != (catalog, Some(1)),
+    // and (catalog, Some(0)) != (catalog, None).
+    let next_catalog = HubsSnapshot {
+        data: Arc::new(HomeCatalog { items: items.clone(), hubs: hubs.clone(), heroes: heroes.clone(), live_tv_at: None }),
+        generation: 8,
+        state: HubState::Ready,
+    };
+    assert_ne!(next_catalog.view().view_key(), base.with_shelf("extra", "Independent", &tiles, 1).view_key());
+    assert_ne!(base.with_shelf("extra", "Independent", &[], 0).view_key(), base.view_key());
+
+    // Empty borrowed shelf with non-zero revision updates view_key() without adding a row or shifting catalog_generation().
+    let empty_extra = base.with_shelf("extra", "Independent", &[], 4);
+    assert_eq!(empty_extra.view_key(), crate::pms::HubsViewKey { catalog: g7, extra: Some(4) });
+    assert_eq!(empty_extra.catalog_generation(), g7);
+    assert_eq!((empty_extra.hub_count(), empty_extra.catalog_hub_count()), (2, 2));
+    assert_eq!((empty_extra.catalog_hub_index(0), empty_extra.catalog_hub_index(1), empty_extra.catalog_hub_index(2)), (Some(c0), Some(c1), None));
+
+    // Middle insertion at live_tv_at = Some(1) maps row 0 -> 0, row 1 -> None, row 2 -> 1.
+    let mid_snapshot = HubsSnapshot {
+        data: Arc::new(HomeCatalog { items, hubs, heroes, live_tv_at: Some(1) }),
+        generation: 7,
+        state: HubState::Ready,
+    };
+    let mid = mid_snapshot.view().with_shelf("extra", "Independent", &tiles, 3);
+    assert_eq!(mid.view_key(), crate::pms::HubsViewKey { catalog: g7, extra: Some(3) });
+    assert_eq!(mid.catalog_generation(), g7);
+    assert_eq!((mid.hub_count(), mid.catalog_hub_count()), (3, 2));
+    assert_eq!(
+        (mid.catalog_hub_index(0), mid.catalog_hub_index(1), mid.catalog_hub_index(2), mid.catalog_hub_index(3)),
+        (Some(c0), None, Some(c1), None),
+    );
+    assert_eq!(
+        (mid.nearest_catalog_row(0), mid.nearest_catalog_row(1), mid.nearest_catalog_row(2)),
+        (Some(c0), Some(c1), Some(c1)),
+    );
+    let empty_snap = HubsSnapshot::empty_for_test();
+    let empty_view = empty_snap.view();
+    assert_eq!(empty_view.nearest_catalog_row(0), None);
+    assert_eq!(empty_view.catalog_hold_band((0, 0)), None);
+}
+
+#[test]
+fn hubs_reset_restores_default_hold_band_and_clears_publish_memo() {
+    let _guard = plx_base::testlock::serial();
+    let mut state = PmsState::default();
+    let adapter = std::sync::Arc::new(PmsAdapter::default());
+    let scope = BrowseScope::standalone();
+    let lo = crate::pms::CatalogRow::from_index_for_test(20);
+    let hi = crate::pms::CatalogRow::from_index_for_test(30);
+    let _ = run_with_scope(&mut state, &adapter, crate::stores::hubs::HubsCmd::Hold { lo, hi }, &scope);
+    assert_eq!(state.hold, (20, 30));
+    state.publish_memo = Some(PublishKey {
+        catalog_gen: 1,
+        staged_gen: 1,
+        hold: (20, 30),
+        visible: true,
+        focused_hub: Some(25),
+        press_live: false,
+    });
+    let _ = run_with_scope(&mut state, &adapter, crate::stores::hubs::HubsCmd::Reset, &scope);
+    assert_eq!(state.hold, (0, plx_base::hold::HOLD_ROWS - 1));
+    assert!(state.publish_memo.is_none());
 }
 
 // ---- one tile per show across servers (#892) -------------------------------------------------------
@@ -1200,7 +1303,7 @@ fn an_unpinned_roster_first_copy_does_not_hide_the_pinned_one() {
         ready(h[0].0, "", vec![card(h[0].0, "own", "Estudios sociales", Some(4), 2, true, 100)]),
         ready(h[1].0, "friend", vec![card(h[1].0, "theirs", "Social Studies", Some(4), 1, true, 900)]),
     ]);
-    let scope = BrowseScope { verdicts: &[], order: crate::pms::HomeOrder::Natural, sections_gen: 1, pins: &[(h[0].0, 2, false), (h[1].0, 1, true)], clients: Default::default() };
+    let scope = BrowseScope { verdicts: &[], order: crate::pms::HomeOrder::Natural, sections_gen: 1, pins: &[(h[0].0, 2, false), (h[1].0, 1, true)], live_tv_pinned: true, clients: Default::default() };
     let (cat, hubs, _) = merge_with_scope(&o.state.srcs, &scope);
     let deck: Vec<_> = cat[hubs[0].start..hubs[0].start + hubs[0].len].iter().map(|m| m.rk.clone()).collect();
     assert_eq!(deck, ["theirs"], "the show does not vanish");
@@ -1360,4 +1463,148 @@ fn only_a_failing_deck_read_makes_a_source_ineligible() {
     assert_eq!(deck, ["theirs"], "a failing deck read yields to the server that answered");
     reset(&mut o.state, &o.adapter);
     plx_plex::plex::reset_servers_for_test();
+}
+
+/// **An all-episodes Home hub projects as landscape stills; a mixed or poster hub stays portrait,
+/// and the decision survives ring release and JSON round-tripping.** Mirrors Recommended's
+/// `is_episode_shelf` rule so rows like "Recently Watched Episodes" draw each episode's own 16:9
+/// frame instead of repeating the show's portrait poster.
+#[test]
+fn a_home_row_of_episodes_is_landscape_and_a_mixed_row_is_portrait() {
+    let body = r#"{"MediaContainer":{"Hub":[
+        {"type":"episode","hubIdentifier":"tv.recentlyviewedepisodes.2",
+         "title":"Recently Watched Episodes","key":"/hubs/sections/2/recentlyViewedEpisodes",
+         "Metadata":[
+             {"ratingKey":"301","librarySectionID":"2","type":"episode","title":"Red Alert",
+              "grandparentTitle":"The Mentalist","grandparentThumb":"/show/poster.jpg",
+              "thumb":"/ep/301/still.jpg","art":"/show/art.jpg","parentIndex":3,"index":13},
+             {"ratingKey":"302","librarySectionID":"2","type":"episode","title":"Red Moon",
+              "grandparentTitle":"The Mentalist","grandparentThumb":"/show/poster.jpg",
+              "thumb":"/ep/302/still.jpg","art":"/show/art.jpg","parentIndex":3,"index":12}
+         ]},
+        {"type":"mixed","hubIdentifier":"home.television.recent",
+         "title":"Recently Added TV","key":"/hubs/home/recentlyAdded?type=2",
+         "Metadata":[
+             {"ratingKey":"351","librarySectionID":"2","type":"episode","title":"Solo Ep",
+              "grandparentTitle":"The Mentalist","grandparentThumb":"/show/poster.jpg",
+              "thumb":"/ep/351/still.jpg","art":"/show/art.jpg","parentIndex":3,"index":14}
+         ]},
+        {"type":"mixed","hubIdentifier":"tv.mixed.2",
+         "title":"Mixed Row","key":"/hubs/sections/2/mixed",
+         "Metadata":[
+             {"ratingKey":"401","librarySectionID":"2","type":"episode","title":"Pilot",
+              "grandparentTitle":"Show","thumb":"/ep/401/still.jpg","art":"/show/art.jpg"},
+             {"ratingKey":"402","librarySectionID":"2","type":"season","title":"Season 1",
+              "parentTitle":"Show","thumb":"/season/402.jpg","art":"/show/art.jpg"}
+         ]},
+        {"type":"movie","hubIdentifier":"home.movies.recent",
+         "title":"Recently Added Movies","key":"/hubs/home/recentlyAdded?type=1",
+         "Metadata":[
+             {"ratingKey":"501","librarySectionID":"1","type":"movie","title":"A Film",
+              "thumb":"/film/501.jpg","art":"/film/501-art.jpg"}
+         ]}
+    ]}}"#;
+    let mc = serde_json::from_str::<plx_plex::plex::Envelope>(body)
+        .expect("the episode/mixed/movie PMS response parses")
+        .media_container;
+    let build = project(&mc, &plx_plex::plex::MediaContainer::default(), sid(0));
+    assert_eq!(
+        build.shelves.iter().map(|s| s.shape).collect::<Vec<_>>(),
+        [ShelfShape::Landscape, ShelfShape::Portrait, ShelfShape::Portrait, ShelfShape::Portrait],
+        "only an episode-only non-Recently-Added row projects as Landscape"
+    );
+
+    // JSON round-trip preserves the decision, and an older recording without `shape` is decided by `admit`.
+    let round_tripped: SourceBuild = serde_json::from_str(&serde_json::to_string(&build).unwrap()).unwrap();
+    assert_eq!(round_tripped.shelves[0].shape, ShelfShape::Landscape);
+    assert_eq!(round_tripped.shelves[1].shape, ShelfShape::Portrait);
+    assert_eq!(round_tripped.shelves[2].shape, ShelfShape::Portrait);
+    let mut legacy = serde_json::to_value(&build).unwrap();
+    for sh in legacy["shelves"].as_array_mut().unwrap() {
+        sh.as_object_mut().unwrap().remove("shape");
+    }
+    let mut legacy_build: SourceBuild = serde_json::from_value(legacy).unwrap();
+    assert_eq!(legacy_build.shelves[0].shape, ShelfShape::Unknown);
+    admit(None, &mut legacy_build);
+    assert_eq!(legacy_build.shelves[0].shape, ShelfShape::Landscape);
+    assert_eq!(legacy_build.shelves[1].shape, ShelfShape::Portrait);
+    assert_eq!(legacy_build.shelves[2].shape, ShelfShape::Portrait);
+
+    // Released to placeholder slots by the ring: the row MUST stay landscape so its height never flips.
+    let mut released_build = build.clone();
+    released_build.shelves[0].shown = released_build.shelves[0].items.len();
+    released_build.shelves[0].items.clear();
+    released_build.shelves[0].positions.clear();
+    assert!(released_build.shelves[0].released());
+    let (_, hubs, _) = merge(&[src(0, "", HubState::Ready, Some(released_build))]);
+    assert_eq!(hubs.iter().map(|h| h.landscape).collect::<Vec<_>>(), [true, false, false, false]);
+}
+
+/// **A quiet refresh that changes a shelf's `landscape` shape is structural** — even when its
+/// retained window or placeholder slots stay unchanged (and even if listing metadata such as
+/// `total` also changed): `publish_staged` must wait while Home is visible rather than dropping
+/// the shape change (`Shift::None`) or resizing rows under the viewer (`Shift::Meta`), and commit
+/// it once Home is covered.
+#[test]
+fn a_quiet_refresh_shape_change_waits_while_home_is_visible_and_commits_when_covered() {
+    let _g = plx_base::testlock::serial();
+    let mut o = Owner::default();
+    reset(&mut o.state, &o.adapter);
+    let scope = BrowseScope::standalone();
+
+    // Initial catalog: a released shelf with 2 placeholder slots, currently Portrait.
+    let mut initial_shelf = shelf(0, "Custom Row", "custom.collection.2", &[]);
+    initial_shelf.key = "/library/collections/2/children".into();
+    initial_shelf.shown = 2;
+    initial_shelf.total = 2;
+    initial_shelf.shape = ShelfShape::Portrait;
+    let mut source = src(0, "", HubState::Ready, Some(SourceBuild {
+        cw: Vec::new(),
+        lane: Default::default(),
+        shelves: vec![initial_shelf.clone()],
+    }));
+
+    // 1. Shape-only change (identical total and identical placeholder cards): must be Structural
+    //    (not Shift::None, which would drop the update even when Home is covered).
+    let mut shape_only = initial_shelf.clone();
+    shape_only.shape = ShelfShape::Landscape;
+    source.staged = Some(SourceBuild {
+        cw: Vec::new(),
+        lane: Default::default(),
+        shelves: vec![shape_only],
+    });
+    o.state.srcs = vec![source];
+    let initial = merge_with_scope(&o.state.srcs, &scope);
+    commit(&mut o.state, initial, None);
+    assert!(!published_home(&o.state).hubs[0].landscape, "premise: published row starts portrait");
+
+    // While Home is visible, the structural shape change waits.
+    publish_staged(&mut o.state, &scope, true, Some(0), false);
+    assert!(has_staged(&o.state), "shape-only landscape change must wait while Home is visible");
+    assert!(!published_home(&o.state).hubs[0].landscape, "row height must not shift under visible Home");
+
+    // Once Home is covered, the shape-only change commits (not silently dropped as Shift::None).
+    publish_staged(&mut o.state, &scope, false, Some(0), false);
+    assert!(!has_staged(&o.state), "staged shape-only change commits once Home is covered");
+    assert!(published_home(&o.state).hubs[0].landscape, "published catalog now reflects landscape shape");
+
+    // 2. Shape change + metadata change (`total` bumped): must still be Structural (not Shift::Meta,
+    //    which would otherwise land while Home is visible and resize the row under the viewer).
+    let mut shape_and_meta = initial_shelf;
+    shape_and_meta.shape = ShelfShape::Portrait;
+    shape_and_meta.total = 4;
+    o.state.srcs[0].staged = Some(SourceBuild {
+        cw: Vec::new(),
+        lane: Default::default(),
+        shelves: vec![shape_and_meta],
+    });
+    o.state.staged_gen = o.state.staged_gen.wrapping_add(1);
+    publish_staged(&mut o.state, &scope, true, Some(0), false);
+    assert!(has_staged(&o.state), "landscape + meta change must wait while Home is visible");
+    assert!(published_home(&o.state).hubs[0].landscape, "row must not resize under visible Home");
+
+    publish_staged(&mut o.state, &scope, false, Some(0), false);
+    assert!(!has_staged(&o.state), "staged shape + meta change commits once Home is covered");
+    assert!(!published_home(&o.state).hubs[0].landscape, "published catalog now reflects portrait shape");
+    reset(&mut o.state, &o.adapter);
 }

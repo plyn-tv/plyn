@@ -162,7 +162,7 @@ fn meta_line(collection: &Collection) -> CString {
 
 pub fn member_label(item: &PmsMovie) -> String {
     match item.kind {
-        2 if item.season_index > 0 => plx_os::i18n::msg::browse_collection_season_mark(item.season_index as i64),
+        2 if item.season_index > 0 => plx_os::i18n::msg::browse_collection_season_mark(&plx_ui::fmt::plain(item.season_index as i64)),
         3 => plx_ui::fmt::episode_address(item.season_index as i64, item.ep_index as i64),
         _ => String::new(),
     }
@@ -1082,6 +1082,7 @@ impl<H: ContentLike + CollectionLike> Screen<H> for CollectionScreen {
         self.stack.view(&self.page).redraw_focused(f, focus);
     }
     fn glides(&self) -> bool { true }
+    fn held_step_ms(&self) -> Option<u32> { Some(crate::registry::CARD_REPEAT_MS) }
     fn name(&self) -> &'static str { super::registry::word::COLLECTION }
     fn state(&self) -> &dyn LogicalState { self }
     fn crumb(&self, cx: &Cx<'_, H>) -> Option<std::borrow::Cow<'_, str>> {

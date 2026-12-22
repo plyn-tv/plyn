@@ -147,7 +147,7 @@ pub enum DemuxFault {
     OpenInputFailed, FindStreamInfoFailed, NoVideoStream,
     NoFraming, LoadMismatch, NoAudioAu, NoUsableVideo,
     DtsCoreMissing, HlsFailed, HlsNotReady, DemuxPanicked,
-    NoAccessUnits, Other,
+    NoAccessUnits, ReceiverPackRefused, ReceiverLeaseRefused, ReceiverSeamUnavailable, Other,
 }
 
 /// The effect alphabet is expanded by physical capability, not by adding one
@@ -196,6 +196,7 @@ pub enum DemuxEffect {
     /// The adaptive controller's prime runway (ms), replacing the published one: a completed round or a
     /// committed trial. [`Self::PrimeRunwayMax`] only raises it.
     PrimeRunway(i64),
+    LiveDrawdownUs(u64),
     RecoverySegment { total_us: u64, duration: Duration },
 }
 

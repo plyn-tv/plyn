@@ -44,6 +44,8 @@ pub mod foreground;
 pub mod lifecycle;
 pub mod machine;
 pub mod preview;
+pub mod preview_machine;
+pub mod theme_music;
 #[cfg(test)]
 mod abr_plant_tests; // pins the ABR plant's constants to the Feed pipeline's
 #[cfg(test)]
@@ -76,7 +78,7 @@ pub mod sub_charset; // legacy-encoding text subtitles (GBK, Big5, Shift_JIS, ..
 pub mod subside; // the media half of the side subtitle reader (the thread is `plx_play_feed::side_reader`; dev trigger `plxnative-subside`)
 pub(crate) mod subtitle_cue; // embedded/side-reader cue bridge; caption stores remain common. Gated: it calls `push/close_subtitle_bitmap_for_generation` and `ass_source::begin_inventory`, which exist only with the Feed
 pub mod text_ass; // text subtitles to ASS: dialect converter, synthesized header, sidecar scripts (pure)
-pub mod text_style; // the viewer's size/position picks as the numbers that converter and the screen's lift use (pure)
+pub mod text_style; // the viewer's size/position picks as the numbers that converter and the screen's lift use (pure but for the boot read of the TV face)
 mod timeline;
 pub mod transport;
 pub mod video_geometry;
@@ -156,7 +158,7 @@ pub fn seed_dev_track_names() {
         audio.len(),
         subs.len()
     ));
-    *SHARED.track_names.lock().unwrap() = TrackNames { audio, subs };
+    *SHARED.track_names_lenient() = TrackNames { audio, subs };
 }
 use std::os::raw::c_int;
 use plx_playback_contract::feed::FeedCommand;
@@ -745,6 +747,7 @@ pub fn request_seek(
     // of the target before a worker can observe the seek flag and clears the pipeline's own end of
     // stream.
     ps.step_readout(readout::ReadoutEvent::SeekRequested { target_ns: ns, display_ns: ns });
+    pa.nudge_timeline_after_seek();
     pa.feed_command(FeedCommand::Seek {
         epoch: ps.readout().seek_epoch(),
         target_ns: ns,
@@ -917,6 +920,17 @@ pub fn state(ps: &crate::route::PlaybackSession) -> PlaybackState {
     // A retranscode claim holds presentation during the server round trip.
     if claim_hold::active() {
         return PlaybackState::Buffering;
+    }
+    // A freshly launched Feed attempt (including reload_at / reload_transcode / queued-start
+    // launch) publishes `Stage::Loading` (and/or `ReloadSeek`) before the next frame's `pump`
+    // steps `Presented`. Derive `Connecting` here — matching URI's `unwrap_or(Connecting)` above —
+    // so neither the HUD nor external timelines observe a spurious one-frame `Idle`/`stopped` edge.
+    if ps.readout().state() == PlaybackState::Idle
+        && ps.attempt_view().backend() == Some(attempt_view::Backend::Feed)
+        && (ps.readout().raw().load.stage == Some(plx_playback_contract::feed::Stage::Loading)
+            || ps.readout().unconfirmed_seek_target().is_some())
+    {
+        return PlaybackState::Connecting;
     }
     ps.readout().state()
 }
@@ -2120,10 +2134,6 @@ pub fn seek_display_ns(ps: &crate::route::PlaybackSession) -> Option<i64> {
 /// PUBLISHED position is the point: the re-pause gate (already behind `seek_pending() < 0`) and the
 /// heartbeat's `pos=`, which `tests/run.py` grades real playback progress from — feeding it an
 /// intended position would let a seek that never lands read as playback that climbed.
-///
-/// `appkit/player_hud/state.rs::display_pos_ns` deliberately does NOT call this: it needs the same
-/// outer two rungs with the live scrub preview between them, so its expression is a superset
-/// rather than a caller.
 pub fn intended_pos_ns(ps: &crate::route::PlaybackSession) -> i64 {
     intended_pos_known_ns(ps).unwrap_or(0)
 }
@@ -2131,12 +2141,16 @@ pub fn intended_pos_ns(ps: &crate::route::PlaybackSession) -> i64 {
 /// An addressed intended playhead for operations that must not restart a film at zero when the
 /// backend has not yet reported a position. UI widgets may use their existing zero placeholder;
 /// a viewer reconfiguration requires this proof before replacing the current executor.
+///
+/// The playbar reads it as its last rung (`HudModel::intended_ns`, behind a loading seek's target and
+/// the live scrub preview, the published playhead when `None`), so the bar holds a landed resume or
+/// seek until the backend reports its next position.
 pub fn intended_pos_known_ns(ps: &crate::route::PlaybackSession) -> Option<i64> {
     if ps.attempt_view().backend() == Some(attempt_view::Backend::Uri) {
-        let facts = ps.attempt_view().facts();
-        if facts.seek_pending_ns.is_some() {
-            return facts.seek_display_ns.or(facts.seek_pending_ns);
+        if let Some(seek_ns) = seek_display_ns(ps).or_else(|| seek_pending(ps)) {
+            return Some(seek_ns);
         }
+        let facts = ps.attempt_view().facts();
         // URI has no panel-presentation proof to clear the old unpresented resume slot.
         // A service Playing report followed by an addressed clock still establishes where
         // playback has reached, including after the viewer paused it. Neither fact is a
@@ -2262,8 +2276,8 @@ pub fn set_play_rate(
         log(&format!("rate: {permille} not offered for this playback"));
         return false;
     }
-    ps.accept_requested_rate(permille);
     ps.step_readout(readout::ReadoutEvent::RateSelected { permille });
+    ps.accept_requested_rate(permille);
     log(&format!("rate: {permille} requested"));
     if is_started(ps) != Some(true) {
         return true; // nothing on screen: the next Load applies it
@@ -2376,7 +2390,10 @@ pub(crate) fn fall_back_from_speed(
 ) {
     log(&format!("speed: FALLING BACK to 1x — {why}; speed is off until the app restarts"));
     // One decision, one event: the latch, the viewer back at 1x and the reload that lands there.
+    // Step the readout first so `accept_requested_rate(RATE_NORMAL)` replans receiver passthrough
+    // with both the offered next-Load rate and the requested rate back at 1x.
     ps.step_readout(readout::ReadoutEvent::SpeedRefused);
+    ps.accept_requested_rate(RATE_NORMAL);
     let target = intended_pos_ns(ps).max(0);
     request_seek(ps, pa, target);
 }
@@ -2386,6 +2403,7 @@ pub(crate) fn fall_back_from_speed(
 /// pending reload; the latch outlives the item.
 pub fn reset_play_rate(ps: &mut crate::route::PlaybackSession) {
     ps.step_readout(readout::ReadoutEvent::NewItem);
+    ps.accept_requested_rate(RATE_NORMAL);
 }
 /// reset the subtitle selection to Off — called on a NEW item. Like desired_audio_idx, the
 /// subtitle selection PERSISTS across seeks/reloads (it is no longer cleared in reset_session),
@@ -2467,7 +2485,7 @@ pub fn request_subtitle(idx: i32) {
         // while off and HOLDS the image packets it reads instead (`SubTracks::on_packet` in
         // play-feed's `ff_subs.rs`), so a track chosen later decodes the read-ahead window it
         // would otherwise have lost.
-        SHARED.sub_bitmaps.lock().unwrap().clear();
+        SHARED.sub_bitmaps_lenient().clear();
     }
 }
 /// **Does the viewer's colour pick reach the subtitle `codec` names?** The one fact the Subtitles menu's
@@ -2511,16 +2529,15 @@ pub fn deliver_subtitle_ink(ps: &mut crate::route::PlaybackSession) {
 /// of [`SHARED`] because it OUTLIVES a playback — it is a preference, not session state
 /// (the same reasoning as the quality cell in `route::prefs`) — and `reset_session` must not put a viewer back on white
 /// between two episodes. Restored by `route::restore_profile_rows` (at boot, and when the seat
-/// changes: the seated profile's own tone, else the install's older one); written by
-/// [`set_subtitle_tone`] through the one write door (`route::choose`), which saves it as the seated
-/// profile's own.
+/// changes: the seated profile's own tone, else the install's older one); written through the one
+/// write door (`route::choose`: the Subtitle style page's save, and [`set_subtitle_tone`]), which
+/// saves it as the seated profile's own.
 ///
 /// Seeded to white, which is what every build before the preference drew.
 pub(crate) static SUBTITLE_TONE: crate::route::LiveCell<plx_plex::plex::session::SubtitleTone> =
     crate::route::LiveCell::new("subtitle tone preference");
 
-/// The selected tone. Read once a frame by the two subtitle draws (`appkit::player_hud`) and by the
-/// track menu for its checkmark.
+/// The selected tone. Read once a frame by the two subtitle draws (`appkit::player_hud`).
 pub fn subtitle_tone() -> plx_plex::plex::session::SubtitleTone {
     SUBTITLE_TONE.get()
 }
@@ -2815,24 +2832,39 @@ pub fn push_subtitle_bitmap(
     rects: Vec<SubRect>,
     retention: plx_playback_contract::subtitle::CaptionRetention,
 ) {
-    let mut v = SHARED.sub_bitmaps.lock().unwrap();
-    push_subtitle_bitmap_locked(&mut v, track, start_ns, cw, ch, rects, retention);
+    push_subtitle_bitmap_until(track, start_ns, None, cw, ch, rects, retention);
+}
+
+/// [`push_subtitle_bitmap`] for a set the stream gave its own end (`until_ns`, same clock as
+/// `start_ns`): it stops being shown there even if no CLEAR or later set ever comes.
+pub fn push_subtitle_bitmap_until(
+    track: i32,
+    start_ns: i64,
+    until_ns: Option<i64>,
+    cw: i32,
+    ch: i32,
+    rects: Vec<SubRect>,
+    retention: plx_playback_contract::subtitle::CaptionRetention,
+) {
+    let mut v = SHARED.sub_bitmaps_lenient();
+    push_subtitle_bitmap_locked(&mut v, track, start_ns, until_ns, cw, ch, rects, retention);
 }
 
 /// Publish from a captured demux only while its bitmap store generation still
 /// owns the slot. Reset changes the generation under this same store mutex.
 pub(crate) fn push_subtitle_bitmap_for_generation(
-    generation: u64, track: i32, start_ns: i64, cw: i32, ch: i32, rects: Vec<SubRect>,
+    generation: u64, track: i32, start_ns: i64, until_ns: Option<i64>, cw: i32, ch: i32, rects: Vec<SubRect>,
     retention: plx_playback_contract::subtitle::CaptionRetention,
 ) -> bool {
-    let mut v = SHARED.sub_bitmaps.lock().unwrap();
+    let mut v = SHARED.sub_bitmaps_lenient();
     if SHARED.bitmap_generation.load(std::sync::atomic::Ordering::Acquire) != generation { return false; }
-    push_subtitle_bitmap_locked(&mut v, track, start_ns, cw, ch, rects, retention);
+    push_subtitle_bitmap_locked(&mut v, track, start_ns, until_ns, cw, ch, rects, retention);
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_subtitle_bitmap_locked(
-    v: &mut Vec<SubBitmap>, track: i32, start_ns: i64, cw: i32, ch: i32, rects: Vec<SubRect>,
+    v: &mut Vec<SubBitmap>, track: i32, start_ns: i64, until_ns: Option<i64>, cw: i32, ch: i32, rects: Vec<SubRect>,
     retention: plx_playback_contract::subtitle::CaptionRetention,
 ) {
     if rects.is_empty() {
@@ -2844,11 +2876,13 @@ fn push_subtitle_bitmap_locked(
         }
     }
     let floor = subtitle_floor_ns(retention);
-    v.retain(|c| c.end_ns >= floor);
+    v.retain(|c| c.shown_until() >= floor);
     v.push(SubBitmap {
         track,
         start_ns,
         end_ns: i64::MAX,
+        // an end not after the start would hide the set for good: keep it open instead
+        limit_ns: until_ns.filter(|&u| u > start_ns).unwrap_or(i64::MAX),
         cw,
         ch,
         rects,
@@ -2876,7 +2910,7 @@ fn push_subtitle_bitmap_locked(
     while total > SUB_BITMAP_BUDGET && v.len() > 1 {
         let i = v
             .iter()
-            .position(|c| c.end_ns <= passed)
+            .position(|c| c.shown_until() <= passed)
             .or_else(|| v.iter().rposition(|c| c.track != sel))
             .unwrap_or(v.len() - 1);
         total -= v[i].bytes();
@@ -2885,12 +2919,12 @@ fn push_subtitle_bitmap_locked(
 }
 /// A CLEAR display-set (num_rects==0): close the currently-open cue on this track at `end_ns`.
 pub fn close_subtitle_bitmap(track: i32, end_ns: i64) {
-    let mut v = SHARED.sub_bitmaps.lock().unwrap();
+    let mut v = SHARED.sub_bitmaps_lenient();
     close_subtitle_bitmap_locked(&mut v, track, end_ns);
 }
 
 pub(crate) fn close_subtitle_bitmap_for_generation(generation: u64, track: i32, end_ns: i64) -> bool {
-    let mut v = SHARED.sub_bitmaps.lock().unwrap();
+    let mut v = SHARED.sub_bitmaps_lenient();
     if SHARED.bitmap_generation.load(std::sync::atomic::Ordering::Acquire) != generation { return false; }
     close_subtitle_bitmap_locked(&mut v, track, end_ns);
     true
@@ -2910,11 +2944,11 @@ pub fn active_bitmap_key(now_ns: i64) -> Option<i64> {
     if sel < 0 {
         return None;
     }
-    let v = SHARED.sub_bitmaps.lock().unwrap();
+    let v = SHARED.sub_bitmaps_lenient();
     let lookup_ns = subtitle_clock_ns(now_ns);
     v.iter()
         .rev()
-        .find(|c| c.track == sel && lookup_ns >= c.start_ns && lookup_ns < c.end_ns)
+        .find(|c| c.track == sel && lookup_ns >= c.start_ns && lookup_ns < c.shown_until())
         .map(|c| c.start_ns)
 }
 /// Fetch (canvas_w, canvas_h, rects) for the selected track's display set with this `start_ns`
@@ -2922,7 +2956,7 @@ pub fn active_bitmap_key(now_ns: i64) -> Option<i64> {
 /// stays cheap.
 pub fn bitmap_by_key(key: i64) -> Option<(i32, i32, Vec<SubRect>)> {
     let sel = SHARED.desired_sub_idx.load(Relaxed);
-    let v = SHARED.sub_bitmaps.lock().unwrap();
+    let v = SHARED.sub_bitmaps_lenient();
     v.iter()
         .rev()
         .find(|c| c.track == sel && c.start_ns == key)
@@ -3201,6 +3235,18 @@ mod tests {
             }));
         assert_eq!(intended_pos_known_ns(&ps), Some(45_000_000_000),
             "the viewer's pending exact seek still outranks the older reported clock");
+        // AcceptedSeekLanded { position: None } clears seek_pending_ns while retaining
+        // seek_display_ns; intended_pos_known_ns must keep reporting the target until a
+        // fresh post-seek Position clears seek_display_ns.
+        assert!(ps.ingest_attempt_facts(attempt, attempt_view::Backend::Uri,
+            attempt_view::AttemptFacts {
+                status: Some(PlaybackState::Paused), position_ns: Some(31_000_000_000),
+                playing_observed: Some(true),
+                seek_pending_ns: None,
+                seek_display_ns: Some(45_000_000_000), ..Default::default()
+            }));
+        assert_eq!(intended_pos_known_ns(&ps), Some(45_000_000_000),
+            "retained seek_display_ns outranks stale position_ns after position-less SeekLanded");
         crate::route::cancel_play(&mut ps);
     }
 
@@ -3307,6 +3353,113 @@ mod tests {
         assert!(ps.readout().rate_reload(), "the reload that lands at 1x is armed");
         assert_eq!(FEED_TX.seek_to_ns.load(Relaxed), 42_000_000_000, "reloaded where the viewer is");
         assert!(speed_offer(&ps).is_empty(), "the menu offers no speed after a refusal");
+    }
+
+    #[test]
+    fn speed_fallback_from_off_1x_restores_receiver_dts_core_and_pcm_payload() {
+        use plx_os::devcaps::Caps;
+        use plx_os::tv::sound::ReceiverOffer;
+        use plx_playback_contract::feed::ReceiverAudioPlan;
+        use plx_plex::plex::session::ReceiverAudio;
+
+        let _serial = plx_base::testlock::serial();
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                crate::player::reset_session_for_test();
+                FEED_TX.reset();
+                crate::ff::force_speed_decoder_for_test(false);
+            }
+        }
+        let _restore = Restore;
+        let mut ps = crate::route::PlaybackSession::IDLE;
+        let mut pa = adapter::PlayerAdapter::new_fed(unsafe { plx_base::task::MainThread::assume() });
+        crate::player::reset_session_for_test();
+        FEED_TX.reset();
+        crate::ff::force_speed_decoder_for_test(true);
+
+        crate::route::begin_attempt_for_test(&mut ps, std::sync::Arc::new(Caps::assumed()));
+        crate::route::set_stream_acodec(&mut ps, "dca");
+        crate::route::set_carried_audio_for_test(
+            &mut ps,
+            crate::route::CarriedAudio {
+                sid: 40,
+                ordinal: 0,
+                codec: "dca".into(),
+                channels: 6,
+                can_normalize_loudness: false,
+                immersive: false,
+                sample_rate: 48_000,
+                bit_depth: 0,
+                dts_extension: false,
+            },
+        );
+        crate::route::set_receiver_state_for_test(
+            &mut ps,
+            crate::route::receiver::ReceiverState::Planned {
+                plan: ReceiverAudioPlan::DtsCore { output: "external_arc".into() },
+                output: "external_arc".into(),
+                pref: ReceiverAudio::DtsCore,
+                offer: ReceiverOffer::DtsCore,
+                hbr_admitted: false,
+                watch_token: None,
+            },
+        );
+        let attempt = crate::route::RouteStartAttempt::fixture();
+        ps.begin_attempt_view(attempt, attempt_view::Backend::Feed);
+        assert!(ps.ingest_attempt_facts(attempt, attempt_view::Backend::Feed, attempt_view::AttemptFacts {
+            position_ns: Some(42_000_000_000), ..Default::default()
+        }));
+
+        // Moving to 1.25x suspends receiver passthrough (SpeedDecoder runs off 1x).
+        assert!(set_play_rate(&mut ps, &mut pa, 1250));
+        assert_eq!(ps.requested_rate_permille(), 1250);
+        assert_eq!(ps.readout().play_rate_permille(), 1250);
+        assert_eq!(crate::route::receiver_plan(&ps), ReceiverAudioPlan::Standard);
+        assert!(!crate::route::audio_track_direct_plays(&ps, "dca", 6, 48_000));
+
+        // 1.25x speed audio fails and falls back to 1x: both rates reset to RATE_NORMAL and
+        // receiver passthrough immediately re-engages DtsCore so the 1x reload declares 48 kHz
+        // stereo PCM, never raw native "DTS".
+        fall_back_from_speed(&mut ps, &mut pa, "speed audio timeout");
+        assert!(ps.readout().speed_unsupported());
+        assert_eq!(ps.requested_rate_permille(), RATE_NORMAL);
+        assert_eq!(ps.readout().play_rate_permille(), RATE_NORMAL);
+        assert_eq!(
+            crate::route::receiver_plan(&ps),
+            ReceiverAudioPlan::DtsCore { output: "external_arc".into() }
+        );
+        assert!(crate::route::audio_track_direct_plays(&ps, "dca", 6, 48_000));
+
+        let facts = feed_open::PayloadFacts::capture(&ps);
+        assert_eq!(facts.pcm, Some(Ok(crate::route::PcmFormat::STEREO_48K)));
+        assert_eq!(
+            facts.receiver,
+            ReceiverAudioPlan::DtsCore { output: "external_arc".into() }
+        );
+        let feed_facts = facts.to_feed();
+        let (declared_audio, _) = plx_play_feed::native_executor::audio_declaration(
+            "dca",
+            feed_facts.pcm.is_some(),
+        )
+        .expect("1x receiver fallback must resolve audio declaration");
+        assert_eq!(declared_audio, "PCM");
+        let payload = plx_play_feed::native_executor::build_av_payload_from_facts(
+            &feed_facts,
+            "HEVC",
+            declared_audio,
+            plx_play_feed::ENVELOPE_UHD60,
+            RATE_NORMAL,
+            feed_open::payload_options(&feed_facts),
+        );
+        assert!(
+            payload.contains(r#""audio":"PCM""#),
+            "1x speed-fallback Load must declare 48 kHz stereo PCM: {payload}"
+        );
+        assert!(
+            !payload.contains(r#""audio":"DTS""#),
+            "1x speed-fallback Load must not declare raw native DTS: {payload}"
+        );
     }
 
     /// **A take clears the feed's gate and the player's target in the SAME call.** The feed's copy of
@@ -4197,7 +4350,7 @@ mod tests {
         assert_eq!(
             line,
             format!(
-                "PlxNative {} · webOS 4.10.2 · 43LM6300PVB · m3r · tv_pipeline",
+                "Plyn {} · webOS 4.10.2 · 43LM6300PVB · m3r · tv_pipeline",
                 plx_plex::plex::identity::version()
             )
         );
@@ -4906,7 +5059,7 @@ mod tests {
     /// A rect whose share of the store's byte budget is about `bytes`, whatever a rect's pixels
     /// cost in the store's representation (measured, not assumed).
     fn rect_of(bytes: usize) -> SubRect {
-        let set = |h| SubBitmap { track: 0, start_ns: 0, end_ns: 0, cw: 0, ch: 0, rects: vec![rect(0, 0, 1024, h)] };
+        let set = |h| SubBitmap { track: 0, start_ns: 0, end_ns: 0, limit_ns: i64::MAX, cw: 0, ch: 0, rects: vec![rect(0, 0, 1024, h)] };
         let per_row = set(2).bytes() - set(1).bytes();
         rect(0, 0, 1024, (bytes / per_row) as i32)
     }
@@ -4934,6 +5087,42 @@ mod tests {
 
         set_subtitle_offset(0);
         sidecar::reset();
+    }
+
+    /// **A set the stream ended itself leaves on time.** A VobSub line (and a DVB page) carries its
+    /// own end and is never followed by a CLEAR: it used to stay on screen until the next line. The
+    /// stream's end now takes it down, a CLEAR or a later set before that still does, and a set
+    /// with no end of its own (PGS) still waits for one.
+    #[test]
+    fn a_set_with_its_own_end_leaves_on_time_without_a_clear() {
+        let _g = plx_base::testlock::serial();
+        SHARED.sub_bitmaps.lock().unwrap().clear();
+        SHARED.desired_sub_idx.store(0, Relaxed);
+        set_subtitle_offset(0);
+        FEED_SHARED.playpos_ns.store(0, Relaxed);
+        let r = caption_retention();
+
+        // shown 1 s .. 3 s, then nothing until the next line at 10 s
+        push_subtitle_bitmap_until(0, SEC, Some(3 * SEC), 720, 480, vec![rect(0, 0, 8, 8)], r);
+        assert_eq!(active_bitmap_key(2 * SEC), Some(SEC));
+        assert_eq!(active_bitmap_key(3 * SEC), None, "gone at its own end, with no CLEAR");
+        assert_eq!(active_bitmap_key(8 * SEC), None, "and stays gone through the silence");
+        push_subtitle_bitmap_until(0, 10 * SEC, Some(12 * SEC), 720, 480, vec![rect(0, 0, 8, 8)], r);
+        assert_eq!(active_bitmap_key(11 * SEC), Some(10 * SEC));
+
+        // a CLEAR before the stream's end still ends it there
+        close_subtitle_bitmap(0, 11 * SEC + SEC / 2);
+        assert_eq!(active_bitmap_key(11 * SEC + SEC / 2), None);
+
+        // ...and a set with no end of its own still waits for the next one
+        push_subtitle_bitmap(0, 20 * SEC, 1920, 1080, vec![rect(0, 0, 8, 8)]);
+        assert_eq!(active_bitmap_key(25 * SEC), Some(20 * SEC));
+
+        // an end that is not after the start leaves the set open rather than hidden
+        push_subtitle_bitmap_until(0, 30 * SEC, Some(30 * SEC), 720, 480, vec![rect(0, 0, 8, 8)], r);
+        assert_eq!(active_bitmap_key(31 * SEC), Some(30 * SEC));
+        SHARED.sub_bitmaps.lock().unwrap().clear();
+        SHARED.desired_sub_idx.store(-1, Relaxed);
     }
 
     /// **A delayed set is still in the store when its moment comes.** The store prunes sets more

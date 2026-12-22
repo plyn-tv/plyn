@@ -5,8 +5,8 @@
 //! page, the Watchlist, Home's shelves, the Library's Recommended poster shelves, Search's poster rows,
 //! the person page's filmography, Detail's Related and collection shelves and the Collection screen's
 //! members. (A landscape still or a headshot is not a poster and is not on the policy: the Library's
-//! Episodes listing, Search's Episode and Person rows, Detail's Extras and Cast and Recommended's
-//! landscape episode rows keep the legacy block, [`still_label`] / [`still_block`], except while the
+//! Episodes listing, Search's Episode and Person rows, Detail's Extras and Cast, and Home's and
+//! Recommended's landscape episode rows keep the legacy block, [`still_label`] / [`still_block`], except while the
 //! Library's Episodes view shows its sort value, which reads `sort_info::label` instead. The ONE
 //! landscape row off both is the Continue Watching STILL deck, Home's and Recommended's alike: its
 //! footer stands on the tile and nothing hangs under it, [`NOTHING_UNDER_STILLS`].)
@@ -174,6 +174,20 @@ pub fn live_label(title: String, line: Option<String>) -> TileLabel {
     }
 }
 
+/// The label block of a Live TV channel plate (Live TV Recent channels / Channels plates and
+/// Home's Recent channels row): `"On now: <programme>"` over `"Started … · … left"`, or the
+/// channel name alone when off air.
+pub fn recent_channel_label(channel: &plx_data::livetv::Channel, wall: Option<plx_ui::fmt::Wall>) -> TileLabel {
+    if channel.airings.on_air().is_none() {
+        live_label(channel.name.clone(), None)
+    } else {
+        live_label(
+            plx_os::i18n::msg::browse_livetv_recent_on_now(channel.airings.now_title()),
+            wall.and_then(|w| plx_ui::fmt::airing_line(plx_ui::fmt::Airing::Tile, channel.airings.begins_at(), channel.airings.ends_at(), w)),
+        )
+    }
+}
+
 fn build(policy: &CaptionPolicy, facts: &CaptionFacts, state: Option<String>, states_survive: bool) -> TileLabel {
     let [title, details] = caption_lines(policy, facts, plx_os::i18n::current());
     let details = if policy.details_for(facts.is_show).is_empty() { if states_survive { state } else { None } } else { state.or(details) };
@@ -214,7 +228,7 @@ pub fn shelf_label(policy: &CaptionPolicy, item: &plx_data::pms::PmsMovie, is_co
 /// value, which reads `sort_info::label` instead: the episode's own title (its address when it has none,
 /// or when it only repeats the show's name) over one fact, its release date. `credit` is the server
 /// a result is borrowed from (Search's results), named after the fact. The Library's Episodes
-/// listing, the Recommended page's landscape episode rows and Search's Episode row read this ONE
+/// listing, Home's and Recommended's landscape episode rows and Search's Episode row read this ONE
 /// builder, which makes the block with [`still_block`]; a line the row has nothing for is absent,
 /// never drawn empty. The Continue Watching deck does not read it: its status is the footer on the
 /// still ([`NOTHING_UNDER_STILLS`]).

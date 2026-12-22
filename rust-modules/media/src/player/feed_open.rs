@@ -9,7 +9,6 @@ use plx_playback_contract::feed::{bf_split, SampleBuf};
 pub(super) struct FeedOpenRequest {
     /// The stream's address as the network layer spells it, for the credential policy; `stream`
     /// carries the same address in the feed's plain form.
-    origin: plx_net::net::origin::Origin,
     pub stream: plx_playback_contract::feed::OpenStream,
     /// The player's end of the channel the open's adaptive worker reports on. The open is claimed
     /// under an attempt only after it is captured, so the caller takes this out
@@ -45,6 +44,7 @@ pub(super) fn side_reader_request(ps: &route::PlaybackSession, stream: bool)
 /// already applied route and can also be passed to the pure payload builder in host tests.
 pub(super) struct PayloadFacts {
     pub pcm: Option<Result<route::PcmFormat, String>>,
+    pub receiver: plx_playback_contract::feed::ReceiverAudioPlan,
     pub max_raster: (u16, u16),
     pub fps: f64,
     pub dovi: plx_data::metadata::Dovi,
@@ -68,6 +68,7 @@ impl PayloadFacts {
     pub fn to_feed(&self) -> plx_playback_contract::feed::PayloadFacts {
         plx_playback_contract::feed::PayloadFacts {
             pcm: self.pcm.clone().map(|value| value.map(Into::into)),
+            receiver: self.receiver.clone(),
             max_raster: self.max_raster,
             fps: self.fps,
             dv: self.dv_presentation.declared().map(|n| plx_playback_contract::feed::DolbyHdrInfo {
@@ -83,6 +84,7 @@ impl PayloadFacts {
     pub fn capture(ps: &route::PlaybackSession) -> Self {
         Self {
             pcm: route::stream_pcm(ps),
+            receiver: route::receiver_plan(ps),
             max_raster: route::sink_max_raster(ps),
             fps: route::stream_fps(ps),
             dovi: route::stream_dovi(ps),
@@ -122,7 +124,6 @@ impl FeedOpenRequest {
         let (readouts_tx, readouts) = crate::adaptive::readout_channel();
         Self {
             readouts: Some(readouts),
-            origin: source.origin.clone(),
             stream: plx_playback_contract::feed::OpenStream {
                 origin: plx_playback_contract::feed::OpenOrigin {
                     tls: source.origin.scheme() == plx_net::net::origin::Scheme::Https,
@@ -133,6 +134,7 @@ impl FeedOpenRequest {
                 video_codec: route::stream_vcodec(ps),
                 audio_codec,
                 pcm_is_lossy: route::stream_pcm_is_lossy(ps),
+                receiver: payload.receiver,
                 audio_channels,
                 feed_payload,
                 payload_options,
@@ -153,11 +155,6 @@ impl FeedOpenRequest {
                 }),
             },
         }
-    }
-
-    /// The common owner checks the credential policy before claiming the native attempt.
-    pub fn credential_transport_allowed(&self) -> bool {
-        plx_plex::http::credential_transport_allowed(&self.origin, &self.stream.path, &[])
     }
 
     /// The inbox of the open's adaptive worker (once).
@@ -241,10 +238,41 @@ mod tests {
         route::set_stream_codecs(&mut ps, "h264", "aac");
         let open = FeedOpenRequest::capture(&ps, "https://example.invalid/first".into());
         route::set_stream_codecs(&mut ps, "hevc", "eac3");
-        assert_eq!(open.origin.base(), "https://example.invalid:32400");
+        assert!(open.stream.origin.tls);
+        assert_eq!(open.stream.origin.host, "example.invalid");
+        assert_eq!(open.stream.origin.port, 32400);
         assert_eq!(open.stream.path, "/first");
         assert_eq!(open.stream.video_codec, "h264");
         assert_eq!(open.stream.audio_codec, "aac");
+        assert_eq!(open.stream.receiver, plx_playback_contract::feed::ReceiverAudioPlan::Standard);
+    }
+
+    #[test]
+    fn prepared_open_carries_receiver_dts_core_plan_and_stereo_48k_pcm() {
+        let _serial = plx_base::testlock::serial();
+        let mut ps = route::PlaybackSession::IDLE;
+        route::set_stream_codecs(&mut ps, "hevc", "dca");
+        route::set_receiver_state_for_test(
+            &mut ps,
+            route::receiver::ReceiverState::Planned {
+                plan: plx_playback_contract::feed::ReceiverAudioPlan::DtsCore { output: "external_arc".into() },
+                output: "external_arc".into(),
+                pref: plx_plex::plex::session::ReceiverAudio::DtsCore,
+                offer: plx_os::tv::sound::ReceiverOffer::DtsCore,
+                hbr_admitted: false,
+                watch_token: None,
+            },
+        );
+        let open = FeedOpenRequest::capture(&ps, "https://example.invalid/movie.mkv".into());
+        assert_eq!(
+            open.stream.receiver,
+            plx_playback_contract::feed::ReceiverAudioPlan::DtsCore { output: "external_arc".into() }
+        );
+        assert_eq!(
+            open.stream.feed_payload.pcm,
+            Some(Ok(plx_playback_contract::feed::PcmFormat::from(route::PcmFormat::STEREO_48K)))
+        );
+        assert!(!open.stream.pcm_is_lossy);
     }
 
     /// `present` is DERIVED, so it cannot disagree with the profile in either direction.

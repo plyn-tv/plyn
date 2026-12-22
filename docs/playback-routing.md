@@ -17,7 +17,7 @@ flowchart TD
 
     CheckPT -->|"High-bitrate eARC + TrueHD / DTS-HD MA"| HbrGate{"eARC output + /dev/earc_route in jail + valid params?"}
     HbrGate -->|"Yes"| HbrOut["HBR eARC bitstream (8ch 192 kHz via KADP carrier)"]
-    HbrGate -->|"No (optical + 48 kHz DTS)"| DtsCore
+    HbrGate -->|"No (optical or ARC without earc_route + 48 kHz DTS)"| DtsCore
     HbrGate -->|"No (other)"| RegularPath
 
     CheckPT -->|"High-bitrate eARC + plain DTS 5.1 over eARC"| RegularPath
@@ -73,7 +73,7 @@ flowchart TD
     VideoCodec -->|"VP9 10-bit on webOS 5+ (or VP9 unsupported)"| Transcode
 
     VideoCodec -->|"Dolby Vision P5"| Dv5Check{"DV-capable TV (webOS 4+) and DV = Auto?"}
-    Dv5Check -->|"Yes"| DvNative["Direct Play with DV declaration (Standard engine)"]
+    Dv5Check -->|"Yes"| DvNative["Direct Play with DV declaration (Standard, or Experimental URI on MP4/M4V or webOS 10.3+ MKV with no selected sub — see Section 4)"]
     Dv5Check -->|"No (non-DV / webOS 3 / DV Off)"| Dv5Fallback{"Direct Play = Auto?"}
     Dv5Fallback -->|"Auto"| Transcode
     Dv5Fallback -->|"Force"| Dv5Refuse["Refused (P5 has no HDR10 base layer; never plays green/purple)"]
@@ -120,7 +120,7 @@ flowchart TD
     SubGate -->|"Yes"| StdLog
     SubGate -->|"No (None or Subtitles: Off)"| StdVerdict{"StandardDirectPlay (TV video, TV native audio, DV, container)?"}
 
-    StdVerdict -->|"No (incl. app-decoded FLAC/ALAC/LPCM)"| StdLog
+    StdVerdict -->|"No (incl. app-decoded lossy DTS or wider-than-TV DTS-HD in Auto)"| StdLog
     StdVerdict -->|"Yes"| DvDts{"DV file with (DV Off, MKV < webOS 10.3, or declared P7), or EDID-blocked DTS?"}
     DvDts -->|"Yes"| StdLog
     DvDts -->|"No"| UriLoad["LG URI pipeline Load (subtitle.show=false when Off)"]

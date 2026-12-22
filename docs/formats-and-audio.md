@@ -44,7 +44,7 @@ With **Direct Play: Auto** (the default), Płyń inspects your television's own 
 - **Direct Play: Disabled:** Skips original-file Direct Play altogether; Plex remuxes or transcodes the stream.
 <!-- pipeline:audio_standard:end -->
 
-Want raw DTS 5.1 or lossless TrueHD Atmos / DTS-HD MA straight to an AV receiver? See [Receiver audio passthrough](#receiver-audio-passthrough-opt-in) below (`dts_restore` is an optional third-party root patch that restores LG's built-in DTS decoder on stock 2020–2022 TVs). Tracks that Płyń decodes locally to PCM always stay on the [Standard engine](#playback-engine-standard-vs-experimental-uri).
+Want raw DTS 5.1 or lossless TrueHD Atmos / DTS-HD MA straight to an AV receiver? See [Receiver audio passthrough](#receiver-audio-passthrough-opt-in) below (`dts_restore` is an optional third-party root patch that restores LG's built-in DTS decoder on stock 2020–2022 TVs). App-decoded lossy DTS (Force stereo or recovery-forced) and DTS-HD tracks wider than the TV's native channel limit stay on the [Standard engine](#playback-engine-standard-vs-experimental-uri).
 
 ## Video, Dolby Vision & subtitles
 
@@ -97,7 +97,7 @@ By default, Płyń uses the **Standard** engine (Płyń fetches and feeds stream
 | **Eligible original (`MKV`, `MP4`, `M4V`)** (native TV video & audio, no selected sub) | No root / Dev Mode, webOS 4–11 | `Experimental` | Passes codec, audio & DV checks (`Subtitles: Off` allowed even with embedded tracks) | TV's own URI pipeline (multi-audio checked via `sourceInfo`; 1 automatic fallback) | TV fetches & decodes directly; Płyń keeps its own player UI & controls |
 | **Dolby Vision file with MKV (before webOS 10.3), declared Profile 7, or DV Off** | webOS 4–10.2 / P7 | `Experimental` | URI cannot match DV setting (MKV DV needs webOS 10.3+; URI cannot convert P7 or force base layer) | Stays in Standard engine | Correct Dolby Vision or base layer |
 | **Any selected subtitle** (SRT, WebVTT, ASS / SSA, PGS, VobSub) | No root / Dev Mode | `Experimental` | Selected subtitle stays local in Standard (URI does not draw Płyń overlays) | Stays in Standard engine (`libass` / bitmap overlay) | Native subtitle overlay; stays Direct Play |
-| **App-decoded audio, EDID-blocked DTS, non-1× speed, or audio enhancements** (FLAC / ALAC / LPCM stereo; Boost dialog / Normalize loudness) | No root / Dev Mode | `Experimental` | Needs Standard or server audio path | Stays in Standard engine | Standard engine handles playback |
+| **App-decoded DTS, over-wide DTS-HD, non-1× speed, or audio enhancements** (Force/recovery DTS, 7.1 DTS-HD on 6 ch TV, EDID-blocked DTS; Boost dialog / Normalize loudness) | No root / Dev Mode | `Experimental` | Needs Standard or server audio path | Stays in Standard engine | Standard engine handles playback |
 | **Remux, transcode, HLS, relay, trailer, or webOS 12+** (or no video plane) | Standard only | `Experimental` | Outside URI admission rules (also Auto quality away from LAN) | Stays in Standard engine (URI start errors also fall back once) | Standard engine handles playback |
 | **Receiver audio passthrough (AVR)** (DTS 5.1 core / High-bitrate eARC) | webOS 5–6 AVR | `Standard` | Requires Playback engine: Standard (Experimental disables receiver passthrough) | Standard engine + passthrough | Keep engine on Standard for AVR |
 
@@ -160,7 +160,7 @@ Check `/tmp/plxnative-events.log` (or `/tmp/com.beb.plxnative.nightly/plxnative-
 | `receiver passthrough: ... -> PCM 48000Hz 16bit 2ch` | Płyń prepared DTS 5.1 core passthrough (optical / legacy ARC). Check that no later `withdrawn` line follows. |
 | `receiver passthrough: HBR unavailable — /dev/earc_route unavailable: os error 2` | `/dev/earc_route` is missing inside Płyń's sandbox jail (`/var/palm/jail/com.beb.plxnative/dev/earc_route`). Run the SSH `apps` + `refresh` commands above and reopen Płyń. |
 | `receiver passthrough: HBR refused — earc_route ...` | The kernel module is loaded with the wrong parameters. Reload `earc_route` with `es_ch=8 es_rate=192000 es_out=1`. |
-| `receiver passthrough: HBR earc_route lease refused (...)` or `KADP_AUDIO_FeedRenderer seam unavailable` | Opening the `/dev/earc_route` lease or arming the audio hook failed at `Load`; Płyń falls back to the standard path (or DTS 5.1 core on optical). |
+| `receiver passthrough: HBR earc_route lease refused (...)` or `KADP_AUDIO_FeedRenderer seam unavailable` | Opening the `/dev/earc_route` lease or arming the audio hook failed at `Load`; Płyń withdraws passthrough for that play and falls back to the standard path (or steps down to DTS 5.1 core if the TV also switched to optical). |
 | `receiver passthrough: withdrawn (...)` | TV sound output is not suitable (e.g. TV speakers or simultaneous output) or changed mid-stream; Płyń switched to the standard path automatically. |
 | DD+ / E-AC-3 Atmos sounds slow, deep, or drifts on a soundbar | TV **Digital Sound Output** is set to **PCM**. Switch it to **Auto** or **Pass Through** — see [Troubleshooting](troubleshooting.md#audio-is-slow-deep-or-drifting-out-of-sync-on-a-soundbar). |
 

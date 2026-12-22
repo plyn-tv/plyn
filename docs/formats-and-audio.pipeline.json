@@ -301,11 +301,11 @@
         "out": ["Native subtitle overlay · Direct Play", "no server burn-in needed", "app"]
       },
       {
-        "in": ["App-decoded audio, EDID-blocked DTS, non-1× speed, or audio enhancements", "FLAC / ALAC / LPCM stereo · Boost dialog / Normalize loudness"],
+        "in": ["App-decoded DTS, over-wide DTS-HD, non-1× speed, or audio enhancements", "Force/recovery DTS · 7.1 DTS-HD on 6 ch TV · Boost dialog / Normalize loudness"],
         "caps": [["No root / Dev Mode", "noroot"]],
         "pills": [["Experimental", "exp"]],
-        "pms": ["needs Standard or server audio path", "URI skips app-decoded FLAC/ALAC/LPCM, time-stretching, server enhancements & EDID-blocked DTS", ""],
-        "app": ["stays in Standard engine", "Płyń handles PCM decode, speed, enhancements, or DTS", "app"],
+        "pms": ["needs Standard or server audio path", "URI skips app-decoded lossy DTS, wider-than-TV DTS-HD, time-stretching, server enhancements & EDID-blocked DTS", ""],
+        "app": ["stays in Standard engine", "Płyń handles lossy DTS decode, core strip, speed, or enhancements", "app"],
         "out": ["Standard engine handles playback", "full audio pipeline stays active", "tv"]
       },
       {

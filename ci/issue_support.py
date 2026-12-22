@@ -59,11 +59,10 @@ DIRECT_PROHIBIT = re.compile(
 )
 OMIT_BETWEEN = re.compile(
     r"(?i)\b(?:without|leave\s+out|leaving\s+out|omit|omitting|remove|removing|redact|redacting|"
-    r"strip(?:s|ped|ping)?|scrub(?:s|bed|bing)?|except|not|no)\b"
+    r"strip(?:s|ped|ping)?|scrub(?:s|bed|bing)?|except)\b"
 )
 OMIT_AFTER = re.compile(
-    r"(?i)^\s*(?:are|is|get|will\s+be|have\s+been)?\s*"
-    r"(?:stripped|scrubbed|removed|redacted|omitted|hidden|excluded)\b"
+    r"(?i)^[^.!?\n;()]{0,60}\b(?:stripped|scrubbed|removed|redacted|omitted|hidden|excluded)\b"
 )
 
 
@@ -267,14 +266,19 @@ def all_scheme_urls(text):
     """Yield every scheme-prefixed URL slice starting at each `://` occurrence."""
     for match in URL_SCHEME.finditer(text):
         tail = URL_TAIL.match(text, match.start())
-        if tail:
-            yield tail.group(0)
+        if not tail:
+            continue
+        url = tail.group(0)
+        if match.start() > 0 and text[match.start() - 1] == "[" and "](" in url:
+            url = url.split("](", 1)[0]
+        yield url
 
 
 def solicits_credentials(text):
     """Return True if any clause asks the reporter to share a token, password, PIN, or credentials."""
-    for clause in re.split(r"[.!?\n;,():—–]+|\s+-\s+|\b(?:after|before|when|while|once|whenever|upon)\b",
-                           text, flags=re.I):
+    for clause in re.split(
+            r"[.!?\n;():—–]+|\s+-\s+|\b(?:after|before|when|while|once|whenever|upon|since|because)\b",
+            text, flags=re.I):
         for verb in SOLICIT_VERB.finditer(clause):
             if DIRECT_PROHIBIT.search(clause[:verb.start()]):
                 continue

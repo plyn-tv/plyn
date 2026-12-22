@@ -203,6 +203,8 @@ class Support(unittest.TestCase):
             ("Could you copy-paste your X-Plex-Token here?", "solicits_credentials"),
             ("Please submit your login details to continue.", "solicits_credentials"),
             ("Please send your account details to continue.", "solicits_credentials"),
+            ("Please share the event log, and also your X-Plex-Token.", "solicits_credentials"),
+            ("Please share not just the log but your X-Plex-Token.", "solicits_credentials"),
             ("Please paste your X-Plex-T&#111;ken here.", "solicits_credentials"),
         )
         for bad, expected_reason in bad_replies:
@@ -216,6 +218,7 @@ class Support(unittest.TestCase):
         for ok_text in (
             (
                 "Check `Settings --> Playback`, `https://plyn.tv`, "
+                "[https://plyn.tv/troubleshooting/#collecting-logs](https://plyn.tv/troubleshooting/#collecting-logs), "
                 "*[collecting logs](<https://plyn.tv/troubleshooting/#collecting-logs>)*, "
                 "or ([issue #1818](https://github.com/plyn-tv/plyn/issues/1818)) "
                 "(contact _support@plyn.tv_ or <support@plyn.tv>)."
@@ -223,6 +226,9 @@ class Support(unittest.TestCase):
             "Does this happen at 4K@60Hz or also 1080p@24Hz? Is the file H.264 High@L4.1 or HEVC Main10@L5.1 with AAC@48kHz?",
             "Could you share the event log (tokens are stripped automatically)?",
             "Could you share the event log with tokens stripped automatically?",
+            "Could you share the event log with tokens, addresses, and titles stripped automatically?",
+            "Could you share the event log with tokens automatically stripped?",
+            "Could you share the event log since tokens and addresses are stripped automatically?",
             "Could you attach the event log as it strips tokens automatically?",
             "Could you share the event log: event logs strip tokens automatically.",
             "Could you share the event log - it strips tokens automatically.",

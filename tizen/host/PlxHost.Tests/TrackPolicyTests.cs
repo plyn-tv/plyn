@@ -210,6 +210,16 @@ internal static class TrackPolicyTests
         state.OnSeekDone(true, player, logs.Add);
         Assert(player.ActiveText == 1, "OnSeekDone restored text track 1");
         Assert(player.ActiveAudio == 1, "OnSeekDone restored audio track 1");
+
+        // If seek restore fails, cues turn off (no wrong-track leak) and current syncs to 0 so a later pick retries.
+        player.SelectTextRc = -22;
+        player.Seek();
+        state.OnSeekDone(true, player, logs.Add);
+        Assert(!state.CuesOn, "failed seek restore must disable cues");
+        Assert(state.TextTracks.Current == 0, "failed seek restore syncs TextTracks.Current to actual 0");
+        player.SelectTextRc = 0;
+        Assert(state.ApplyTrack(true, 1, true, player, logs.Add) == 1, "re-selecting track 1 after failed restore retries natively");
+        Assert(player.ActiveText == 1 && state.CuesOn, "re-selecting track 1 restored native track and cues");
     }
 
     private static void Test_PausedSwitchDeferredAndRevertingCancelsDeferral()

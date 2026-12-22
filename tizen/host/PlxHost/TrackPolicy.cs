@@ -161,6 +161,7 @@ namespace PlxHost
                     else
                     {
                         CuesOn = false;
+                        SyncActualCurrent(TextTracks, rcAfter, after, rcBefore, before);
                     }
                 }
                 else
@@ -179,6 +180,7 @@ namespace PlxHost
                         + " before=" + FormatCurrent(rcBefore, before) + " rc=" + rcSel
                         + " after=" + FormatCurrent(rcAfter, after));
                     if (rcSel == 0 && AudioTracks != null) { AudioTracks.Current = WantedAudio; AudioTracks.RcCurrent = 0; }
+                    else if (rcSel != 0) SyncActualCurrent(AudioTracks, rcAfter, after, rcBefore, before);
                 }
             }
             return cuesReady;
@@ -199,7 +201,18 @@ namespace PlxHost
                     log("player: epoch " + Epoch + ": text track restore (seek): want=" + WantedText
                         + " before=" + FormatCurrent(rcBefore, before) + " rc=" + rcSel
                         + " after=" + FormatCurrent(rcAfter, after));
-                    if (rcSel == 0 && TextTracks != null) { TextTracks.Current = WantedText; TextTracks.RcCurrent = 0; }
+                    if (rcSel == 0)
+                    {
+                        if (TextTracks != null) { TextTracks.Current = WantedText; TextTracks.RcCurrent = 0; }
+                        CuesOn = true;
+                    }
+                    else
+                    {
+                        // Do not keep delivering cues from the drifted track as WantedText, and record the
+                        // actual native track so a later re-selection of WantedText retries natively.
+                        CuesOn = false;
+                        SyncActualCurrent(TextTracks, rcAfter, after, rcBefore, before);
+                    }
                 }
                 else
                 {
@@ -218,8 +231,16 @@ namespace PlxHost
                         + " before=" + FormatCurrent(rcBefore, before) + " rc=" + rcSel
                         + " after=" + FormatCurrent(rcAfter, after));
                     if (rcSel == 0 && AudioTracks != null) { AudioTracks.Current = WantedAudio; AudioTracks.RcCurrent = 0; }
+                    else if (rcSel != 0) SyncActualCurrent(AudioTracks, rcAfter, after, rcBefore, before);
                 }
             }
+        }
+
+        private static void SyncActualCurrent(NativeTracks tracks, int rcAfter, int after, int rcBefore, int before)
+        {
+            if (tracks == null) return;
+            if (rcAfter == 0) { tracks.Current = after; tracks.RcCurrent = 0; }
+            else if (rcBefore == 0) { tracks.Current = before; tracks.RcCurrent = 0; }
         }
 
         private int TrySelect(ITrackNative native, int type, string what, int index, Action<string> log)

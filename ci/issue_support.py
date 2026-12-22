@@ -48,14 +48,16 @@ CREDENTIAL_NOUN = re.compile(
     r"api[\s_-]?key|tokens?|passwords?|passphrases?|sign-?in\s+codes?|pins?|credentials?|account\s+details)\b"
 )
 SOLICIT_VERB = re.compile(
-    r"(?i)\b(?:paste|post|share|send|provide|include|give|attach|reply\s+with|email|mail|dm|forward|"
-    r"what\s+is|tell\s+me)\b"
+    r"(?i)\b(?:paste|post|share|send|provide|include|attach|reply\s+with|email|mail|dm|forward|"
+    r"what(?:'s|\s+is)\s+your)\b"
 )
 DIRECT_PROHIBIT = re.compile(
-    r"(?i)\b(?:never|don['’]t|do\s+not|must\s+not|should\s+not|not\s+to|avoid)\s+(?:ever\s+)?$"
+    r"(?i)\b(?:never|don['’]t|do\s+not|must\s+not|should\s+not|not\s+to|avoid)\s+"
+    r"(?:ever\s+)?(?:[a-z]+\s+(?:or|and|nor)\s+)*$"
 )
 OMIT_BETWEEN = re.compile(
-    r"(?i)\b(?:without|leave\s+out|leaving\s+out|omit|omitting|remove|removing|redact|redacting|except|not|no)\b"
+    r"(?i)\b(?:without|leave\s+out|leaving\s+out|omit|omitting|remove|removing|redact|redacting|"
+    r"strip(?:s|ped|ping)?|scrub(?:s|bed|bing)?|except|not|no)\b"
 )
 
 
@@ -265,7 +267,7 @@ def all_scheme_urls(text):
 
 def solicits_credentials(text):
     """Return True if any clause asks the reporter to share a token, password, PIN, or credentials."""
-    for clause in re.split(r"[.!?\n;,()—–]+", text):
+    for clause in re.split(r"[.!?\n;,():—–]+|\s+-\s+", text):
         for verb in SOLICIT_VERB.finditer(clause):
             if DIRECT_PROHIBIT.search(clause[:verb.start()]):
                 continue

@@ -219,9 +219,12 @@ class Support(unittest.TestCase):
             ),
             "Does this happen at 4K@60Hz or also 1080p@24Hz? Is the file H.264 High@L4.1 or HEVC Main10@L5.1 with AAC@48kHz?",
             "Could you share the event log (tokens are stripped automatically)?",
+            "Could you attach the event log as it strips tokens automatically?",
+            "Could you share the event log: event logs strip tokens automatically.",
+            "Could you share the event log - it strips tokens automatically.",
             "Could you share the crash log, leaving out any token or password? Event logs strip tokens automatically.",
-            "Please don't paste your token here, just share the event log. Do you need a PIN to open that profile?",
-            "When you enter the sign-in code or PIN on the profile picker, what error appears?",
+            "Please don't post or share your token here, just share the event log. Do you need a PIN to open that profile?",
+            "Does Płyń give an error after you enter the sign-in code? Could you tell me if the profile has a PIN?",
         ):
             self.assertEqual(validate_reply(ok_text), (ok_text, None), ok_text)
 

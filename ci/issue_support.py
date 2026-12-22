@@ -59,16 +59,16 @@ SCRUB_VERB = (
     r"strip(?:s|ped|ping)?|scrub(?:s|bed|bing)?)"
 )
 SCRUB_BEFORE = re.compile(
-    rf"(?i)\b{SCRUB_VERB}\s+(?:(?:any|the)\s+)?(?:[a-z0-9-]+\s+(?:or|and)\s+)?$"
+    rf"(?i)\b{SCRUB_VERB}\s+(?:(?:any|the)\s+)?(?:[a-z0-9-]+(?:\s+[a-z0-9-]+)?\s+(?:or|and)\s+(?:(?:any|the)\s+)?)?$"
 )
 SAFE_OMIT_BEFORE = re.compile(
     rf"(?i)\b(?:{SCRUB_VERB}|"
     rf"(?:never|don['’]t|do\s+not|must\s+not|should\s+not|not\s+to|avoid)\s+"
     rf"(?:ever\s+)?(?:{DISCLOSE_VERB}\s+(?:or|and|nor)\s+)*{DISCLOSE_VERB})\s+"
-    rf"(?:(?:any|your|the)\s+)?(?:[a-z0-9-]+\s+(?:or|and)\s+)?$"
+    rf"(?:(?:any|your|the)\s+)?(?:[a-z0-9-]+(?:\s+[a-z0-9-]+)?\s+(?:or|and)\s+(?:(?:any|your|the)\s+)?)?$"
 )
 SAFE_TOKEN_AFTER = re.compile(
-    r"(?i)^[^.!?\n;()]{0,60}\b(?:stripped|scrubbed|removed|redacted|omitted|hidden|excluded)\b"
+    r"(?i)^[^.!?\n;()]{0,120}\b(?:stripped|scrubbed|removed|redacted|omitted|hidden|excluded)\b"
 )
 SAFE_PIN_BEFORE = re.compile(
     r"(?i)\b(?:(?:entered|entering|(?:when|after|once|while)\s+you\s+enter|wrong|invalid|incorrect)\s+"
@@ -76,11 +76,15 @@ SAFE_PIN_BEFORE = re.compile(
     r"(?:has|have|use(?:s|d|ing)?|need(?:s|ed)?|put|require(?:s|d)?|set(?:ting)?)\s+a\s+)$"
 )
 SAFE_PIN_AFTER = re.compile(r"(?i)^\s*(?:prompt|screen|dialog|entry|pad|lock)\b")
+SAFE_DIAG_NOUN = (
+    r"(?:error|errors|message|messages|log|logs|file|files|screenshot|screenshots|"
+    r"output|line|lines|crash|report|issue|behavior|behaviour|problem|symptom|screen|dialog|prompt)"
+)
 PRONOUN_SOLICIT = re.compile(
-    r"(?i)\b(?:paste|pasting|post|posting|share|sharing|send|sending|provide|providing|"
-    r"submit|submitting|write|writing|drop|dropping|upload|uploading|attach|attaching|"
-    r"include|including|give|giving|comment|reply(?:ing)?\s+with|enter|entering|type|typing)\s+"
-    r"(?:it|them|that|this|those|the\s+value|the\s+code)\b"
+    rf"(?i)\b(?:paste|pasting|post|posting|share|sharing|send|sending|provide|providing|"
+    rf"submit|submitting|write|writing|drop|dropping|upload|uploading|attach|attaching|"
+    rf"include|including|give|giving|comment|reply(?:ing)?\s+with|enter|entering|type|typing)\s+"
+    rf"(?:it|them|(?:that|this|those)(?!\s+{SAFE_DIAG_NOUN}\b)|(?:the|that|this)\s+(?:value|code))\b"
 )
 SAFE_LOG_PRONOUN_SOLICIT = re.compile(
     r"(?i)^(?:paste|pasting|post|posting|share|sharing|send|sending|provide|providing|"
@@ -88,7 +92,6 @@ SAFE_LOG_PRONOUN_SOLICIT = re.compile(
     r"reply(?:ing)?\s+with)\s+it$"
 )
 LOG_CONTEXT = re.compile(r"(?i)\blogs?\b")
-SINGULAR_LOG_CONTEXT = re.compile(r"(?i)\blog\b")
 POSSESSIVE_BEFORE = re.compile(r"(?i)\byour\s+$")
 
 
@@ -312,8 +315,6 @@ def solicits_credentials(text):
     for clause in re.split(r"\.(?:\s|$)|[!?\n;():—–]+|\s+-\s+", text):
         tokens = list(SOFT_TOKEN.finditer(clause))
         pins = list(SOFT_PIN.finditer(clause))
-        if (tokens or pins) and PRONOUN_SOLICIT.search(clause):
-            return True
         for match in tokens:
             has_token = True
             before = clause[:match.start()]
@@ -341,7 +342,7 @@ def solicits_credentials(text):
             return True
     pronouns = list(PRONOUN_SOLICIT.finditer(text))
     if pronouns and (has_pin or has_token):
-        if not (not has_pin and only_plural_scrubbed_tokens and SINGULAR_LOG_CONTEXT.search(text)
+        if not (not has_pin and only_plural_scrubbed_tokens and LOG_CONTEXT.search(text)
                 and all(SAFE_LOG_PRONOUN_SOLICIT.match(m.group(0)) for m in pronouns)):
             return True
     return False

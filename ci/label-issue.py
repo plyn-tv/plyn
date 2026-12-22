@@ -352,8 +352,6 @@ def main():
     support_out = preview["support"] or {}
     reply = support_out.get("reply", "")
     rejected = support_out.get("rejected_reason")
-    if rejected:
-        print(f"::warning::Support reply for #{args.number} rejected ({rejected}); withheld public comment and handed off.")
     change = None if mode == "off" else support_state_change(
         issue, comments, answered, result.get("support") or {}, reply, rejected_reason=rejected)
     if change:
@@ -370,6 +368,10 @@ def main():
         change["status"] = (
             publish_state_change(issue_url, token, change, gate, comment_id, revision, conversation,
                                  publication=publication, write_token=write_token) if live else "withheld")
+    if rejected:
+        status = (change or {}).get("status", "skipped")
+        outcome = "handed off" if status == "applied" else f"handoff {status}"
+        print(f"::warning::Support reply for #{args.number} rejected ({rejected}); withheld public comment ({outcome}).")
     write_summary(preview)
     if labels_pending and not write_token:
         print("::error::Pullfrog installation token unavailable; issue labels were not applied.")
@@ -668,12 +670,23 @@ def selftest():
             code, writes, summary, _, out = self.drive("apply", report, thread, mode="public", current="public",
                                                        result=bad, comment_id=2)
             self.assertEqual(code, 0)
-            self.assertIn("::warning::Support reply for #42 rejected (disallowed_email)", out)
+            self.assertIn(
+                "::warning::Support reply for #42 rejected (disallowed_email); withheld public comment (handed off).",
+                out,
+            )
             self.assertEqual(summary["support"]["rejected_reason"], "disallowed_email")
             self.assertEqual(summary["support"]["publication"], "withheld")
             self.assertEqual(summary["support"]["state_change"]["reason"], "rejected")
             self.assertEqual(writes, [("POST", "/labels", "app", {"labels": [HANDOFF]}),
                                       ("DELETE", f"/labels/{WAITING.replace(':', '%3A')}", "app", None)])
+            # Shadow mode must not claim the thread was handed off.
+            code, writes, _, _, shadow_out = self.drive("apply", report, thread, mode="shadow", current="shadow",
+                                                        result=bad, comment_id=2)
+            self.assertEqual((code, writes), (0, []))
+            self.assertIn(
+                "::warning::Support reply for #42 rejected (disallowed_email); withheld public comment (handoff withheld).",
+                shadow_out,
+            )
 
         def test_a_human_taking_a_waiting_thread_swaps_the_label(self):
             maintainer = {"id": 30, "type": "User"}

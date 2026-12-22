@@ -245,6 +245,9 @@ impl DemuxClock for FeedDemuxClock {
     fn side_subtitle_owner(&self) -> bool {
         FEED_SHARED.side_subs_owner.load(Ordering::Acquire)
     }
+    fn side_subtitle_ordinal(&self) -> i32 {
+        FEED_SHARED.side_subs_ordinal.load(Ordering::Acquire)
+    }
     fn playpos_sampler(&self) -> AddressedSampler<i64> {
         let observer = self.observer.clone();
         Arc::new(move || observer.playpos_ns().map(|ns| ns.max(0)))
@@ -418,6 +421,9 @@ impl DemuxMedia for FeedDemuxMedia {
             DemuxEffect::SideAnchor(anchor) => {
                 *FEED_SHARED.side_anchor.lock().unwrap_or_else(|e| e.into_inner()) = anchor;
             }
+            DemuxEffect::CarriedSubtitle(ordinal) => {
+                FEED_SHARED.carried_sub_ordinal.store(ordinal.unwrap_or(-1), Ordering::Release);
+            }
             DemuxEffect::ContainerHdr(hdr) => {
                 *FEED_SHARED.container_hdr.lock().unwrap() = hdr;
             }
@@ -456,6 +462,7 @@ mod tests {
     struct NoCaptions;
     impl DemuxSubtitle for NoCaptions {
         fn plan(&mut self, _: &[TrackInfo]) -> Vec<DecodeKind> { Vec::new() }
+        fn plan_carried(&mut self, _: &TrackInfo, _: i32, _: i64) -> Vec<DecodeKind> { Vec::new() }
         fn max_header_bytes(&self) -> usize { 0 }
         fn begin_sources(&mut self, _: &str, _: Manifest) -> Option<u64> { None }
         fn record_tracks(&self) {}

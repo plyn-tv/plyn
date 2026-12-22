@@ -422,6 +422,8 @@ pub fn launch_native_open(
             let abr = open.hls_abr.take();
             let auto_original = open.auto_original.take();
             // A clock-only reader (a sidecar) reads no subtitle: the demuxer keeps what it enumerates.
+            shared.carried_sub_ordinal.store(-1, Ordering::Release);
+            shared.side_subs_ordinal.store(side_reader.embedded_ordinal(), Ordering::Release);
             shared.side_subs_owner.store(side_reader.embedded_owner(), Ordering::Release);
             stream_th = plx_base::task::spawn_off_frame_keeping("demux", move |off| {
                 crate::demux(off, origin, path, acodec, demux_transport, session, abr, auto_original, aqp, aqap, hsp)
@@ -2991,6 +2993,7 @@ mod receiver_open_tests {
     struct NoSideReader;
     impl SideReaderPort for NoSideReader {
         fn embedded_owner(&self) -> bool { false }
+        fn embedded_ordinal(&self) -> i32 { -1 }
         fn start_after_load_spawn(&mut self) {}
         fn stop_before_demux_join(&mut self, _: &str) {}
     }

@@ -119,6 +119,8 @@ pub trait DemuxClock {
     fn desired_audio_idx(&self) -> i32;
     fn applied_rate_permille(&self) -> i32;
     fn side_subtitle_owner(&self) -> bool;
+    /// Which of the film's subtitle tracks (0-based) the side reader draws; negative = none.
+    fn side_subtitle_ordinal(&self) -> i32;
     fn playpos_sampler(&self) -> AddressedSampler<i64>;
     fn hls_buffer_sampler(&self) -> AddressedSampler<Option<i64>>;
     fn remaining_playback_sampler(&self) -> AddressedSampler<i64>;
@@ -182,6 +184,9 @@ pub enum DemuxEffect {
     HttpStatus(i32),
     TrackNames { audio: Vec<String>, subs: Vec<String> },
     SideAnchor(Option<Anchor>),
+    /// The film's subtitle track (0-based) this stream carries itself although a side reader was
+    /// started for it, or `None`. Published BEFORE [`Self::SideAnchor`], which that reader waits for.
+    CarriedSubtitle(Option<i32>),
     ContainerHdr(Option<crate::video::ContainerHdr>),
     FirstAudioPts(i64),
     FileSize(i64),
@@ -210,6 +215,10 @@ pub trait DemuxMedia {
 /// state or render-store cue crosses this boundary.
 pub trait DemuxSubtitle {
     fn plan(&mut self, tracks: &[TrackInfo]) -> Vec<DecodeKind>;
+    /// [`Self::plan`] for a remux that carries only the film's track `ordinal`: cues are stored
+    /// under that number, not the stream's own, and moved by `display_base_ns`, because a remux
+    /// counts from its own start and the playhead does not.
+    fn plan_carried(&mut self, track: &TrackInfo, ordinal: i32, display_base_ns: i64) -> Vec<DecodeKind>;
     fn max_header_bytes(&self) -> usize;
     fn begin_sources(&mut self, media_key: &str, manifest: Manifest) -> Option<u64>;
     fn record_tracks(&self);

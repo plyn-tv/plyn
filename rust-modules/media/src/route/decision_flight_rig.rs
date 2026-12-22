@@ -303,6 +303,8 @@ impl FlightRig {
             show_rk: String::new(),
             adopted_play_queue: None,
         });
+        // The remux already plays with the track: a pick of ANOTHER one would rebuild it first.
+        set_subtitle(ps, 77);
         commit_subtitle_selection(ps, 2, 77, true);
     }
 

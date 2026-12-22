@@ -786,7 +786,7 @@ pub mod subs;
 #[path = "ff_native_audio.rs"]
 pub mod native_audio;
 use plx_playback_contract::subtitle as subside;
-use subs::SubTracks;
+use subs::{carries_asked_subtitle, SubTracks};
 use acquisition::{AcquisitionRuntime, Phase, SegmentAcquisition};
 
 /// A rollback-reserve deadline is monotone in one direction: a floor downshift that reaches an
@@ -8233,7 +8233,23 @@ pub fn demux(
                 // from the original Part; this stream's own enumeration and ASS source would be
                 // replaced by it.
                 let side_owner = session.clock().side_subtitle_owner();
-                let mut sub_tracks = if side_owner {
+                // ... unless the remux carries that very track (`TranscodeSpec::embed_subtitle_id`):
+                // then this demuxer pushes it, and the reader, still waiting for the anchor below,
+                // never opens the Part.
+                let carried = if side_owner {
+                    let ordinal = session.clock().side_subtitle_ordinal();
+                    let infos = SubTracks::inspect(fmt, streams);
+                    (ordinal >= 0 && carries_asked_subtitle(&infos)).then_some((ordinal, infos))
+                } else {
+                    None
+                };
+                session.media().publish(DemuxEffect::CarriedSubtitle(carried.as_ref().map(|(ordinal, _)| *ordinal)));
+                let side_owner = side_owner && carried.is_none();
+                let mut sub_tracks = if let Some((ordinal, infos)) = carried {
+                    let base = session.clock().display_base_ns();
+                    let plan = session.subtitle().plan_carried(&infos[0], ordinal, base);
+                    SubTracks::open(streams, infos, plan)
+                } else if side_owner {
                     SubTracks::empty()
                 } else {
                     let infos = SubTracks::inspect(fmt, streams);
@@ -8990,6 +9006,7 @@ mod progressive_demux_exit_tests {
     struct NoSubs;
     impl DemuxSubtitle for NoSubs {
         fn plan(&mut self, _: &[TrackInfo]) -> Vec<DecodeKind> { Vec::new() }
+        fn plan_carried(&mut self, _: &TrackInfo, _: i32, _: i64) -> Vec<DecodeKind> { Vec::new() }
         fn max_header_bytes(&self) -> usize { 0 }
         fn begin_sources(&mut self, _: &str, _: Manifest) -> Option<u64> { None }
         fn record_tracks(&self) {}

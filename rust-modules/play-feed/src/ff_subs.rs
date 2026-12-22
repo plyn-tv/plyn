@@ -173,6 +173,12 @@ pub struct SubTracks {
     held: ImageBacklog,
 }
 
+/// Is the stream's subtitle inventory the one text track a remux was asked to carry? Anything else
+/// (none, several, a format not asked for) is not it.
+pub fn carries_asked_subtitle(infos: &[TrackInfo]) -> bool {
+    matches!(infos, [only] if matches!(only.codec_name.as_str(), "subrip" | "srt"))
+}
+
 impl SubTracks {
     pub unsafe fn inspect(fmt: *mut AVFormatContext, streams: *mut *mut AVStream) -> Vec<TrackInfo> {
         if fmt.is_null() || streams.is_null() { return Vec::new(); }
@@ -546,6 +552,19 @@ mod backlog_tests {
         assert_eq!(SetFraming::of_codec("hdmv_pgs_subtitle"), SetFraming::PgsSegments);
         for codec in ["dvd_subtitle", "dvb_subtitle", "subrip", "ass"] {
             assert_eq!(SetFraming::of_codec(codec), SetFraming::PerPacket, "{codec}");
+        }
+    }
+
+    #[test]
+    fn only_a_lone_subrip_stream_is_the_subtitle_a_remux_was_asked_to_carry() {
+        let carried = |codecs: &[&str]| {
+            carries_asked_subtitle(&codecs.iter().map(|codec| TrackInfo {
+                stream_index: 2, codec_name: codec.to_string(), language: None,
+            }).collect::<Vec<_>>())
+        };
+        assert!(carried(&["subrip"]));
+        for other in [&[][..], &["subrip", "subrip"], &["ass"], &["hdmv_pgs_subtitle"]] {
+            assert!(!carried(other), "{other:?}");
         }
     }
 }

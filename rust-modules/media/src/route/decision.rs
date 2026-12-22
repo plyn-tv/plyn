@@ -5486,6 +5486,7 @@ impl HlsAbrControl {
             plx_plex::plex::TranscodeOffset::from_micros(offset_micros),
             self.audio_stream_id,
             self.subtitle_stream_id,
+            false, // an encoded rendition, never a remux
             plx_plex::plex::EncodeContract {
                 remux: false,
                 no_video_copy: true,
@@ -6776,6 +6777,8 @@ pub(super) struct OriginalRecoveryPlan {
     media_index: usize,
     part_id: i64,
     subtitle_sid: i64,
+    /// `subtitle_sid` is a track inside the film's own file ([`subtitle_is_embedded`]).
+    subtitle_embedded: bool,
     /// What the server held of this Part when the recovery was planned, the same capture a claim's
     /// [`RetranscodeClaimInputs::server_before`] holds: a recovery claim with no encode to fly with
     /// carries no inputs, and its candidate PUT can still end refused.
@@ -6899,6 +6902,7 @@ fn plan_original_recovery(
         media_index: cur_media_index(ps),
         part_id: cur_part_id(ps),
             subtitle_sid: cur_sub_sid(ps),
+        subtitle_embedded: subtitle_is_embedded(ps),
         server_before: ps.server_selection,
         namespace,
         direct_session,
@@ -10602,6 +10606,8 @@ pub(super) struct RebasePlan {
     offset_secs: i64,
     audio_sid: i64,
     subtitle_sid: i64,
+    /// `subtitle_sid` is a track inside the film's own file ([`subtitle_is_embedded`]).
+    subtitle_embedded: bool,
     contract: plx_plex::plex::EncodeContract,
     /// The live HLS rung the route is on, when it is on one: the replacement keeps it.
     hls_rung: Option<crate::abr::Rung>,
@@ -10778,6 +10784,7 @@ pub(super) fn plan_rebase(
         offset_secs,
         audio_sid: cur_audio_sid(ps),
         subtitle_sid: cur_sub_sid(ps),
+        subtitle_embedded: subtitle_is_embedded(ps),
         contract: ps.cur_contract,
         hls_rung: live_hls.as_ref().map(|(_, hls)| hls.rung),
         route_start,
@@ -10800,6 +10807,7 @@ pub(super) fn run_rebase(off: &plx_base::task::OffFrame, plan: &RebasePlan) -> R
         plx_plex::plex::TranscodeOffset::from_seconds(plan.offset_secs.max(0)),
         plan.audio_sid,
         plan.subtitle_sid,
+        plan.subtitle_embedded,
         plan.contract,
     );
     let c = plan.client;
@@ -14625,6 +14633,7 @@ fn prepare_original_remux(
             plx_plex::plex::TranscodeOffset::from_seconds(plan.offset_secs.max(0)),
             candidate_audio_sid,
             subtitle,
+            plan.subtitle_embedded,
             enhanced_remux_contract(audio, force_burn),
         )
     };
@@ -14883,6 +14892,12 @@ fn original_remux_shape(ps: &PlaybackSession) -> bool {
         && !is_no_video_copy(ps)
 }
 
+/// Is the committed subtitle a track inside the film's own file (not a sidecar, not Off)? Such a
+/// track can ride a remux ([`plx_plex::plex::TranscodeSpec::embed_subtitle_id`]).
+fn subtitle_is_embedded(ps: &PlaybackSession) -> bool {
+    ps.cur_sub_sid != 0 && !ps.cur_sub_sidecar
+}
+
 /// The Part bitrate the reader is admitted at when NOBODY HAS MEASURED the link: a path that cannot
 /// probe (the detail page's preview), a build whose bounded client is absent, or a probe that failed
 /// or was refused. A conservative fallback, never the policy — a part with a MEASURED link is judged
@@ -15001,6 +15016,8 @@ pub(super) struct RetranscodeClaimInputs {
     part_id: i64,
     audio_sid: i64,
     subtitle_sid: i64,
+    /// `subtitle_sid` is a track inside the film's own file ([`subtitle_is_embedded`]).
+    subtitle_embedded: bool,
     /// What the server held of this Part when the claim was made ([`PlaybackSession::server_selection`],
     /// read on the main thread beside the other inputs): the value a refusal of this claim writes
     /// back over the claim's own selection PUT. Settled at the landing ([`FlightSelection::settle`](super::server_selection::FlightSelection::settle)).
@@ -15190,6 +15207,7 @@ pub(super) fn request_retranscode(
         },
         inputs.audio_sid,
         inputs.subtitle_sid,
+        inputs.subtitle_embedded,
         contract,
     );
     if let Some(live) = &inputs.live {
@@ -15364,6 +15382,7 @@ fn prepare_retranscode_inputs(
         part_id: cur_part_id(ps),
         audio_sid: cur_audio_sid(ps),
         subtitle_sid: cur_sub_sid(ps),
+        subtitle_embedded: subtitle_is_embedded(ps),
         server_before: ps.server_selection,
         namespace,
         offset_secs,
@@ -15713,7 +15732,7 @@ fn retranscode_outstanding() -> bool {
 }
 
 /// The live route is a server remux and the side reader is up when the stream dies. An embedded
-/// subtitle has no other route over a remux (PMS cannot carry it, and `/library/streams` answers
+/// subtitle the remux does not carry has no other route over it (`/library/streams` answers
 /// 501 for embedded ASS), so the failure is [`side_subtitles_failed`]: the refusal sticks for the
 /// item and the stream is rebuilt as the server burn at the current position. Returns whether
 /// that rebuild is the answer, queued or in flight. A second failure — the burn already refused,
@@ -16980,16 +16999,17 @@ fn commit_subtitle_selection_inner(
         ctx.rematch = None;
     }
     let transcoding = is_transcoding(ps);
-    // A live plain remux whose new pick is Off or a subtitle the app draws over it (a sidecar, or
-    // an embedded track the side reader is admitted for) keeps its stream: the server never carried
-    // the subtitle, so nothing about the encode changes; only the side reader follows the pick
-    // (`sync_side_reader`). An embedded pick the reader is not admitted for (a burn), or leaving a
-    // burned one, changes the route's shape and rebuilds.
+    // A live plain remux whose new pick is Off, a sidecar, or the embedded track it already shows
+    // keeps its stream; only the side reader follows (`sync_side_reader`). ANOTHER embedded track
+    // rebuilds the remux so the server carries it inside the stream: reading it from the original
+    // file instead would load the film a second time, which a busy scene does not leave room for.
+    // A burned pick, or leaving a burned one, changes the route's shape and rebuilds as well.
     // Decided before the selection is written, from the pick itself.
     let in_place = transcoding
         && live_family(ps) == RouteFamily::Remux
         && (stream_id == 0
-            || side_subs_allowed_for(ps, stream_id, client_renderable, sub_idx < 0));
+            || ((sub_idx < 0 || stream_id == ps.cur_sub_sid)
+                && side_subs_allowed_for(ps, stream_id, client_renderable, sub_idx < 0)));
     // Burned subtitles are part of the server/decoder contract, so revoke old worker evidence
     // before changing them. A direct-play subtitle is client-rendered and needs no reload; fencing
     // there would kill the valid Original watchdog while leaving the physical route untouched.

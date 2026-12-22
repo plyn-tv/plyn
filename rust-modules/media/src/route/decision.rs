@@ -11666,13 +11666,25 @@ pub(super) fn forced_server_decision(
 pub(super) fn put_selection(
     _off: &plx_base::task::OffFrame, sid: ServerId, part: i64, aud: i64, sub: i64,
 ) -> Option<ServerSelection> {
+    put_selection_on_queue(sid, part, aud, Some(sub))
+}
+
+/// Preserve the server's selected subtitle when the local playback mode hides it.
+pub(super) fn put_audio_selection(
+    _off: &plx_base::task::OffFrame, sid: ServerId, part: i64, aud: i64,
+) -> Option<ServerSelection> {
+    put_selection_on_queue(sid, part, aud, None)
+}
+
+fn put_selection_on_queue(
+    sid: ServerId, part: i64, aud: i64, sub: Option<i64>,
+) -> Option<ServerSelection> {
     let (answer, answered) = std::sync::mpsc::sync_channel(1);
-    if !enqueue_selection(sid, part, aud, Some(sub), false, Some(answer)) {
+    if !enqueue_selection(sid, part, aud, sub, false, Some(answer)) {
         return None;
     }
-    // The worker answers every request it takes; a request dropped unsent (a worker that never started,
-    // a panicked one) drops its sender and reads as a PUT that did not happen.
-    answered.recv().unwrap_or(false).then(|| ServerSelection::put(part, aud, Some(sub)))
+    // A request dropped unsent drops its sender and reads as a PUT that did not happen.
+    answered.recv().unwrap_or(false).then(|| ServerSelection::put(part, aud, sub))
 }
 
 /// The PUT itself, on a client the CALLER chose: [`put_selection`] resolves it per call, the queue
@@ -12070,6 +12082,7 @@ impl ResolveEnv {
                 && (ps.cur_sub_sidecar || side_reader_admitted(ps)))
                 .then_some(ps.cur_sub_ordinal),
             subtitle_override: None,
+            automatic_forced_subtitles: super::automatic_forced_subtitles(),
             sub_mode: SubMode::Track,
             forced_lang: forced_only_lang(ps).to_string(),
             cached_item: meta.cached_playing(sid, rk),
@@ -14542,7 +14555,9 @@ fn apply_plan(ps: &mut PlaybackSession, meta: &mut plx_data::stores::metadata::M
             (plan.sub_sid > 0)
                 .then(|| crate::player::sidecar::restore_stream(cur_sid(ps), meta.view(), plan.sub_sid))
                 .flatten()
-        } else if !is_transcoding(ps) || (ps.cur_contract.remux && original_remux_shape(ps)) {
+        } else if ps.sub_mode != SubMode::ForcedOnly
+            && (!is_transcoding(ps) || (ps.cur_contract.remux && original_remux_shape(ps)))
+        {
             crate::player::sidecar::restore_selection(cur_sid(ps), meta.view(), plan.memory_sidecar)
         } else {
             None

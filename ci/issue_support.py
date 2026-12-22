@@ -39,6 +39,10 @@ ANGLE_EMAIL = re.compile(r"<([^<>\s]+@[^<>\s]+)>")
 EMAIL = re.compile(
     r"(?i)[A-Za-z0-9][A-Za-z0-9._%+-]*@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}(?:@[A-Za-z0-9._%+-]+)?"
 )
+CROSS_REPO_REF = re.compile(
+    r"(?i)(?<![A-Za-z0-9_./-])([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?/[A-Za-z0-9._-]+)"
+    r"(?:#\d+|@[0-9a-f]{7,40}\b)"
+)
 MD_IMAGE = re.compile(r"!\[")
 REF_LINK = re.compile(r"(?m)^[ \t]*(?:(?:>|[*+-]|\d+[.)])[ \t]*)*\[(?:\\[\s\S]|[^\]\\])+\]:\s*(<[^<>\n]+>|\S+)")
 HTML_TAG = re.compile(r"</?[a-zA-Z][a-zA-Z0-9-]*(?:[\s/>]|$)")
@@ -60,8 +64,12 @@ DIRECT_PROHIBIT = re.compile(
 )
 OMIT_BETWEEN = re.compile(
     r"(?i)\b(?:without|leave\s+out|leaving\s+out|omit|omitting|remove|removing|redact|redacting|"
-    r"strip(?:s|ped|ping)?|scrub(?:s|bed|bing)?|except)\b"
+    r"strip(?:s|ped|ping)?|scrub(?:s|bed|bing)?|except|"
+    r"check(?:\s+\w+){0,2}\s+for|"
+    r"(?:do\s+not|don['’]t|never)\s+(?:include|post|paste|share|send|attach))\b"
 )
+LOG_CONTEXT = re.compile(r"(?i)\blogs?\b")
+POSSESSIVE_BEFORE = re.compile(r"(?i)\byour\s+$")
 OMIT_AFTER = re.compile(
     r"(?i)^[^.!?\n;()]{0,60}\b(?:stripped|scrubbed|removed|redacted|omitted|hidden|excluded)\b"
 )
@@ -270,7 +278,9 @@ def all_scheme_urls(text):
         if not tail:
             continue
         url = tail.group(0)
-        if match.start() > 0 and text[match.start() - 1] == "[" and "](" in url:
+        line_start = text.rfind("\n", 0, match.start()) + 1
+        last_open = text.rfind("[", line_start, match.start())
+        if last_open != -1 and "]" not in text[last_open:match.start()] and "](" in url:
             url = url.split("](", 1)[0]
         yield url
 
@@ -285,8 +295,13 @@ def solicits_credentials(text):
                 continue
             rest = clause[verb.end():]
             for noun in CREDENTIAL_NOUN.finditer(rest):
-                if not OMIT_BETWEEN.search(rest[:noun.start()]) and not OMIT_AFTER.search(rest[noun.end():]):
-                    return True
+                between = rest[:noun.start()]
+                if OMIT_BETWEEN.search(between):
+                    continue
+                if (LOG_CONTEXT.search(between) and not POSSESSIVE_BEFORE.search(between)
+                        and OMIT_AFTER.search(rest[noun.end():])):
+                    continue
+                return True
     return False
 
 
@@ -314,6 +329,9 @@ def validate_reply(text):
         return "", "disallowed_url"
     for target in (*ANGLE_LINK.findall(body), *md_link_targets(body), *REF_LINK.findall(body)):
         if not allowed_url(target):
+            return "", "disallowed_link"
+    for repo in (*CROSS_REPO_REF.findall(body), *CROSS_REPO_REF.findall(unescaped)):
+        if repo.lower() != "plyn-tv/plyn":
             return "", "disallowed_link"
     for addr in (*ANGLE_EMAIL.findall(body), *ANGLE_EMAIL.findall(unescaped)):
         if html.unescape(addr).lower() not in ALLOWED_EMAILS:

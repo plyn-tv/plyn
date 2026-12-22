@@ -175,6 +175,8 @@ class Support(unittest.TestCase):
             ("See [ref]\n\n[ref]:\n//evil.example/x", "disallowed_link"),
             ("See [ref]\n\n> [ref]: //evil.example/x", "disallowed_link"),
             ("See [ref]\n\n- [ref]: //evil.example/x", "disallowed_link"),
+            ("See evil-org/evil-repo#1 for a workaround.", "disallowed_link"),
+            ("Fixed in evil-org/evil-repo@1234567.", "disallowed_link"),
             (r"See [a\]b]" + "\n\n" + r"[a\]b]: //evil.example/x", "disallowed_link"),
             ("[click][a\\ b]\n\n[a\\\nb]: //evil.example/phish", "disallowed_link"),
             ("![pixel](https://plyn.tv/logo.png)", "image_not_allowed"),
@@ -207,6 +209,9 @@ class Support(unittest.TestCase):
             ("Could you copy-paste your X-Plex-Token here?", "solicits_credentials"),
             ("Please submit your login details to continue.", "solicits_credentials"),
             ("Please send your account details to continue.", "solicits_credentials"),
+            ("Please share your password, which will be scrubbed automatically.", "solicits_credentials"),
+            ("Please share the event log and your password, which will be scrubbed automatically.",
+             "solicits_credentials"),
             ("Please share the event log, and also your X-Plex-Token.", "solicits_credentials"),
             ("Please share not just the log but your X-Plex-Token.", "solicits_credentials"),
             ("Please paste your X-Plex-T&#111;ken here.", "solicits_credentials"),
@@ -221,8 +226,10 @@ class Support(unittest.TestCase):
         # Checked-in support email, media notation, allowed links, and routine sign-in/PIN/log questions stay valid.
         for ok_text in (
             (
-                "Check `Settings --> Playback`, `https://plyn.tv`, "
+                "Check `Settings --> Playback`, `https://plyn.tv`, plyn-tv/plyn#1818, "
                 "[https://plyn.tv/troubleshooting/#collecting-logs](https://plyn.tv/troubleshooting/#collecting-logs), "
+                "[`https://plyn.tv/troubleshooting/`](https://plyn.tv/troubleshooting/), "
+                "[guide at https://plyn.tv/troubleshooting/](https://plyn.tv/troubleshooting/), "
                 "*[collecting logs](<https://plyn.tv/troubleshooting/#collecting-logs>)*, "
                 "or ([issue #1818](https://github.com/plyn-tv/plyn/issues/1818)) "
                 "(contact _support@plyn.tv_ or <support@plyn.tv>)."
@@ -237,6 +244,8 @@ class Support(unittest.TestCase):
             "Could you share the event log: event logs strip tokens automatically.",
             "Could you share the event log - it strips tokens automatically.",
             "Could you share the crash log, leaving out any token or password? Event logs strip tokens automatically.",
+            "Could you share the sign-in error message, and do not include your PIN or sign-in code?",
+            "Could you attach the crash log and check it for tokens or passwords before posting?",
             "Please share the exact error shown after entering your PIN.",
             "Does the sign-in screen show a PIN prompt, or did you put a PIN on that profile?",
             "Please don't post or share your token here, just share the event log. Do you need a PIN to open that profile?",

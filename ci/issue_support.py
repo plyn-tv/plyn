@@ -50,8 +50,9 @@ CREDENTIAL_NOUN = re.compile(
 )
 SOLICIT_VERB = re.compile(
     r"(?i)\b(?:paste|post|share|send|provide|include|attach|reply\s+with|email|mail|dm|forward|"
-    r"copy(?:[\s-]+paste)?|upload|submit|write|drop|reveal|disclose|"
-    r"(?:i|we)\s+need\s+your|what(?:'s|\s+is)\s+your)\b"
+    r"copy(?:[\s-]+paste)?|upload|submit|write|drop|reveal|disclose|hand\s+over|"
+    r"(?:tell|give|let|message|text|pass)\s+(?:me|us)\s+(?:know\s+)?(?:your|the)|"
+    r"type\s+your|(?:i|we)\s+need\s+your|what(?:'s|\s+(?:is|are))\s+your)\b"
 )
 DIRECT_PROHIBIT = re.compile(
     r"(?i)\b(?:never|don['’]t|do\s+not|must\s+not|should\s+not|not\s+to|avoid)\s+"

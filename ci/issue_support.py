@@ -45,11 +45,13 @@ HTML_TAG = re.compile(r"</?[a-zA-Z][a-zA-Z0-9-]*(?:[\s/>]|$)")
 MENTION = re.compile(r"(?<![A-Za-z0-9])@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:/[A-Za-z0-9-]+)?")
 CREDENTIAL_NOUN = re.compile(
     r"(?i)\b(?:x-plex-token|plex\s+token|access[\s_-]?token|auth(?:orization)?\s+(?:token|header)|"
-    r"api[\s_-]?key|tokens?|passwords?|passphrases?|sign-?in\s+codes?|pins?|credentials?|account\s+details)\b"
+    r"api[\s_-]?key|secret\s+keys?|tokens?|passwords?|passphrases?|sign-?in\s+codes?|pins?|"
+    r"credentials?|account\s+details|login\s+details)\b"
 )
 SOLICIT_VERB = re.compile(
     r"(?i)\b(?:paste|post|share|send|provide|include|attach|reply\s+with|email|mail|dm|forward|"
-    r"what(?:'s|\s+is)\s+your)\b"
+    r"copy(?:[\s-]+paste)?|upload|submit|write|drop|reveal|disclose|"
+    r"(?:i|we)\s+need\s+your|what(?:'s|\s+is)\s+your)\b"
 )
 DIRECT_PROHIBIT = re.compile(
     r"(?i)\b(?:never|don['’]t|do\s+not|must\s+not|should\s+not|not\s+to|avoid)\s+"
@@ -58,6 +60,10 @@ DIRECT_PROHIBIT = re.compile(
 OMIT_BETWEEN = re.compile(
     r"(?i)\b(?:without|leave\s+out|leaving\s+out|omit|omitting|remove|removing|redact|redacting|"
     r"strip(?:s|ped|ping)?|scrub(?:s|bed|bing)?|except|not|no)\b"
+)
+OMIT_AFTER = re.compile(
+    r"(?i)^\s*(?:are|is|get|will\s+be|have\s+been)?\s*"
+    r"(?:stripped|scrubbed|removed|redacted|omitted|hidden|excluded)\b"
 )
 
 
@@ -267,13 +273,14 @@ def all_scheme_urls(text):
 
 def solicits_credentials(text):
     """Return True if any clause asks the reporter to share a token, password, PIN, or credentials."""
-    for clause in re.split(r"[.!?\n;,():—–]+|\s+-\s+", text):
+    for clause in re.split(r"[.!?\n;,():—–]+|\s+-\s+|\b(?:after|before|when|while|once|whenever|upon)\b",
+                           text, flags=re.I):
         for verb in SOLICIT_VERB.finditer(clause):
             if DIRECT_PROHIBIT.search(clause[:verb.start()]):
                 continue
             rest = clause[verb.end():]
             for noun in CREDENTIAL_NOUN.finditer(rest):
-                if not OMIT_BETWEEN.search(rest[:noun.start()]):
+                if not OMIT_BETWEEN.search(rest[:noun.start()]) and not OMIT_AFTER.search(rest[noun.end():]):
                     return True
     return False
 

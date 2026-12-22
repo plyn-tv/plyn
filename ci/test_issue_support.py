@@ -199,6 +199,9 @@ class Support(unittest.TestCase):
             ("Don't forget to paste your X-Plex-Token here.", "solicits_credentials"),
             ("No worries — please paste your X-Plex-Token here.", "solicits_credentials"),
             ("What is your Plex password or PIN?", "solicits_credentials"),
+            ("We need your X-Plex-Token to debug this.", "solicits_credentials"),
+            ("Could you copy-paste your X-Plex-Token here?", "solicits_credentials"),
+            ("Please submit your login details to continue.", "solicits_credentials"),
             ("Please send your account details to continue.", "solicits_credentials"),
             ("Please paste your X-Plex-T&#111;ken here.", "solicits_credentials"),
         )
@@ -219,10 +222,13 @@ class Support(unittest.TestCase):
             ),
             "Does this happen at 4K@60Hz or also 1080p@24Hz? Is the file H.264 High@L4.1 or HEVC Main10@L5.1 with AAC@48kHz?",
             "Could you share the event log (tokens are stripped automatically)?",
+            "Could you share the event log with tokens stripped automatically?",
             "Could you attach the event log as it strips tokens automatically?",
             "Could you share the event log: event logs strip tokens automatically.",
             "Could you share the event log - it strips tokens automatically.",
             "Could you share the crash log, leaving out any token or password? Event logs strip tokens automatically.",
+            "Please share the exact error shown after entering your PIN.",
+            "Does the sign-in screen show a PIN prompt, or did you put a PIN on that profile?",
             "Please don't post or share your token here, just share the event log. Do you need a PIN to open that profile?",
             "Does Płyń give an error after you enter the sign-in code? Could you tell me if the profile has a PIN?",
         ):

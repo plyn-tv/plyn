@@ -2182,6 +2182,8 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
                             env.direct_play_mode, codec, 0, 0),
                     }
                 });
+                let adaptive_capable = env.backends.feed
+                    || (port.evidence().callable.hls_uri && port.evidence().certified.hls_uri);
                 let request = super::uri_preflight::OriginalRequest {
                     selection: source_selection,
                     server_origin: client.origin().clone(),
@@ -2209,8 +2211,10 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
                     audio_language: source_audio.as_ref()
                         .and_then(|(position, _, _)| usize::try_from(*position).ok().and_then(|i| tracks.get(i)))
                         .map_or_else(String::new, |track| track.lang_code.clone()),
-                    subtitle_source: source_sub_stream.map(|sub| super::uri_preflight::SourceSubtitle {
-                        codec: sub.codec.to_lowercase(), embedded: !sub.external }),
+                    subtitle_source: source_sub_stream
+                        .filter(|sub| !sub.external || sub.sidecar_renderable())
+                        .map(|sub| super::uri_preflight::SourceSubtitle {
+                            codec: sub.codec.to_lowercase(), embedded: !sub.external }),
                     subtitle_streams: uri_subtitle_streams(plan.playing.as_ref()),
                     subtitle_choice,
                     source_kbps: u32::try_from(source_kbps).ok().filter(|kbps| *kbps > 0),
@@ -2222,7 +2226,8 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
                         && env.direct_play_mode != DirectPlayMode::Disabled,
                     link_allows_original: client.link() != Some(plx_plex::plex::probe::Location::Relay),
                     auto_allows_original: quality != Quality::Auto
-                        || client.link() == Some(plx_plex::plex::probe::Location::Local),
+                        || client.link() == Some(plx_plex::plex::probe::Location::Local)
+                        || (!adaptive_capable && client.link() != Some(plx_plex::plex::probe::Location::Relay)),
                     requires_subtitle_burn: env.sub_sid > 0,
                     requires_client_subtitle,
                     preview: env.preview,
@@ -2244,6 +2249,11 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
                     plan.fps = plan.src_fps;
                     plan.audio = plan_track(tracks, source_selection.audio_sid, -1, true);
                     plan.sub_sid = source_selection.subtitle_sid;
+                    if let Some((id, _)) = source_sub_pick
+                        .filter(|&(id, ord)| ord < 0 && id == source_selection.subtitle_sid)
+                    {
+                        plan.memory_sidecar = Some(id);
+                    }
                     // A subtitle the certificate carries is drawn by the APP from the URI driver's
                     // cues (`UriDriver::delivers_captions`; the adapter refuses such an offer on a
                     // driver that delivers none): the landing tells the renderer its ordinal, as an

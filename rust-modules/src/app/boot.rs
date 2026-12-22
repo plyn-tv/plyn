@@ -1093,6 +1093,7 @@ pub(crate) unsafe fn construct(
     };
     if !controlled {
         (platform.media.early_init)(&mt); // every backend set: the platform's boot facts (webOS: the plane owner's)
+        #[cfg(feature = "play-feed")]
         plx_media_codecs::ffi::boot(); // Codec resource boot; controlled Home cannot invoke ABI probes.
     }
                        // dev: /tmp/plxnative-logintest validates the plex.tv account path end-to-end on the device — a

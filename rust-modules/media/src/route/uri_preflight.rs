@@ -782,7 +782,10 @@ impl ResolvePort {
         else if !request.auto_allows_original { Some(UriDecline::AutoOnNonLocalLink) }
         else if request.selection.audio_contract.any() { Some(UriDecline::AudioEnhancement) }
         else if request.requires_subtitle_burn { Some(UriDecline::SubtitleBurn) }
-        else if request.requires_client_subtitle { Some(UriDecline::ClientSubtitle) }
+        else if request.requires_client_subtitle
+            && !(evidence.callable.subtitle_off && evidence.certified.subtitle_off) {
+            Some(UriDecline::ClientSubtitle)
+        }
         // Off is refused only where the driver cannot carry it: a pipeline that shows a default
         // subtitle by itself (the webOS one) states `subtitle_off: false`.
         else if request.subtitle_choice == TrackChoice::Off
@@ -804,9 +807,10 @@ impl KnownSource {
     /// the certificate ([`UriDecline::CertificateMismatch`]): the same selection, an exact progressive
     /// source that can supply the audio track it requires, the Dolby Vision record, the audio track the
     /// play selected, and not yet expired. Then the subtitle the play selected, if any
-    /// ([`UriDecline::SubtitleNotCarried`]): the source must map its native track and the certificate
-    /// must carry the embedded subtitle's render. Both groups together are the one boolean this check
-    /// has always been; the split only names which group failed.
+    /// ([`UriDecline::SubtitleNotCarried`]): an embedded subtitle must map its native track and
+    /// certify its render; an external sidecar must keep the native track off and certify the
+    /// external source. Both groups together are the one boolean this check has always been; the
+    /// split only names which group failed.
     fn certificate_gap(&self, selected: SourceSelection, dovi: plx_data::metadata::Dovi,
         subtitle: Option<&SourceSubtitle>, subtitle_choice: TrackChoice) -> Option<UriDecline> {
         let subtitle_selected = selected.subtitle_sid > 0;
@@ -825,10 +829,16 @@ impl KnownSource {
                 == TrackChoice::Selected(selected.audio_sid as u64))
             && self.expires_at > Instant::now()) {
             Some(UriDecline::CertificateMismatch)
-        } else if subtitle_selected && !(self.source.can_supply(self.requirements)
-            && self.requirements.subtitle_track == TrackChoice::Selected(selected.subtitle_sid as u64)
-            && subtitle.is_some_and(|sub| sub.embedded)
-            && self.certified_subtitle_source.as_ref() == subtitle) {
+        } else if subtitle_selected && !match subtitle {
+            Some(sub) if sub.embedded =>
+                self.source.can_supply(self.requirements)
+                    && self.requirements.subtitle_track == TrackChoice::Selected(selected.subtitle_sid as u64)
+                    && self.certified_subtitle_source.as_ref() == Some(sub),
+            Some(sub) =>
+                self.requirements.subtitle_track == TrackChoice::Off
+                    && self.certified_subtitle_source.as_ref() == Some(sub),
+            None => false,
+        } {
             Some(UriDecline::SubtitleNotCarried)
         } else {
             None
@@ -1706,5 +1716,83 @@ mod tests {
         assert!(SubtitleNotCarried.log_name().contains("try a file without subtitle streams"));
         assert!(QualityOrDirectPlay.log_name().contains("Direct Play to Auto"));
         assert!(ManyAudioTracksExported.log_name().contains("several audio tracks"));
+    }
+
+    #[test]
+    fn external_sidecar_requires_subtitle_off_and_matching_certificate() {
+        struct SidecarCert(Option<SourceSubtitle>);
+        impl OriginalQualifier for SidecarCert {
+            fn qualify(&self, _: &OffFrame, request: OriginalRequest) -> Verdict {
+                let url = request.source_url.clone();
+                let mut known = KnownSource::url_carrier(&request, url, SOURCE_VERDICT_TTL);
+                known.certified_subtitle_source = self.0.clone();
+                Verdict::Known(known)
+            }
+        }
+        let off = OffFrame::for_test();
+        let srt = SourceSubtitle { codec: "srt".to_owned(), embedded: false };
+        let sidecar_request = |subtitle_source: Option<SourceSubtitle>| {
+            let mut request = opt_in_request(false);
+            request.selection.subtitle_sid = 77;
+            request.requires_client_subtitle = true;
+            request.subtitle_choice = TrackChoice::Off;
+            request.subtitle_source = subtitle_source;
+            request
+        };
+        let base_caps = uri_caps(true);
+        let off_caps = Capabilities { subtitle_off: true, ..base_caps };
+
+        // webOS (`subtitle_off: false`): external sidecar is still refused before the qualifier.
+        let webos_port = ResolvePort::new(
+            ProductEvidence { display: READY, callable: base_caps, certified: base_caps },
+            Arc::new(SidecarCert(Some(srt.clone()))),
+        );
+        assert_eq!(
+            answer(&webos_port.qualify(&off, sidecar_request(Some(srt.clone())))),
+            ("refused", Some(UriDecline::ClientSubtitle)),
+            "webOS keeps refusing external sidecars"
+        );
+
+        // Callable alone is not enough: `subtitle_off` must also be certified.
+        let uncertified_off = ResolvePort::new(
+            ProductEvidence { display: READY, callable: off_caps, certified: base_caps },
+            Arc::new(SidecarCert(Some(srt.clone()))),
+        );
+        assert_eq!(
+            answer(&uncertified_off.qualify(&off, sidecar_request(Some(srt.clone())))),
+            ("refused", Some(UriDecline::ClientSubtitle)),
+        );
+
+        // Tizen (`subtitle_off` callable + certified): accepted when the qualifier certifies the exact external source.
+        let off_evidence = ProductEvidence { display: READY, callable: off_caps, certified: off_caps };
+        let certified_port = ResolvePort::new(off_evidence, Arc::new(SidecarCert(Some(srt.clone()))));
+        let Verdict::Known(known) = certified_port.qualify(&off, sidecar_request(Some(srt.clone()))) else {
+            panic!("external sidecar should qualify when subtitle_off and certificate match");
+        };
+        assert_eq!(known.requirements.subtitle_track, TrackChoice::Off);
+        assert_eq!(known.certified_subtitle_source.as_ref(), Some(&srt));
+
+        // Uncertified external sidecar is declined with SubtitleNotCarried.
+        let uncertified_sub = ResolvePort::new(off_evidence, Arc::new(SidecarCert(None)));
+        assert_eq!(
+            answer(&uncertified_sub.qualify(&off, sidecar_request(Some(srt.clone())))),
+            ("unknown", Some(UriDecline::SubtitleNotCarried)),
+        );
+
+        // Missing subtitle_source (e.g. unrenderable or empty-key sidecar) cannot be certified.
+        assert_eq!(
+            answer(&uncertified_sub.qualify(&off, sidecar_request(None))),
+            ("unknown", Some(UriDecline::SubtitleNotCarried)),
+        );
+
+        // A certificate claiming `embedded: true` does not satisfy an external sidecar.
+        let wrong_placement = ResolvePort::new(
+            off_evidence,
+            Arc::new(SidecarCert(Some(SourceSubtitle { codec: "srt".to_owned(), embedded: true }))),
+        );
+        assert_eq!(
+            answer(&wrong_placement.qualify(&off, sidecar_request(Some(srt)))),
+            ("unknown", Some(UriDecline::SubtitleNotCarried)),
+        );
     }
 }

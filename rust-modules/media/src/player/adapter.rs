@@ -100,6 +100,8 @@ struct PendingUriSubtitle {
     command: CommandId,
     ordinal: i32,
     stream_id: i64,
+    #[cfg(feature = "uri-captions")]
+    sidecar: Option<(String, String)>,
     memo: Option<plx_plex::plex::session::prefs::SubtitleMemo>,
 }
 
@@ -990,24 +992,28 @@ impl PlayerAdapter {
     }
 
     pub fn select_uri_subtitle(&mut self, ps: &mut crate::route::PlaybackSession,
-        ordinal: i32, stream_id: i64, has_sidecar: bool,
+        ordinal: i32, stream_id: i64, sidecar: Option<(String, String)>,
         memo: Option<plx_plex::plex::session::prefs::SubtitleMemo>) -> Option<bool> {
         if ps.attempt_view().backend() != Some(super::attempt_view::Backend::Uri) { return None; }
-        // An external sidecar has no native operation in this transport. Off has one only on a driver whose pipeline
-        // draws nothing of its own and hands its cues to the app: there Off is the app no longer drawing them.
+        // Off and external sidecars have no native track in this transport. Both are carried only on a driver whose
+        // pipeline draws nothing of its own and hands its cues to the app: there Off stops embedded cues, and an
+        // external sidecar turns embedded cues Off before `player::sidecar` draws the file.
         let Ok(id) = u64::try_from(stream_id) else { return Some(false); };
-        if has_sidecar { return Some(false); }
-        let choice = if id == 0 {
-            let off_carried = self.uri_delivers_captions() && self.physical.uri().is_some_and(|driver|
-                driver.capabilities(BackendKind::Uri).is_some_and(|caps| caps.subtitle_off));
-            if !off_carried { return Some(false); }
+        let has_sidecar = sidecar.is_some();
+        let off_carried = || self.uri_delivers_captions() && self.physical.uri().is_some_and(|driver|
+            driver.capabilities(BackendKind::Uri).is_some_and(|caps| caps.subtitle_off));
+        let choice = if let Some((ref key, _)) = sidecar {
+            if id == 0 || key.is_empty() || !off_carried() { return Some(false); }
+            plx_playback_contract::TrackChoice::Off
+        } else if id == 0 {
+            if !off_carried() { return Some(false); }
             plx_playback_contract::TrackChoice::Off
         } else if ordinal < 0 {
             return Some(false);
         } else {
             plx_playback_contract::TrackChoice::Selected(id)
         };
-        let ordinal = if id == 0 { -1 } else { ordinal };
+        let ordinal = if id == 0 || has_sidecar { -1 } else { ordinal };
         let Some(route_attempt) = self.uri_route_attempt else { return Some(false); };
         self.refused_uri_subtitle = None;
         let attempt = route_attempt.contract_id();
@@ -1022,7 +1028,10 @@ impl PlayerAdapter {
             (sent.backend, sent.attempt, sent.operation) == (BackendKind::Uri, attempt, operation))
             .map(|sent| sent.command) else { return Some(false); };
         self.pending_uri_subtitle = Some(PendingUriSubtitle {
-            attempt, command, ordinal, stream_id, memo,
+            attempt, command, ordinal, stream_id,
+            #[cfg(feature = "uri-captions")]
+            sidecar,
+            memo,
         });
         Some(true)
     }
@@ -1041,8 +1050,9 @@ impl PlayerAdapter {
     pub fn commit_subtitle_track(&mut self, ps: &mut crate::route::PlaybackSession,
         ordinal: i32, stream_id: i64, sidecar_key: Option<String>, sidecar_codec: String,
         memo: Option<plx_plex::plex::session::prefs::SubtitleMemo>) -> bool {
+        let sidecar = sidecar_key.as_ref().map(|key| (key.clone(), sidecar_codec.clone()));
         if let Some(accepted) = self.select_uri_subtitle(ps, ordinal, stream_id,
-            sidecar_key.is_some(), memo.clone()) {
+            sidecar, memo.clone()) {
             return accepted;
         }
         if !ps.backends().feed { return false; }
@@ -1629,6 +1639,7 @@ impl PlayerAdapter {
                     if self.uri_route_attempt.is_some_and(|route| route.contract_id() == attempt)
                         && self.pending_uri_subtitle.as_ref().is_some_and(|pending|
                             pending.attempt == attempt && pending.command == command
+                                && pending.ordinal >= 0
                                 && u64::try_from(pending.stream_id).ok() == Some(id)) {
                         let pending = self.pending_uri_subtitle.take().expect("matched URI subtitle pick");
                         self.refused_uri_subtitle = None;
@@ -1636,29 +1647,45 @@ impl PlayerAdapter {
                         crate::route::confirm_uri_subtitle_pick(ps, pending.ordinal,
                             pending.stream_id, pending.memo, app_draws);
                         if app_draws {
-                            // The cues of the new track are drawn at its ordinal from a fresh source.
+                            // The cues of the new track are drawn at its ordinal from a fresh source,
+                            // and any external sidecar from an earlier pick stops drawing.
                             self.clear_uri_captions();
+                            super::sidecar::deselect();
                             super::request_subtitle(pending.ordinal);
+                            super::reclamp_subtitle_offset();
                         }
                     }
                 }
-                // Only a driver that hands its cues over carries Off (`select_uri_subtitle`), so only a build with one has
-                // an Off to settle.
+                // Only a driver that hands its cues over carries Off and mid-play sidecars (`select_uri_subtitle`), so
+                // only a build with one has an Off to settle.
                 #[cfg(feature = "uri-captions")]
                 plx_playback_contract::Fx::AcceptedTrackSettled {
                     backend: BackendKind::Uri, attempt, command,
                     kind: plx_playback_contract::TrackKind::Subtitle,
                     choice: plx_playback_contract::TrackChoice::Off,
                 } => {
-                    // Only the viewer's own Off (a pending pick); the startup plan's Off settles nothing here.
+                    // Only the viewer's own Off or sidecar pick (a pending pick); the startup plan's Off settles nothing here.
                     if self.uri_route_attempt.is_some_and(|route| route.contract_id() == attempt)
                         && self.pending_uri_subtitle.as_ref().is_some_and(|pending|
-                            pending.attempt == attempt && pending.command == command && pending.stream_id == 0) {
+                            pending.attempt == attempt && pending.command == command
+                                && (pending.stream_id == 0 || pending.sidecar.is_some())) {
                         let pending = self.pending_uri_subtitle.take().expect("matched URI subtitle Off");
                         self.refused_uri_subtitle = None;
-                        crate::route::confirm_uri_subtitle_pick(ps, -1, 0, pending.memo, false);
-                        self.clear_uri_captions();
-                        super::request_subtitle(-1);
+                        if let Some((key, codec)) = pending.sidecar {
+                            if pending.stream_id > 0 {
+                                crate::route::confirm_uri_sidecar_pick(ps, pending.stream_id, pending.memo);
+                                self.clear_uri_captions();
+                                super::request_subtitle(-1);
+                                super::sidecar::select(crate::route::cur_sid(ps), pending.stream_id, key, codec);
+                                super::reclamp_subtitle_offset();
+                            }
+                        } else if pending.stream_id == 0 {
+                            crate::route::confirm_uri_subtitle_pick(ps, -1, 0, pending.memo, false);
+                            self.clear_uri_captions();
+                            super::request_subtitle(-1);
+                            super::sidecar::deselect();
+                            super::reclamp_subtitle_offset();
+                        }
                     }
                 }
                 plx_playback_contract::Fx::CommandRefused {

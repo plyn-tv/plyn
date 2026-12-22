@@ -3700,6 +3700,266 @@ fn a_refused_play_on_a_composition_without_a_feed_logs_the_typed_reasons_whateve
     assert!(lines[0].contains("uri original: ") && lines[0].contains("pms: "), "{}", lines[0]);
 }
 
+#[test]
+#[cfg(feature = "devtriggers")]
+fn uri_only_without_adaptive_hls_allows_auto_on_remote_link_but_refuses_relay() {
+    use crate::route::uri_preflight::{
+        KnownSource, OriginalQualifier, OriginalRequest, ProductEvidence, ResolvePort, UriDecline,
+        Verdict, SOURCE_VERDICT_TTL,
+    };
+    use plx_playback_contract::uri::DisplayEvidence;
+    use plx_playback_contract::{BackendSet, Capabilities};
+    use plx_plex::plex::probe::Location;
+    use plx_plex::plex::session::UriEngine;
+
+    struct SelfCertified;
+    impl OriginalQualifier for SelfCertified {
+        fn qualify(&self, _: &plx_base::task::OffFrame, request: OriginalRequest) -> Verdict {
+            if let Some(gap) = request.standard.first_gap() {
+                return Verdict::Unknown(gap);
+            }
+            let url = request.source_url.clone();
+            Verdict::Known(KnownSource::url_carrier(&request, url, SOURCE_VERDICT_TTL))
+        }
+    }
+
+    let make_port = |hls_uri: bool| {
+        let caps = Capabilities {
+            progressive_uri: true,
+            hls_uri,
+            packet_feed: false,
+            pause: true,
+            seek: true,
+            audio_track: true,
+            subtitle_track: false,
+            audio_off: false,
+            subtitle_off: true,
+        };
+        ResolvePort::new(
+            ProductEvidence { display: DisplayEvidence::ready("test"), callable: caps, certified: caps },
+            std::sync::Arc::new(SelfCertified),
+        )
+    };
+
+    // URI-only without HLS (Tizen): Auto on Remote qualifies Original.
+    let (plan, _) = uri_engine_resolve(
+        "uri-only-auto-remote",
+        UriEngine::Off,
+        1,
+        MDE_DIRECTPLAY,
+        vec![cold_track(1, "ac3", "eng", true, "")],
+        "ac3",
+        |env, _| {
+            env.backends = BackendSet::URI;
+            env.quality = Quality::Auto;
+            env.uri_preflight_port = Some(make_port(false));
+            plx_plex::plex::client_for(env.sid).expect("registered").set_link(Location::Remote);
+        },
+    );
+    assert!(plan.uri_original.is_some() && plan.uri_source_ready, "URI-only without HLS carries Auto on Remote: {:?}", plan.uri_decline);
+
+    // Relay is STILL refused even on URI-only without HLS.
+    let (relay_plan, _) = uri_engine_resolve(
+        "uri-only-auto-relay",
+        UriEngine::Off,
+        1,
+        MDE_DIRECTPLAY,
+        vec![cold_track(1, "ac3", "eng", true, "")],
+        "ac3",
+        |env, _| {
+            env.backends = BackendSet::URI;
+            env.quality = Quality::Auto;
+            env.uri_preflight_port = Some(make_port(false));
+            plx_plex::plex::client_for(env.sid).expect("registered").set_link(Location::Relay);
+        },
+    );
+    assert!(relay_plan.uri_original.is_none() && !relay_plan.uri_source_ready);
+    assert_eq!(relay_plan.uri_decline, Some(UriDecline::Relay));
+    assert!(matches!(relay_plan.verdict, Some(PlayVerdict::NoQualifiedBackend)));
+
+    // URI-only WITH adaptive HLS certified still declines Auto on Remote so it can stream adaptively.
+    let (hls_plan, _) = uri_engine_resolve(
+        "uri-only-hls-auto-remote",
+        UriEngine::Off,
+        1,
+        MDE_DIRECTPLAY,
+        vec![cold_track(1, "ac3", "eng", true, "")],
+        "ac3",
+        |env, _| {
+            env.backends = BackendSet::URI;
+            env.quality = Quality::Auto;
+            env.uri_preflight_port = Some(make_port(true));
+            plx_plex::plex::client_for(env.sid).expect("registered").set_link(Location::Remote);
+        },
+    );
+    assert!(hls_plan.uri_original.is_none());
+    assert_eq!(hls_plan.uri_decline, Some(UriDecline::AutoOnNonLocalLink));
+}
+
+#[test]
+#[cfg(feature = "devtriggers")]
+fn uri_only_external_sidecar_qualifies_and_restores_on_landing_while_refused_plan_skips_fetch() {
+    use crate::route::uri_preflight::{
+        KnownSource, OriginalQualifier, OriginalRequest, ProductEvidence, ResolvePort, UriDecline,
+        Verdict, SOURCE_VERDICT_TTL,
+    };
+    use plx_playback_contract::uri::DisplayEvidence;
+    use plx_playback_contract::{BackendSet, Capabilities};
+
+    struct SidecarQualifier;
+    impl OriginalQualifier for SidecarQualifier {
+        fn qualify(&self, _: &plx_base::task::OffFrame, request: OriginalRequest) -> Verdict {
+            if let Some(gap) = request.standard.first_gap() {
+                return Verdict::Unknown(gap);
+            }
+            if request.requires_client_subtitle {
+                let Some(sub) = request.subtitle_source.as_ref().filter(|s| !s.embedded) else {
+                    return Verdict::Refused(UriDecline::ClientSubtitle);
+                };
+                let url = request.source_url.clone();
+                let mut known = KnownSource::url_carrier(&request, url, SOURCE_VERDICT_TTL);
+                known.certified_subtitle_source = Some(sub.clone());
+                return Verdict::Known(known);
+            }
+            let url = request.source_url.clone();
+            Verdict::Known(KnownSource::url_carrier(&request, url, SOURCE_VERDICT_TTL))
+        }
+    }
+
+    let caps = Capabilities {
+        progressive_uri: true,
+        hls_uri: false,
+        packet_feed: false,
+        pause: true,
+        seek: true,
+        audio_track: true,
+        subtitle_track: false,
+        audio_off: false,
+        subtitle_off: true,
+    };
+    let port = ResolvePort::new(
+        ProductEvidence { display: DisplayEvidence::ready("test"), callable: caps, certified: caps },
+        std::sync::Arc::new(SidecarQualifier),
+    );
+
+    let sidecar_stream = |key: &str| plx_data::metadata::Stream {
+        id: 11_782_920,
+        index: -1,
+        codec: "srt".into(),
+        lang: "English".into(),
+        lang_code: "eng".into(),
+        selected: true,
+        external: true,
+        key: key.into(),
+        ..Default::default()
+    };
+
+    // 1. Renderable external `.srt` sidecar qualifies and restores the sidecar on landing.
+    let mut ps = PlaybackSession::IDLE;
+    let _g = fresh_registry(&mut ps);
+    crate::player::sidecar::reset();
+    let (plan, _) = cold_part_resolve_held(
+        &ps,
+        COLD_PART,
+        "uri-sidecar-ok",
+        1,
+        MDE_DIRECTPLAY,
+        vec![cold_track(1, "ac3", "eng", true, "")],
+        vec![sidecar_stream("/library/streams/11782920")],
+        "ac3",
+        |env, item| {
+            env.backends = BackendSet::URI;
+            env.uri_preflight_port = Some(port.clone());
+            item.duration_ms = Some(7_200_000);
+        },
+    );
+    assert!(plan.uri_original.is_some() && plan.uri_source_ready, "external SRT sidecar qualifies: {:?}", plan.uri_decline);
+    assert_eq!(plan.sub_sid, 11_782_920);
+    assert!(plan.sub_render_ordinal.is_none());
+    apply_plan(&mut ps, plan, "rk-4k");
+    assert!(crate::player::sidecar::selected(), "landing restores external sidecar for URI play");
+    assert_eq!(cur_sub_sid(&ps), 11_782_920);
+    assert!(ps.cur_sub_sidecar && ps.cur_sub_client_drawable);
+    assert_eq!(ps.cur_sub_ordinal, -1);
+    crate::player::sidecar::reset();
+
+    // 2. Empty-key external `.srt` sidecar is not renderable, ends in NoQualifiedBackend,
+    // and landing that refused plan does NOT select or fetch any sidecar.
+    let mut ps_refused = PlaybackSession::IDLE;
+    let (refused_empty_key, _) = cold_part_resolve_held(
+        &ps_refused,
+        COLD_PART,
+        "uri-sidecar-empty-key",
+        1,
+        MDE_DIRECTPLAY,
+        vec![cold_track(1, "ac3", "eng", true, "")],
+        vec![sidecar_stream("")],
+        "ac3",
+        |env, item| {
+            env.backends = BackendSet::URI;
+            env.uri_preflight_port = Some(port);
+            item.duration_ms = Some(7_200_000);
+        },
+    );
+    assert!(refused_empty_key.uri_original.is_none() && !refused_empty_key.uri_source_ready);
+    assert_eq!(refused_empty_key.uri_decline, Some(UriDecline::ClientSubtitle));
+    assert!(matches!(refused_empty_key.verdict, Some(PlayVerdict::NoQualifiedBackend)));
+
+    // 3. Even when a refused NoQualifiedBackend plan carries a renderable server-selected sidecar
+    // (e.g. audio codec refused on URI-only), landing it must NOT select or fetch the sidecar.
+    let mut refused_with_renderable = refused_empty_key;
+    if let Some(item) = refused_with_renderable.playing.as_mut() {
+        item.subs = vec![sidecar_stream("/library/streams/11782920")];
+    }
+    crate::player::sidecar::reset();
+    apply_plan(&mut ps_refused, refused_with_renderable, "rk-4k");
+    assert!(!crate::player::sidecar::selected(), "a refused plan must never fetch a sidecar");
+    assert_eq!(cur_sub_sid(&ps_refused), 0);
+    assert!(!ps_refused.cur_sub_sidecar);
+    crate::player::sidecar::reset();
+}
+
+#[test]
+fn confirm_uri_sidecar_pick_updates_session_selection_and_resets_offset_on_change() {
+    let mut ps = PlaybackSession::IDLE;
+    let _g = fresh_registry(&mut ps);
+    let sid = plx_plex::plex::ServerId::from_raw(1);
+    ps.bind_source_selection(crate::route::SourceSelection {
+        server: sid,
+        part_id: 7,
+        audio_sid: 42,
+        subtitle_sid: 55,
+        audio_contract: plx_plex::plex::AudioEnhancements::NONE,
+    });
+    ps.cur_sub_sid = 55;
+    ps.cur_sub_ordinal = 2;
+    ps.cur_sub_sidecar = false;
+    ps.cur_sub_client_drawable = true;
+    ps.cur_memory_note = true;
+    ps.sub_mode = SubMode::ForcedOnly;
+    crate::player::sidecar::reset();
+    crate::player::set_subtitle_offset(1_500);
+    assert_eq!(crate::player::subtitle_offset_ms(), 1_500);
+
+    confirm_uri_sidecar_pick(&mut ps, 11_782_920, None);
+    assert_eq!(ps.sub_mode, SubMode::Track);
+    assert_eq!(cur_sub_sid(&ps), 11_782_920);
+    assert_eq!(ps.source_selection.map(|s| s.subtitle_sid), Some(11_782_920));
+    assert_eq!(ps.cur_sub_ordinal, -1);
+    assert!(ps.cur_sub_sidecar);
+    assert!(ps.cur_sub_client_drawable);
+    assert!(!ps.cur_memory_note);
+    assert_eq!(crate::player::subtitle_offset_ms(), 0, "switching to a different track resets timing offset");
+
+    // Re-confirming the same sidecar keeps the viewer's tuned offset.
+    crate::player::sidecar::select_without_fetch_for_test(11_782_920);
+    crate::player::set_subtitle_offset(-800);
+    confirm_uri_sidecar_pick(&mut ps, 11_782_920, None);
+    assert_eq!(crate::player::subtitle_offset_ms(), -800);
+    crate::player::set_subtitle_offset(0);
+    crate::player::sidecar::reset();
+}
+
 /// The guards that skip qualification altogether leave a reason too, and a play the URI engine took
 /// says nothing.
 #[test]

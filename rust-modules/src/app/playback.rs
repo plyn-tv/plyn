@@ -778,10 +778,14 @@ pub(crate) fn commit_track(
         // (`route::commit_subtitle_and_sidecar`): the sidecar policy lives beside the track memory's.
         TrackCommit::Subtitle { render_ordinal, stream_id, sidecar_key, sidecar_codec, memo } => {
             if ps.attempt_view().backend() == Some(plx_media::player::attempt_view::Backend::Uri) {
-                // Off names no native track: a driver that hands its cues to the app carries it (`select_uri_subtitle`:
-                // the app no longer draws them), and only a refusal re-resolves it. Any other driver re-resolves Off.
+                // Off and external sidecars name no native track: a driver that hands its cues to the app carries both
+                // (`select_uri_subtitle`: the app stops drawing embedded cues, and for a sidecar draws the file), and
+                // only a refusal re-resolves them. Any other driver re-resolves both.
                 let off = stream_id == 0 && sidecar_key.is_none() && pa.uri_delivers_captions();
-                if (!off && (render_ordinal < 0 || sidecar_key.is_some()
+                let sidecar = stream_id > 0
+                    && sidecar_key.as_deref().is_some_and(|key| !key.is_empty())
+                    && pa.uri_delivers_captions();
+                if (!(off || sidecar) && (render_ordinal < 0 || sidecar_key.is_some()
                     || pa.uri_maps_track(ps, plx_playback_contract::TrackKind::Subtitle,
                         stream_id) == Some(false)))
                     || !pa.commit_subtitle_track(ps, render_ordinal, stream_id,
@@ -2333,6 +2337,49 @@ mod uri_subtitle_off_tests {
         assert_eq!(offs.len(), 1, "Off reached the driver once: {:?}", handle.dispatched());
         assert!(!plx_media::route::play_pending(), "nothing was re-resolved");
         assert_eq!(pa.backend_snapshot().phase, plx_playback_contract::Phase::Active, "the play goes on");
+        plx_media::route::reset_player_control_for_test(&ps);
+    }
+
+    #[test]
+    fn sidecar_on_a_captioning_uri_driver_switches_in_place_without_re_resolving() {
+        use plx_playback_contract::{DriverEvent, EvidenceSource, Observation, Observed};
+        let _serial = plx_base::testlock::serial();
+        plx_media::player::reset_subtitle();
+        let subtitle = TrackSelection { kind: TrackKind::Subtitle, id: 77 };
+        let (mut ps, mut pa, handle, route) = plx_media::player::adapter::open_fake_uri_for_test(CAPTIONING,
+            vec![NativeTrackIndex { selection: subtitle, index: 0 }]);
+        handle.set_delivers_captions(true);
+        let mut meta = plx_data::stores::metadata::MetadataStore::default();
+
+        assert!(super::commit_track(&mut ps, &mut pa, &mut meta, TrackCommit::Subtitle {
+            render_ordinal: -1,
+            stream_id: 88,
+            sidecar_key: Some("/library/streams/88".into()),
+            sidecar_codec: "srt".into(),
+            memo: None,
+        }), "the sidecar pick is accepted in place");
+        let offs: Vec<_> = handle.dispatched().into_iter().filter(|(attempt, _, operation)|
+            *attempt == route.contract_id() && *operation == Operation::SelectTrack { kind: TrackKind::Subtitle,
+                choice: TrackChoice::Off }).collect();
+        assert_eq!(offs.len(), 1, "sidecar pick silenced embedded cues once: {:?}", handle.dispatched());
+        assert!(!plx_media::route::play_pending(), "nothing was re-resolved");
+        assert_eq!(pa.backend_snapshot().phase, plx_playback_contract::Phase::Active, "the play goes on");
+
+        let command = offs[0].1;
+        handle.queue([
+            DriverEvent::Observation { attempt: route.contract_id(),
+                observation: Observation::TrackOff(Observed { value: TrackKind::Subtitle,
+                    from: EvidenceSource::BackendReport }) },
+            DriverEvent::TrackSettled { attempt: route.contract_id(), command,
+                kind: TrackKind::Subtitle, choice: TrackChoice::Off },
+        ]);
+        let at = pa.backend_tick();
+        let _ = pa.backend_poll_session_at(&mut ps, at);
+        assert_eq!(plx_media::route::cur_sub_sid(&ps), 88, "sidecar stream id settled on the session");
+        assert!(plx_media::player::sidecar::selected(), "sidecar is selected after Off settles");
+        assert!(!plx_media::route::play_pending(), "still nothing re-resolved");
+
+        plx_media::player::reset_subtitle();
         plx_media::route::reset_player_control_for_test(&ps);
     }
 }

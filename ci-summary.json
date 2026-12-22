@@ -323,7 +323,7 @@
    "test": "plxnative_modules::app::bridge::home_retention_tests::home_worker_results_cross_the_addressed_dispatcher_ingest_once"
   }
  ],
- "generated": "2026-12-22T23:46:06Z",
+ "generated": "2026-12-22T23:51:25Z",
  "metrics": [
   {
    "change30_pct": 36.9,
@@ -343,27 +343,6 @@
    "state": "worse",
    "state30": "worse",
    "threshold_abs": 20.0,
-   "threshold_pct": 20.0,
-   "unit": "s"
-  },
-  {
-   "change30_pct": 31.2,
-   "change7_pct": 20.1,
-   "d30": 350.5,
-   "delta30": 109.5,
-   "delta7": 77,
-   "group": "ci",
-   "id": "sim|Linux simulator build + launch",
-   "kind": "job",
-   "label": "Simulator CI: Linux simulator build + launch",
-   "n_now": 29,
-   "n_prev": 23,
-   "now": 460,
-   "prev7": 383,
-   "shown": true,
-   "state": "worse",
-   "state30": "worse",
-   "threshold_abs": 30.0,
    "threshold_pct": 20.0,
    "unit": "s"
   },
@@ -494,18 +473,18 @@
    "unit": "s"
   },
   {
-   "change30_pct": 9.8,
-   "change7_pct": -1.3,
+   "change30_pct": 10.2,
+   "change7_pct": -0.9,
    "d30": 2597.5,
-   "delta30": 255.5,
-   "delta7": -37.0,
+   "delta30": 265.5,
+   "delta7": -27,
    "group": "ci",
    "id": "minutes",
    "kind": "cost",
    "label": "Runner time per push",
-   "n_now": 26,
+   "n_now": 27,
    "n_prev": 21,
-   "now": 2853.0,
+   "now": 2863,
    "prev7": 2890,
    "shown": true,
    "state": "flat",
@@ -533,6 +512,27 @@
    "state30": "flat",
    "threshold_abs": 120.0,
    "threshold_pct": 25.0,
+   "unit": "s"
+  },
+  {
+   "change30_pct": 30.8,
+   "change7_pct": 19.7,
+   "d30": 350.5,
+   "delta30": 108.0,
+   "delta7": 75.5,
+   "group": "ci",
+   "id": "sim|Linux simulator build + launch",
+   "kind": "job",
+   "label": "Simulator CI: Linux simulator build + launch",
+   "n_now": 30,
+   "n_prev": 23,
+   "now": 458.5,
+   "prev7": 383,
+   "shown": true,
+   "state": "flat",
+   "state30": "worse",
+   "threshold_abs": 30.0,
+   "threshold_pct": 20.0,
    "unit": "s"
   },
   {
@@ -683,18 +683,18 @@
    "unit": "s"
   },
   {
-   "change30_pct": -9.4,
-   "change7_pct": -34.6,
+   "change30_pct": -8.8,
+   "change7_pct": -34.2,
    "d30": 244.0,
-   "delta30": -23.0,
-   "delta7": -117,
+   "delta30": -21.5,
+   "delta7": -115.5,
    "group": "ci",
    "id": "sim|macOS simulator build + launch",
    "kind": "job",
    "label": "Simulator CI: macOS simulator build + launch",
-   "n_now": 29,
+   "n_now": 30,
    "n_prev": 23,
-   "now": 221,
+   "now": 222.5,
    "prev7": 338,
    "shown": true,
    "state": "better",
@@ -705,17 +705,17 @@
   },
   {
    "change30_pct": null,
-   "change7_pct": -5.0,
+   "change7_pct": -5.2,
    "d30": null,
    "delta30": null,
-   "delta7": -8.5,
+   "delta7": -9.0,
    "group": "ci",
    "id": "sim|Linux tests against bundled FFmpeg and ASS",
    "kind": "job",
    "label": "Simulator CI: Linux tests against bundled FFmpeg and ASS",
-   "n_now": 29,
+   "n_now": 30,
    "n_prev": 4,
-   "now": 163,
+   "now": 162.5,
    "prev7": 171.5,
    "shown": true,
    "state": "flat",
@@ -771,14 +771,14 @@
    "change7_pct": 0.0,
    "d30": 20.0,
    "delta30": 1.0,
-   "delta7": 0,
+   "delta7": 0.0,
    "group": "ci",
    "id": "sim|Windows launcher syntax",
    "kind": "job",
    "label": "Simulator CI: Windows launcher syntax",
-   "n_now": 29,
+   "n_now": 30,
    "n_prev": 23,
-   "now": 21,
+   "now": 21.0,
    "prev7": 21,
    "shown": false,
    "state": "flat",
@@ -818,9 +818,9 @@
    "id": "sim|which macOS simulator gates apply",
    "kind": "job",
    "label": "Simulator CI: which macOS simulator gates apply",
-   "n_now": 29,
+   "n_now": 30,
    "n_prev": 1,
-   "now": 5,
+   "now": 5.0,
    "prev7": null,
    "shown": false,
    "state": "new",
@@ -954,67 +954,6 @@
    "since": "2026-12-22",
    "threshold_pct": 20.0,
    "to": 341.0
-  },
-  {
-   "change_pct": 20.1,
-   "commits": [
-    {
-     "pr": 1807,
-     "sha": "769847210",
-     "title": "ci(backport): trigger on push to main + workflow_dispatch instead of pull_request_target"
-    },
-    {
-     "pr": 1808,
-     "sha": "9853af5df",
-     "title": "Use P\u0142y\u0144 on About page, pl/be copy, and update stale nightly titles"
-    },
-    {
-     "pr": 1810,
-     "sha": "e831f496a",
-     "title": "webos: gate LSCall extern for STORE=1 builds and record v0.11.0 RC.3 device audit"
-    },
-    {
-     "pr": 1815,
-     "sha": "f9aafafba",
-     "title": "ci(site-video): allow newest stable release-line tags to publish"
-    },
-    {
-     "pr": 1820,
-     "sha": "227bb9320",
-     "title": "ci(issue-support): rebrand to P\u0142y\u0144, add library_visibility, clarify log scrubbing"
-    },
-    {
-     "pr": 1821,
-     "sha": "eb0385608",
-     "title": "ci(issue-support): allow validated contextual AI replies and raise reply budget to 10"
-    },
-    {
-     "pr": 1634,
-     "sha": "c3a52111a",
-     "title": "Add an automatic forced-subtitles setting per profile"
-    },
-    {
-     "pr": 1823,
-     "sha": "e8c8dc8e9",
-     "title": "Tizen: defer non-current text track selection until PLAYING"
-    },
-    {
-     "pr": 1825,
-     "sha": "9ece0fe56",
-     "title": "docs: add Formats & audio guide (/formats/) and Mermaid routing reference"
-    },
-    {
-     "pr": 1824,
-     "sha": "484835ac4",
-     "title": "Tizen: carry external text sidecars and remote Auto on URI-only"
-    }
-   ],
-   "from": 383,
-   "id": "sim|Linux simulator build + launch",
-   "label": "Simulator CI: Linux simulator build + launch",
-   "since": "2026-12-22",
-   "threshold_pct": 20.0,
-   "to": 460
   }
  ],
  "schema": 2,
@@ -1029,7 +968,7 @@
    "group": "ci",
    "id": "sim|Linux simulator build + launch",
    "label": "Simulator CI: Linux simulator build + launch",
-   "now": 460
+   "now": 458.5
   },
   {
    "group": "ci",

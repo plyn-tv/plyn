@@ -323,7 +323,7 @@
    "test": "plxnative_modules::app::bridge::home_retention_tests::home_worker_results_cross_the_addressed_dispatcher_ingest_once"
   }
  ],
- "generated": "2026-12-22T20:35:40Z",
+ "generated": "2026-12-22T20:49:32Z",
  "metrics": [
   {
    "change30_pct": 42.3,
@@ -515,18 +515,18 @@
    "unit": "s"
   },
   {
-   "change30_pct": 7.8,
-   "change7_pct": -3.9,
+   "change30_pct": 10.4,
+   "change7_pct": -1.6,
    "d30": 1154.5,
-   "delta30": 90.5,
-   "delta7": -50,
+   "delta30": 120.0,
+   "delta7": -20.5,
    "group": "ci",
    "id": "nightly|ARM build + gates / build + verify",
    "kind": "job",
    "label": "Nightly: ARM build + gates / build + verify",
-   "n_now": 5,
+   "n_now": 6,
    "n_prev": 9,
-   "now": 1245,
+   "now": 1274.5,
    "prev7": 1295,
    "shown": true,
    "state": "flat",
@@ -579,17 +579,17 @@
   },
   {
    "change30_pct": null,
-   "change7_pct": 0.0,
+   "change7_pct": 0.3,
    "d30": null,
    "delta30": null,
-   "delta7": 0,
+   "delta7": 1.0,
    "group": "ci",
    "id": "nightly|build Samsung nightly / Tizen package (armv7)",
    "kind": "job",
    "label": "Nightly: build Samsung nightly / Tizen package (armv7)",
-   "n_now": 5,
+   "n_now": 6,
    "n_prev": 9,
-   "now": 381,
+   "now": 382.0,
    "prev7": 381,
    "shown": true,
    "state": "flat",
@@ -725,18 +725,18 @@
    "unit": "s"
   },
   {
-   "change30_pct": 27.9,
-   "change7_pct": -2.5,
+   "change30_pct": 23.0,
+   "change7_pct": -6.2,
    "d30": 30.5,
-   "delta30": 8.5,
-   "delta7": -1,
+   "delta30": 7.0,
+   "delta7": -2.5,
    "group": "ci",
    "id": "nightly|publish nightly prerelease",
    "kind": "job",
    "label": "Nightly: publish nightly prerelease",
-   "n_now": 5,
+   "n_now": 6,
    "n_prev": 9,
-   "now": 39,
+   "now": 37.5,
    "prev7": 40,
    "shown": false,
    "state": "flat",
@@ -750,14 +750,14 @@
    "change7_pct": 6.5,
    "d30": 27.0,
    "delta30": 6.0,
-   "delta7": 2,
+   "delta7": 2.0,
    "group": "ci",
    "id": "nightly|plan today's nightly",
    "kind": "job",
    "label": "Nightly: plan today's nightly",
-   "n_now": 5,
+   "n_now": 6,
    "n_prev": 9,
-   "now": 33,
+   "now": 33.0,
    "prev7": 31,
    "shown": false,
    "state": "flat",
@@ -1023,7 +1023,7 @@
    "group": "ci",
    "id": "nightly|ARM build + gates / build + verify",
    "label": "Nightly: ARM build + gates / build + verify",
-   "now": 1245
+   "now": 1274.5
   },
   {
    "group": "ci",
@@ -1047,7 +1047,7 @@
    "group": "ci",
    "id": "nightly|build Samsung nightly / Tizen package (armv7)",
    "label": "Nightly: build Samsung nightly / Tizen package (armv7)",
-   "now": 381
+   "now": 382.0
   }
  ],
  "slowest_local": [

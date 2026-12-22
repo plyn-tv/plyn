@@ -41,7 +41,7 @@ EMAIL = re.compile(
 )
 CROSS_REPO_REF = re.compile(
     r"(?i)(?<![A-Za-z0-9./-])([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?/[A-Za-z0-9._-]+)"
-    r"(?:#\d+|@[0-9a-f]{7,40}\b)"
+    r"(?:#\d+|@[0-9a-f]{7,40}(?![A-Za-z0-9]))"
 )
 MD_IMAGE = re.compile(r"!\[")
 REF_LINK = re.compile(r"(?m)^[ \t]*(?:(?:>|[*+-]|\d+[.)])[ \t]*)*\[(?:\\[\s\S]|[^\]\\])+\]:\s*(<[^<>\n]+>|\S+)")

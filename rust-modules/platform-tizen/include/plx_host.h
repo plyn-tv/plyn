@@ -163,7 +163,8 @@
  *     and answered as _AUDIO_TRACK is (one PLAYER_TRACK per command id, b = the index or -1); when a non-current text track is requested
  *     while the player is not PLAYING (READY or PAUSED), the host may defer the native player_select_track call until PLAY enters PLAYING
  *     and hold cues off until that selection succeeds (retail Tizen 10.0 ignores a READY-time text track switch across Seek + Start, issue
- *     #1761). The languages come the same way: before PREPARED the host posts ONE PLAYER_TEXT_LANGUAGE per native text track (index 0 up,
+ *     #1761). If that deferred selection fails at PLAY (native error or throw), PLAY posts PLAYER_ERROR instead of PLAYER_STARTED so the
+ *     driver can act on the failure rather than hiding missing subtitles. The languages come the same way: before PREPARED the host posts ONE PLAYER_TEXT_LANGUAGE per native text track (index 0 up,
  *     at most 32). There is no text-off verb:
  *     the player draws nothing of its own (emulator, 2026-11-26, with and without the callback), so a track turned off is the library's
  *     to stop drawing, and it drops the cues that still come. The verb, its language event and the cue export change neither the table

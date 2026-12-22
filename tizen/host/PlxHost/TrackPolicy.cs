@@ -8,8 +8,10 @@
 // Deferring a non-current text track's native player_select_track call until DoPlay has transitioned the player
 // to PLAYING (after the initial resume seek has landed) avoids both the READY-state drop and any firmware-side
 // cache that might treat a repeat select of the same index as a no-op; cues stay off until that PLAYING-time
-// selection succeeds so track 0's cues cannot leak through. OnStarted and OnSeekDone also read
-// player_get_current_track so any drift across start or a mid-play seek is logged and restored.
+// selection succeeds so track 0's cues cannot leak through. If that deferred selection fails (native error or
+// throw), OnStarted reports it to DoPlay so DoPlay posts PLAYER_ERROR instead of PLAYER_STARTED, letting the
+// driver fail/recover rather than leaving the accepted track silently missing. OnStarted and OnSeekDone also
+// read player_get_current_track so any drift across start or a mid-play seek is logged and restored.
 
 using System;
 using System.Collections.Generic;
@@ -32,6 +34,30 @@ namespace PlxHost
         internal int RcCurrent = NativeThrew, Current = -1;
         internal readonly List<string> Languages = new List<string>();
         internal readonly List<string> Notes = new List<string>(); // for the log line: why a language is missing
+    }
+
+    internal readonly struct TrackStartResult
+    {
+        internal readonly bool CuesReady;
+        internal readonly bool DeferredTextFailed;
+        internal readonly int DeferredTextRc;
+
+        private TrackStartResult(bool cuesReady, bool deferredTextFailed, int deferredTextRc)
+        {
+            CuesReady = cuesReady;
+            DeferredTextFailed = deferredTextFailed;
+            DeferredTextRc = deferredTextRc;
+        }
+
+        internal static TrackStartResult Ok(bool cuesReady)
+        {
+            return new TrackStartResult(cuesReady, false, 0);
+        }
+
+        internal static TrackStartResult DeferredFailure(int rc)
+        {
+            return new TrackStartResult(false, true, rc);
+        }
     }
 
     internal sealed class TrackSelectionState
@@ -137,8 +163,9 @@ namespace PlxHost
 
         // Called in DoPlay immediately after player_start returned 0 (the player is now in PLAYING, and any
         // startup resume seek has already landed). Applies any deferred text track, restores any text or audio
-        // track that drifted across start, and returns whether cues should be enabled once s.Playing is live.
-        internal bool OnStarted(ITrackNative native, Action<string> log)
+        // track that drifted across start, and reports either whether cues should be enabled once s.Playing is
+        // live or that a deferred text-track selection failed (so DoPlay posts PLAYER_ERROR instead of STARTED).
+        internal TrackStartResult OnStarted(ITrackNative native, Action<string> log)
         {
             bool cuesReady = false;
             if (WantedText >= 0)
@@ -146,7 +173,8 @@ namespace PlxHost
                 int rcBefore = TryGetCurrent(native, MediaPlayerNative.STREAM_TYPE_TEXT, out int before);
                 if (TextDeferred || (rcBefore == 0 && before != WantedText))
                 {
-                    string action = TextDeferred ? "apply" : "restore";
+                    bool wasDeferred = TextDeferred;
+                    string action = wasDeferred ? "apply" : "restore";
                     TextDeferred = false;
                     int rcSel = TrySelect(native, MediaPlayerNative.STREAM_TYPE_TEXT, "text", WantedText, log);
                     int rcAfter = TryGetCurrent(native, MediaPlayerNative.STREAM_TYPE_TEXT, out int after);
@@ -162,6 +190,7 @@ namespace PlxHost
                     {
                         CuesOn = false;
                         SyncActualCurrent(TextTracks, rcAfter, after, rcBefore, before);
+                        if (wasDeferred) return TrackStartResult.DeferredFailure(rcSel);
                     }
                 }
                 else
@@ -183,7 +212,7 @@ namespace PlxHost
                     else if (rcSel != 0) SyncActualCurrent(AudioTracks, rcAfter, after, rcBefore, before);
                 }
             }
-            return cuesReady;
+            return TrackStartResult.Ok(cuesReady);
         }
 
         // Called in OnSeekDone. For a seek while PLAYING, checks whether the native player drifted off the

@@ -679,10 +679,19 @@ namespace PlxHost
             s.PlayPending = false;
             int rc = MediaPlayerNative.player_start(s.Handle);
             if (rc != 0) { Fail(s, "player_start", rc); return; }
-            bool cuesReady = s.TrackState.OnStarted(new SessionTrackNative(s.Handle), PlxApp.Log);
+            TrackStartResult startTracks = s.TrackState.OnStarted(new SessionTrackNative(s.Handle), PlxApp.Log);
+            if (startTracks.DeferredTextFailed)
+            {
+                // ApplyTrack accepted the text track on credit before PLAY; report the deferred failure via
+                // PLAYER_ERROR instead of posting PLAYER_STARTED with hidden missing subtitles.
+                try { MediaPlayerNative.player_pause(s.Handle); } catch { }
+                if (startTracks.DeferredTextRc == NativeThrew) FailHost(s, "player_select_track(text) threw", 3);
+                else Fail(s, "player_select_track(text)", startTracks.DeferredTextRc);
+                return;
+            }
             NotePosition(s, -1);
             s.Playing = true;
-            if (cuesReady) s.TrackState.CuesOn = true;
+            if (startTracks.CuesReady) s.TrackState.CuesOn = true;
             Post((uint)Native.PLX_HOST_EVENT_PLAYER_STARTED, s.Epoch, 0, 0);
         }
 

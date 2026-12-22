@@ -45,6 +45,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 HOST_DIR = Path("tizen/host/PlxHost")
 PROJECT = "PlxHost.csproj"
+# Every C# source file of the host project that `build_nightly` copies into its scratch staging directory.
+HOST_SOURCES = ("Program.cs", "PlxPlayer.cs", "PlayerNative.cs", "TrackPolicy.cs")
 # The package id of the emulator package (a Tizen package id is ten alphanumerics; the application id is the same string): a neutral
 # name chosen for the emulator MVP. A retail package id is assigned by Samsung's seller process, not chosen here.
 PACKAGE_ID = "plxntizen0"
@@ -355,7 +357,7 @@ def build_nightly(root: Path, so: Path, ass: Path, label: str, env: dict[str, st
         scratch = Path(directory)
         host = scratch / "host"
         host.mkdir()
-        for name in (PROJECT, "Program.cs", "PlxPlayer.cs", "PlayerNative.cs", MANIFEST):
+        for name in (PROJECT, *HOST_SOURCES, MANIFEST):
             shutil.copyfile(root / HOST_DIR / name, host / name)
         stage(root, so, ass, None, None, host=host, nightly=True)
         staged_so = host / "lib/libplx.so"

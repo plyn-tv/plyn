@@ -139,8 +139,9 @@ internal static class TrackPolicyTests
 
         // Start transitions READY -> PLAYING and applies track 1 natively.
         player.Start();
-        bool cuesReady = state.OnStarted(player, logs.Add);
-        if (cuesReady) state.CuesOn = true;
+        TrackStartResult started = state.OnStarted(player, logs.Add);
+        Assert(!started.DeferredTextFailed && started.CuesReady, "deferred text track apply must succeed");
+        if (started.CuesReady) state.CuesOn = true;
 
         Assert(player.ActiveText == 1, "expected active text track 1 after Start, got " + player.ActiveText);
         Assert(state.CuesOn, "cues must be enabled once track 1 is selected in PLAYING");
@@ -160,7 +161,8 @@ internal static class TrackPolicyTests
         Assert(state.ApplyTrack(true, 0, false, player, logs.Add) == 0, "text 0 accepted");
         Assert(state.CuesOn, "default track 0 enables cues immediately");
         player.Start();
-        Assert(state.OnStarted(player, logs.Add), "cues remain active on start");
+        TrackStartResult started = state.OnStarted(player, logs.Add);
+        Assert(!started.DeferredTextFailed && started.CuesReady, "cues remain active on start");
         Assert(player.ActiveText == 0, "active text remains 0");
         Assert(!player.Calls.Contains("Playing:select(text,0)"), "no redundant select for already-current track 0");
     }
@@ -177,7 +179,7 @@ internal static class TrackPolicyTests
 
         Assert(state.ApplyTrack(true, 1, false, player, logs.Add) == 1, "text 1 accepted in READY");
         player.Start();
-        if (state.OnStarted(player, logs.Add)) state.CuesOn = true;
+        if (state.OnStarted(player, logs.Add).CuesReady) state.CuesOn = true;
         Assert(player.ActiveText == 1, "track 1 active");
 
         Assert(state.ApplyTrack(true, 3, true, player, logs.Add) == 3, "mid-play switch to 3");
@@ -201,7 +203,7 @@ internal static class TrackPolicyTests
         Assert(state.ApplyTrack(false, 1, false, player, logs.Add) == 1, "audio 1 accepted");
         Assert(state.ApplyTrack(true, 1, false, player, logs.Add) == 1, "text 1 accepted");
         player.Start();
-        if (state.OnStarted(player, logs.Add)) state.CuesOn = true;
+        if (state.OnStarted(player, logs.Add).CuesReady) state.CuesOn = true;
         Assert(player.ActiveText == 1 && player.ActiveAudio == 1, "both tracks 1 after start");
 
         // Mid-play seek resets firmware tracks to 0.
@@ -234,7 +236,7 @@ internal static class TrackPolicyTests
 
         Assert(state.ApplyTrack(true, 1, false, player, logs.Add) == 1, "text 1 in READY");
         player.Start();
-        if (state.OnStarted(player, logs.Add)) state.CuesOn = true;
+        if (state.OnStarted(player, logs.Add).CuesReady) state.CuesOn = true;
 
         // Pause -> switch to 3 -> switch back to 1 while still paused -> resume.
         player.Pause();
@@ -246,7 +248,8 @@ internal static class TrackPolicyTests
         Assert(state.CuesOn, "cues back on for track 1");
         player.Calls.Clear();
         player.Start();
-        Assert(state.OnStarted(player, logs.Add), "resume keeps track 1");
+        TrackStartResult resumed = state.OnStarted(player, logs.Add);
+        Assert(!resumed.DeferredTextFailed && resumed.CuesReady, "resume keeps track 1");
         Assert(player.ActiveText == 1, "track 1 still active");
         Assert(!player.Calls.Contains("Playing:select(text,3)"), "cancelled deferred track 3 must not be applied");
 
@@ -254,7 +257,7 @@ internal static class TrackPolicyTests
         player.Pause();
         Assert(state.ApplyTrack(true, 3, false, player, logs.Add) == 3, "text 3 deferred while paused");
         player.Start();
-        if (state.OnStarted(player, logs.Add)) state.CuesOn = true;
+        if (state.OnStarted(player, logs.Add).CuesReady) state.CuesOn = true;
         Assert(player.ActiveText == 3, "track 3 applied on resume");
         Assert(state.CuesOn, "cues enabled after resume apply");
     }
@@ -276,18 +279,45 @@ internal static class TrackPolicyTests
         state.CueCallbackSet = false;
         Assert(state.ApplyTrack(true, 0, false, player, logs.Add) == TrackSelectionState.TrackRefused, "missing cue cb refused");
 
-        // Deferred select failure on Start keeps CuesOn false and allows retry in PLAYING.
+        // Deferred select failure on Start reports DeferredTextFailed (so DoPlay posts PLAYER_ERROR instead of
+        // hiding the missing subtitle behind PLAYER_STARTED), keeps CuesOn false, and syncs actual current track.
         state.CueCallbackSet = true;
         player.SelectTextRc = -22;
         Assert(state.ApplyTrack(true, 1, false, player, logs.Add) == 1, "text 1 deferred in READY");
         player.Start();
-        bool cuesReady = state.OnStarted(player, logs.Add);
-        Assert(!cuesReady && !state.CuesOn, "failed deferred select must not enable cues for wrong track");
+        TrackStartResult failedStart = state.OnStarted(player, logs.Add);
+        Assert(failedStart.DeferredTextFailed && failedStart.DeferredTextRc == -22, "deferred native error must surface to DoPlay");
+        Assert(!failedStart.CuesReady && !state.CuesOn, "failed deferred select must not enable cues for wrong track");
+        Assert(state.TextTracks.Current == 0, "failed deferred select syncs TextTracks.Current to actual 0");
+
+        // Deferred select throwing a missing-entry-point exception also surfaces DeferredTextFailed with NativeThrew.
         player.SelectTextRc = 0;
+        player.ThrowOnSelectText = true;
+        player.Pause();
+        Assert(state.ApplyTrack(true, 1, false, player, logs.Add) == 1, "text 1 deferred while paused");
+        player.Start();
+        TrackStartResult threwStart = state.OnStarted(player, logs.Add);
+        Assert(threwStart.DeferredTextFailed && threwStart.DeferredTextRc == NativeTracks.NativeThrew, "deferred throw must surface to DoPlay");
+        Assert(!threwStart.CuesReady && !state.CuesOn, "thrown deferred select must not enable cues");
+
+        // Recovery in PLAYING once the native call works again.
+        player.ThrowOnSelectText = false;
         Assert(state.ApplyTrack(true, 1, true, player, logs.Add) == 1, "retry in PLAYING succeeds");
         Assert(player.ActiveText == 1 && state.CuesOn, "retry switched native track to 1 and enabled cues");
 
-        // A missing entry point (throw) is a refused track, not an unhandled exception.
+        // Non-deferred drift restore failure on Start disables cues and syncs Current without DeferredTextFailed.
+        player.Pause();
+        player.ActiveText = 0;
+        player.ReportedText = 0;
+        player.SelectTextRc = -22;
+        player.Start();
+        TrackStartResult driftFail = state.OnStarted(player, logs.Add);
+        Assert(!driftFail.DeferredTextFailed && !driftFail.CuesReady && !state.CuesOn, "non-deferred drift failure disables cues without deferred error");
+        Assert(state.TextTracks.Current == 0, "drift failure syncs TextTracks.Current to actual 0");
+        player.SelectTextRc = 0;
+        Assert(state.ApplyTrack(true, 1, true, player, logs.Add) == 1, "re-select track 1 after drift failure");
+
+        // A missing entry point (throw) during immediate PLAYING select is a refused track, not an unhandled exception.
         player.ThrowOnSelectText = true;
         Assert(state.ApplyTrack(true, 0, true, player, logs.Add) == TrackSelectionState.TrackRefused, "throw refused");
         Assert(player.ActiveText == 1 && state.CuesOn, "throw keeps previous track active");
@@ -305,7 +335,8 @@ internal static class TrackPolicyTests
 
         Assert(state.ApplyTrack(true, 0, false, player, logs.Add) == 0, "sole track 0 accepted");
         player.Start();
-        Assert(state.OnStarted(player, logs.Add), "sole track stays active");
+        TrackStartResult soleStart = state.OnStarted(player, logs.Add);
+        Assert(!soleStart.DeferredTextFailed && soleStart.CuesReady, "sole track stays active");
         Assert(!player.Calls.Contains("Playing:select(text,0)"), "sole track makes no select call");
     }
 

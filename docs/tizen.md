@@ -434,7 +434,9 @@ A selected EMBEDDED text subtitle (SubRip or ASS) is drawn by the app from the h
   `PLAYING`, the host calls `player_select_track(PLAYER_STREAM_TYPE_TEXT, index)` at once (`TrackPolicy.cs`, measured mid-play on both the
   emulator and a retail set). While the player is not `PLAYING` (`READY` or `PAUSED`), a non-current text track's native `player_select_track`
   call is deferred until `DoPlay` has transitioned the player to `PLAYING` (after any startup resume seek has landed), with cues held off
-  until that call succeeds so the default track's cues cannot leak through; `DoPlay` and a mid-play `OnSeekDone` also check
+  until that call succeeds so the default track's cues cannot leak through; if that deferred selection fails (native error or throw),
+  `DoPlay` pauses best-effort and posts `PLAYER_ERROR` instead of `PLAYER_STARTED` so the driver fails/recovers rather than hiding missing
+  subtitles. `DoPlay` and a mid-play `OnSeekDone` also check
   `player_get_current_track` and restore any text or audio track that drifted across start or seek (issue #1761, below). A pick of another
   mapped embedded stream mid-play is asked of the host the same way. While that request is unanswered no cue is handed over, and a poll
   judges its cues before the events it settles: the host selects before it answers, so a cue then may already be the new track's, and it is

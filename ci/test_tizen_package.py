@@ -219,6 +219,12 @@ class HostProject(unittest.TestCase):
         pinned = dict((name, re.search(r'Version="([^"]*)"', rest).group(1)) for name, rest in refs)
         self.assertEqual(pinned, {"Tizen.NET": "8.0.0.15631", "Tizen.NET.Sdk": "1.1.9"})
 
+    def test_nightly_host_sources_cover_every_cs_file_in_host_dir(self):
+        # `build_nightly` copies an explicit list of source files into its scratch directory; forgetting a new .cs file
+        # breaks only the nightly/CI TPK build while an in-place `dotnet build` succeeds.
+        actual = sorted(p.name for p in (HERE.parent / package.HOST_DIR).glob("*.cs"))
+        self.assertEqual(sorted(package.HOST_SOURCES), actual)
+
 
 class Staging(unittest.TestCase):
     def test_stage_writes_the_payload_and_the_asked_for_files_only(self):

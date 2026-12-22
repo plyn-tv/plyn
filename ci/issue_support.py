@@ -30,14 +30,29 @@ EXPOSED_CREDENTIAL = re.compile(
     r"(?i)\b(?:x-plex-token|authorization|access_token|api_key)\s*[:=]\s*"
     r"(?:(?:bearer|basic)\s+)?[a-z0-9_./+-]{12,}"
 )
+ALLOWED_EMAILS = {"support@plyn.tv"}
 URL_SCHEME = re.compile(r"(?i)(?:https?|ftp)://")
 URL_TAIL = re.compile(r"[^\s<>]+")
 WWW_LINK = re.compile(r"(?i)(?<![A-Za-z0-9./-])www\.[^\s<>()\"'\]]+")
 ANGLE_LINK = re.compile(r"<([a-zA-Z][a-zA-Z0-9+.-]*:[^<>\n]+)>")
+ANGLE_EMAIL = re.compile(r"<([^<>\s]+@[^<>\s]+)>")
+EMAIL = re.compile(r"(?i)[A-Za-z0-9._%+-]+@[A-Za-z0-9._%+@-]+")
 MD_IMAGE = re.compile(r"!\[")
 REF_LINK = re.compile(r"(?m)^[ \t]*(?:(?:>|[*+-]|\d+[.)])[ \t]*)*\[(?:\\[\s\S]|[^\]\\])+\]:\s*(<[^<>\n]+>|\S+)")
 HTML_TAG = re.compile(r"</?[a-zA-Z][a-zA-Z0-9-]*(?:[\s/>]|$)")
 MENTION = re.compile(r"(?<![A-Za-z0-9])@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:/[A-Za-z0-9-]+)?")
+CREDENTIAL_NOUN = re.compile(
+    r"(?i)\b(?:x-plex-token|plex\s+token|access[\s_-]?token|auth(?:orization)?\s+(?:token|header)|"
+    r"api[\s_-]?key|tokens?|passwords?|passphrases?|sign-?in\s+codes?|pins?|credentials?|account\s+details)\b"
+)
+SOLICIT_VERB = re.compile(
+    r"(?i)\b(?:paste|post|share|send|provide|include|give|enter|attach|reply\s+with|email|mail|dm|forward|"
+    r"what\s+is|need|tell\s+me)\b"
+)
+NEGATION = re.compile(
+    r"(?i)\b(?:never|don['’]t|do\s+not|must\s+not|should\s+not|not\s+to|not|no|avoid|without|"
+    r"leave\s+out|leaving\s+out|omit|omitting|remove|removing|redact|redacting|except|strip|scrub)\b"
+)
 
 
 @dataclass(frozen=True)
@@ -244,6 +259,20 @@ def all_scheme_urls(text):
             yield tail.group(0)
 
 
+def solicits_credentials(text):
+    """Return True if any clause asks the reporter to share a token, password, PIN, or credentials."""
+    for clause in re.split(r"[.!?\n;,]+", text):
+        for verb in SOLICIT_VERB.finditer(clause):
+            before = clause[max(0, verb.start() - 30):verb.start()]
+            if NEGATION.search(before):
+                continue
+            rest = clause[verb.end():]
+            for noun in CREDENTIAL_NOUN.finditer(rest):
+                if not NEGATION.search(rest[:noun.start()]):
+                    return True
+    return False
+
+
 def validate_reply(text):
     """Validate an AI-authored public reply before posting. Returns (body, None) or ('', reason)."""
     if not isinstance(text, str):
@@ -256,6 +285,8 @@ def validate_reply(text):
     unescaped = html.unescape(body)
     if EXPOSED_CREDENTIAL.search(body) or EXPOSED_CREDENTIAL.search(unescaped):
         return "", "exposed_credential"
+    if solicits_credentials(body) or solicits_credentials(unescaped):
+        return "", "solicits_credentials"
     if "<!--" in body or HTML_TAG.search(body):
         return "", "html_not_allowed"
     if MD_IMAGE.search(body):
@@ -267,13 +298,19 @@ def validate_reply(text):
     for target in (*ANGLE_LINK.findall(body), *md_link_targets(body), *REF_LINK.findall(body)):
         if not allowed_url(target):
             return "", "disallowed_link"
+    for addr in (*ANGLE_EMAIL.findall(body), *ANGLE_EMAIL.findall(unescaped)):
+        if html.unescape(addr).lower() not in ALLOWED_EMAILS:
+            return "", "disallowed_email"
+    for addr in (*EMAIL.findall(body), *EMAIL.findall(unescaped)):
+        if addr.rstrip(".,;:!?").lower() not in ALLOWED_EMAILS:
+            return "", "disallowed_email"
     for candidate in (*all_scheme_urls(body), *all_scheme_urls(unescaped)):
         if not allowed_url(trim_balanced_url(candidate)):
             return "", "disallowed_url"
     return body, None
 
 
-def support_state_change(issue, comments, turn, decision, reply):
+def support_state_change(issue, comments, turn, decision, reply, rejected_reason=None):
     """The label transition this thread's support state calls for, or None.
 
     `reply` is the public text this turn would post. Only public mode writes the transition;
@@ -299,6 +336,8 @@ def support_state_change(issue, comments, turn, decision, reply):
         return handoff("exhausted")
     if decision.get("outcome") == "handoff":
         return handoff("handoff")
+    if rejected_reason:
+        return handoff("rejected")
     if reply and not waiting:
         return {"add": [WAITING_LABEL], "remove": [], "reason": "reply"}
     return None
@@ -357,8 +396,8 @@ are needed and none were attached, link `[collecting logs]({GUIDE}#collecting-lo
 - For playback failures, you can ask for the single bottom line of the failure screen (starts with **Plyn** or
   **PlxNative** on older versions, `[where to find it]({GUIDE}#what-to-include-in-the-report)`).
 Reply formatting rules (replies violating these are withheld):
-- Only link to `https://plyn.tv/...` or `https://github.com/plyn-tv/plyn/...`; no other URLs.
-- No `@mentions`, no HTML tags or comments, no markdown images, and no credentials.
+- Only link to `https://plyn.tv/...` or `https://github.com/plyn-tv/plyn/...`; no other URLs or outside email addresses.
+- No `@mentions`, no HTML tags or comments, no markdown images, and no credentials or requests for credentials.
 - Keep it short, direct, and easy for a non-technical TV user to answer.
 If the reporter cannot supply what was asked, offer an easier alternative or choose `handoff`.
 If the evidence is already sufficient for a maintainer to investigate, choose `handoff` (`reply: null`).

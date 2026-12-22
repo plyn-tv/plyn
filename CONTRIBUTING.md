@@ -51,8 +51,9 @@ reports the failure in Actions.
   [`ci/issue_support.py`](ci/issue_support.py), while area labels remain strictly restricted to
   the approved list in [`ci/label-issue.py`](ci/label-issue.py).
 - Public replies are limited to ten per issue and are validated before posting (length limit,
-  links restricted to `plyn.tv` and this repository, and no `@mentions`, HTML, images, or
-  credentials). The original
+  links restricted to `plyn.tv` and this repository, email restricted to `support@plyn.tv`, and
+  no `@mentions`, HTML, images, exposed credentials, or requests for credentials; a rejected
+  reply logs a warning and hands off to `support:handoff`). The original
   reporter's new replies can advance the thread. A maintainer reply, assignment, lock, close,
   Pullfrog comment outside this support workflow, or a maintainer's `ready` or `needs-info`
   label hands off to a human. Maintainers own Type, Status, duplicate handling, and closure.

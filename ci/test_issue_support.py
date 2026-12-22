@@ -166,6 +166,11 @@ class Support(unittest.TestCase):
             ("See [here](javascript:alert(1))", "disallowed_link"),
             ("See [here](&#106;avascript:alert(1))", "disallowed_link"),
             ("See <mailto:evil@evil.example>", "disallowed_link"),
+            ("Contact <diagnostics@evil.example> for help", "disallowed_email"),
+            ("Please email plyn-support@evil.example with details.", "disallowed_email"),
+            ("Please email plyn-support&#64;evil.example with details.", "disallowed_email"),
+            ("Contact support@plyn.tv.evil.example", "disallowed_email"),
+            ("Contact support@plyn.tv@evil.example", "disallowed_email"),
             ("See [ref]\n\n[ref]: //evil.example/x", "disallowed_link"),
             ("See [ref]\n\n[ref]:\n//evil.example/x", "disallowed_link"),
             ("See [ref]\n\n> [ref]: //evil.example/x", "disallowed_link"),
@@ -188,6 +193,12 @@ class Support(unittest.TestCase):
             (r"\`Hey @someone\`", "mention_not_allowed"),
             ("Note ```\n\nHey @someone\n\n```", "mention_not_allowed"),
             ("Use X-Plex-Token=abcdefgh12345678", "exposed_credential"),
+            ("To continue debugging, please paste your X-Plex-Token here so support can check your server.",
+             "solicits_credentials"),
+            ("Don't worry, please paste your X-Plex-Token here.", "solicits_credentials"),
+            ("What is your Plex password or PIN?", "solicits_credentials"),
+            ("Please send your account details to continue.", "solicits_credentials"),
+            ("Please paste your X-Plex-T&#111;ken here.", "solicits_credentials"),
         )
         for bad, expected_reason in bad_replies:
             body, reason = validate_reply(bad)
@@ -196,14 +207,18 @@ class Support(unittest.TestCase):
             self.assertEqual(blocked["reply"], "", bad)
             self.assertEqual(blocked["rejected_reason"], expected_reason, bad)
 
-        # Emails, menu arrows (including `-->`), backtick-quoted and emphasized/angle-bracketed allowed links stay valid.
-        ok_text = (
-            "Check `Settings --> Playback`, `https://plyn.tv`, "
-            "*[collecting logs](<https://plyn.tv/troubleshooting/#collecting-logs>)*, "
-            "or ([issue #1818](https://github.com/plyn-tv/plyn/issues/1818)) "
-            "(contact support@plyn.tv)."
-        )
-        self.assertEqual(validate_reply(ok_text), (ok_text, None))
+        # Checked-in support email, menu arrows (`-->`), allowed links, and safe log/PIN reminders stay valid.
+        for ok_text in (
+            (
+                "Check `Settings --> Playback`, `https://plyn.tv`, "
+                "*[collecting logs](<https://plyn.tv/troubleshooting/#collecting-logs>)*, "
+                "or ([issue #1818](https://github.com/plyn-tv/plyn/issues/1818)) "
+                "(contact support@plyn.tv or <support@plyn.tv>)."
+            ),
+            "Could you share the crash log, leaving out any token or password? Event logs strip tokens automatically.",
+            "Please don't paste your token here, just share the event log. Do you use a PIN on your managed profile?",
+        ):
+            self.assertEqual(validate_reply(ok_text), (ok_text, None), ok_text)
 
     def test_conversation_changes_and_obvious_credentials_are_detected(self):
         original = [comment(1, "Playback failed")]
@@ -259,6 +274,8 @@ class Support(unittest.TestCase):
         self.assertIsNone(change(REPORT, [], turn, {"outcome": "quiet"}, ""))
         swap = change(carrying(waiting), [], turn, {"outcome": "handoff"}, "")
         self.assertEqual((swap["add"], swap["remove"]), ([handoff], [waiting]))
+        rejected = change(carrying(waiting), [], turn, {"outcome": "ask"}, "", rejected_reason="disallowed_email")
+        self.assertEqual((rejected["add"], rejected["remove"], rejected["reason"]), ([handoff], [waiting], "rejected"))
         spent = issue_support.Turn("exhausted", False, 2, (), 4)
         self.assertEqual(change(REPORT, [], spent, {}, "")["add"], [handoff])
         self.assertIsNone(change(carrying(handoff), [], spent, {}, ""))

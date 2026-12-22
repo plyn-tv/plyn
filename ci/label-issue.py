@@ -349,9 +349,13 @@ def main():
     # Comments and support labels need the variable to be public now, not only when the run began.
     live = not args.dry_run and mode == "public" and os.environ.get("CURRENT_SUPPORT_MODE") == "public"
     gate = mode if live or mode != "public" else "shadow"
-    reply = (preview["support"] or {}).get("reply", "")
+    support_out = preview["support"] or {}
+    reply = support_out.get("reply", "")
+    rejected = support_out.get("rejected_reason")
+    if rejected:
+        print(f"::warning::Support reply for #{args.number} rejected ({rejected}); withheld public comment and handed off.")
     change = None if mode == "off" else support_state_change(
-        issue, comments, answered, result.get("support") or {}, reply)
+        issue, comments, answered, result.get("support") or {}, reply, rejected_reason=rejected)
     if change:
         preview["support"] = {**(preview["support"] or {"reply": ""}), "state_change": change}
     publication = "withheld"
@@ -652,6 +656,24 @@ def selftest():
             _, writes, summary, _, _ = self.drive("apply", report, [changed], result=hand,
                                                 conversation=thread_revision(report, []), **live)
             self.assertEqual((writes, summary["support"]), ([], None))
+
+        def test_rejected_reply_emits_warning_and_hands_off_waiting_thread(self):
+            bot = {"login": "pullfrog[bot]", "id": 22, "type": "Bot"}
+            reporter = {"id": 7, "type": "User"}
+            report = dict(issue, state="open", user=reporter, labels=[{"name": USER_REPORT}, {"name": WAITING}])
+            thread = [{"id": 1, "user": bot, "body": "<!-- plxnative-support:v1 topic=reply -->\nQuestion"},
+                      {"id": 2, "user": reporter, "body": "Here is what I tried"}]
+            bad = {"labels": [], "related": [], "support": {
+                "outcome": "ask", "reply": "Email <diagnostics@evil.example>.", "category": "unclear", "handoff": None}}
+            code, writes, summary, _, out = self.drive("apply", report, thread, mode="public", current="public",
+                                                       result=bad, comment_id=2)
+            self.assertEqual(code, 0)
+            self.assertIn("::warning::Support reply for #42 rejected (disallowed_email)", out)
+            self.assertEqual(summary["support"]["rejected_reason"], "disallowed_email")
+            self.assertEqual(summary["support"]["publication"], "withheld")
+            self.assertEqual(summary["support"]["state_change"]["reason"], "rejected")
+            self.assertEqual(writes, [("POST", "/labels", "app", {"labels": [HANDOFF]}),
+                                      ("DELETE", f"/labels/{WAITING.replace(':', '%3A')}", "app", None)])
 
         def test_a_human_taking_a_waiting_thread_swaps_the_label(self):
             maintainer = {"id": 30, "type": "User"}

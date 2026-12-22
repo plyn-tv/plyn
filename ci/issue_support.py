@@ -36,7 +36,9 @@ URL_TAIL = re.compile(r"[^\s<>]+")
 WWW_LINK = re.compile(r"(?i)(?<![A-Za-z0-9./-])www\.[^\s<>()\"'\]]+")
 ANGLE_LINK = re.compile(r"<([a-zA-Z][a-zA-Z0-9+.-]*:[^<>\n]+)>")
 ANGLE_EMAIL = re.compile(r"<([^<>\s]+@[^<>\s]+)>")
-EMAIL = re.compile(r"(?i)[A-Za-z0-9._%+-]+@[A-Za-z0-9._%+@-]+")
+EMAIL = re.compile(
+    r"(?i)[A-Za-z0-9][A-Za-z0-9._%+-]*@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}(?:@[A-Za-z0-9._%+-]+)?"
+)
 MD_IMAGE = re.compile(r"!\[")
 REF_LINK = re.compile(r"(?m)^[ \t]*(?:(?:>|[*+-]|\d+[.)])[ \t]*)*\[(?:\\[\s\S]|[^\]\\])+\]:\s*(<[^<>\n]+>|\S+)")
 HTML_TAG = re.compile(r"</?[a-zA-Z][a-zA-Z0-9-]*(?:[\s/>]|$)")
@@ -46,12 +48,14 @@ CREDENTIAL_NOUN = re.compile(
     r"api[\s_-]?key|tokens?|passwords?|passphrases?|sign-?in\s+codes?|pins?|credentials?|account\s+details)\b"
 )
 SOLICIT_VERB = re.compile(
-    r"(?i)\b(?:paste|post|share|send|provide|include|give|enter|attach|reply\s+with|email|mail|dm|forward|"
-    r"what\s+is|need|tell\s+me)\b"
+    r"(?i)\b(?:paste|post|share|send|provide|include|give|attach|reply\s+with|email|mail|dm|forward|"
+    r"what\s+is|tell\s+me)\b"
 )
-NEGATION = re.compile(
-    r"(?i)\b(?:never|don['’]t|do\s+not|must\s+not|should\s+not|not\s+to|not|no|avoid|without|"
-    r"leave\s+out|leaving\s+out|omit|omitting|remove|removing|redact|redacting|except|strip|scrub)\b"
+DIRECT_PROHIBIT = re.compile(
+    r"(?i)\b(?:never|don['’]t|do\s+not|must\s+not|should\s+not|not\s+to|avoid)\s+(?:ever\s+)?$"
+)
+OMIT_BETWEEN = re.compile(
+    r"(?i)\b(?:without|leave\s+out|leaving\s+out|omit|omitting|remove|removing|redact|redacting|except|not|no)\b"
 )
 
 
@@ -261,14 +265,13 @@ def all_scheme_urls(text):
 
 def solicits_credentials(text):
     """Return True if any clause asks the reporter to share a token, password, PIN, or credentials."""
-    for clause in re.split(r"[.!?\n;,]+", text):
+    for clause in re.split(r"[.!?\n;,()—–]+", text):
         for verb in SOLICIT_VERB.finditer(clause):
-            before = clause[max(0, verb.start() - 30):verb.start()]
-            if NEGATION.search(before):
+            if DIRECT_PROHIBIT.search(clause[:verb.start()]):
                 continue
             rest = clause[verb.end():]
             for noun in CREDENTIAL_NOUN.finditer(rest):
-                if not NEGATION.search(rest[:noun.start()]):
+                if not OMIT_BETWEEN.search(rest[:noun.start()]):
                     return True
     return False
 

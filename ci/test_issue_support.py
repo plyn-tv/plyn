@@ -196,6 +196,8 @@ class Support(unittest.TestCase):
             ("To continue debugging, please paste your X-Plex-Token here so support can check your server.",
              "solicits_credentials"),
             ("Don't worry, please paste your X-Plex-Token here.", "solicits_credentials"),
+            ("Don't forget to paste your X-Plex-Token here.", "solicits_credentials"),
+            ("No worries — please paste your X-Plex-Token here.", "solicits_credentials"),
             ("What is your Plex password or PIN?", "solicits_credentials"),
             ("Please send your account details to continue.", "solicits_credentials"),
             ("Please paste your X-Plex-T&#111;ken here.", "solicits_credentials"),
@@ -207,16 +209,19 @@ class Support(unittest.TestCase):
             self.assertEqual(blocked["reply"], "", bad)
             self.assertEqual(blocked["rejected_reason"], expected_reason, bad)
 
-        # Checked-in support email, menu arrows (`-->`), allowed links, and safe log/PIN reminders stay valid.
+        # Checked-in support email, media notation, allowed links, and routine sign-in/PIN/log questions stay valid.
         for ok_text in (
             (
                 "Check `Settings --> Playback`, `https://plyn.tv`, "
                 "*[collecting logs](<https://plyn.tv/troubleshooting/#collecting-logs>)*, "
                 "or ([issue #1818](https://github.com/plyn-tv/plyn/issues/1818)) "
-                "(contact support@plyn.tv or <support@plyn.tv>)."
+                "(contact _support@plyn.tv_ or <support@plyn.tv>)."
             ),
+            "Does this happen at 4K@60Hz or also 1080p@24Hz? Is the file H.264 High@L4.1 or HEVC Main10@L5.1 with AAC@48kHz?",
+            "Could you share the event log (tokens are stripped automatically)?",
             "Could you share the crash log, leaving out any token or password? Event logs strip tokens automatically.",
-            "Please don't paste your token here, just share the event log. Do you use a PIN on your managed profile?",
+            "Please don't paste your token here, just share the event log. Do you need a PIN to open that profile?",
+            "When you enter the sign-in code or PIN on the profile picker, what error appears?",
         ):
             self.assertEqual(validate_reply(ok_text), (ok_text, None), ok_text)
 

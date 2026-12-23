@@ -4630,31 +4630,23 @@ impl Drop for HlsInput {
 static HLS_LAST_VIDEO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 static HLS_LAST_AUDIO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 
-unsafe fn log_hls_audio_change(fmt: *mut AVFormatContext) {
-    let streams = (*fmt).streams;
-    for i in 0..(*fmt).nb_streams {
-        let cp = stream_codecpar(*streams.add(i as usize));
-        if (*cp).codec_type != AVMEDIA_TYPE_AUDIO {
-            continue;
-        }
-        let (id, hz) = ((*cp).codec_id, (*cp).sample_rate);
-        let (fi, ch) = match adts_params(cp) {
-            Some((fi, ch)) => (i32::from(fi), i32::from(ch)),
-            None => (-1, (*cp).ch_layout.nb_channels),
-        };
-        let key = ((id as u64 & 0xffff) << 48)
-            | ((hz as u64 & 0xff_ffff) << 24)
-            | (((fi as u8) as u64) << 16)
-            | (ch as u64 & 0xffff);
-        if HLS_LAST_AUDIO.swap(key, Ordering::Relaxed) == key {
-            return;
-        }
-        let cname = std::ffi::CStr::from_ptr(avcodec_get_name(id)).to_string_lossy();
-        plx_base::eventlog::log(&format!(
-            "ff: hls audio codec={cname} rate={hz} freq_idx={fi} ch={ch}"
-        ));
+unsafe fn log_hls_audio_change(acp: *const AVCodecParameters, adts: Option<(u8, u8)>) {
+    let (id, hz) = ((*acp).codec_id, (*acp).sample_rate);
+    let (fi, ch) = match adts {
+        Some((fi, ch)) => (i32::from(fi), i32::from(ch)),
+        None => (-1, (*acp).ch_layout.nb_channels),
+    };
+    let key = ((id as u64 & 0xffff) << 48)
+        | ((hz as u64 & 0xff_ffff) << 24)
+        | (((fi as u8) as u64) << 16)
+        | (ch as u64 & 0xffff);
+    if HLS_LAST_AUDIO.swap(key, Ordering::Relaxed) == key {
         return;
     }
+    let cname = std::ffi::CStr::from_ptr(avcodec_get_name(id)).to_string_lossy();
+    plx_base::eventlog::log(&format!(
+        "ff: hls audio codec={cname} rate={hz} freq_idx={fi} ch={ch}"
+    ));
 }
 
 unsafe fn log_hls_video_change(fmt: *mut AVFormatContext, duration_ns: i64) {
@@ -4795,7 +4787,6 @@ unsafe fn hls_input(
         return Err(HlsExit::Aborted);
     };
     log_hls_video_change(input.fmt, duration_ns);
-    log_hls_audio_change(input.fmt);
     input.pkt = av_packet_alloc();
     if input.pkt.is_null() {
         return Err(HlsExit::Failed("segment packet allocation failed"));
@@ -5124,7 +5115,9 @@ pub unsafe fn hls_demux_segment(
         if !plx_playback_contract::demux::hls_accepts_codecs(&vcodec, Some(&acodec)) {
             return Err(HlsExit::Failed("HLS segment audio is not AAC"));
         }
-        (adts_params(acp), (*acp).sample_rate)
+        let adts = adts_params(acp);
+        log_hls_audio_change(acp, adts);
+        (adts, (*acp).sample_rate)
     } else {
         (None, 0)
     };

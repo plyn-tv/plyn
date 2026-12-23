@@ -323,13 +323,13 @@
    "test": "plxnative_modules::app::bridge::home_retention_tests::home_worker_results_cross_the_addressed_dispatcher_ingest_once"
   }
  ],
- "generated": "2026-12-22T23:51:25Z",
+ "generated": "2026-12-23T00:23:05Z",
  "metrics": [
   {
-   "change30_pct": 36.9,
+   "change30_pct": 36.7,
    "change7_pct": 20.1,
-   "d30": 249,
-   "delta30": 92.0,
+   "d30": 249.5,
+   "delta30": 91.5,
    "delta7": 57.0,
    "group": "ci",
    "id": "ci|host python/shell/C gates",
@@ -347,18 +347,18 @@
    "unit": "s"
   },
   {
-   "change30_pct": 10.4,
-   "change7_pct": -5.6,
+   "change30_pct": 9.4,
+   "change7_pct": -6.4,
    "d30": 415.0,
-   "delta30": 43.0,
-   "delta7": -27.0,
+   "delta30": 39.0,
+   "delta7": -31,
    "group": "ci",
    "id": "pr_wait",
    "kind": "wait",
    "label": "PR CI wait",
-   "n_now": 110,
+   "n_now": 111,
    "n_prev": 45,
-   "now": 458.0,
+   "now": 454,
    "prev7": 485,
    "shown": true,
    "state": "flat",
@@ -368,10 +368,10 @@
    "unit": "s"
   },
   {
-   "change30_pct": 17.4,
+   "change30_pct": 17.2,
    "change7_pct": 7.7,
-   "d30": 409,
-   "delta30": 71,
+   "d30": 409.5,
+   "delta30": 70.5,
    "delta7": 34.5,
    "group": "ci",
    "id": "push_wait",
@@ -475,8 +475,8 @@
   {
    "change30_pct": 10.2,
    "change7_pct": -0.9,
-   "d30": 2597.5,
-   "delta30": 265.5,
+   "d30": 2599,
+   "delta30": 264,
    "delta7": -27,
    "group": "ci",
    "id": "minutes",
@@ -515,10 +515,10 @@
    "unit": "s"
   },
   {
-   "change30_pct": 30.8,
+   "change30_pct": 30.3,
    "change7_pct": 19.7,
-   "d30": 350.5,
-   "delta30": 108.0,
+   "d30": 352,
+   "delta30": 106.5,
    "delta7": 75.5,
    "group": "ci",
    "id": "sim|Linux simulator build + launch",
@@ -536,10 +536,10 @@
    "unit": "s"
   },
   {
-   "change30_pct": 21.4,
+   "change30_pct": 19.5,
    "change7_pct": 1.6,
-   "d30": 338,
-   "delta30": 72.5,
+   "d30": 343.5,
+   "delta30": 67.0,
    "delta7": 6.5,
    "group": "ci",
    "id": "ci|host unit tests (default features)",
@@ -551,7 +551,7 @@
    "prev7": 404,
    "shown": true,
    "state": "flat",
-   "state30": "worse",
+   "state30": "flat",
    "threshold_abs": 20.0,
    "threshold_pct": 20.0,
    "unit": "s"
@@ -559,7 +559,7 @@
   {
    "change30_pct": 0.4,
    "change7_pct": -5.5,
-   "d30": 400,
+   "d30": 400.0,
    "delta30": 1.5,
    "delta7": -23.5,
    "group": "ci",
@@ -601,7 +601,7 @@
   {
    "change30_pct": 15.0,
    "change7_pct": -8.3,
-   "d30": 236,
+   "d30": 236.0,
    "delta30": 35.5,
    "delta7": -24.5,
    "group": "ci",
@@ -622,8 +622,8 @@
   {
    "change30_pct": 16.7,
    "change7_pct": 13.2,
-   "d30": 221.0,
-   "delta30": 37.0,
+   "d30": 221,
+   "delta30": 37,
    "delta7": 30,
    "group": "ci",
    "id": "sim|macOS tests against bundled FFmpeg and ASS",
@@ -641,10 +641,10 @@
    "unit": "s"
   },
   {
-   "change30_pct": 6.2,
+   "change30_pct": 11.5,
    "change7_pct": 1.6,
-   "d30": 241,
-   "delta30": 15.0,
+   "d30": 229.5,
+   "delta30": 26.5,
    "delta7": 4.0,
    "group": "ci",
    "id": "ci|host harness tests",
@@ -662,10 +662,10 @@
    "unit": "s"
   },
   {
-   "change30_pct": 0.6,
+   "change30_pct": 0.0,
    "change7_pct": 7.9,
-   "d30": 252,
-   "delta30": 1.5,
+   "d30": 253.5,
+   "delta30": 0.0,
    "delta7": 18.5,
    "group": "ci",
    "id": "ci|host lint + type-checks",
@@ -683,10 +683,10 @@
    "unit": "s"
   },
   {
-   "change30_pct": -8.8,
+   "change30_pct": -9.9,
    "change7_pct": -34.2,
-   "d30": 244.0,
-   "delta30": -21.5,
+   "d30": 247,
+   "delta30": -24.5,
    "delta7": -115.5,
    "group": "ci",
    "id": "sim|macOS simulator build + launch",
@@ -769,7 +769,7 @@
   {
    "change30_pct": 5.0,
    "change7_pct": 0.0,
-   "d30": 20.0,
+   "d30": 20,
    "delta30": 1.0,
    "delta7": 0.0,
    "group": "ci",
@@ -790,7 +790,7 @@
   {
    "change30_pct": 0.0,
    "change7_pct": 0.0,
-   "d30": 5,
+   "d30": 5.0,
    "delta30": 0.0,
    "delta7": 0.0,
    "group": "ci",
@@ -832,7 +832,7 @@
   {
    "change30_pct": 0.0,
    "change7_pct": 0.0,
-   "d30": 3,
+   "d30": 3.0,
    "delta30": 0.0,
    "delta7": 0.0,
    "group": "ci",
@@ -853,7 +853,7 @@
   {
    "change30_pct": 0.0,
    "change7_pct": -25.0,
-   "d30": 3,
+   "d30": 3.0,
    "delta30": 0.0,
    "delta7": -1.0,
    "group": "ci",

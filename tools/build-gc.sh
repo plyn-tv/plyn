@@ -1126,6 +1126,7 @@ WT_LIST=
 LIVE_LIST=
 LIVE_CWDS=
 SESSION_LIST=
+SESSION_RAW=
 # THE MOST SPECIFIC CHECKOUT CONTAINING A PATH. Not any containing checkout — this repository's
 # lanes live INSIDE the main checkout (`<main>/.claude/worktrees/<lane>`), so a plain prefix test
 # says every lane on the machine is part of main and one build in main protects all of them. The
@@ -1250,24 +1251,67 @@ in_live_checkout() {
 # sessions (`claude`, `codex`, `node`, `zsh`, `bash`, `fish`) so an unattended `--auto --worktrees`
 # sweep does not delete a clean checkout out from under a user or agent that is reading, planning,
 # or paused between turns. Uses one `lsof` across all candidate pids and zero `ps` calls.
+# Fails closed (returns 1) when `lsof` or `pgrep` is unavailable, `pgrep` errors, or a live
+# same-user session's cwd cannot be read — matching `live_checkouts` ("fails closed on ignorance").
 active_session_checkouts() {
-  [ -n "$SESSION_LIST" ] || return 0
+  [ -n "$SESSION_LIST" ] || return 1
   : > "$SESSION_LIST"
-  command -v lsof >/dev/null 2>&1 || return 0
+  command -v lsof >/dev/null 2>&1 || return 1
+  command -v pgrep >/dev/null 2>&1 || return 1
   _spids=""
+  _spid_words=""
   for _sn in claude codex node zsh bash fish; do
-    _sfound=$(pgrep -x "$_sn" 2>/dev/null) || true
+    _prc=0
+    _sfound=$(pgrep -x "$_sn" 2>/dev/null) || _prc=$?
+    if [ "$_prc" -gt 1 ]; then
+      return 1
+    fi
     for _sq in $_sfound; do
+      case "$_sq" in ''|*[!0-9]*) continue ;; esac
       if [ -n "$_spids" ]; then _spids="$_spids,$_sq"; else _spids="$_sq"; fi
+      _spid_words="$_spid_words $_sq"
     done
   done
   [ -n "$_spids" ] || return 0
-  lsof -a -p "$_spids" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | while IFS= read -r _sc; do
-    [ -n "$_sc" ] || continue
-    if _sown=$(owning_checkout "$_sc"); then
-      printf '%s\n' "$_sown" >> "$SESSION_LIST"
+  SESSION_RAW=$(mktemp "${TMPDIR:-/tmp}/plx-build-gc-lsof.XXXXXX" 2>/dev/null) || {
+    SESSION_RAW=
+    return 1
+  }
+  lsof -a -p "$_spids" -d cwd -Fn >"$SESSION_RAW" 2>/dev/null || true
+  _seen=" "
+  _cur_pid=""
+  _cur_fd=""
+  while IFS= read -r _sline; do
+    case "$_sline" in
+      p*) _cur_pid=${_sline#p}; _cur_fd="" ;;
+      f*) _cur_fd=${_sline#f} ;;
+      n/*)
+        _sc=${_sline#n}
+        if [ -n "$_cur_pid" ] && [ "$_cur_fd" = cwd ]; then
+          case "$_sc" in
+            *" (readlink: "*|*" (stat: "*) ;;
+            *)
+              _seen="$_seen$_cur_pid "
+              if _sown=$(owning_checkout "$_sc"); then
+                printf '%s\n' "$_sown" >> "$SESSION_LIST"
+              fi
+              ;;
+          esac
+        fi
+        ;;
+    esac
+  done < "$SESSION_RAW"
+  rm -f "$SESSION_RAW"
+  SESSION_RAW=
+  for _sq in $_spid_words; do
+    case "$_seen" in
+      *" $_sq "*) continue ;;
+    esac
+    if kill -0 "$_sq" 2>/dev/null; then
+      : > "$SESSION_LIST"
+      return 1
     fi
-  done || true
+  done
   if [ -s "$SESSION_LIST" ]; then
     sort -u "$SESSION_LIST" -o "$SESSION_LIST"
   fi
@@ -1305,6 +1349,7 @@ cleanup_live() {
   [ -n "$WT_LIST" ] && rm -f "$WT_LIST"
   [ -n "$LIVE_CWDS" ] && rm -f "$LIVE_CWDS"
   [ -n "$SESSION_LIST" ] && rm -f "$SESSION_LIST"
+  [ -n "$SESSION_RAW" ] && rm -f "$SESSION_RAW"
   return 0
 }
 skip_live() {
@@ -2141,15 +2186,34 @@ esac
 case "$MODE" in
 worktrees)
   echo "== finished linked worktrees (clean, unlocked, already on origin/main (the local main without an origin); main and the running checkout are never touched) =="
+  _sess_ok=1
   if [ -n "${PLX_GC_AUTO_IDLE_MIN-}" ]; then
-    if [ -z "$WT_LIST" ] || [ ! -s "$WT_LIST" ]; then
-      WT_LIST="${TMPDIR:-/tmp}/plx-build-gc-wt.$$"
-      worktrees > "$WT_LIST"
+    if [ -z "$WT_LIST" ]; then
+      WT_LIST=$(mktemp "${TMPDIR:-/tmp}/plx-build-gc-wt.XXXXXX" 2>/dev/null) || {
+        WT_LIST=
+        _sess_ok=
+      }
     fi
-    SESSION_LIST="${TMPDIR:-/tmp}/plx-build-gc-sess.$$"
-    : > "$SESSION_LIST"
-    active_session_checkouts
+    if [ -n "$_sess_ok" ] && [ ! -s "$WT_LIST" ]; then
+      worktrees > "$WT_LIST" || _sess_ok=
+    fi
+    if [ -n "$_sess_ok" ]; then
+      SESSION_LIST=$(mktemp "${TMPDIR:-/tmp}/plx-build-gc-sess.XXXXXX" 2>/dev/null) || {
+        SESSION_LIST=
+        _sess_ok=
+      }
+    fi
+    if [ -n "$_sess_ok" ] && ! active_session_checkouts; then
+      _sess_ok=
+    fi
+    if [ -z "$_sess_ok" ]; then
+      echo "build-gc: cannot inspect active interactive sessions (no lsof, or a session cwd could not be read) — skipping automatic worktree removal." >&2
+      if [ -z "$DRY" ]; then
+        gc_log "worktrees: skipped automatic removal: cannot inspect active interactive sessions"
+      fi
+    fi
   fi
+  if [ -n "$_sess_ok" ]; then
   worktree_records | while IFS="$(printf '\t')" read -r w sha branch locked; do
     [ -n "$w" ] || continue
     # Under `--auto` (the marker below) a lane on another volume than the build is not this pass's business:
@@ -2231,7 +2295,11 @@ worktrees)
       continue
     fi
     if [ -n "${PLX_GC_AUTO_IDLE_MIN-}" ]; then
-      active_session_checkouts >/dev/null 2>&1 || true
+      if ! active_session_checkouts >/dev/null 2>&1; then
+        printf '  in use, skipped  %s  (%s)\n' "$w" "$branch"
+        gc_log "worktrees: kept $w ($branch): could not inspect active interactive sessions"
+        continue
+      fi
       if in_active_session "$w"; then
         printf '  %-9s %s  (%s)\n' active "$w" "$branch"
         gc_log "worktrees: kept $w ($branch): live interactive session has cwd in worktree"
@@ -2271,6 +2339,7 @@ worktrees)
       echo "  FAILED to remove $w — see git's message above; left in place" >&2
     fi
   done
+  fi
   git worktree prune >/dev/null 2>&1 || true
   ;;
 esac

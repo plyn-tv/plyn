@@ -248,7 +248,7 @@ usage: tools/build-gc.sh [MODE] [-n]
                   $PLX_FLEET_DIR if one exists. Branches are never deleted; a removed worktree
                   whose branch still exists is reported as "branch left" so the owner decides.
                   Every worktree NOT removed is reported with one reason: dirty | locked |
-                  unmerged | building | current | main | private.
+                  unmerged | building | current | main | private | managed | active.
                   `git worktree remove` takes the checkout's IGNORED files with it, and "clean"
                   cannot see them: a lane can hold `src/config.local.h`, `pkg/auth.json`,
                   `.tv-host`, its own notes or captures. By hand (a human typing `--worktrees`)
@@ -1125,6 +1125,7 @@ build_is_running() {
 WT_LIST=
 LIVE_LIST=
 LIVE_CWDS=
+SESSION_LIST=
 # THE MOST SPECIFIC CHECKOUT CONTAINING A PATH. Not any containing checkout — this repository's
 # lanes live INSIDE the main checkout (`<main>/.claude/worktrees/<lane>`), so a plain prefix test
 # says every lane on the machine is part of main and one build in main protects all of them. The
@@ -1244,11 +1245,66 @@ in_live_checkout() {
   done < "$LIVE_CWDS"
   return 1
 }
+# Interactive agent and shell sessions with a live cwd inside a linked worktree (`--auto` only).
+# `live_checkouts` tracks active compilers so builds are never corrupted; this tracks interactive
+# sessions (`claude`, `codex`, `node`, `zsh`, `bash`, `fish`) so an unattended `--auto --worktrees`
+# sweep does not delete a clean checkout out from under a user or agent that is reading, planning,
+# or paused between turns. Uses one `lsof` across all candidate pids and zero `ps` calls.
+active_session_checkouts() {
+  [ -n "$SESSION_LIST" ] || return 0
+  : > "$SESSION_LIST"
+  command -v lsof >/dev/null 2>&1 || return 0
+  _spids=""
+  for _sn in claude codex node zsh bash fish; do
+    _sfound=$(pgrep -x "$_sn" 2>/dev/null) || true
+    for _sq in $_sfound; do
+      if [ -n "$_spids" ]; then _spids="$_spids,$_sq"; else _spids="$_sq"; fi
+    done
+  done
+  [ -n "$_spids" ] || return 0
+  lsof -a -p "$_spids" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | while IFS= read -r _sc; do
+    [ -n "$_sc" ] || continue
+    if _sown=$(owning_checkout "$_sc"); then
+      printf '%s\n' "$_sown" >> "$SESSION_LIST"
+    fi
+  done || true
+  if [ -s "$SESSION_LIST" ]; then
+    sort -u "$SESSION_LIST" -o "$SESSION_LIST"
+  fi
+  return 0
+}
+in_active_session() {
+  [ -n "$SESSION_LIST" ] && [ -s "$SESSION_LIST" ] && grep -qxF "$1" "$SESSION_LIST"
+}
+# Worktrees created and owned by an interactive harness whose conversations stay permanently bound
+# to the worktree path without holding a persistent process with cwd inside it (Antigravity spawns
+# shells transiently per tool call and keeps conversations resumable across long pauses). Under
+# `--auto` we leave them alone rather than bricking an active conversation to reclaim ~0 B of
+# source files; manual `tools/build-gc.sh --worktrees` still removes them when a human asks.
+harness_managed_worktree() {
+  _hm_w=$1
+  [ -n "${HOME-}" ] || return 1
+  _hm_root="${HOME%/}/.gemini/antigravity-cli/worktrees"
+  case "$_hm_w" in
+    "$_hm_root"/*) return 0 ;;
+  esac
+  if [ -d "$_hm_root" ]; then
+    _hm_real_root=$(ev_phys "$_hm_root" 2>/dev/null) || _hm_real_root=
+    _hm_real_w=$(ev_phys "$_hm_w" 2>/dev/null) || _hm_real_w=
+    if [ -n "$_hm_real_root" ] && [ -n "$_hm_real_w" ]; then
+      case "$_hm_real_w" in
+        "$_hm_real_root"/*) return 0 ;;
+      esac
+    fi
+  fi
+  return 1
+}
 # The filter every destructive mode pipes through. A skipped gigabyte is never silent.
 cleanup_live() {
   [ -n "$LIVE_LIST" ] && rm -f "$LIVE_LIST"
   [ -n "$WT_LIST" ] && rm -f "$WT_LIST"
   [ -n "$LIVE_CWDS" ] && rm -f "$LIVE_CWDS"
+  [ -n "$SESSION_LIST" ] && rm -f "$SESSION_LIST"
   return 0
 }
 skip_live() {
@@ -2085,6 +2141,15 @@ esac
 case "$MODE" in
 worktrees)
   echo "== finished linked worktrees (clean, unlocked, already on origin/main (the local main without an origin); main and the running checkout are never touched) =="
+  if [ -n "${PLX_GC_AUTO_IDLE_MIN-}" ]; then
+    if [ -z "$WT_LIST" ] || [ ! -s "$WT_LIST" ]; then
+      WT_LIST="${TMPDIR:-/tmp}/plx-build-gc-wt.$$"
+      worktrees > "$WT_LIST"
+    fi
+    SESSION_LIST="${TMPDIR:-/tmp}/plx-build-gc-sess.$$"
+    : > "$SESSION_LIST"
+    active_session_checkouts
+  fi
   worktree_records | while IFS="$(printf '\t')" read -r w sha branch locked; do
     [ -n "$w" ] || continue
     # Under `--auto` (the marker below) a lane on another volume than the build is not this pass's business:
@@ -2115,6 +2180,16 @@ worktrees)
     # (a private token, a lab session, a capture, notes) is kept, with the paths that kept it, and so is a
     # lane whose ignored files git could not list. By hand the human is shown them instead (below).
     if [ -n "${PLX_GC_AUTO_IDLE_MIN-}" ]; then
+      if harness_managed_worktree "$w"; then
+        printf '  %-9s %s  (%s)\n' managed "$w" "$branch"
+        if [ -z "$DRY" ]; then gc_log "worktrees: kept $w ($branch): harness-managed worktree"; fi
+        continue
+      fi
+      if in_active_session "$w"; then
+        printf '  %-9s %s  (%s)\n' active "$w" "$branch"
+        if [ -z "$DRY" ]; then gc_log "worktrees: kept $w ($branch): live interactive session has cwd in worktree"; fi
+        continue
+      fi
       _lane_active=
       if ! idle_lane "$w" "$PLX_GC_AUTO_IDLE_MIN"; then _lane_active=1; fi
       if [ -z "$_lane_active" ] && [ -n "$FLEET_DIR" ] && [ -d "$FLEET_DIR/$(basename "$w")" ] \
@@ -2154,6 +2229,14 @@ worktrees)
     if in_live_checkout "$w" 2>/dev/null; then
       printf '  in use, skipped  %s  (%s)\n' "$w" "$branch"
       continue
+    fi
+    if [ -n "${PLX_GC_AUTO_IDLE_MIN-}" ]; then
+      active_session_checkouts >/dev/null 2>&1 || true
+      if in_active_session "$w"; then
+        printf '  %-9s %s  (%s)\n' active "$w" "$branch"
+        gc_log "worktrees: kept $w ($branch): live interactive session has cwd in worktree"
+        continue
+      fi
     fi
     # No --force: a worktree this reached is already known clean, so a plain `remove` succeeding
     # is a second, independent confirmation of that — and if it somehow fails (a lock file, a

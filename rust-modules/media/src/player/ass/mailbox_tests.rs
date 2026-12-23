@@ -1344,29 +1344,29 @@ fn when_the_moving_cue_ends_the_pipeline_stops_and_the_still_picture_takes_over(
 fn the_earliest_change_of_an_append_is_the_first_event_it_adds() {
     let old = script_of(1, vec![event_at(100), event_at(200)]);
     let appended = script_of(2, vec![event_at(100), event_at(200), event_at(900), event_at(700)]);
-    assert_eq!(earliest_change_ms(&old, &appended), 700, "the earliest start among the new events");
-    assert_eq!(earliest_change_ms(&old, &script_of(2, vec![event_at(100), event_at(200)])), i64::MAX, "nothing new");
+    assert_eq!(earliest_change_ms(&old, &appended, 0), 700, "the earliest start among the new events");
+    assert_eq!(earliest_change_ms(&old, &script_of(2, vec![event_at(100), event_at(200)]), 0), i64::MAX, "nothing new");
     // expiry from the front and an append: only the added event counts, what expired is in the past
     let slid = script_of(3, vec![event_at(200), event_at(800)]);
-    assert_eq!(earliest_change_ms(&old, &slid), 800);
+    assert_eq!(earliest_change_ms(&old, &slid, 0), 800);
     // anything the renderer cannot express as an append can change every playhead
     let mut other_id = (*appended).clone();
     other_id.id = 2;
-    assert_eq!(earliest_change_ms(&old, &other_id), i64::MIN);
+    assert_eq!(earliest_change_ms(&old, &other_id, 0), i64::MIN);
     let mut restyled = (*appended).clone();
     restyled.content = Content::Embedded {
         header: Arc::from(&b"[Script Info]\nTitle: x\n"[..]),
         events: Arc::from([event_at(100), event_at(200), event_at(900)]),
         fonts: Arc::from([]),
     };
-    assert_eq!(earliest_change_ms(&old, &restyled), i64::MIN);
+    assert_eq!(earliest_change_ms(&old, &restyled, 0), i64::MIN);
     let whole = Source {
         id: 1,
         revision: 2,
         origin: Origin::Authored,
         content: Content::Script { bytes: Arc::from(&b"[Script Info]\n"[..]), fonts: Arc::from([]) },
     };
-    assert_eq!(earliest_change_ms(&old, &whole), i64::MIN);
+    assert_eq!(earliest_change_ms(&old, &whole, 0), i64::MIN);
 }
 
 #[test]

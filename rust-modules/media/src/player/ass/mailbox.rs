@@ -595,7 +595,7 @@ impl Mailbox {
         if !self.normal_outstanding() && !moving {
             return false;
         }
-        let Some(earliest) = self.requested_source.as_ref().map(|old| earliest_change_ms(old, source)) else {
+        let Some(earliest) = self.requested_source.as_ref().map(|old| earliest_change_ms(old, source, now_ms)) else {
             return false;
         };
         if earliest <= now_ms {

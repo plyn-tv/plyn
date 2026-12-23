@@ -150,8 +150,17 @@ validation rules.
 `Shared` owns the ASS source store and renderer mailbox alongside the other playback transport
 state. `player::ass_source` retains immutable snapshots and a bounded event window, including the
 history needed for subtitle delay. It keeps all embedded ASS tracks so selecting another language
-can use the already-read portion of the file. A seek changes source identities while retaining known
-events, headers and fonts: Matroska does not resend earlier signs spanning the seek target.
+can use the already-read portion of the file. The demuxer's packets join an authored track in
+batches: publishing copies the track's whole window, and a typeset opening delivers hundreds of
+packets a second on every track. The copy is made on the demux thread, which also reads the video,
+when a queue fills, and on the frame thread when a queued event of the selected track comes due. A
+packet waits in the track's queue until the queue is full (`QUEUED_EVENTS`, or its share of the
+byte budget) or the playhead is within `DUE_AHEAD_MS` of a queued event, and a seek or a reopen
+counts it as received. A full window retires its earliest-ending events, often some of a group
+that ends together; once the playhead is at that end `append_from` takes the cut as an append, so
+the renderer keeps its parsed track and the mailbox its planned frames. A seek changes source
+identities while retaining known events, headers and fonts: Matroska does not resend earlier signs
+spanning the seek target.
 Reread packets are deduplicated, and pruning follows a backward seek before the native clock
 rebases; a new playback discards the previous media's sources.
 Reload-based seeks and demux reopens also retain known events, after revalidating the exact

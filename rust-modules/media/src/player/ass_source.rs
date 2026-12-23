@@ -17,7 +17,7 @@ use std::sync::{Arc, MutexGuard};
 // copy of bytes FFmpeg already holds, so memory is bounded by the file's own stream headers) and
 // every attached font is kept whole (the same, bounded by the file's own attachments). No byte
 // budget decides which font a track can use (issue #1328): the renderer hands libass the fonts the
-// track names (`ass::font_names`). What is bounded is per-track EVENT memory and the per-push work:
+// track names (`ass::font_names`). What is bounded is per-track EVENT memory and the work of publishing it:
 // a forward window of `MAX_EVENTS` events and `MAX_EVENT_BYTES` bytes, of which the selected track
 // may use a whole script's worth and the others share one pool of the same size.
 pub const MAX_HEADER_BYTES: usize = 1024 * 1024;
@@ -26,6 +26,17 @@ const MAX_EVENTS: usize = 8192;
 pub(crate) const MAX_EVENT_BYTES: usize = 8 * 1024 * 1024;
 /// Byte pool the unselected tracks' events share between them (the selected track has its own).
 const OTHER_TRACKS_EVENT_BYTES: usize = 8 * 1024 * 1024;
+/// Packets an authored track holds back before they join its published `Source`. Publishing copies the
+/// track's whole window on the demux thread, which also reads the video, and a typeset opening
+/// delivers hundreds of packets a second on every track, so the copy is paid once for a batch.
+const QUEUED_EVENTS: usize = 256;
+/// The part of a track's event budget its queue may hold beside the published window.
+const QUEUED_BYTES_SHARE: usize = 16;
+/// A queued event is published when the playhead is this close to its start: past what the renderer
+/// usually plans ahead of a moving cue, so a batch reaches it before a frame that shows it is drawn.
+/// A still cue's next picture can be drawn from further away; the publication is a new revision,
+/// which draws it again.
+const DUE_AHEAD_MS: i64 = 2_000;
 /// An event this far ahead of the newest packet read can only be one a backward seek left
 /// behind; the demuxer reads it again on its way forward, so it is retired first.
 const STALE_AHEAD_MS: i64 = 5_000;
@@ -70,6 +81,29 @@ struct AuthoredTrack {
     /// is pure white ([`super::ass_ink::takes_colour`]). Read once here, from the file's bytes (the held
     /// header reads false under a colour that already took them), so a per-frame poll never parses.
     takes_colour: bool,
+    queued: Queue,
+    /// The start of the newest packet the demuxer delivered, one the window already held included:
+    /// what lies well past it is still to be read again ([`retire_to_fit`]).
+    read_to_ms: i64,
+}
+
+/// The packets of an authored track that its published `Source` does not hold yet, in arrival order.
+/// They are in `Store::seen` already, and count as received everywhere a source changes hands
+/// (a seek, a reopen).
+#[derive(Clone, Default)]
+struct Queue {
+    events: Vec<Event>,
+    bytes: usize,
+    /// The lowest prune floor any of them arrived with.
+    floor_ms: i64,
+}
+
+impl Queue {
+    fn push(&mut self, event: Event, floor_ms: i64) {
+        self.floor_ms = if self.events.is_empty() { floor_ms } else { self.floor_ms.min(floor_ms) };
+        self.bytes += event.payload.len();
+        self.events.push(event);
+    }
 }
 
 /// A cue as the text track received it, converted: the ASS packet it became and the ReadOrder in it.
@@ -246,7 +280,7 @@ impl Store {
     /// for other picks is restyled here, lazily and once: the header is re-synthesized and the
     /// revision bumped (the id stays, so the screen's clock and the held frame are not reset); the
     /// engine swaps the track in place (plan §2.5). A track nobody selects is never restyled.
-    fn selected_styled(&mut self, track: i32, style: TextStyle) -> Option<Arc<Source>> {
+    fn restyled(&mut self, track: i32, style: TextStyle) -> Option<Arc<Source>> {
         if self.awaiting_reopen {
             return None;
         }
@@ -360,6 +394,7 @@ impl Store {
         // a text track its raw cues (the view is derived from them, so the view alone cannot
         // rebuild the dedup index and its ReadOrders).
         let (previous, mut previous_text) = if same_file {
+            self.publish_all();
             (std::mem::take(&mut self.tracks), std::mem::take(&mut self.text))
         } else {
             (BTreeMap::new(), BTreeMap::new())
@@ -394,7 +429,7 @@ impl Store {
                     let file: Arc<[u8]> = header.into();
                     let held = super::ass_ink::recolour(&file, style.tone).map_or_else(|| file.clone(), Arc::from);
                     let takes_colour = super::ass_ink::takes_colour(&file);
-                    self.authored.insert(track, AuthoredTrack { file, tone: style.tone, takes_colour });
+                    self.authored.insert(track, AuthoredTrack { file, tone: style.tone, takes_colour, queued: Queue::default(), read_to_ms: 0 });
                     (Origin::Authored, held, events)
                 }
                 TrackHeader::Text(dialect) => {
@@ -427,6 +462,9 @@ impl Store {
         self.generation
     }
 
+    /// One packet of an authored track. It joins the track's queue; the queue is published when it is
+    /// full, when the playhead nears one of its events ([`Store::selected_at`]) and before the source
+    /// changes hands.
     fn push(&mut self, generation: u64, track: i32, event: Event, floor_ms: i64) {
         if generation != self.generation
             || event.payload.len() > MAX_PACKET_BYTES
@@ -435,42 +473,49 @@ impl Store {
             return;
         }
         // A text track's events are the view of its raw cues; only `push_text` writes them.
-        if self.text.contains_key(&track) {
-            return;
-        }
-        let Some(old) = self.tracks.get(&track) else {
+        let Some(authored) = self.authored.get_mut(&track) else {
             return;
         };
-        let Content::Embedded {
-            header,
-            events,
-            fonts,
-        } = &old.content
-        else {
-            return;
-        };
-        // Copies only small event descriptors and Arc handles. Font/script/payload bytes stay
-        // shared, and the render worker never holds this store lock during native work.
-        // The copy is bounded by the window (`MAX_EVENTS`); the dedup lookup is O(1).
-        let seen = self.seen.entry(track).or_default();
-        if seen.contains(&event) {
+        authored.read_to_ms = event.start_ms;
+        if !self.seen.entry(track).or_default().insert(event.clone()) {
             return; // reread after a backward seek: preserve one source event and its budget
         }
         self.revision = self.revision.wrapping_add(1);
-        let mut kept: Vec<Event> = Vec::with_capacity(events.len() + 1);
+        authored.queued.push(event, floor_ms);
+        let (count, bytes) = (authored.queued.events.len(), authored.queued.bytes);
+        if count >= QUEUED_EVENTS || bytes >= self.event_budget(track) / QUEUED_BYTES_SHARE {
+            self.publish(track);
+        }
+    }
+
+    /// Move an authored track's queued packets into its `Source`, and retire what no longer fits.
+    /// `revision` stays: the packets changed it when they were queued.
+    fn publish(&mut self, track: i32) {
+        let Some(authored) = self.authored.get_mut(&track) else { return };
+        let queued = std::mem::take(&mut authored.queued);
+        if queued.events.is_empty() {
+            return;
+        }
+        let frontier = authored.read_to_ms;
+        let budget = self.event_budget(track);
+        let (Some(old), Some(seen)) = (self.tracks.get(&track), self.seen.get_mut(&track)) else {
+            return;
+        };
+        let Content::Embedded { header, events, fonts } = &old.content else { return };
+        // Copies only small event descriptors and Arc handles. Font/script/payload bytes stay
+        // shared, and the render worker never holds this store lock during native work.
+        // The copy is bounded by the window (`MAX_EVENTS`) and the queue.
+        let mut kept: Vec<Event> = Vec::with_capacity(events.len() + queued.events.len());
         for e in events.iter() {
-            if e.start_ms.saturating_add(e.duration_ms) >= floor_ms {
+            if e.start_ms.saturating_add(e.duration_ms) >= queued.floor_ms {
                 kept.push(e.clone());
             } else {
                 seen.remove(e);
             }
         }
-        let frontier = event.start_ms;
-        seen.insert(event.clone());
-        kept.push(event);
+        kept.extend(queued.events);
         // Dense karaoke can carry many events at one timestamp. Bound BYTES as well as count.
         // Each individual native source also fits the renderer's 8 MiB script bound.
-        let budget = self.event_budget(track, header.len());
         let items: Vec<(i64, i64, usize)> = kept
             .iter()
             .map(|e| (e.start_ms, e.start_ms.saturating_add(e.duration_ms), e.payload.len()))
@@ -478,7 +523,6 @@ impl Store {
         let retire = retire_to_fit(&items, frontier, budget);
         if retire.contains(&true) {
             // Surviving events keep their arrival order.
-            let seen = self.seen.entry(track).or_default();
             let mut i = 0;
             kept.retain(|e| {
                 let drop = retire[i];
@@ -489,23 +533,48 @@ impl Store {
                 !drop
             });
         }
-        let events = kept;
         let source = Source {
             id: old.id,
             revision: old.revision.wrapping_add(1),
             origin: old.origin,
             content: Content::Embedded {
                 header: header.clone(),
-                events: events.into(),
+                events: kept.into(),
                 fonts: fonts.clone(),
             },
         };
         self.tracks.insert(track, Arc::new(source));
     }
 
+    fn publish_all(&mut self) {
+        let tracks: Vec<i32> = self.authored.keys().copied().collect();
+        for track in tracks {
+            self.publish(track);
+        }
+    }
+
+    /// [`Store::selected_styled`] for a playhead: a queue with nothing due near `playhead_ms` waits.
+    fn selected_at(&mut self, track: i32, style: TextStyle, playhead_ms: i64) -> Option<Arc<Source>> {
+        let due = playhead_ms.saturating_add(DUE_AHEAD_MS);
+        if self.authored.get(&track).is_some_and(|a| a.queued.events.iter().any(|e| e.start_ms <= due)) {
+            self.publish(track);
+        }
+        self.restyled(track, style)
+    }
+
+    /// The source of `track` with every packet received, for the viewer's picks `style`.
+    fn selected_styled(&mut self, track: i32, style: TextStyle) -> Option<Arc<Source>> {
+        self.publish(track);
+        self.restyled(track, style)
+    }
+
     /// The bytes of events a track may hold: the selected track gets the whole script's worth, the
     /// others share one pool.
-    fn event_budget(&self, track: i32, header_len: usize) -> usize {
+    fn event_budget(&self, track: i32) -> usize {
+        let header_len = self.tracks.get(&track).map_or(0, |source| match &source.content {
+            Content::Embedded { header, .. } => header.len(),
+            Content::Script { .. } => 0,
+        });
         let cap = MAX_EVENT_BYTES.saturating_sub(header_len);
         if self.selected_track == Some(track) {
             cap
@@ -583,7 +652,7 @@ impl Store {
         let pruned = held.raw.len() != before_prune;
         let held_before = held.raw.len();
         held.raw.insert(key, RawCue { readorder, align: converted.align, payload });
-        let budget = self.event_budget(track, header.len());
+        let budget = self.event_budget(track);
         let held = self.text.get_mut(&track)?;
         let items: Vec<(i64, i64, usize)> =
             held.raw.iter().map(|((start, end, _), cue)| (*start, *end, cue.payload.len())).collect();
@@ -614,6 +683,7 @@ impl Store {
         if generation != self.generation {
             return;
         }
+        self.publish_all();
         self.revision = self.revision.wrapping_add(1);
         for source in self.tracks.values_mut() {
             let Content::Embedded {
@@ -753,6 +823,12 @@ pub fn font_snapshot() -> (u64, Arc<[Font]>) {
 pub fn selected(track: i32) -> Option<Arc<Source>> {
     let style = TextStyle::current();
     store().selected_styled(track, style)
+}
+
+/// What the frame at `playhead_ms` is drawn from. Packets still far ahead of it may be held back.
+pub fn selected_at(track: i32, playhead_ms: i64) -> Option<Arc<Source>> {
+    let style = TextStyle::current();
+    store().selected_at(track, style, playhead_ms)
 }
 
 /// Can the viewer's colour pick reach embedded track `track` ([`Store::takes_colour`])? `None` while the
@@ -992,10 +1068,7 @@ mod tests {
         // A backward seek can reread a packet we already retained. It is one event, not
         // another cache entry consuming the source budget on every rewind.
         s.push(generation, 0, sign, 0);
-        let Content::Embedded { events, .. } = &s.tracks[&0].content else {
-            panic!()
-        };
-        assert_eq!(events.len(), 1);
+        assert_eq!(embedded(&mut s, 0).len(), 1);
     }
 
     #[test]
@@ -1008,11 +1081,8 @@ mod tests {
             super::super::subtitle_floor_for(90_000_000_000, true, 10_000_000_000) / 1_000_000;
         s.push(generation, 0, event("first new cue", 10_000), floor_ms);
         s.push(generation, 0, event("next new cue", 12_000), floor_ms);
-        let Content::Embedded { events, .. } = &s.tracks[&0].content else {
-            panic!()
-        };
         assert_eq!(
-            events.len(),
+            embedded(&mut s, 0).len(),
             2,
             "the old clock must not evict freshly read seek cues"
         );
@@ -1051,8 +1121,7 @@ mod tests {
         assert_ne!(old_id, s.tracks[&0].id);
         s.push(old_generation, 0, event("stale producer", 1000), 0);
         s.push(generation, 0, cue.clone(), 0); // a reread still deduplicates
-        let Content::Embedded { events, .. } = &s.tracks[&0].content else { panic!() };
-        assert_eq!(events.as_ref(), &[cue]);
+        assert_eq!(embedded(&mut s, 0), [cue]);
     }
 
     #[test]
@@ -1101,6 +1170,7 @@ mod tests {
         let dialogue = r"1,0,Default,,0,0,0,,{\k20}dialogue";
         s.push(g, 0, event(sign, 1000), 0);
         s.push(g, 0, event(dialogue, 1000), 0);
+        s.publish(0);
         let Content::Embedded { header, events, .. } = &s.tracks[&0].content else {
             panic!()
         };
@@ -1144,7 +1214,9 @@ mod tests {
         s.push(g, 0, event("stale", 2000), 0);
         assert!(s.tracks.is_empty());
     }
-    fn embedded(s: &Store, track: i32) -> Vec<Event> {
+    /// The events of `track` with every packet received.
+    fn embedded(s: &mut Store, track: i32) -> Vec<Event> {
+        s.publish(track);
         let Content::Embedded { events, .. } = &s.tracks[&track].content else { panic!() };
         events.to_vec()
     }
@@ -1260,14 +1332,13 @@ mod tests {
         let mut s = Store::new();
         let g = s.begin("fixture", vec![(0, TrackHeader::Authored(b"header".to_vec()))], vec![]);
         // A typeset-heavy file read past the window: the window holds the latest 8 192, and every
-        // event the file has to give is behind its first one. (A push copies and ranks the whole
-        // window, so reading further than this only repeats the same eviction at a quadratic cost;
-        // the 30 000 events this once read held the identical 8 192 latest at the seek.)
+        // event the file has to give is behind its first one. (Reading further than this only
+        // repeats the same eviction: the window holds the identical 8 192 latest at the seek.)
         let read = MAX_EVENTS as i64 + 300;
         for n in 0..read {
             s.push(g, 0, timed(n), 0);
         }
-        assert_eq!(embedded(&s, 0).len(), MAX_EVENTS, "the window is full");
+        assert_eq!(embedded(&mut s, 0).len(), MAX_EVENTS, "the window is full");
         // The viewer rewinds to event 100, more than `STALE_AHEAD_MS` behind everything the window
         // holds (the floor follows the rebased clock).
         s.seek(g);
@@ -1275,7 +1346,7 @@ mod tests {
         for n in 100..200 {
             s.push(g, 0, timed(n), floor_ms);
         }
-        let held = embedded(&s, 0);
+        let held = embedded(&mut s, 0);
         for n in 100..200 {
             assert!(held.contains(&timed(n)), "event {n} at the seek target was lost");
         }
@@ -1293,7 +1364,7 @@ mod tests {
         for n in 19_000..20_000 {
             s.push(g, 0, timed(n), 0);
         }
-        let held = embedded(&s, 0);
+        let held = embedded(&mut s, 0);
         let mut unique = held.clone();
         unique.sort_by_key(|e| e.start_ms);
         unique.dedup();
@@ -1317,11 +1388,117 @@ mod tests {
                 s.push(g, t, heavy(n), 0);
             }
         }
-        let bytes = |t| embedded(&s, t).iter().map(|e| e.payload.len()).sum::<usize>();
+        let mut bytes = |t| embedded(&mut s, t).iter().map(|e| e.payload.len()).sum::<usize>();
         assert!(bytes(2) <= MAX_EVENT_BYTES - 6, "selected track within the script bound");
         assert!(bytes(2) > 7 * 1024 * 1024, "the selected track gets the full budget");
         let others: usize = [0, 1, 3].iter().map(|&t| bytes(t)).sum();
         assert!(others <= 8 * 1024 * 1024, "unselected tracks share one pool");
+    }
+
+    /// A typeset opening delivers hundreds of packets a second on every track, on the demux thread,
+    /// which also reads the video. Publishing copies the track's whole window, so a burst must cost a few
+    /// publications and not one per packet.
+    #[test]
+    fn a_burst_of_packets_is_published_in_batches() {
+        let mut s = Store::new();
+        let headers = (0..2).map(|t| (t, TrackHeader::Authored(b"header".to_vec()))).collect();
+        let g = s.begin("fixture", headers, vec![]);
+        s.selected_track = Some(0);
+        for n in 0..2048 {
+            for track in 0..2 {
+                s.push(g, track, timed(n), 0);
+            }
+        }
+        for track in 0..2 {
+            let published = s.tracks[&track].revision;
+            assert!(published <= 16, "track {track}: 2048 packets copied its window {published} times");
+        }
+    }
+
+    /// Batching may only move the cost: the same packets leave the same events, in the same order,
+    /// whether they are published one at a time or as they fall into batches. What a batch prunes
+    /// later is only what already ended before the floor.
+    #[test]
+    fn batches_hold_the_same_events_as_publishing_every_packet() {
+        // the history the floor keeps is longer than the window's count (the count binds), then shorter
+        for history_ms in [62_000, 30_000] {
+            let headers = || vec![(0, TrackHeader::Authored(b"header".to_vec()))];
+            let (mut batched, mut single) = (Store::new(), Store::new());
+            let g = batched.begin("fixture", headers(), vec![]);
+            assert_eq!(single.begin("fixture", headers(), vec![]), g);
+            let mut floor_ms = 0;
+            for n in 0..MAX_EVENTS as i64 + 1000 {
+                // signs that outlive the lines around them
+                let duration_ms = if n % 50 == 0 { 20_000 } else { 400 + n % 7 };
+                let packet = Event { start_ms: n * 5, duration_ms, ..timed(n) };
+                floor_ms = n * 5 - history_ms;
+                batched.push(g, 0, packet.clone(), floor_ms);
+                single.push(g, 0, packet, floor_ms);
+                single.publish(0);
+            }
+            let held = embedded(&mut batched, 0);
+            assert_eq!(batched.seen[&0], held.iter().cloned().collect(), "the dedup index mirrors the held events");
+            assert_eq!(held.len() == MAX_EVENTS, history_ms == 62_000);
+            let kept = |events: Vec<Event>| -> Vec<Event> {
+                events.into_iter().filter(|e| e.start_ms + e.duration_ms >= floor_ms).collect()
+            };
+            assert!(kept(held) == kept(embedded(&mut single, 0)), "history of {history_ms} ms");
+        }
+    }
+
+    /// A held-back packet reaches the renderer before the playhead reaches it, and costs nothing until then.
+    #[test]
+    fn a_queued_event_is_published_when_the_playhead_nears_it() {
+        let mut s = Store::new();
+        let g = s.begin("fixture", vec![(0, TrackHeader::Authored(b"header".to_vec()))], vec![]);
+        s.push(g, 0, timed(10), 0);
+        s.push(g, 0, timed(11), 0);
+        let style = TextStyle::current();
+        let mut at = |playhead_ms| {
+            let source = s.selected_at(0, style, playhead_ms).unwrap();
+            let Content::Embedded { events, .. } = &source.content else { panic!() };
+            (source.revision, events.len())
+        };
+        assert_eq!(at(10_000 - DUE_AHEAD_MS - 1), (0, 0), "nothing is due yet");
+        assert_eq!(at(10_000 - DUE_AHEAD_MS), (1, 2), "one publication brings the whole queue");
+        assert_eq!(at(10_000), (1, 2), "and nothing is left to publish");
+    }
+
+    /// A rewind rereads packets the window still holds, which join no queue. What it keeps must still be
+    /// judged from how far the demuxer has read: the events behind it are not coming again.
+    #[test]
+    fn rereading_the_window_keeps_the_events_the_demuxer_has_passed_again() {
+        let mut s = Store::new();
+        let g = s.begin("fixture", vec![(0, TrackHeader::Authored(b"header".to_vec()))], vec![]);
+        let window: Vec<Event> = (0..MAX_EVENTS as i64)
+            .map(|n| Event { start_ms: 100_000 + n * 12, duration_ms: 400, ..timed(n) })
+            .collect();
+        window.iter().for_each(|e| s.push(g, 0, e.clone(), 0));
+        s.publish_all();
+        s.seek(g);
+        let earlier = (0..QUEUED_EVENTS as i64 - 56).map(|n| Event { start_ms: 90_000 + n * 10, duration_ms: 400, ..timed(1_000_000 + n) });
+        earlier.for_each(|e| s.push(g, 0, e, 0));
+        window.iter().for_each(|e| s.push(g, 0, e.clone(), 0));
+        let held = embedded(&mut s, 0);
+        assert_eq!(held.len(), MAX_EVENTS);
+        assert!(held.contains(window.last().unwrap()), "the last event was read twice and is not read again");
+    }
+
+    /// Matroska does not resend a line that started before a seek's target, and a reopen of the same
+    /// file resumes at a video cue, so it may not resend one either: a queued packet is a received one.
+    #[test]
+    fn queued_packets_survive_a_seek_and_a_reopen_of_the_same_file() {
+        let headers = || vec![(0, TrackHeader::Authored(b"header".to_vec()))];
+        let mut s = Store::new();
+        let g = s.begin("fixture", headers(), vec![]);
+        s.push(g, 0, timed(50), 0);
+        s.seek(g);
+        s.push(g, 0, timed(51), 0);
+        s.begin("fixture", headers(), vec![]);
+        assert_eq!(embedded(&mut s, 0), [timed(50), timed(51)]);
+        s.push(s.generation, 0, timed(52), 0);
+        s.begin("another file", headers(), vec![]);
+        assert!(embedded(&mut s, 0).is_empty(), "another file inherits nothing");
     }
 
     #[test]

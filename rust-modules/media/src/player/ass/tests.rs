@@ -101,19 +101,47 @@ fn window_retirement_keeps_native_fonts_and_retained_overlapping_events() {
     let ended = event(1, 0, 1000);
     let old = source(vec![long.clone(), ended, event(2, 2000, 3000)]);
     let new = source(vec![long, event(2, 2000, 3000), event(3, 6000, 2000)]);
-    assert_eq!(append_from(&old, &new), Some(2));
+    assert_eq!(append_from(&old, &new, 0), Some(2));
+}
+
+/// Typesetting ends hundreds of lines on one timestamp, and the store's window retires the
+/// earliest-ending line by line, so it can keep some of a group and retire the rest. The renderer
+/// prunes strictly before the deadline and still holds what was retired at it, which shows nowhere once
+/// the playhead is there: an append, not a reload of the whole track, which would also throw away
+/// every frame planned ahead.
+#[test]
+fn a_window_cut_inside_lines_that_end_together_is_still_an_append() {
+    let group: Vec<_> = (0..4).map(|id| event(id, 0, 1000)).collect();
+    let later = event(4, 500, 2000);
+    let added = event(5, 3000, 1000);
+    let old = source([group.clone(), vec![later.clone()]].concat());
+    let new = source(vec![group[2].clone(), group[3].clone(), later.clone(), added.clone()]);
+    assert_eq!(append_from(&old, &new, 1000), Some(3), "two of the four are retired, one event is added");
+    assert_eq!(earliest_change_ms(&old, &new, 1000), added.start_ms, "frames before the added event stay right");
+
+    // The retired ones are still on screen: a renderer that never held them would not draw them.
+    assert_eq!(append_from(&old, &new, 999), None);
+    assert_eq!(earliest_change_ms(&old, &new, 999), i64::MIN);
+
+    // An event that would still be on screen after the deadline is not an expiry.
+    let lost = source(vec![group[2].clone(), group[3].clone(), added]);
+    assert_eq!(append_from(&old, &lost, 1000), None);
+
+    // In a text track a cue missing at the deadline was replaced by the newer one, not retired.
+    let text = |events| Source { origin: Origin::Text(Default::default()), ..source(events) };
+    assert_eq!(append_from(&text(vec![event(0, 0, 1000)]), &text(vec![event(1, 0, 1000)]), 1000), None);
 }
 
 #[test]
 fn append_preserves_readorder_but_replacement_cannot_append() {
     let old = source(vec![event(0, 0, 1000)]);
     let new = source(vec![event(0, 0, 1000), event(1, 0, 1000)]);
-    assert_eq!(append_from(&old, &new), Some(1));
+    assert_eq!(append_from(&old, &new, 0), Some(1));
     let replacement = source(vec![event(2, 0, 1000)]);
-    assert_eq!(append_from(&old, &replacement), None);
+    assert_eq!(append_from(&old, &replacement, 0), None);
     let mut seek = new;
     seek.id = 2;
-    assert_eq!(append_from(&old, &seek), None);
+    assert_eq!(append_from(&old, &seek, 0), None);
 }
 
 #[test]
@@ -555,6 +583,40 @@ fn native_cjk_line_in_an_unknown_family_style_still_renders() {
         korean.rects, chinese.rects,
         "distinct glyphs, not identical missing-glyph boxes"
     );
+}
+
+/// The store's window can be cut inside a group of events that end together. The renderer takes that as
+/// an append: no reload, the retired sign stays up until its own end, and it is gone after it.
+#[test]
+#[ignore = "requires the pinned native host libass artifact and packaged fonts"]
+fn native_a_window_cut_inside_a_group_keeps_the_picture_without_a_reload() {
+    let script = script("");
+    let Content::Script { bytes: header, .. } = &script.content else { panic!() };
+    let sign = |id: u32, start_ms, duration_ms, x: i32| Event {
+        start_ms,
+        duration_ms,
+        payload: format!("{id},0,Default,,0,0,0,,{{\\an7\\pos({x},20)\\p1}}m 0 0 l 20 0 20 20 0 20").into_bytes().into(),
+    };
+    let track = |revision, events: Vec<Event>| {
+        Arc::new(Source {
+            id: 1,
+            revision,
+            origin: Origin::Authored,
+            content: Content::Embedded { header: header.clone(), events: events.into(), fonts: Arc::from([]) },
+        })
+    };
+    let (retired, kept) = (sign(0, 0, 1000, 20), sign(1, 0, 1000, 80));
+    let (later, added) = (sign(2, 0, 2000, 140), sign(3, 1500, 1000, 200));
+    let mut engine = Engine::default();
+    let shown = |frame: &Frame| [25, 85, 145, 205].map(|x| pixel(frame, x, 25)[3] == 255);
+    let before = render(&mut engine, &track(1, vec![retired, kept.clone(), later.clone()]), 500);
+    assert_eq!(shown(&before), [true, true, true, false]);
+    let cut = track(2, vec![kept, later.clone(), added.clone()]);
+    assert_eq!(shown(&render(&mut engine, &cut, 1600)), [false, false, true, true]);
+    assert!(!engine.resynced, "the track was appended to, not reloaded");
+    let pruned = track(3, vec![later, added]);
+    assert_eq!(shown(&render(&mut engine, &pruned, 1700)), [false, false, true, true]);
+    assert!(!engine.resynced);
 }
 
 /// The TV stress fixture regressed from 60 to 52 UI FPS when distant captions

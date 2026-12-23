@@ -725,13 +725,13 @@ pub(super) fn validate(source: &Source) -> Result<(), Fault> {
     Ok(())
 }
 
-/// The earliest playhead whose picture the move from `old` to `new` can change: the first start
-/// among the events `new` adds, `i64::MAX` when it adds none (expiry alone changes no picture
-/// ahead of the playhead), and `i64::MIN` for a move the renderer cannot take as an append, which
-/// can change any picture. An appended event is drawn from its own start on, so every frame for an
+/// The earliest playhead whose picture the move from `old` to `new` can change, asked at the playhead
+/// `now_ms`: the first start among the events `new` adds, `i64::MAX` when it adds none (expiry alone
+/// changes no picture ahead of the playhead), and `i64::MIN` for a move the renderer cannot take as
+/// an append, which can change any picture. An appended event is drawn from its own start on, so every frame for an
 /// earlier playhead stays right.
-fn earliest_change_ms(old: &Source, new: &Source) -> i64 {
-    match (append_from(old, new), &new.content) {
+fn earliest_change_ms(old: &Source, new: &Source, now_ms: i64) -> i64 {
+    match (append_from(old, new, now_ms), &new.content) {
         (Some(first), Content::Embedded { events, .. }) => {
             events.get(first..).and_then(|added| added.iter().map(|e| e.start_ms).min()).unwrap_or(i64::MAX)
         }
@@ -741,7 +741,13 @@ fn earliest_change_ms(old: &Source, new: &Source) -> i64 {
 
 /// Pruning expired events and appending preserves libass's parsed events, font
 /// caches and ReadOrder set, including a long event spanning many short ones.
-fn append_from(old: &Source, new: &Source) -> Option<usize> {
+///
+/// The renderer prunes strictly before the deadline. When the window was cut inside a group of
+/// authored events that end together, it still holds the retired ones until the next prune. That
+/// shows nowhere once `now_ms`, the playhead drawn, is at that end; before it, a renderer opened
+/// later would lack them, so the cut is no append. A text track's event is a view that a newer cue
+/// can replace at the same end, so there it is a real removal.
+fn append_from(old: &Source, new: &Source, now_ms: i64) -> Option<usize> {
     if old.id != new.id {
         return None;
     }
@@ -762,13 +768,19 @@ fn append_from(old: &Source, new: &Source) -> Option<usize> {
                 return Some(oe.len());
             }
             let deadline = prune_deadline(ne);
-            let retained: Vec<_> = oe
-                .iter()
-                .filter(|e| e.start_ms.saturating_add(e.duration_ms) >= deadline)
-                .collect();
-            (retained.len() <= ne.len()
-                && retained.iter().zip(ne.iter()).all(|(old, new)| *old == new))
-            .then_some(retained.len())
+            let (mut retained, mut cut, mut survivor) = (0, false, false);
+            for event in oe.iter() {
+                let end = event.start_ms.saturating_add(event.duration_ms);
+                if ne.get(retained) == Some(event) {
+                    retained += 1;
+                    survivor |= end == deadline;
+                } else if end > deadline {
+                    return None;
+                } else {
+                    cut |= end == deadline;
+                }
+            }
+            (!cut || (survivor && deadline <= now_ms && !old.origin.is_text())).then_some(retained)
         }
         _ => None,
     }
@@ -1024,7 +1036,7 @@ impl Engine {
                 let append = self
                     .source
                     .as_ref()
-                    .and_then(|old| append_from(old, &request.source));
+                    .and_then(|old| append_from(old, &request.source, request.now_ms));
                 let result = if let (Some(from), Some(native)) = (append, self.native.as_mut()) {
                     let Content::Embedded { events, .. } = &request.source.content else {
                         unreachable!()

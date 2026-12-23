@@ -323,7 +323,7 @@
    "test": "plxnative_modules::app::bridge::home_retention_tests::home_worker_results_cross_the_addressed_dispatcher_ingest_once"
   }
  ],
- "generated": "2026-12-23T03:39:18Z",
+ "generated": "2026-12-23T03:43:06Z",
  "metrics": [
   {
    "change30_pct": 41.4,
@@ -368,18 +368,18 @@
    "unit": "s"
   },
   {
-   "change30_pct": 16.8,
-   "change7_pct": 7.6,
+   "change30_pct": 16.9,
+   "change7_pct": 7.7,
    "d30": 411,
-   "delta30": 69,
-   "delta7": 34,
+   "delta30": 69.5,
+   "delta7": 34.5,
    "group": "ci",
    "id": "push_wait",
    "kind": "wait",
    "label": "Wait after merge",
-   "n_now": 37,
+   "n_now": 36,
    "n_prev": 23,
-   "now": 480,
+   "now": 480.5,
    "prev7": 446,
    "shown": true,
    "state": "flat",

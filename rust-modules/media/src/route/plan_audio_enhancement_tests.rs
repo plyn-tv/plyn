@@ -533,6 +533,24 @@ fn cold_start_keeps_intended_audio_and_draws_the_subtitle() {
     plx_plex::plex::reset_servers_for_test();
 }
 
+/// The same start with its selection PUT refused: PMS would carry whatever it still holds, so the remux
+/// is asked for without a track and the side reader draws the right one from the Part.
+#[test]
+#[cfg(feature = "devtriggers")]
+fn cold_start_whose_selection_put_failed_asks_for_no_carried_track() {
+    let mut ps = PlaybackSession::IDLE;
+    let _g = fresh_registry(&mut ps);
+    let r = resolve_with_parts(&mut ps, MDE_DIRECTPLAY, EnhMode::Honor("ac3"), 0, PartAnswer::RefuseSelection, MKV, "truehd",
+        |sid| truehd_with_ac3_sibling_and_embedded_sub(sid, 7_400),
+        |_, _| {});
+    assert!(r.plan.contract.remux, "{}", r.plan.url);
+    assert_eq!(r.plan.sub_render_ordinal, Some(0), "the app still draws the track");
+    assert_eq!(query_param(&r.plan.url, "subtitles"), Some("none"), "{}", r.plan.url);
+    assert_eq!(query_param(&r.plan.url, "subtitleStreamID"), Some("0"), "{}", r.plan.url);
+    assert_eq!(selection_subtitles(&r.requests), vec!["9"], "fixture: the PUT was sent: {:?}", r.requests);
+    plx_plex::plex::reset_servers_for_test();
+}
+
 /// The same film over the bound (or unmeasured) is today's behaviour: the stand-in direct-plays and
 /// the app draws the subtitle on it.
 /// The cold re-resolve re-asks the admission the live route asked: an embedded track the app was

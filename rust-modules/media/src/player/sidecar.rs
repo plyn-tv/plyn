@@ -127,6 +127,8 @@ struct TextHold {
 
 struct State {
     want: Option<Selection>,
+    /// The selection the newest [`deselect`] dropped, for [`reselect`].
+    dropped: Option<Selection>,
     generation: u64,
     pending: Option<(u64, Selection)>,
     running: bool,
@@ -137,6 +139,7 @@ struct State {
 
 static STATE: Mutex<State> = Mutex::new(State {
     want: None,
+    dropped: None,
     generation: 0,
     pending: None,
     running: false,
@@ -242,8 +245,26 @@ pub fn deselect() {
     let mut st = state();
     st.generation = st.generation.wrapping_add(1);
     st.pending = None;
-    st.want = None;
+    if let Some(dropped) = st.want.take() {
+        st.dropped = Some(dropped);
+    }
     st.failed = None;
+}
+
+/// Draw the sidecar `stream_id` of `server` again after a pick that dropped it was refused. Nothing
+/// when it is still selected, or is not the one [`deselect`] dropped last. MAIN THREAD.
+pub fn reselect(server: plx_plex::plex::ServerId, stream_id: i64) {
+    let is_it = |s: &Selection| s.server == server && s.stream_id == stream_id;
+    let dropped = {
+        let st = state();
+        if st.want.as_ref().is_some_and(is_it) {
+            return;
+        }
+        st.dropped.clone().filter(is_it)
+    };
+    if let Some(Selection { server, stream_id, key, codec }) = dropped {
+        select(server, stream_id, key, codec);
+    }
 }
 
 /// Is a sidecar the selected subtitle? True from the pick, before its file has arrived — the
@@ -314,6 +335,7 @@ pub fn reset() {
     st.generation = st.generation.wrapping_add(1);
     st.pending = None;
     st.want = None;
+    st.dropped = None;
     st.loaded = None;
     st.failed = None;
 }

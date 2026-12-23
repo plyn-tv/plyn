@@ -36,7 +36,7 @@
 
 use crate::shared::FEED_SHARED;
 use plx_playback_contract::subtitle::{Anchor, SIDE_READER_CLOCK_ONLY};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -157,9 +157,8 @@ struct Running {
 
 static RUNNING: Mutex<Option<Running>> = Mutex::new(None);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
-/// The started reader ended because the remux carries its track: it holds the selection until it is
-/// stopped, but reads nothing.
-static CARRIED: AtomicBool = AtomicBool::new(false);
+/// The track the newest started reader was asked for ([`SIDE_READER_CLOCK_ONLY`] = none).
+static ORDINAL: AtomicI32 = AtomicI32::new(SIDE_READER_CLOCK_ONLY);
 /// The reader's give-ups, counted, and the count a stop has voided: `FAILED` as a level could be
 /// cleared by a stop, which the player's counted edge cannot do, so the count it reads is
 /// [`failures`] (the raises no stop has voided).
@@ -202,11 +201,19 @@ pub fn exact_delta_ns() -> Option<i64> {
     Some(EXACT_DELTA_NS.load(Ordering::Acquire)).filter(|d| *d != NO_EXACT)
 }
 
-/// Is a reader reading the Part? Not one whose track the remux carries: a stream that dies then did
-/// not die beside a second read (`route::adopt_remux_side_reader_transport_failure`). The draw gate (`route::subtitles_burned`) reads this only for the dev
-/// trigger's run, where no subtitle is selected in the route to give the presenter anything to say.
+/// Does the remux itself carry the film's track `ordinal`? The main demuxer's word
+/// (`FEED_SHARED.carried_sub_ordinal`), so it holds from the moment the stream is inspected, before
+/// a reader waiting for the first keyframe has looked.
+fn carried(ordinal: i32) -> bool {
+    ordinal != SIDE_READER_CLOCK_ONLY && FEED_SHARED.carried_sub_ordinal.load(Ordering::Acquire) == ordinal
+}
+
+/// Is a reader there to read the Part? Not one whose track the remux carries: a stream that dies then
+/// did not die beside a second read (`route::adopt_remux_side_reader_transport_failure`). The draw gate
+/// (`route::subtitles_burned`) reads this only for the dev trigger's run, where no subtitle is selected
+/// in the route to give the presenter anything to say.
 pub fn active() -> bool {
-    ACTIVE.load(Ordering::Acquire) && !CARRIED.load(Ordering::Acquire)
+    ACTIVE.load(Ordering::Acquire) && !carried(ORDINAL.load(Ordering::Acquire))
 }
 
 /// Test-only: publish the reader's running bit without a thread. The pump samples [`active`]
@@ -253,7 +260,6 @@ pub fn start(spec: Spec, job: &'static dyn SideReaderJobPort) -> bool {
 fn start_locked(spec: Spec, job: &'static dyn SideReaderJobPort) -> bool {
     cue_span().start(&spec.url, spec.ordinal);
     void_failures();
-    CARRIED.store(false, Ordering::Release);
     let stop_handle = SideStop::new();
     let prev_selection = job.desired_sub_idx();
     let clock_only = spec.ordinal == SIDE_READER_CLOCK_ONLY;
@@ -271,6 +277,7 @@ fn start_locked(spec: Spec, job: &'static dyn SideReaderJobPort) -> bool {
         }
         return false;
     };
+    ORDINAL.store(ordinal, Ordering::Release);
     ACTIVE.store(true, Ordering::Release);
     *running() = Some(Running { stop: stop_handle, thread: handle.thread().clone(), handle, ordinal, prev_selection, job });
     true
@@ -306,7 +313,6 @@ fn stop_locked(reason: &str, keep_anchor: bool) -> Option<i64> {
     r.thread.unpark(); // a reader parked on pacing or the anchor wait
     plx_base::task::join("subside", r.handle);
     ACTIVE.store(false, Ordering::Release);
-    CARRIED.store(false, Ordering::Release);
     // A failure the stopped reader raised and nobody has polled yet belongs to it, not to the
     // reader (or the sidecar) that replaces it.
     void_failures();
@@ -456,8 +462,7 @@ fn run(spec: Spec, stop: Arc<SideStop>, job: &dyn SideReaderJobPort) {
     // The anchor first: the heavy reads (the Part's own bytes) wait for the remux to have started.
     let Some(anchor) = wait_for_anchor(&stop) else { return };
     // The remux carries this very track: the main demuxer pushes its cues.
-    if !clock_only && FEED_SHARED.carried_sub_ordinal.load(Ordering::Acquire) == spec.ordinal {
-        CARRIED.store(true, Ordering::Release);
+    if carried(spec.ordinal) {
         plx_base::eventlog::log("subside: not needed, the remux carries the track");
         return;
     }
@@ -539,7 +544,6 @@ mod tests {
         counted != 0 && TAKEN.swap(counted, Ordering::AcqRel) != counted
     }
     use plx_playback_contract::subtitle::CaptionRetention;
-    use std::sync::atomic::AtomicI32;
 
     #[test]
     fn a_reopen_reads_back_only_as_far_as_the_longest_cue_seen() {
@@ -687,7 +691,6 @@ mod tests {
             };
             FEED_SHARED.carried_sub_ordinal.store(2, Ordering::Release);
             assert_eq!(read_at(2), -1, "nothing was read");
-            CARRIED.store(false, Ordering::Release);
             assert_ne!(read_at(1), -1, "another track is not in the remux");
             *FEED_SHARED.side_anchor.lock().unwrap() = Some(Anchor::of(0, &[1, 2, 3]));
             assert!(start(Spec { ordinal: 2, ..spec(1) }, &JOB));
@@ -696,6 +699,25 @@ mod tests {
             assert!(!take_failure());
             assert_eq!(JOB.desired_sub_idx(), 2, "the carried track is the one drawn");
             stop("test-carried-track");
+            FEED_SHARED.carried_sub_ordinal.store(-1, Ordering::Release);
+            cue_span().start("", -1);
+        });
+    }
+    /// The stream can die between the demuxer's finding (the remux carries the track) and the first
+    /// keyframe, while the reader still waits for the anchor: it is not reading the Part then either.
+    #[test]
+    fn a_reader_waiting_for_the_anchor_is_not_active_once_the_remux_carries_its_track() {
+        let _g = plx_base::testlock::serial();
+        plx_base::eventlog::with_private_log(|| {
+            FEED_SHARED.carried_sub_ordinal.store(-1, Ordering::Release);
+            *FEED_SHARED.side_anchor.lock().unwrap() = None;
+            assert!(start(Spec { ordinal: 2, ..spec(1) }, &JOB));
+            assert!(active(), "nothing is known of the stream yet");
+            FEED_SHARED.carried_sub_ordinal.store(1, Ordering::Release);
+            assert!(active(), "another track is not this reader's");
+            FEED_SHARED.carried_sub_ordinal.store(2, Ordering::Release);
+            assert!(!active(), "the demuxer's word is enough, without the reader's own check");
+            stop("test-carried-before-anchor");
             FEED_SHARED.carried_sub_ordinal.store(-1, Ordering::Release);
             cue_span().start("", -1);
         });

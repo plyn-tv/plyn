@@ -3862,7 +3862,14 @@ pub fn finish_route_action(ps: &mut PlaybackSession, action: &ClaimedRouteAction
     let restore = control.applied_projection.clone();
     drop(control);
     if let Some(applied) = restore {
+        // The pick moved the renderer at its commit, before the server had answered. A subtitle picked
+        // in place while the claim flew is the newer word and keeps the renderer.
+        let picked = ps.cur_sub_sid;
+        let claims_own = action.claim_snapshot.as_ref().map_or(true, |s| s.projection.subtitle_sid == picked);
         install_route_projection(ps, &applied);
+        if claims_own && ps.cur_sub_sid != picked {
+            draw_restored_subtitle(ps);
+        }
     }
     // Refused or cancelled: the picks this claim carried are not the viewer's choice any more than
     // the route is, and nothing of them was written.
@@ -3872,6 +3879,18 @@ pub fn finish_route_action(ps: &mut PlaybackSession, action: &ClaimedRouteAction
         control.phase = ControlPhase::Stable;
     }
     true
+}
+
+/// Point the client's renderers at the session's subtitle after a refused pick had moved them: the
+/// kept stream carries only the earlier track, so the refused one would draw nothing.
+fn draw_restored_subtitle(ps: &PlaybackSession) {
+    if ps.cur_sub_sidecar {
+        crate::player::request_subtitle(-1);
+        crate::player::sidecar::reselect(cur_sid(ps), ps.cur_sub_sid);
+    } else {
+        crate::player::request_subtitle(ps.cur_sub_ordinal);
+        crate::player::sidecar::deselect();
+    }
 }
 
 /// Return the pending route-start transaction while the reducer is between preparation and a
@@ -6509,7 +6528,7 @@ pub(super) fn run_auto_hls(
         },
         AutoHlsRoute::Encode { inputs, contract } => {
             puts.note(select_streams_for_encode(off, inputs));
-            request_retranscode(off, inputs, *contract)
+            request_retranscode(off, inputs, puts, *contract)
                 .ok()
                 .map_or(AutoHlsOutcome::Refused, AutoHlsOutcome::Prepared)
         }
@@ -10606,7 +10625,8 @@ pub(super) struct RebasePlan {
     offset_secs: i64,
     audio_sid: i64,
     subtitle_sid: i64,
-    /// `subtitle_sid` is a track inside the film's own file ([`subtitle_is_embedded`]).
+    /// `subtitle_sid` is a track inside the film's own file ([`subtitle_is_embedded`]) and the server
+    /// holds it: a rebuild sends no selection PUT of its own.
     subtitle_embedded: bool,
     contract: plx_plex::plex::EncodeContract,
     /// The live HLS rung the route is on, when it is on one: the replacement keeps it.
@@ -10784,7 +10804,8 @@ pub(super) fn plan_rebase(
         offset_secs,
         audio_sid: cur_audio_sid(ps),
         subtitle_sid: cur_sub_sid(ps),
-        subtitle_embedded: subtitle_is_embedded(ps),
+        subtitle_embedded: subtitle_is_embedded(ps)
+            && ps.server_selection.is_some_and(|s| s.holds_subtitle(cur_part_id(ps), cur_sub_sid(ps))),
         contract: ps.cur_contract,
         hls_rung: live_hls.as_ref().map(|(_, hls)| hls.rung),
         route_start,
@@ -14623,6 +14644,7 @@ fn prepare_original_remux(
     let subtitle = plan.subtitle_sid;
     let candidate_audio_sid = candidate.audio.as_ref().map_or(0, |a| a.sid);
     puts.note(put_selection(off, plan.sid, plan.part_id, candidate_audio_sid, subtitle));
+    let embedded = plan.subtitle_embedded && puts.holds_subtitle(plan.part_id, subtitle);
     let spec_for = |audio, force_burn| {
         transcode_spec(
             &plan.caps,
@@ -14633,7 +14655,7 @@ fn prepare_original_remux(
             plx_plex::plex::TranscodeOffset::from_seconds(plan.offset_secs.max(0)),
             candidate_audio_sid,
             subtitle,
-            plan.subtitle_embedded,
+            embedded,
             enhanced_remux_contract(audio, force_burn),
         )
     };
@@ -14749,8 +14771,9 @@ fn retranscode_for(ps: &mut PlaybackSession, expected: &WorkerTicket, offset_sec
     let contract = plain_rebuild_precheck(ps, expected)?;
     let inputs = prepare_retranscode_inputs(ps, expected, offset_secs)?;
     let off = plx_base::task::OffFrame::for_test();
-    let _ = select_streams_for_encode(&off, &inputs);
-    match try_retranscode(&off, &inputs, contract) {
+    let mut puts = PutTrail::default();
+    puts.note(select_streams_for_encode(&off, &inputs));
+    match try_retranscode(&off, &inputs, &puts, contract) {
         RetranscodeWorkerOutcome::Applied(applied) => {
             install_retranscode_outcome(ps, &applied);
             stop_encoder_session(applied.client, applied.superseded);
@@ -15168,6 +15191,7 @@ pub(super) struct PreparedEncode {
 /// One `/decision` attempt, gated on `inputs.expected` throughout — the network body of a
 /// retranscode, run on a flight worker (`route::flight`) rather than the frame thread, less the
 /// selection PUT ([`select_streams_for_encode`]) and less the commit ([`commit_retranscode`]).
+/// `puts` is what that PUT, and any before it on this flight, left the server holding.
 /// Pure with respect
 /// to `PlaybackSession` (never sees one) and to the route: everything it needs is in
 /// `inputs`/`contract`, and everything it decides is returned rather than written. A refusal has
@@ -15175,6 +15199,7 @@ pub(super) struct PreparedEncode {
 pub(super) fn request_retranscode(
     off: &plx_base::task::OffFrame,
     inputs: &RetranscodeClaimInputs,
+    puts: &PutTrail,
     contract: plx_plex::plex::EncodeContract,
 ) -> Result<PreparedEncode, RetranscodeRefusal> {
     if !is_worker_ticket_current(&inputs.expected) {
@@ -15207,7 +15232,7 @@ pub(super) fn request_retranscode(
         },
         inputs.audio_sid,
         inputs.subtitle_sid,
-        inputs.subtitle_embedded,
+        inputs.subtitle_embedded && puts.holds_subtitle(inputs.part_id, inputs.subtitle_sid),
         contract,
     );
     if let Some(live) = &inputs.live {
@@ -15336,9 +15361,10 @@ pub(super) fn commit_retranscode(
 pub(super) fn try_retranscode(
     off: &plx_base::task::OffFrame,
     inputs: &RetranscodeClaimInputs,
+    puts: &PutTrail,
     contract: plx_plex::plex::EncodeContract,
 ) -> RetranscodeWorkerOutcome {
-    let prepared = match request_retranscode(off, inputs, contract) {
+    let prepared = match request_retranscode(off, inputs, puts, contract) {
         Ok(prepared) => prepared,
         Err(why) => return RetranscodeWorkerOutcome::Refused(why),
     };

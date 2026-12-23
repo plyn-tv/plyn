@@ -73,6 +73,12 @@ impl ServerSelection {
         }
     }
 
+    /// Does the server hold `subtitle` as `part_id`'s selection? A remux carries the selection PMS HOLDS,
+    /// whatever id its query names (docs/pms-api.md M11), so a track is asked for inside one only then.
+    pub(super) fn holds_subtitle(&self, part_id: i64, subtitle: i64) -> bool {
+        self.part_id == part_id && self.subtitle == Some(subtitle)
+    }
+
     /// The write that puts the server back to `self` for the fields `sent` changed, or `None` when
     /// there is nothing to say: another Part, a field the PUT did not change, or one `self` does not
     /// know. The result has the shape of a PUT (`audio` 0 and `subtitle` `None` are omitted).
@@ -274,6 +280,11 @@ impl PutTrail {
 
     pub(super) fn sent(self) -> Option<ServerSelection> {
         self.0
+    }
+
+    /// Did the server take a PUT that leaves `subtitle` selected ([`ServerSelection::holds_subtitle`])?
+    pub(super) fn holds_subtitle(&self, part_id: i64, subtitle: i64) -> bool {
+        self.0.is_some_and(|s| s.holds_subtitle(part_id, subtitle))
     }
 }
 

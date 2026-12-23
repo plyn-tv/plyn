@@ -444,7 +444,8 @@ pub(super) fn transcode_spec<'a>(
     offset: plx_plex::plex::TranscodeOffset,
     aud: i64,
     sub: i64,
-    // `sub` is a track INSIDE the film's file, not a sidecar the app fetches itself.
+    // `sub` is a track INSIDE the film's file, not a sidecar the app fetches itself, and the server is
+    // known to hold it as the Part's selection (`ServerSelection::holds_subtitle`).
     embedded: bool,
     contract: plx_plex::plex::EncodeContract,
 ) -> plx_plex::plex::TranscodeSpec<'a> {
@@ -3436,8 +3437,16 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
                 let _ = client.transcode_stop_physical(&session);
             }
             // The app draws an EMBEDDED track over this remux (`sub_render_ordinal` names it): the
-            // server carries it inside the stream when it can.
-            let embed_sub_sid = if client_draws && plan.sub_render_ordinal.is_some() { burn_sub_sid } else { 0 };
+            // server carries it inside the stream when it can. Not asked for when the PUT above failed:
+            // PMS would carry the selection it still holds, and the side reader reads the right one.
+            let embed_sub_sid = if client_draws
+                && plan.sub_render_ordinal.is_some()
+                && sent.holds_subtitle(plan.part_id, burn_sub_sid)
+            {
+                burn_sub_sid
+            } else {
+                0
+            };
             let mut sp = transcode_spec_carrying_burn(
                 &env.caps,
                 rk,

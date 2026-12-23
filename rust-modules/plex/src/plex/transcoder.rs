@@ -170,6 +170,27 @@ pub fn direct_play_video_codecs(caps: &plx_os::devcaps::Caps) -> Vec<&'static st
     v
 }
 
+/// PMS scopes audio carried by a video profile as `videoAudioCodec` (Plex-for-Kodi's
+/// `plexplayer.py` uses this scope for `audio.channels` too); `audioCodec` is not a valid scope.
+pub(super) fn audio_limit(codec: &str, name: &str, value: u32) -> String {
+    format!(
+        "+add-limitation(scope=videoAudioCodec&scopeName={codec}&type=upperBound&name={name}&value={value}&replace=true)"
+    )
+}
+
+/// Companion to an `audio.samplingRate` bound on an encode target (#1822): PMS 1.43.6.11212
+/// treats an omitted `samplingRate` as passing a plain `upperBound`, then encodes AAC at its
+/// table top (96 kHz), which LG sets refuse (`pipeline_error=100`). `isRequired=true` makes an
+/// unstated rate violate the bound; `onlyTranscodes=true` keeps it off direct play and audio copy
+/// (matching `devcaps::audio_track_fits`); omitting `replace=true` skips PMS dedup so this rule
+/// sits beside the base `replace=true` bound and never replaces it.
+pub(super) fn unstated_rate_bound(codec: &str) -> String {
+    format!(
+        "+add-limitation(scope=videoAudioCodec&scopeName={codec}&type=upperBound&name=audio.samplingRate&value={}&isRequired=true&onlyTranscodes=true)",
+        plx_os::devcaps::AUDIO_RATE_CEILING
+    )
+}
+
 /// Capability profile (X-Plex-Client-Profile-Extra, raw form — the QueryBuilder encodes it),
 /// as a PURE function of the device's decode capabilities: direct-play an MKV or MP4 whose video
 /// the SoC decodes (H264 everywhere; HEVC when its table says so, VP9 / AV1 when the table lists
@@ -236,27 +257,6 @@ pub fn direct_play_video_codecs(caps: &plx_os::devcaps::Caps) -> Vec<&'static st
 ///
 /// The Load payload cannot drift whatever PMS chooses: `route.rs` reads the OUTPUT codecs off
 /// the /decision response (`decision_codecs`) and describes those, not the profile's wish.
-/// PMS scopes audio carried by a video profile as `videoAudioCodec` (Plex-for-Kodi's
-/// `plexplayer.py` uses this scope for `audio.channels` too); `audioCodec` is not a valid scope.
-pub(super) fn audio_limit(codec: &str, name: &str, value: u32) -> String {
-    format!(
-        "+add-limitation(scope=videoAudioCodec&scopeName={codec}&type=upperBound&name={name}&value={value}&replace=true)"
-    )
-}
-
-/// Companion to an `audio.samplingRate` bound on an encode target (#1822): PMS 1.43.6.11212
-/// treats an omitted `samplingRate` as passing a plain `upperBound`, then encodes AAC at its
-/// table top (96 kHz), which LG sets refuse (`pipeline_error=100`). `isRequired=true` makes an
-/// unstated rate violate the bound; `onlyTranscodes=true` keeps it off direct play and audio copy
-/// (matching `devcaps::audio_track_fits`); omitting `replace=true` skips PMS dedup so this rule
-/// sits beside the base `replace=true` bound and never replaces it.
-pub(super) fn unstated_rate_bound(codec: &str) -> String {
-    format!(
-        "+add-limitation(scope=videoAudioCodec&scopeName={codec}&type=upperBound&name=audio.samplingRate&value={}&isRequired=true&onlyTranscodes=true)",
-        plx_os::devcaps::AUDIO_RATE_CEILING
-    )
-}
-
 fn profile_for_delivery(caps: &plx_os::devcaps::Caps, delivery: TranscodeDelivery) -> String {
     profile_with(caps, delivery, false)
 }

@@ -786,10 +786,8 @@ page), whether anything was heard, and Dolby Vision.
   mailbox is given back only after a destroy that returned 0; a player left undestroyed (a display bind that never answered, a refused
   destroy, an unwinding worker) keeps its mailbox, and one whose bind is pending gets no call at all (the probe's `UserData`). The
   engine's machines are unchanged.
-- **FFmpeg in the TPK.** The same bundled FFmpeg 9.0 (`ci/build-ffmpeg.sh`: LGPL, `-plx` suffix, no network), built for armv7 with the
-  pinned NDK the Tizen armv7 link already uses and for x86_64 for the emulator, staged under `res/` and checked by `verify_tpk` the way
-  #1576 stages `libass-plx`, and opened by absolute path from the payload directory, as `media-codecs/src/ffi.rs` opens it on webOS. Its
-  size in the package is measured at that step, not here.
+- **FFmpeg in the TPK.** The same bundled FFmpeg (`ci/build-ffmpeg.sh` with `TIZEN_ARCH=armv7|x86_64` and `--disable-swscale`: LGPL, `-plx` suffix, no network), built for armv7 with the
+  pinned NDK the Tizen armv7 link already uses and for x86_64 for the emulator, checked by `ci/ffabi-assert.c` (`tizen-ffabi`) and `ci/check-tizen-so.py verify --ffmpeg`, staged under `res/` by `tizen/package.py` (`W12a-1`), and opened by absolute path from the payload directory, as `media-codecs/src/ffi.rs` opens it on webOS. Measured byte sizes for `armv7` and `x86_64` will be recorded here once reported by CI (`tizen-package.yml`).
 - **TrueHD and DTS** are decoded in the app to PCM, as on webOS (`ff_pcm::PcmDecoder`), and submitted as PCM, if a retail set prepares
   PCM. The emulator did not, but the tester's retail set did (`pcm_s16le` PASS, above). A set that refuses PCM sends those titles to
   the server's audio transcode.

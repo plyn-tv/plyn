@@ -409,6 +409,9 @@ impl PacketSink for FakePacketSink {
         let active = st.current_epoch;
         while let Some((ev_epoch, ev)) = st.mailbox.pop_front() {
             if Some(ev_epoch) == active {
+                if matches!(ev, SinkEvent::Prepared { ok: true }) && st.phase == SinkPhase::Priming {
+                    st.phase = SinkPhase::Prepared;
+                }
                 out.push(ev);
             }
         }
@@ -467,6 +470,11 @@ pub trait PacketSinkProbe<S: PacketSink> {
     /// Signal that the sink can accept access units for `stream`.
     fn native_ready_for_data(&self, sink: &S, epoch: SinkEpoch, stream: StreamKind) {
         self.post_event(sink, epoch, SinkEvent::ReadyForData { stream });
+    }
+
+    /// Signal that preroll succeeded and the sink is prepared to start.
+    fn native_prepared(&self, sink: &S, epoch: SinkEpoch) {
+        self.post_event(sink, epoch, SinkEvent::Prepared { ok: true });
     }
 
     /// Put the sink into backpressure so the next `submit` returns [`Submit::Full`].
@@ -568,6 +576,12 @@ pub fn sample_session_open() -> SessionOpen {
 
 /// Minimal [`StreamConfig`] fixture for conformance tests.
 pub fn sample_stream_config(traits: &SinkTraits) -> StreamConfig {
+    let audio_codec_data = if traits.bitstream.aac_adts {
+        None
+    } else {
+        // 48 kHz stereo AAC-LC AudioSpecificConfig (objectType=2, freqIdx=3, ch=2).
+        Some(vec![0x11, 0x90])
+    };
     StreamConfig {
         video: Some(VideoConfig {
             codec: "h264".into(),
@@ -584,7 +598,7 @@ pub fn sample_stream_config(traits: &SinkTraits) -> StreamConfig {
             sample_rate: 48_000,
             channels: 2,
             bitrate: 128_000,
-            codec_data: None,
+            codec_data: audio_codec_data,
         }),
     }
 }
@@ -596,6 +610,19 @@ fn sample_video_au(pts: Timestamp) -> AccessUnit<'static> {
         data: &DATA,
         pts,
         duration: Some(Duration::from_millis(41)),
+        key: KeyKind::Key,
+        side: AuSide::None,
+    }
+}
+
+fn sample_audio_au(pts: Timestamp, adts: bool) -> AccessUnit<'static> {
+    static ADTS_DATA: [u8; 8] = [0xFF, 0xF1, 0x4C, 0x80, 0x01, 0x1F, 0xFC, 0xDE];
+    static RAW_DATA: [u8; 6] = [0x21, 0x10, 0x04, 0x60, 0x8C, 0x1C];
+    AccessUnit {
+        stream: StreamKind::Audio,
+        data: if adts { &ADTS_DATA } else { &RAW_DATA },
+        pts,
+        duration: Some(Duration::from_millis(21)),
         key: KeyKind::Key,
         side: AuSide::None,
     }
@@ -636,8 +663,54 @@ fn open_and_prime<S: PacketSink, P: PacketSinkProbe<S> + ?Sized>(
         assert_eq!(sink.configure(&mt, &sample_stream_config(sink.traits())), Verb::Ok);
     }
     probe.native_ready_for_data(sink, epoch, StreamKind::Video);
+    if matches!(sink.traits().preroll, PrerollStyle::FeedUntilPrepared { per_stream: true }) {
+        probe.native_ready_for_data(sink, epoch, StreamKind::Audio);
+    }
     let mut setup_events = Vec::new();
     sink.drain_events(&mt, &mut setup_events);
+    assert!(
+        setup_events.iter().any(|e| matches!(e, SinkEvent::Opened(Ok(_)))),
+        "expected Opened(Ok) during open_and_prime: {setup_events:?}"
+    );
+    assert!(
+        setup_events
+            .iter()
+            .any(|e| matches!(e, SinkEvent::ReadyForData { stream: StreamKind::Video })),
+        "expected ReadyForData(Video) during open_and_prime: {setup_events:?}"
+    );
+}
+
+fn open_and_start_for_seek<S: PacketSink, P: PacketSinkProbe<S> + ?Sized>(
+    sink: &S,
+    probe: &P,
+    epoch: SinkEpoch,
+) {
+    let mt = mt();
+    open_and_prime(sink, probe, epoch);
+    match sink.traits().preroll {
+        PrerollStyle::PlayAtOpenUnlessPriming => {
+            assert!(matches!(sink.start(&mt), Verb::Ok | Verb::NoOp));
+        }
+        PrerollStyle::FeedUntilPrepared { per_stream } => {
+            assert_eq!(sink.submit(&mt, &sample_video_au(Timestamp(0))), Submit::Accepted);
+            if per_stream {
+                assert_eq!(
+                    sink.submit(&mt, &sample_audio_au(Timestamp(0), sink.traits().bitstream.aac_adts)),
+                    Submit::Accepted
+                );
+            }
+            probe.native_prepared(sink, epoch);
+            let mut events = Vec::new();
+            sink.drain_events(&mt, &mut events);
+            assert!(
+                events.iter().any(|e| matches!(e, SinkEvent::Prepared { ok: true })),
+                "FeedUntilPrepared requires Prepared {{ ok: true }} before start(): {events:?}"
+            );
+            assert_eq!(sink.start(&mt), Verb::Ok);
+        }
+    }
+    let mut trailing = Vec::new();
+    sink.drain_events(&mt, &mut trailing);
 }
 
 /// Runs the shared `PacketSink` conformance invariants against a fresh sink per test case.
@@ -690,6 +763,7 @@ fn conformance_epoch_scoping<S: PacketSink, P: PacketSinkProbe<S> + ?Sized>(sink
     events.clear();
     sink.drain_events(&mt, &mut events);
     assert!(events.is_empty(), "drain_events must consume events once: {events:?}");
+    settle_release(sink, probe, SinkEpoch(2));
 }
 
 fn conformance_backpressure_preserves_aus_and_emits_no_error<
@@ -718,11 +792,12 @@ fn conformance_backpressure_preserves_aus_and_emits_no_error<
     if let Some(count) = probe.accepted_au_count(sink) {
         assert_eq!(count, 1, "rejected/full submission must neither drop nor duplicate the AU");
     }
+    settle_release(sink, probe, SinkEpoch(1));
 }
 
 fn conformance_seek_protocol<S: PacketSink, P: PacketSinkProbe<S> + ?Sized>(sink: &S, probe: &P) {
     let mt = mt();
-    open_and_prime(sink, probe, SinkEpoch(1));
+    open_and_start_for_seek(sink, probe, SinkEpoch(1));
 
     let target = Timestamp(5_000_000_000);
     let answer = sink.seek(&mt, target);
@@ -769,6 +844,7 @@ fn conformance_seek_protocol<S: PacketSink, P: PacketSinkProbe<S> + ?Sized>(sink
             }
         }
     }
+    settle_release(sink, probe, SinkEpoch(1));
 }
 
 fn conformance_release_lifecycle<S: PacketSink, P: PacketSinkProbe<S> + ?Sized>(
@@ -785,6 +861,7 @@ fn conformance_release_lifecycle<S: PacketSink, P: PacketSinkProbe<S> + ?Sized>(
 
     settle_release(sink, probe, SinkEpoch(1));
     assert_eq!(sink.open(&mt, &session, SinkEpoch(2)), OpenAnswer::Started);
+    settle_release(sink, probe, SinkEpoch(2));
 }
 
 fn conformance_submit_does_not_drain_or_corrupt_events<
@@ -815,6 +892,7 @@ fn conformance_submit_does_not_drain_or_corrupt_events<
         (Some(i1), Some(i2)) => assert!(i1 < i2, "pending event order corrupted: {events:?}"),
         _ => panic!("submit drained or corrupted pending events: {events:?}"),
     }
+    settle_release(sink, probe, SinkEpoch(1));
 }
 
 #[cfg(test)]
@@ -826,22 +904,72 @@ mod tests {
 
     #[test]
     fn conformance_passes_across_all_sink_trait_profiles() {
-        run_packet_sink_conformance(
-            || FakePacketSink::with_traits(FakePacketSink::starfish_like_traits()),
-            &FakeSinkProbe,
-        );
-        run_packet_sink_conformance(
-            || {
-                let (sink, handle) = FakePacketSink::new(FakePacketSink::esplus_like_traits());
-                handle.script(|s| s.async_release_pending = true);
-                sink
-            },
-            &FakeSinkProbe,
-        );
-        run_packet_sink_conformance(
-            || FakePacketSink::with_traits(FakePacketSink::host_like_traits()),
-            &FakeSinkProbe,
-        );
+        for traits in [
+            FakePacketSink::starfish_like_traits(),
+            FakePacketSink::esplus_like_traits(),
+            FakePacketSink::host_like_traits(),
+        ] {
+            let handles = std::cell::RefCell::new(Vec::new());
+            run_packet_sink_conformance(
+                || {
+                    let (sink, handle) = FakePacketSink::new(traits);
+                    if matches!(traits.release, ReleaseStyle::Async) {
+                        handle.script(|s| s.async_release_pending = true);
+                    }
+                    handles.borrow_mut().push(handle);
+                    sink
+                },
+                &FakeSinkProbe,
+            );
+            let handles = handles.into_inner();
+            assert_eq!(handles.len(), 5);
+            for (idx, h) in handles.iter().enumerate() {
+                assert_eq!(
+                    h.phase(),
+                    SinkPhase::Idle,
+                    "conformance case {idx} left sink open in {:?}",
+                    h.phase()
+                );
+                assert_eq!(
+                    h.current_epoch(),
+                    None,
+                    "conformance case {idx} left epoch active"
+                );
+            }
+            // Case 2 is conformance_seek_protocol: verify full startup precedes seek.
+            let seek_calls = handles[2].calls();
+            let start_pos = seek_calls
+                .iter()
+                .position(|c| matches!(c, FakeSinkCall::Start))
+                .expect("seek conformance case must call start()");
+            let seek_pos = seek_calls
+                .iter()
+                .position(|c| matches!(c, FakeSinkCall::Seek { .. }))
+                .expect("seek conformance case must call seek()");
+            assert!(
+                start_pos < seek_pos,
+                "start() ({start_pos}) must precede seek() ({seek_pos}): {seek_calls:?}"
+            );
+            if matches!(traits.preroll, PrerollStyle::FeedUntilPrepared { .. }) {
+                let submit_pos = seek_calls
+                    .iter()
+                    .position(|c| matches!(c, FakeSinkCall::Submit { .. }))
+                    .expect("FeedUntilPrepared seek conformance must submit AUs before start()");
+                assert!(
+                    submit_pos < start_pos,
+                    "submit() ({submit_pos}) must precede start() ({start_pos}): {seek_calls:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sample_stream_config_supplies_audio_specific_config_for_raw_aac() {
+        let adts = sample_stream_config(&FakePacketSink::starfish_like_traits());
+        assert_eq!(adts.audio.as_ref().unwrap().codec_data, None);
+
+        let raw = sample_stream_config(&FakePacketSink::esplus_like_traits());
+        assert_eq!(raw.audio.as_ref().unwrap().codec_data, Some(vec![0x11, 0x90]));
     }
 
     #[test]

@@ -8191,9 +8191,15 @@ mod native_seek_pump_tests {
         rig.frame();
         assert!(FEED_TX.seek_preroll_active(), "the reload preroll opened");
         ffi_host::reset_acb_for_test(true);
+        let epoch = rig.eng().native_epoch;
         let mut closed_at = None;
         for tick in 1..=6 {
-            FEED_SHARED.frames.store(tick, Relaxed);
+            plx_play_feed::sf_event::sf_on_event(
+                epoch,
+                0,
+                i64::from(tick) * 200_000_000,
+                std::ptr::null(),
+            );
             rig.frame();
             rig.frame();
             if !FEED_TX.seek_preroll_active() {

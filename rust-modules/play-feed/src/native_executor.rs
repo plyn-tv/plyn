@@ -17,12 +17,11 @@ use crate::starfish::{OpenRefusalKind, StarfishPacketSink};
 use crate::SendPtr;
 use plx_base::task::MainThread;
 use plx_os::tv::sink::VideoSink;
-use plx_os::tv::sink::UnloadTicket;
 use plx_os::devcaps::AudioStack;
 use plx_net::stream::HttpStream;
 use plx_playback_contract::packet_sink::{
-    AccessUnit, AuSide, ClockSample, KeyKind, OpenAnswer, OpenHints, PacketSink, RouteVideo,
-    SessionOpen, SinkEpoch, StreamKind, Submit, Timestamp,
+    AccessUnit, AuSide, ClockSample, KeyKind, OpenAnswer, OpenHints, PacketSink, ReleaseTicket,
+    RouteVideo, SeekAnswer, SessionOpen, SinkEpoch, StreamKind, Submit, Timestamp, Verb,
 };
 use std::os::raw::{c_char, c_int, c_void};
 use std::ffi::CString;
@@ -148,7 +147,7 @@ pub struct ReleaseHooks {
     pub plane: &'static plx_os::tv::plane::PlaneOwner,
     pub on_release_step: fn(crate::native_release::ReleaseStep),
     pub on_exported_window_destroy: fn(),
-    pub spawn_unload: fn(UnloadTicket) -> Option<std::thread::JoinHandle<()>>,
+    pub spawn_unload: fn(ReleaseTicket) -> Option<std::thread::JoinHandle<()>>,
 }
 
 /// Main-thread physical Feed verbs with only the few common observations they publish.
@@ -679,16 +678,16 @@ pub fn release_off_frame(
         *status = release_native_object_timed(mt, epoch, sp, shared, hooks);
         return None;
     }
-    let th = (hooks.spawn_unload)(UnloadTicket::issue(mt));
+    let th = (hooks.spawn_unload)(ReleaseTicket::issue(mt));
     sp.mark("unload_handoff");
     if th.is_none() {
         plx_base::eventlog::log(
             "native lifecycle: no thread for the off-frame Unload; unloading on the main thread",
         );
-        unsafe { (hooks.raw_sink)().unload(&UnloadTicket::issue(mt)) };
+        unsafe { (hooks.raw_sink)().unload(&ReleaseTicket::issue(mt)) };
         sp.mark("sf_unload");
-        *status = finish_unloaded_object(mt, epoch, sp, shared, hooks);
-        destroy_native_window(mt, sp, hooks);
+        *status = finish_unloaded_object_with(mt, epoch, sp, shared, hooks);
+        destroy_native_window_with(mt, sp, hooks);
     }
     th
 }
@@ -697,13 +696,13 @@ pub fn release_off_frame(
 pub fn run_release_tail(
     mt: &MainThread,
     p: PendingRelease,
-    shared: &'static PhysicalShared,
+    shared: &PhysicalShared,
     hooks: &ReleaseHooks,
 ) -> plx_playback_contract::ReleaseStatus {
     let mut sp = TeardownSpans::new();
     sp.mark("join");
-    let status = finish_unloaded_object(mt, p.epoch, &mut sp, shared, hooks);
-    destroy_native_window(mt, &mut sp, hooks);
+    let status = finish_unloaded_object_with(mt, p.epoch, &mut sp, shared, hooks);
+    destroy_native_window_with(mt, &mut sp, hooks);
     sp.emit("release");
     plx_base::eventlog::log(&format!(
         "native lifecycle: off-frame Unload epoch={} released {} ms after the stop",
@@ -718,14 +717,14 @@ pub fn release_native_object_timed(
     mt: &MainThread,
     epoch: u32,
     sp: &mut TeardownSpans,
-    shared: &'static PhysicalShared,
+    shared: &PhysicalShared,
     hooks: &ReleaseHooks,
 ) -> plx_playback_contract::ReleaseStatus {
     let status = if unsafe { (hooks.raw_sink)().ready(mt) } != 0 {
         sp.mark("pre_unload");
-        unsafe { (hooks.raw_sink)().unload(&UnloadTicket::issue(mt)) };
+        unsafe { (hooks.raw_sink)().unload(&ReleaseTicket::issue(mt)) };
         sp.mark("sf_unload");
-        finish_unloaded_object(mt, epoch, sp, shared, hooks)
+        finish_unloaded_object_with(mt, epoch, sp, shared, hooks)
     } else {
         let no_object = (hooks.raw_sink)().no_object_proof(mt);
         let retired = shared.retire_native_session(epoch);
@@ -740,15 +739,15 @@ pub fn release_native_object_timed(
             plx_playback_contract::ReleaseStatus::Quarantined
         }
     };
-    destroy_native_window(mt, sp, hooks);
+    destroy_native_window_with(mt, sp, hooks);
     status
 }
 
-fn finish_unloaded_object(
+pub(crate) fn finish_unloaded_object_with(
     mt: &MainThread,
     epoch: u32,
     sp: &mut TeardownSpans,
-    shared: &'static PhysicalShared,
+    shared: &PhysicalShared,
     hooks: &ReleaseHooks,
 ) -> plx_playback_contract::ReleaseStatus {
     use crate::native_release::ReleaseStep;
@@ -770,7 +769,7 @@ fn finish_unloaded_object(
     status
 }
 
-fn destroy_native_window(mt: &MainThread, sp: &mut TeardownSpans, hooks: &ReleaseHooks) {
+pub(crate) fn destroy_native_window_with(mt: &MainThread, sp: &mut TeardownSpans, hooks: &ReleaseHooks) {
     unsafe { (hooks.raw_sink)().destroy_window(mt) };
     sp.mark("destroy_window");
     if (hooks.raw_sink)().window_mode() == plx_os::tv::sink::VP_EXPORTED {
@@ -1295,7 +1294,13 @@ pub fn play_initial_now(mt: &MainThread, eng: &mut Engine, hooks: &FeedHooks) ->
     if let Some((token, _)) =
         shared.reserve_hls_prime_play(HlsPrimeKind::Fresh, generation, recovery)
     {
-        let accepted = unsafe { (hooks.sink)().play(mt) } != 0;
+        let packet_sink = StarfishPacketSink::for_engine(
+            hooks.sink,
+            shared,
+            eng.native_epoch,
+            eng.hbr_carrier,
+        );
+        let accepted = packet_sink.start(mt) == Verb::Ok;
         match shared.complete_hls_prime_play(token, accepted) {
             HlsPlayCompletion::Accepted { resume_acb } => {
                 if resume_acb {
@@ -1528,8 +1533,14 @@ pub fn try_prime(mt: &MainThread, eng: &mut Engine, transport: &Transport, hooks
             displayed: shared.sink_displayed_sequence.load(Ordering::Acquire),
             waiting_since: None,
         });
-        let played = unsafe { (hooks.sink)().play(mt) };
-        match shared.complete_hls_prime_play(play_token, played != 0) {
+        let packet_sink = StarfishPacketSink::for_engine(
+            hooks.sink,
+            shared,
+            eng.native_epoch,
+            eng.hbr_carrier,
+        );
+        let played = packet_sink.resume(mt) == Verb::Ok;
+        match shared.complete_hls_prime_play(play_token, played) {
             HlsPlayCompletion::Accepted { resume_acb } => {
                 if resume_acb {
                     (hooks.mirror_playstate)(mt, eng.stage, true);
@@ -1667,7 +1678,13 @@ fn feed_stream(mt: &MainThread, eng: &mut Engine, transport: &Transport, hooks: 
                 // pipeline drains its last frames instead of hanging on them (Kodi keys EOS to the
                 // video drain). Keyed on the video lane only.
                 if eof != 0 && !eng.eos_pushed && eng.stage >= SinkPhase::Presenting {
-                    unsafe { (hooks.sink)().push_eos(mt) };
+                    let packet_sink = StarfishPacketSink::for_engine(
+                        hooks.sink,
+                        shared,
+                        eng.native_epoch,
+                        eng.hbr_carrier,
+                    );
+                    let _ = packet_sink.end_of_stream(mt, StreamKind::Video);
                     eng.eos_pushed = true;
                     plx_base::eventlog::log("EOS pushed at true EOF");
                 }
@@ -1711,106 +1728,48 @@ fn feed_stream(mt: &MainThread, eng: &mut Engine, transport: &Transport, hooks: 
                         continue;
                     }
                 }
+                let packet_sink = StarfishPacketSink::for_engine(
+                    hooks.sink,
+                    shared,
+                    eng.native_epoch,
+                    eng.hbr_carrier,
+                );
+                let was_reload = packet_sink.current_seek_mode() == SeekMode::Reload;
                 // The landing, as the Dolby Vision guard meets it: AFTER the stale-keyframe drop (a
                 // stale keyframe is no landing) and BEFORE any `Seek`, `setTimeToDecode` or `pts_shift`
                 // write, so a withdrawn landing leaves the pipeline untouched. Not for a flushed
                 // keyframe in `Reload` mode: it anchors nothing and the pump's own reload is on its way.
-                if !(eng.flushed && crate::seek::seek_mode() == SeekMode::Reload) && meet_dv_landing(eng, pts, key) {
+                if !(eng.flushed && was_reload) && meet_dv_landing(eng, pts, key) {
                     break;
                 }
-                if eng.flushed && crate::seek::seek_mode() == SeekMode::NativeSeek {
-                    // NATIVE in-place seek (#568): feed the REAL content PTS (pts_shift=0,
-                    // disp_base=0 -> playpos = presented real pts = content time, as in the
-                    // Segment branch below) and anchor the pipeline with LG's public
-                    // `StarfishMediaAPIs::Seek(millis)`. Seek is a flushing `gst_element_seek`
-                    // whose new segment starts at EXACTLY the millis passed, so the PTS fed from
-                    // here on is on that timeline by construction; the pump skipped its own
-                    // `flush()` for this mode and nothing may flush after this (a `flush()` is
-                    // itself a seek to 0 and re-creates the stale-segment stall). `feed_stream`
-                    // runs on the main thread and is the only Feed caller, and this keyframe is
-                    // not fed yet, so Seek cannot race a Feed. Never a negative millis: Seek
-                    // refuses it, and a negative PTS is unparseable by Feed.
-                    shared.pts_shift.store(0, Ordering::Relaxed);
-                    let ms = to_sink_ns(pts.max(0), shared) / 1_000_000;
-                    let rv = unsafe { (hooks.sink)().seek(mt, ms) };
-                    plx_base::eventlog::log(&format!("in-place seek(native): Seek({ms}) rv={rv}"));
-                    if rv == 0 {
-                        // A refused Seek can leave the pipeline refusing every Feed. Drop the rest
-                        // of THIS SESSION's seeks to the reload path and redo THIS one as a
-                        // reload at the user's target (the pump reads the mailbox next tick;
-                        // `reload_at` REPLACES the engine). `eng.flushed`/`rebase_pending` stay
-                        // set so the audio lane keeps holding and no AU reaches a pipeline that
-                        // is rejecting Feed.
-                        crate::seek::set_seek_mode(SeekMode::Reload);
-                        // Latched across the reload this very seek is about to do, so the fresh
-                        // session's `select_seek_mode` does not offer the same firmware another
-                        // refused Seek on every later seek of this playback.
-                        crate::seek::set_native_seek_refused(true);
-                        plx_base::eventlog::log(
-                            "in-place seek DOWNGRADE: native Seek refused -> reload-per-seek for \
-                             the rest of this playback",
-                        );
-                        let tgt = shared.seek_target_ns.load(Ordering::Relaxed).max(0);
-                        // Tell the player (it adopts a new epoch as ONE pending seek, which the
-                        // pump takes and reloads at), and keep the feed's own copy armed: it is
-                        // what holds the AU gate shut while the pipeline refuses Feed.
-                        shared.seek_requeue_target.store(tgt, Ordering::Relaxed);
-                        shared.seek_requeue_epoch.fetch_add(1, Ordering::Release);
-                        transport.seek_to_ns.store(tgt, Ordering::Release);
-                        eng.pending_video = None;
-                        break;
+                if eng.flushed {
+                    let sink_pts = to_sink_ns(pts, shared);
+                    match packet_sink.seek(mt, Timestamp(sink_pts)) {
+                        SeekAnswer::Accepted => {
+                            segment_installed = true;
+                            eng.flushed = false;
+                        }
+                        SeekAnswer::Refused => {
+                            // `Segment` mode `sendSegment=0`: future seeks of this session
+                            // downgrade to `Reload`; this keyframe still feeds without re-arming
+                            // presentation probes.
+                            segment_installed = false;
+                            eng.flushed = false;
+                        }
+                        SeekAnswer::NeedsReopen => {
+                            if !was_reload {
+                                // `NativeSeek` was refused and downgraded to `Reload`: re-post
+                                // the target for the pump's `reload_at` while keeping
+                                // `flushed`/`rebase_pending` set so the audio lane holds.
+                                let tgt = shared.seek_target_ns.load(Ordering::Relaxed).max(0);
+                                shared.seek_requeue_target.store(tgt, Ordering::Relaxed);
+                                shared.seek_requeue_epoch.fetch_add(1, Ordering::Release);
+                                transport.seek_to_ns.store(tgt, Ordering::Release);
+                            }
+                            eng.pending_video = None;
+                            break;
+                        }
                     }
-                    segment_installed = true;
-                    eng.flushed = false;
-                } else if eng.flushed && crate::seek::seek_mode() != SeekMode::Segment {
-                    // Flushed but not in a mode that anchors in place: a refused native `Seek`
-                    // downgraded the session to `Reload` and the pump's reload (`reload_at`)
-                    // is on its way. The private Segment path (`sf_pipeline`'s decompile-derived
-                    // offsets, proven on webOS 4.5 only) must NEVER run here, so this keyframe
-                    // anchors nothing: drop it and leave `flushed`/`rebase_pending` set, which
-                    // keeps the audio lane holding until the reload replaces the engine.
-                    eng.pending_video = None;
-                    break;
-                } else if eng.flushed {
-                    // Kodi IN-PLACE seek (exact): feed the REAL content PTS (no rebase), tell the
-                    // pipeline the real decode position, then inject a fresh GStreamer SEGMENT —
-                    // this re-anchors the sink WITHOUT a reload/decoder re-init. disp_base=0 +
-                    // pts_shift=0 → playpos = presented real pts = content time.
-                    shared.pts_shift.store(0, Ordering::Relaxed);
-                    let ok = unsafe { (hooks.sink)().set_time_to_decode(mt, to_sink_ns(pts, shared)) };
-                    // setTimeToDecode returns 0 on webOS<11 (it needs PausedState); fall back to
-                    // the content-info path (loadSpi_getInfo + setContentInfo(ptsToDecode)), which
-                    // re-anchors the decode position while Playing. Then always inject the fresh
-                    // GStreamer SEGMENT so the sink re-bases instead of stalling.
-                    let ci = if ok == 0 {
-                        unsafe { (hooks.sink)().set_content_info(mt, to_sink_ns(pts, shared)) }
-                    } else {
-                        1
-                    };
-                    let seg = unsafe { (hooks.sink)().send_segment(mt) };
-                    segment_installed = seg != 0;
-                    plx_base::eventlog::log(&format!("in-place seek: setTimeToDecode({pts}) rv={ok} setContentInfo={ci} sendSegment={seg}"));
-                    if seg == 0 {
-                        // The pipeline ptr wasn't reachable, so NO fresh GStreamer segment was
-                        // injected and THIS seek's buffers are scheduled against the pre-seek
-                        // segment — the stale-segment state that stops the sink draining and
-                        // fills ~14.7 MB of upstream buffers in ~48 s (permanent BufferFull +
-                        // "Playing error"; see reload_at's decompiled ground truth). So drop the
-                        // rest of THIS SESSION's seeks to the reload path, which rebuilds the
-                        // segment by construction; start_bufferfeed re-arms the flag for the next
-                        // session (the SCOPE note in mod.rs argues why that is the right scope).
-                        // Logged loudly because this is the single most consequential state
-                        // change in the seek path and it used to be invisible: instant seeks
-                        // silently became multi-second reloads with nothing in the event log
-                        // naming the cause — only the `sendSegment=0` above, whose consequence
-                        // was not stated anywhere.
-                        crate::seek::set_seek_mode(SeekMode::Reload);
-                        plx_base::eventlog::log(
-                            "in-place seek DOWNGRADE: sendSegment=0 (CustomPipeline unreachable) \
-                             -> reload-per-seek for the rest of this session",
-                        );
-                    }
-                    eng.flushed = false;
                 } else {
                     // reload / initial-resume seek: rebase the landed keyframe to fed-pts 0 (the
                     // fresh Load's pipeline expects a 0-based feed; disp_base carries the offset).
@@ -2692,7 +2651,7 @@ mod native_lifecycle_host_seam_tests {
         static PLANE: plx_os::tv::plane::PlaneOwner = plx_os::tv::plane::PlaneOwner::new();
         fn no_step(_: ReleaseStep) {}
         fn no_window() {}
-        fn no_unload(_: UnloadTicket) -> Option<std::thread::JoinHandle<()>> { None }
+        fn no_unload(_: ReleaseTicket) -> Option<std::thread::JoinHandle<()>> { None }
         ReleaseHooks {
             raw_sink: test_sink,
             plane: &PLANE,
@@ -2731,7 +2690,7 @@ mod native_lifecycle_host_seam_tests {
         let first = FEED_SHARED.begin_native_session().expect("first native epoch");
         assert_eq!(unsafe { test_sink().load(c"{}".as_ptr(), first) }, 1);
         assert!(unsafe { test_sink().callback_intercepts(&mt) } > 0);
-        unsafe { test_sink().unload(&plx_os::tv::sink::UnloadTicket::issue(&mt)) };
+        unsafe { test_sink().unload(&ReleaseTicket::issue(&mt)) };
         assert!(FEED_SHARED.native_unload_completed(first));
         assert_eq!(unsafe { test_sink().callback_gate_retire(&mt) }, 1);
         assert!(FEED_SHARED.retire_native_session(first));
@@ -2744,7 +2703,7 @@ mod native_lifecycle_host_seam_tests {
             .expect("unproven native epoch");
         assert_eq!(unsafe { test_sink().load(c"{}".as_ptr(), unproven) }, 1);
         crate::ffi_host::force_callback_intercepts_for_test(0);
-        unsafe { test_sink().unload(&plx_os::tv::sink::UnloadTicket::issue(&mt)) };
+        unsafe { test_sink().unload(&ReleaseTicket::issue(&mt)) };
         assert_eq!(unsafe { test_sink().callback_gate_retire(&mt) }, 0);
         assert!(FEED_SHARED.retire_native_session(unproven));
         unsafe { test_sink().quarantine(&mt) };
@@ -2962,7 +2921,7 @@ mod receiver_open_tests {
             }
             b'O' as c_char
         }
-        unsafe fn unload(&self, _: &UnloadTicket) {}
+        unsafe fn unload(&self, _: &ReleaseTicket) {}
         unsafe fn callback_gate_retire(&self, _: &MainThread) -> c_int { 1 }
         unsafe fn callback_intercepts(&self, _: &MainThread) -> u32 { 0 }
         unsafe fn destroy(&self, _: &MainThread) -> c_int { 1 }

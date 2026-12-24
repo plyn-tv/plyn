@@ -266,6 +266,15 @@ impl FeedResources {
         self.pending_release.borrow().is_some()
     }
 
+    pub fn pending_release_handoff(&self) -> Option<plx_playback_contract::feed::ReleaseHandoff> {
+        self.pending_release.borrow().as_ref().map(|release| {
+            plx_playback_contract::feed::ReleaseHandoff {
+                epoch: release.epoch(),
+                at: release.handed_off_at(),
+            }
+        })
+    }
+
     pub fn take_finished_release(&self) -> Option<feed_state::PendingRelease> {
         let mut slot = self.pending_release.borrow_mut();
         if slot.as_ref().is_some_and(|p| p.is_finished()) {

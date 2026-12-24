@@ -4162,7 +4162,9 @@ mod tests {
             },
         ));
         let session = plx_playback_contract::packet_sink_fake::sample_session_open();
-        let ep1 = FEED_SHARED.begin_native_session().expect("ep1");
+        let guard1 = plx_play_feed::native_executor::NativeSessionStartGuard::arm(&FEED_SHARED)
+            .expect("ep1");
+        let ep1 = guard1.epoch();
         assert_eq!(sink.open(&mt, &session, SinkEpoch(ep1)), OpenAnswer::Started);
 
         // Wait until load_thread is actively inside BlockingLoadSink::load holding payload_c.
@@ -4182,7 +4184,7 @@ mod tests {
         );
         assert_eq!(sink.peek_open_payload_str(), payload_before);
 
-        // Let first Load finish, then abort_open_sink starts non-blocking release cleanly.
+        // Let first Load finish, then abort_prepared_open starts non-blocking release cleanly.
         {
             let (lock, cv) = &GATE;
             let mut st = lock.lock().unwrap();
@@ -4193,13 +4195,19 @@ mod tests {
             std::thread::yield_now();
         }
         let sink_dyn: std::sync::Arc<dyn PacketSink> = sink.clone();
-        plx_play_feed::native_executor::abort_open_sink(&mt, &FEED_SHARED, &sink_dyn);
+        let pending = plx_play_feed::native_executor::abort_prepared_open(
+            &mt,
+            &FEED_SHARED,
+            guard1,
+            &sink_dyn,
+        );
         while !sink.release_worker_finished() {
             std::thread::yield_now();
         }
         while matches!(sink.finish_release(&mt), Poll::Pending) {
             std::thread::yield_now();
         }
+        drop(pending);
         assert_eq!(sink.phase(), SinkPhase::Idle);
         assert_eq!(DESTROYS.load(Ordering::Relaxed), 1);
 
@@ -4595,10 +4603,13 @@ mod tests {
         ));
         let sink_dyn: std::sync::Arc<dyn PacketSink> = sink.clone();
 
-        // Part 1: blocked Load + armed HBR carrier -> abort_open_sink returns immediately without
-        // blocking, parks abandoned_open, and disarms HBR carrier.
+        // Part 1: blocked Load + armed HBR carrier -> abort_prepared_open returns immediately without
+        // blocking, parks abandoned_open, commits NativeSessionStartGuard (keeping ep1 Abandoned),
+        // and disarms HBR carrier.
         let session = plx_playback_contract::packet_sink_fake::sample_session_open();
-        let ep1 = FEED_SHARED.begin_native_session().expect("ep1");
+        let guard1 = plx_play_feed::native_executor::NativeSessionStartGuard::arm(&FEED_SHARED)
+            .expect("guard1");
+        let ep1 = guard1.epoch();
         assert_eq!(sink.open(&mt, &session, SinkEpoch(ep1)), OpenAnswer::Started);
         {
             let (lock, cv) = &LOAD_GATE;
@@ -4615,7 +4626,13 @@ mod tests {
             .expect("arm"));
         assert!(sink.carrier.is_armed() && sink.carrier.has_lease());
 
-        plx_play_feed::native_executor::abort_open_sink(&mt, &FEED_SHARED, &sink_dyn);
+        assert!(plx_play_feed::native_executor::abort_prepared_open(
+            &mt,
+            &FEED_SHARED,
+            guard1,
+            &sink_dyn,
+        )
+        .is_none());
         assert!(sink.has_abandoned_open());
         assert!(!sink.carrier.is_armed() && !sink.carrier.has_lease());
         assert_eq!(FEED_SHARED.hbr_carrier_epoch.load(Ordering::Acquire), 0);
@@ -4634,16 +4651,24 @@ mod tests {
         assert_eq!(sink.phase(), SinkPhase::Idle);
         assert_eq!(DESTROYS.load(Ordering::Relaxed), 1);
 
-        // Part 2: finished Load + blocked Unload -> abort_open_sink returns immediately with
-        // release_pending() == true, open() refuses Busy, then open() finalizes once Unload finishes.
+        // Part 2: finished Load + blocked Unload -> abort_prepared_open returns PendingRelease
+        // keeping ep2 un-retired, open() refuses Busy, then open() finalizes once Unload finishes.
         BLOCK_LOAD.store(false, Ordering::Release);
         BLOCK_UNLOAD.store(true, Ordering::Release);
-        let ep2 = FEED_SHARED.begin_native_session().expect("ep2");
+        let guard2 = plx_play_feed::native_executor::NativeSessionStartGuard::arm(&FEED_SHARED)
+            .expect("guard2");
+        let ep2 = guard2.epoch();
         assert_eq!(sink.open(&mt, &session, SinkEpoch(ep2)), OpenAnswer::Started);
         while !sink.open_worker_finished() {
             std::thread::yield_now();
         }
-        plx_play_feed::native_executor::abort_open_sink(&mt, &FEED_SHARED, &sink_dyn);
+        let mut pending = plx_play_feed::native_executor::abort_prepared_open(
+            &mt,
+            &FEED_SHARED,
+            guard2,
+            &sink_dyn,
+        )
+        .expect("async unload returns PendingRelease retaining NativeSessionStartGuard");
         {
             let (lock, cv) = &UNLOAD_GATE;
             let mut st = lock.lock().unwrap();
@@ -4651,13 +4676,20 @@ mod tests {
                 st = cv.wait(st).unwrap();
             }
         }
+        assert!(FEED_SHARED.native_releasing(), "ep2 must stay in Releasing while PendingRelease is parked");
         assert!(sink.release_pending());
         assert!(!sink.release_worker_finished());
         assert_eq!(sink.phase(), SinkPhase::Releasing);
         let ep_busy = ep2 + 1;
         assert_eq!(sink.open(&mt, &session, SinkEpoch(ep_busy)), OpenAnswer::Busy);
 
-        // Unblock Unload; once finished, next open() finalizes the release and succeeds cleanly.
+        // Deliver UnloadCompleted *after* abort returned, then unblock Unload -> finish_release
+        // completes cleanly (Idle, never Quarantined) and retry opens cleanly.
+        crate::sf_event::sf_on_event(ep2, 23, 0, std::ptr::null());
+        assert!(
+            FEED_SHARED.native_unload_completed(ep2),
+            "UnloadCompleted arriving after startup abort must match the un-retired epoch"
+        );
         {
             let (lock, cv) = &UNLOAD_GATE;
             let mut st = lock.lock().unwrap();
@@ -4668,7 +4700,19 @@ mod tests {
             std::thread::yield_now();
         }
         BLOCK_UNLOAD.store(false, Ordering::Release);
-        assert_eq!(sink.open(&mt, &session, SinkEpoch(ep2 + 1)), OpenAnswer::Started);
+        pending.join_returned_worker();
+        assert_eq!(
+            pending.packet_sink.finish_release(&mt),
+            std::task::Poll::Ready(plx_playback_contract::packet_sink::ReleaseTail::Done)
+        );
+        drop(pending);
+        assert_eq!(sink.phase(), SinkPhase::Idle);
+
+        let guard3 = plx_play_feed::native_executor::NativeSessionStartGuard::arm(&FEED_SHARED)
+            .expect("guard3 after aborted async release completed");
+        let ep3 = guard3.epoch();
+        assert_eq!(sink.open(&mt, &session, SinkEpoch(ep3)), OpenAnswer::Started);
+        guard3.commit();
         assert_eq!(DESTROYS.load(Ordering::Relaxed), 2);
 
         while !sink.open_worker_finished() {

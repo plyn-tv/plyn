@@ -69,7 +69,9 @@ impl FeedDriver {
                     return DispatchResult::Refused(Failure::Stale);
                 };
                 if self.active.is_some() || feed.is_live() {
-                    prepared.abort(mt);
+                    if let Some(release) = prepared.abort(mt) {
+                        feed.park_release(release);
+                    }
                     self.release_refused_start(attempt);
                     return DispatchResult::Refused(Failure::Busy);
                 }

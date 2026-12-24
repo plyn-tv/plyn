@@ -3,7 +3,7 @@
 
 use crate::aq::{self, AuQueue};
 use crate::feed_resources::FeedResources;
-use crate::feed_state::{AuBox, Engine, PendingRelease, Source};
+use crate::feed_state::{AuBox, Engine, PendingRelease, PendingReleaseOwner, Source};
 use crate::feed_state::{FeedPace, SampleBuf, AQ_AUDIO_BYTES, AQ_VIDEO_BYTES};
 use crate::ff::DemuxTransport;
 use crate::open::PhysicalOpen;
@@ -157,21 +157,44 @@ pub struct NativePrepared {
 
 /// Clean up an already-started [`PacketSink`] without blocking the main thread when startup aborts.
 ///
-/// An in-flight open worker is parked via `join_open_worker(true)` (abandoning its epoch and
-/// disarming any HBR carrier) for `reap_abandoned_open`; a finished open starts non-blocking
-/// `release` + `finish_release`, leaving any still-running async `Unload` worker to be finalized
-/// once finished.
-pub fn abort_open_sink(
+/// Consumes `native_start` by value so the active epoch stays un-retired while unfinished work
+/// remains in firmware:
+/// - An in-flight open worker is parked via `join_open_worker(true)` for `reap_abandoned_open`
+///   and disarms `native_start` so dropping the guard does not overwrite `Abandoned`.
+/// - A finished open starts non-blocking `release`; if async `Unload` continues off-frame,
+///   `native_start` is retained inside the returned [`PendingRelease`] until `finish_release`.
+pub fn abort_prepared_open(
     mt: &MainThread,
     shared: &'static PhysicalShared,
+    native_start: NativeSessionStartGuard,
     packet_sink: &Arc<dyn PacketSink>,
-) {
+) -> Option<PendingRelease> {
     shared.hbr_carrier_epoch.store(0, Ordering::Release);
-    if !packet_sink.join_open_worker(true) {
-        packet_sink.prepare_release(false);
-        let _ = packet_sink.release(ReleaseTicket::issue(mt));
-        let _ = packet_sink.finish_release(mt);
+    let epoch = native_start.epoch();
+    if packet_sink.join_open_worker(true) {
+        native_start.commit();
+        return None;
     }
+    packet_sink.prepare_release(false);
+    let _ = packet_sink.release(ReleaseTicket::issue(mt));
+    if packet_sink.release_pending() {
+        return Some(PendingRelease {
+            epoch,
+            handed_off_at: std::time::Instant::now(),
+            packet_sink: Arc::clone(packet_sink),
+            owner: PendingReleaseOwner::AbortedOpen(native_start),
+        });
+    }
+    if matches!(packet_sink.finish_release(mt), std::task::Poll::Pending) {
+        return Some(PendingRelease {
+            epoch,
+            handed_off_at: std::time::Instant::now(),
+            packet_sink: Arc::clone(packet_sink),
+            owner: PendingReleaseOwner::AbortedOpen(native_start),
+        });
+    }
+    drop(native_start);
+    None
 }
 
 impl NativePrepared {
@@ -189,10 +212,17 @@ impl NativePrepared {
         }
     }
 
-    pub fn abort(self, mt: &MainThread) {
-        abort_open_sink(mt, self.native_start.shared, &self.packet_sink);
-        drop(self.native_start);
+    /// Release an already-started sink on abort and transfer `native_start` to any parked
+    /// release or abandoned open so the epoch stays alive for `UnloadCompleted`.
+    pub fn abort(self, mt: &MainThread) -> Option<PendingRelease> {
+        let release = abort_prepared_open(
+            mt,
+            self.native_start.shared,
+            self.native_start,
+            &self.packet_sink,
+        );
         drop(self.clock_start);
+        release
     }
 }
 
@@ -375,7 +405,10 @@ pub fn launch_native_open(
                 // about to drop with this early return, so retract the pointer first — the pump
                 // and teardown both read it straight off shared.
                 shared.hs_ptr.store(std::ptr::null_mut(), Ordering::Release);
-                abort_open_sink(mt, shared, &packet_sink);
+                if let Some(release) = abort_prepared_open(mt, shared, native_start, &packet_sink) {
+                    feed.park_release(release);
+                }
+                drop(clock_start);
                 return Err(());
             }
         }
@@ -660,7 +693,7 @@ impl NativeStop {
                 epoch: self.eng.native_epoch,
                 handed_off_at,
                 packet_sink,
-                _engine: self.eng,
+                owner: PendingReleaseOwner::Engine(self.eng),
             })
         } else {
             plx_base::eventlog::log("stop_bufferfeed: torn down");
@@ -2953,25 +2986,39 @@ mod neutral_open_tests {
             }
         }
 
-        // Case 1: open worker still in flight -> parks without calling release() or join_release_worker().
+        // Case 1: open worker still in flight -> parks without calling release() or join_release_worker(),
+        // and commits NativeSessionStartGuard so dropping it does not retire the Abandoned epoch.
         let inflight_open = Arc::new(AsyncStubSink::new(false));
         let dyn1: Arc<dyn PacketSink> = inflight_open.clone();
+        let g1 = NativeSessionStartGuard::arm(&TEST_SHARED).expect("g1");
+        let ep1 = g1.epoch();
         TEST_SHARED.hbr_carrier_epoch.store(9, Ordering::Release);
-        abort_open_sink(&mt, &TEST_SHARED, &dyn1);
+        let rel1 = abort_prepared_open(&mt, &TEST_SHARED, g1, &dyn1);
+        assert!(rel1.is_none());
         assert_eq!(TEST_SHARED.hbr_carrier_epoch.load(Ordering::Acquire), 0);
         assert_eq!(*inflight_open.join_may_abandon.lock().unwrap(), vec![true]);
         assert!(!inflight_open.release_called.load(AOrd::Acquire));
         assert!(!inflight_open.release_joined.load(AOrd::Acquire));
+        assert!(TEST_SHARED.abandon_native_session(ep1), "guard commit kept ep1 Active for abandon_native_session");
+        TEST_SHARED.retire_native_session(ep1);
 
-        // Case 2: open worker finished, async release still pending -> starts release + finish_release
-        // without blocking on join_release_worker().
+        // Case 2: open worker finished, async release still pending -> starts release and returns
+        // PendingRelease retaining NativeSessionStartGuard without blocking on join_release_worker().
         let inflight_release = Arc::new(AsyncStubSink::new(true));
         let dyn2: Arc<dyn PacketSink> = inflight_release.clone();
-        abort_open_sink(&mt, &TEST_SHARED, &dyn2);
+        let g2 = NativeSessionStartGuard::arm(&TEST_SHARED).expect("g2");
+        let ep2 = g2.epoch();
+        let rel2 = abort_prepared_open(&mt, &TEST_SHARED, g2, &dyn2)
+            .expect("pending async release must return PendingRelease");
+        assert_eq!(rel2.epoch(), ep2);
+        assert!(rel2.attempt().is_none());
         assert_eq!(*inflight_release.join_may_abandon.lock().unwrap(), vec![true]);
         assert!(inflight_release.release_called.load(AOrd::Acquire));
-        assert_eq!(inflight_release.finish_calls.load(AOrd::Acquire), 1);
+        assert_eq!(inflight_release.finish_calls.load(AOrd::Acquire), 0);
         assert!(!inflight_release.release_joined.load(AOrd::Acquire));
+        assert!(TEST_SHARED.begin_native_release(ep2), "ep2 stays un-retired while PendingRelease owns the guard");
+        assert!(TEST_SHARED.native_releasing(), "ep2 enters Releasing cleanly");
+        drop(rel2);
         TEST_SHARED.reset_session();
     }
 }

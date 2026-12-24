@@ -951,8 +951,9 @@ pub trait FeedOpen {
     fn open_stage(&mut self, attempt: AttemptId, key: SourceKey, session: Box<dyn DemuxSession>)
         -> Result<(), Failure>;
     /// Drop the parked open after a start that was lost between `open_prepare` and `open_stage`,
-    /// releasing its clock and epoch guards. A no-op with nothing parked.
-    fn open_abort(&mut self, mt: &MainThread);
+    /// releasing its clock and epoch guards. Returns any async off-frame `Unload` handoff started
+    /// by tearing down an already-started sink. A no-op with nothing parked.
+    fn open_abort(&mut self, mt: &MainThread) -> Option<ReleaseHandoff>;
 }
 
 /// Which end of a Feed session a [`FeedStop::reset`] serves.
@@ -1019,6 +1020,9 @@ pub trait FeedStop {
     /// Run the main-thread tail of the release [`Self::take_returned_release`] reported for
     /// `epoch`, and tell the driver how it ended. `false` when no returned release was waiting.
     fn run_release_tail(&mut self, mt: &MainThread, epoch: u32) -> bool;
+    /// Any parked off-frame release whose handoff has not yet been taken from a synchronous
+    /// `stop_finish` (e.g. a startup abort that launched async `Unload`).
+    fn pending_release_handoff(&self) -> Option<ReleaseHandoff> { None }
     /// **A worker still in firmware reads memory its owner is about to drop.** At the exit's
     /// WorkerInFirmware outcome the installed Engine, the parked release and the parked
     /// abandoned Load are leaked for the life of the process instead of dropped under the call.

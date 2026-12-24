@@ -493,7 +493,7 @@ fn start_bufferfeed_prepared(
     let Some(route_attempt) = crate::route::claim_route_start_attempt(route_start) else {
         log("start_bufferfeed: prepared route lost before native construction");
         // The parked open owns the clock and epoch guards; a later start needs them idle.
-        pa.open_abort();
+        pa.open_abort(ps);
         return Err(crate::route::RouteStartResult::StartFailed);
     };
     let attempt = route_attempt.contract_id();
@@ -501,7 +501,7 @@ fn start_bufferfeed_prepared(
         .expect("qualified feed has fidelity requirements");
     let Some(session) = pa.capture_demux_session(attempt, native_epoch) else {
         // No Feed composition (the open above was refused on one already): nothing to stage.
-        pa.open_abort();
+        pa.open_abort(ps);
         return Err(crate::route::RouteStartResult::StartFailed);
     };
     ps.begin_attempt_view(route_attempt, super::attempt_view::Backend::Feed);
@@ -509,7 +509,7 @@ fn start_bufferfeed_prepared(
     if pa.open_stage(attempt, source, session).is_err() {
         // The stage consumed the parked open on its refusal; abort is the explicit no-op that
         // keeps the pairing with `open_prepare` whole.
-        pa.open_abort();
+        pa.open_abort(ps);
         return Err(crate::route::RouteStartResult::StartFailed);
     }
     if let Some(inbox) = abr_inbox {
@@ -1869,5 +1869,150 @@ mod feed_start_controls_tests {
         assert_eq!(ps.readout().play_rate_permille(), super::super::RATE_NORMAL);
         assert_eq!(ps.requested_rate_permille(), 1500,
             "a refused candidate does not alter the viewer's logical rate goal");
+    }
+
+    #[test]
+    fn exit_over_an_aborted_startup_waits_for_async_unload_and_leaks_past_deadline() {
+        use plx_base::task::MainThread;
+        use plx_play_feed::shared::FEED_SHARED;
+        use plx_playback_contract::packet_sink::{
+            AccessUnit, ClockSample, OpenAnswer, PacketSink, Rect, ReleaseOutcome, ReleaseTail,
+            ReleaseTicket, SeekAnswer, SessionOpen, SinkEpoch, SinkEvent, SinkTraits, Size,
+            StreamConfig, StreamKind, Submit, Timestamp, Verb,
+        };
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AOrd};
+        use std::task::Poll;
+
+        struct AsyncAbortSink {
+            unload_done: AtomicBool,
+            finished: AtomicBool,
+            finish_calls: AtomicUsize,
+        }
+        impl PacketSink for AsyncAbortSink {
+            fn traits(&self) -> &SinkTraits {
+                &plx_play_feed::host_sink::HostPacketSink::TRAITS
+            }
+            fn open(&self, _mt: &MainThread, _s: &SessionOpen, _e: SinkEpoch) -> OpenAnswer {
+                OpenAnswer::Started
+            }
+            fn configure(&self, _mt: &MainThread, _c: &StreamConfig) -> Verb { Verb::Ok }
+            fn submit(&self, _mt: &MainThread, _au: &AccessUnit<'_>) -> Submit { Submit::Accepted }
+            fn start(&self, _mt: &MainThread) -> Verb { Verb::Ok }
+            fn pause(&self, _mt: &MainThread) -> Verb { Verb::Ok }
+            fn resume(&self, _mt: &MainThread) -> Verb { Verb::Ok }
+            fn set_volume(&self, _mt: &MainThread, _p: u8) -> Verb { Verb::Ok }
+            fn set_rate(&self, _mt: &MainThread, _r: i32) -> Verb { Verb::Ok }
+            fn seek(&self, _mt: &MainThread, _t: Timestamp) -> SeekAnswer { SeekAnswer::Accepted }
+            fn end_of_stream(&self, _mt: &MainThread, _k: StreamKind) -> Verb { Verb::Ok }
+            fn place(&self, _mt: &MainThread, _s: Size, _r: Rect) -> Verb { Verb::Ok }
+            fn clock(&self) -> ClockSample { ClockSample::Unknown }
+            fn drain_events(&self, _mt: &MainThread, _out: &mut Vec<SinkEvent>) {}
+            fn release(&self, _t: ReleaseTicket) -> ReleaseOutcome { ReleaseOutcome::Released }
+            fn finish_release(&self, mt: &MainThread) -> Poll<ReleaseTail> {
+                let _ = mt;
+                self.finish_calls.fetch_add(1, AOrd::AcqRel);
+                self.finished.store(true, AOrd::Release);
+                Poll::Ready(ReleaseTail::Done)
+            }
+            fn display_facts(&self) -> plx_playback_contract::feed::DisplayFacts {
+                plx_playback_contract::feed::DisplayFacts::NONE
+            }
+            fn join_open_worker(&self, _may_abandon: bool) -> bool { false }
+            fn release_pending(&self) -> bool { !self.finished.load(AOrd::Acquire) }
+            fn release_worker_finished(&self) -> bool { self.unload_done.load(AOrd::Acquire) }
+            fn join_release_worker(&self) {}
+        }
+
+        let _serial = plx_base::testlock::serial();
+        FEED_SHARED.reset_session();
+        let build_adapter = || {
+            let mt = unsafe { MainThread::assume() };
+            let sink = std::sync::Arc::new(AsyncAbortSink {
+                unload_done: AtomicBool::new(false),
+                finished: AtomicBool::new(false),
+                finish_calls: AtomicUsize::new(0),
+            });
+            let set = plx_play_feed::physical::FeedSet::new(
+                plx_play_feed::control::FeedBackend::new(
+                    plx_play_feed::feed_resources::FeedResources::new(
+                        &FEED_SHARED,
+                        &super::super::test_physical::TEST_HOOKS,
+                        std::sync::Arc::clone(&sink) as std::sync::Arc<dyn PacketSink>,
+                    ),
+                ),
+            );
+            let mut pa = crate::player::adapter::PlayerAdapter::new(mt);
+            assert!(
+                pa.install_physical(Box::new(set), super::super::test_physical::start_hooks())
+                    .is_ok()
+            );
+            (pa, sink)
+        };
+        let sample_req = || plx_playback_contract::feed::OpenRequest {
+            start_paused: false,
+            seek_preroll: false,
+            stream: None,
+            sample: Some(Box::new(plx_play_feed::feed_state::SampleBuf::new(
+                Vec::new(),
+                Vec::new(),
+            ))),
+            is_h265: false,
+            session_rate: super::super::RATE_NORMAL,
+            requested_rate: super::super::RATE_NORMAL,
+            no_audio: true,
+            side_reader: Default::default(),
+            dv_landing: plx_playback_contract::feed::DvLandingPlan::INERT,
+        };
+
+        // Case 1: Unload completes during exit -> exit waits until finish_release runs cleanly.
+        let mut ps = crate::route::PlaybackSession::IDLE;
+        let (mut pa, sink) = build_adapter();
+        assert!(pa.open_begin());
+        let ep = pa.open_prepare(sample_req()).expect("open prepares");
+        pa.open_abort(&mut ps);
+        assert!(pa.release_busy(), "aborted startup's async Unload stays visible to ReleaseMachine");
+        assert!(FEED_SHARED.begin_native_release(ep), "ep stays alive across open_abort");
+
+        let mut idles = 0usize;
+        let exit = exit_native_with(&mut ps, &mut pa, std::time::Instant::now, || {
+            idles += 1;
+            if idles >= 2 {
+                sink.unload_done.store(true, AOrd::Release);
+            }
+        });
+        assert_eq!(exit, NativeExit::Clean);
+        assert!(idles >= 2, "exit must wait for the in-flight Unload instead of returning Clean immediately");
+        assert_eq!(sink.finish_calls.load(AOrd::Acquire), 1);
+        assert!(!pa.release_busy());
+        FEED_SHARED.retire_native_session(ep);
+        assert!(pa.open_begin(), "subsequent open prepares cleanly once aborted release settles");
+        FEED_SHARED.reset_session();
+
+        // Case 2: Unload stalls past RELEASE_DEADLINE -> exit returns WorkerInFirmware & leaks guard.
+        let mut ps2 = crate::route::PlaybackSession::IDLE;
+        let (mut pa2, sink2) = build_adapter();
+        assert!(pa2.open_begin());
+        let ep2 = pa2.open_prepare(sample_req()).expect("open2 prepares");
+        pa2.open_abort(&mut ps2);
+        assert!(FEED_SHARED.begin_native_release(ep2));
+        let t0 = std::time::Instant::now();
+        let mut ticks = 0u64;
+        let exit2 = exit_native_with(
+            &mut ps2,
+            &mut pa2,
+            || {
+                ticks += 1;
+                t0 + std::time::Duration::from_secs(5 * ticks)
+            },
+            || {},
+        );
+        assert_eq!(exit2, NativeExit::WorkerInFirmware);
+        assert_eq!(sink2.finish_calls.load(AOrd::Acquire), 0);
+        assert!(
+            FEED_SHARED.native_releasing(),
+            "leaked PendingRelease must not drop/retire NativeSessionStartGuard while firmware Unload runs"
+        );
+        FEED_SHARED.retire_native_session(ep2);
+        FEED_SHARED.reset_session();
     }
 }

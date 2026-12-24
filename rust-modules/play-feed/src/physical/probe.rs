@@ -169,7 +169,7 @@ impl FeedOpen for SharedFeedSet {
         open_prepare(mt: &MainThread, request: OpenRequest) -> Result<u32, Failure>;
         open_stage(attempt: AttemptId, key: SourceKey, session: Box<dyn DemuxSession>)
             -> Result<(), Failure>;
-        open_abort(mt: &MainThread);
+        open_abort(mt: &MainThread) -> Option<ReleaseHandoff>;
     }
 }
 
@@ -185,6 +185,9 @@ impl FeedStop for SharedFeedSet {
         take_returned_release() -> Option<u32>;
         run_release_tail(mt: &MainThread, epoch: u32) -> bool;
         leak_for_exit();
+    }
+    forward_ref! {
+        pending_release_handoff() -> Option<ReleaseHandoff>;
     }
 }
 

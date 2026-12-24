@@ -260,17 +260,30 @@ pub fn engines_dropped_for_test() -> usize {
     ENGINES_DROPPED.load(Ordering::SeqCst)
 }
 
+/// What owns an off-frame native release until its worker finishes and [`PacketSink::finish_release`]
+/// runs on the main thread.
+pub enum PendingReleaseOwner {
+    /// A stopped live [`Engine`], which keeps buffers and `Load` payload alive while `Unload` runs.
+    Engine(Engine),
+    /// A prepared open aborted before an [`Engine`] was constructed. Keeps [`NativeSessionStartGuard`]
+    /// armed so `retire_native_session` does not overwrite `NativeSessionPhase::Releasing` before
+    /// `UnloadCompleted` arrives.
+    AbortedOpen(crate::native_executor::NativeSessionStartGuard),
+}
+
 pub struct PendingRelease {
     pub epoch: u32,
     pub handed_off_at: std::time::Instant,
     pub packet_sink: Arc<dyn PacketSink>,
-    /// The Engine the object belonged to. Retained until release finishes.
-    pub _engine: Engine,
+    pub owner: PendingReleaseOwner,
 }
 
 impl PendingRelease {
-    pub fn attempt(&self) -> plx_playback_contract::AttemptId {
-        self._engine.attempt
+    pub fn attempt(&self) -> Option<plx_playback_contract::AttemptId> {
+        match &self.owner {
+            PendingReleaseOwner::Engine(engine) => Some(engine.attempt),
+            PendingReleaseOwner::AbortedOpen(_) => None,
+        }
     }
 
     pub fn epoch(&self) -> u32 {

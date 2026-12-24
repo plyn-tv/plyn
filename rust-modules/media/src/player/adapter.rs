@@ -1163,6 +1163,26 @@ impl PlayerAdapter {
         -> backend::RunResult {
         let result = self.backend.send_at(&mut *self.physical, &self.mt, intent, origin, at);
         let result = self.finish_backend_actions(ps, result, at);
+        if let Intent::Start { backend: BackendKind::Feed, attempt, .. } = intent {
+            let refused = result.playback.iter().any(|notice| matches!(notice,
+                plx_playback_contract::Fx::Rejected {
+                    backend: BackendKind::Feed, attempt: rejected, ..
+                } | plx_playback_contract::Fx::CommandRefused {
+                    backend: BackendKind::Feed, attempt: rejected, ..
+                } if *rejected == attempt));
+            if refused && !self.release.is_busy() {
+                if let Some(plx_playback_contract::feed::ReleaseHandoff { epoch, at: handed_at }) =
+                    self.physical.feed().and_then(|feed| feed.pending_release_handoff())
+                {
+                    let mut fx = Vec::new();
+                    self.release_step(ps, &super::release::ReleaseEvent::UnloadHandedOff {
+                        epoch,
+                        at: handed_at,
+                    }, &mut fx);
+                    self.release_fx.extend(fx);
+                }
+            }
+        }
         {
             if let Intent::Stop { backend: BackendKind::Uri, attempt, .. } = intent {
                 let refused = result.playback.iter().any(|notice| matches!(notice,
@@ -1977,9 +1997,16 @@ impl PlayerAdapter {
         feed.open_stage(attempt, key, session)
     }
 
-    /// Drop the parked open of a start that was lost before it was staged.
-    pub(super) fn open_abort(&mut self) {
-        if let Some(feed) = self.physical.feed() { feed.open_abort(&self.mt); }
+    /// Drop the parked open of a start that was lost before it was staged, handing off any
+    /// resulting async `Unload` to the release machine.
+    pub(super) fn open_abort(&mut self, ps: &mut crate::route::PlaybackSession) {
+        if let Some(plx_playback_contract::feed::ReleaseHandoff { epoch, at }) =
+            self.physical.feed().and_then(|feed| feed.open_abort(&self.mt))
+        {
+            let mut fx = Vec::new();
+            self.release_step(ps, &super::release::ReleaseEvent::UnloadHandedOff { epoch, at }, &mut fx);
+            self.release_fx.extend(fx);
+        }
     }
 
     /// The foreground restore's start was just deferred: follow it.

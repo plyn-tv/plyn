@@ -306,7 +306,10 @@ impl FeedOpen for FeedBackend {
             PrepareRefusal::Refused => Failure::Refused,
         })?;
         let epoch = prepared.native_epoch();
-        self.probe_join.arm(SinkEpoch(epoch));
+        self.probe_join.arm(
+            SinkEpoch(epoch),
+            plx_playback_contract::packet_sink::ConfigureTiming::AtOpen,
+        );
         self.prepared = Some(prepared);
         Ok(epoch)
     }

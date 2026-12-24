@@ -671,14 +671,36 @@ pub fn release_off_frame(
     epoch: u32,
     sp: &mut TeardownSpans,
     status: &mut plx_playback_contract::ReleaseStatus,
-    shared: &'static PhysicalShared,
+    shared: &PhysicalShared,
+    hooks: &ReleaseHooks,
+) -> Option<std::thread::JoinHandle<()>> {
+    release_off_frame_with_ticket(
+        mt,
+        ReleaseTicket::issue(mt),
+        epoch,
+        sp,
+        status,
+        shared,
+        hooks,
+    )
+}
+
+/// Start an off-frame Unload with a caller-issued [`ReleaseTicket`] or complete it synchronously
+/// when the object cannot be handed off.
+pub fn release_off_frame_with_ticket(
+    mt: &MainThread,
+    ticket: ReleaseTicket,
+    epoch: u32,
+    sp: &mut TeardownSpans,
+    status: &mut plx_playback_contract::ReleaseStatus,
+    shared: &PhysicalShared,
     hooks: &ReleaseHooks,
 ) -> Option<std::thread::JoinHandle<()>> {
     if unsafe { (hooks.raw_sink)().ready(mt) } == 0 || !shared.begin_native_release(epoch) {
         *status = release_native_object_timed(mt, epoch, sp, shared, hooks);
         return None;
     }
-    let th = (hooks.spawn_unload)(ReleaseTicket::issue(mt));
+    let th = (hooks.spawn_unload)(ticket);
     sp.mark("unload_handoff");
     if th.is_none() {
         plx_base::eventlog::log(
@@ -692,6 +714,28 @@ pub fn release_off_frame(
     th
 }
 
+/// Main-thread tail of a finished off-frame Unload (shared between `FeedStop::run_release_tail`
+/// and `StarfishPacketSink::finish_release`).
+pub(crate) fn run_release_tail_epoch(
+    mt: &MainThread,
+    epoch: u32,
+    handed_off_at: std::time::Instant,
+    shared: &PhysicalShared,
+    hooks: &ReleaseHooks,
+) -> plx_playback_contract::ReleaseStatus {
+    let mut sp = TeardownSpans::new();
+    sp.mark("join");
+    let status = finish_unloaded_object_with(mt, epoch, &mut sp, shared, hooks);
+    destroy_native_window_with(mt, &mut sp, hooks);
+    sp.emit("release");
+    plx_base::eventlog::log(&format!(
+        "native lifecycle: off-frame Unload epoch={} released {} ms after the stop",
+        epoch,
+        handed_off_at.elapsed().as_millis(),
+    ));
+    status
+}
+
 /// Main-thread tail of a finished off-frame Unload.
 pub fn run_release_tail(
     mt: &MainThread,
@@ -699,17 +743,7 @@ pub fn run_release_tail(
     shared: &PhysicalShared,
     hooks: &ReleaseHooks,
 ) -> plx_playback_contract::ReleaseStatus {
-    let mut sp = TeardownSpans::new();
-    sp.mark("join");
-    let status = finish_unloaded_object_with(mt, p.epoch, &mut sp, shared, hooks);
-    destroy_native_window_with(mt, &mut sp, hooks);
-    sp.emit("release");
-    plx_base::eventlog::log(&format!(
-        "native lifecycle: off-frame Unload epoch={} released {} ms after the stop",
-        p.epoch,
-        p.handed_off_at.elapsed().as_millis(),
-    ));
-    status
+    run_release_tail_epoch(mt, p.epoch, p.handed_off_at, shared, hooks)
 }
 
 /// Unload, close the C callback gate, retire the Rust epoch, then destroy or quarantine.
@@ -2436,20 +2470,6 @@ pub fn prepare_native_open(
     };
     session_open.rate_permille = session_rate;
     session_open.hints.no_audio |= stream_no_audio;
-    if session_open.hints.envelope_override.is_none() && stream {
-        if let Some(spec) = plx_base::devtrig::read("sinkmax") {
-            if let Some(env) = crate::parse_sinkmax(&spec) {
-                #[cfg(feature = "devtriggers")]
-                plx_base::eventlog::log(&format!(
-                    "sinkmax: envelope OVERRIDDEN to {}x{}@{} by /tmp/plxnative-sinkmax",
-                    env.w, env.h, env.fps
-                ));
-                session_open.hints.envelope_override = Some(env);
-            } else {
-                plx_base::eventlog::log(&format!("sinkmax: unparseable spec {spec:?} — ignored"));
-            }
-        }
-    }
 
     let clock_start = ClockStartGuard::arm(shared, user_held, seek_preroll).ok_or_else(|| {
         plx_base::eventlog::log("start_bufferfeed: clock state is not idle (refusing overlapping start)");

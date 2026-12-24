@@ -7,6 +7,7 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 
 pub mod bind_machine;
+pub mod configure_machine;
 
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString};
@@ -23,7 +24,7 @@ use plx_os::tv::sink::VideoSink;
 use plx_playback_contract::feed::ReceiverAudioPlan;
 use plx_playback_contract::packet_sink::{
     AccessUnit, BitstreamFormat, BitstreamPrefs, ClockKind, ClockSample, ConfigureTiming,
-    DisplayFacts, DisplayKind, OpenAnswer, OpenFacts, OpenFailure, PacketSink, PictureSignal,
+    DisplayFacts, DisplayKind, OpenAnswer, OpenFailure, PacketSink, PictureSignal,
     PrerollStyle, RateSupport, Rect, ReleaseOutcome, ReleaseStyle, ReleaseTail, ReleaseTicket,
     RouteAudioKind, SeekAnswer, SeekResume, SeekStyle, SessionOpen, SinkEpoch, SinkEvent,
     SinkPhase, SinkTraits, Size, StreamConfig, StreamKind, Submit, Timestamp, TrackSwitch, Verb,
@@ -31,6 +32,7 @@ use plx_playback_contract::packet_sink::{
 use plx_playback_contract::video::ContainerHdr;
 
 use self::bind_machine::{BindEffect, BindEvent, StarfishAcbBindMachine};
+use self::configure_machine::{ConfigureEffect, ConfigureEvent, ConfigureJoinMachine};
 use crate::feed_state::PRES_NONE;
 use crate::seek::{seek_mode_from_u8, seek_mode_to_u8, SeekMode};
 use crate::shared::{self, Shared};
@@ -352,55 +354,38 @@ pub struct OpenPayload {
 /// Coordinates [`ConfigureTiming::AfterProbe`] and [`ConfigureTiming::AtOpen`] open/probe join
 /// invariants (`SPEC.md §4.2`) for `FeedBackend` and tests:
 ///
-/// - Tracks `open_facts` (`SinkEvent::Opened(Ok)`) and `probed_config` (`DemuxEffect::StreamFacts`)
-///   per epoch, clearing both on `reset`.
-/// - Aborts immediately if `SinkEvent::Opened(Err(fail))` arrives before or after `StreamFacts`,
-///   and never invokes `PacketSink::configure`.
-/// - For `AfterProbe`, calls `configure` only once BOTH `open_facts` and `probed_config` are
-///   present, and refuses AU submission until `configure` returns `Verb::Ok` and
-///   `SinkEvent::ReadyForData { stream }` has been drained.
+/// Thin driver wrapper around [`ConfigureJoinMachine`] executing [`ConfigureEffect::Configure`]
+/// against a [`PacketSink`] and feeding [`ConfigureEvent::ConfigureVerdict`] back.
 #[derive(Clone, Debug, Default)]
 pub struct ConfigureJoin {
-    epoch: Option<SinkEpoch>,
-    open_facts: Option<OpenFacts>,
-    probed_config: Option<StreamConfig>,
-    aborted: Option<OpenFailure>,
-    configured: bool,
-    video_ready: bool,
-    audio_ready: bool,
+    machine: ConfigureJoinMachine,
+    pending: Vec<ConfigureEffect>,
 }
 
 impl ConfigureJoin {
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
-            epoch: None,
-            open_facts: None,
-            probed_config: None,
-            aborted: None,
-            configured: false,
-            video_ready: false,
-            audio_ready: false,
+            machine: ConfigureJoinMachine::new(),
+            pending: Vec::new(),
         }
     }
 
-    pub fn arm(&mut self, epoch: SinkEpoch) {
-        self.reset();
-        self.epoch = Some(epoch);
+    pub fn arm(&mut self, epoch: SinkEpoch, timing: ConfigureTiming) {
+        self.pending.clear();
+        self.machine.step_into(ConfigureEvent::Arm { epoch, timing }, &mut self.pending);
     }
 
     pub fn reset(&mut self) {
-        *self = Self::new();
+        self.pending.clear();
+        self.machine.step_into(ConfigureEvent::Reset, &mut self.pending);
     }
 
     pub fn on_sink_events(&mut self, events: &[SinkEvent]) {
         for ev in events {
-            match ev {
-                SinkEvent::Opened(Ok(facts)) => self.open_facts = Some(*facts),
-                SinkEvent::Opened(Err(fail)) => self.aborted = Some(*fail),
-                SinkEvent::ReadyForData { stream } => match stream {
-                    StreamKind::Video => self.video_ready = true,
-                    StreamKind::Audio => self.audio_ready = true,
-                },
+            let cev = match ev {
+                SinkEvent::Opened(Ok(facts)) => Some(ConfigureEvent::OpenedOk(*facts)),
+                SinkEvent::Opened(Err(fail)) => Some(ConfigureEvent::OpenedErr(*fail)),
+                SinkEvent::ReadyForData { stream } => Some(ConfigureEvent::ReadyForData(*stream)),
                 SinkEvent::Prepared { .. }
                 | SinkEvent::PictureRouted
                 | SinkEvent::FirstPicture
@@ -416,73 +401,58 @@ impl ConfigureJoin {
                 | SinkEvent::SourceFacts { .. }
                 | SinkEvent::SpeedAudioOk(_)
                 | SinkEvent::Error { .. }
-                | SinkEvent::Diagnostic(_, _) => {}
+                | SinkEvent::Diagnostic(_, _) => None,
+            };
+            if let Some(cev) = cev {
+                self.machine.step_into(cev, &mut self.pending);
             }
         }
     }
 
     pub fn on_stream_facts(&mut self, config: StreamConfig) {
-        self.probed_config = Some(config);
+        self.machine
+            .step_into(ConfigureEvent::StreamFacts(config), &mut self.pending);
     }
 
     pub fn aborted(&self) -> Option<OpenFailure> {
-        self.aborted
+        self.machine.aborted()
     }
 
     pub fn configured(&self) -> bool {
-        self.configured
+        self.machine.configured()
     }
 
-    pub fn open_facts(&self) -> Option<OpenFacts> {
-        self.open_facts
-    }
-
-    pub fn probed_config(&self) -> Option<&StreamConfig> {
-        self.probed_config.as_ref()
-    }
-
-    /// Evaluates the join condition and invokes `sink.configure` when satisfied.
+    /// Executes any queued [`ConfigureEffect::Configure`] against `sink` and feeds the verdict
+    /// back into [`ConfigureJoinMachine`].
     pub fn maybe_configure(&mut self, sink: &dyn PacketSink, mt: &MainThread) -> Option<Verb> {
-        if self.aborted.is_some() || self.configured {
-            return None;
+        let pending = std::mem::take(&mut self.pending);
+        let mut last = None;
+        for fx in pending {
+            match fx {
+                ConfigureEffect::Configure(cfg) => {
+                    let verb = sink.configure(mt, &cfg);
+                    self.machine.step_into(
+                        ConfigureEvent::ConfigureVerdict(verb),
+                        &mut self.pending,
+                    );
+                    last = Some(verb);
+                }
+            }
         }
-        let cfg = self.probed_config.as_ref()?;
-        let ready_to_configure = match sink.traits().configure {
-            ConfigureTiming::AtOpen => true,
-            ConfigureTiming::AfterProbe => self.open_facts.is_some(),
-        };
-        if !ready_to_configure {
-            return None;
-        }
-        let verb = sink.configure(mt, cfg);
-        if matches!(verb, Verb::Ok | Verb::NoOp) {
-            self.configured = true;
-        }
-        Some(verb)
+        last
     }
 
     /// True once `stream` may accept access units (`AfterProbe` holds until `configure` succeeded
     /// and `ReadyForData { stream }` arrived).
     pub fn can_submit(&self, sink: &dyn PacketSink, stream: StreamKind) -> bool {
-        if self.aborted.is_some() {
-            return false;
-        }
-        match sink.traits().configure {
-            ConfigureTiming::AtOpen => true,
-            ConfigureTiming::AfterProbe => {
-                self.configured
-                    && match stream {
-                        StreamKind::Video => self.video_ready,
-                        StreamKind::Audio => self.audio_ready,
-                    }
-            }
-        }
+        self.machine.can_submit(sink.traits().configure, stream)
     }
 }
 
 struct PendingSinkRelease {
     epoch: u32,
-    unload_th: Option<std::thread::JoinHandle<()>>,
+    unload_th: std::thread::JoinHandle<()>,
+    handed_off_at: Instant,
 }
 
 /// [`PacketSink`] adapter over a Starfish [`VideoSink`] provider and a [`Shared`] mailbox.
@@ -784,45 +754,6 @@ impl StarfishPacketSink {
     }
 }
 
-fn build_stream_payload_for_session(
-    session: &SessionOpen,
-    video: &str,
-    audio: Option<&str>,
-    env: crate::SinkEnvelope,
-) -> String {
-    let audio_name = audio.unwrap_or("");
-    let video_only_session;
-    let effective = if audio.is_some() {
-        session
-    } else {
-        video_only_session = SessionOpen {
-            start: session.start,
-            rate_permille: session.rate_permille,
-            video: session.video.clone(),
-            audio: None,
-            hints: session.hints.clone(),
-        };
-        &video_only_session
-    };
-    let built = crate::build_av_payload(effective, video, audio_name, env);
-    for line in built.notices {
-        log(&line);
-    }
-    if audio.is_some() {
-        built.json
-    } else {
-        built
-            .json
-            .replace(r#","audio":"""#, "")
-            .replace(
-                r#""srcBufferLevelAudio":{"minimum":1,"maximum":1048576}"#,
-                r#""srcBufferLevelAudio":{"minimum":1,"maximum":32768}"#,
-            )
-            .replace(r#""needAudio":true"#, r#""needAudio":false"#)
-            .replace(r#""lowDelayMode":false"#, r#""lowDelayMode":true"#)
-    }
-}
-
 fn app_id_key_for(app_id: &str) -> String {
     format!(r#""appId":"{app_id}""#)
 }
@@ -937,7 +868,12 @@ fn build_open_payload(
     let (raw_json, audio_declared, audio_diag, hbr_carrier, active_receiver, pcm, pcm_is_lossy) =
         if no_audio {
             (
-                build_stream_payload_for_session(session, video_declared, None, sink_env),
+                crate::native_executor::build_stream_payload_from_session(
+                    session,
+                    video_declared,
+                    None,
+                    sink_env,
+                ),
                 "-",
                 0_u8,
                 false,
@@ -997,7 +933,7 @@ fn build_open_payload(
                     codec: audio.codec.clone(),
                 });
             };
-            let av = build_stream_payload_for_session(
+            let av = crate::native_executor::build_stream_payload_from_session(
                 session,
                 video_declared,
                 Some(audio_declared),
@@ -1386,13 +1322,37 @@ impl PacketSink for StarfishPacketSink {
         self.shared.starfish_mailbox.disarm();
         *self.phase.lock().unwrap_or_else(|e| e.into_inner()) = SinkPhase::Releasing;
         if let Some(hooks) = self.release_hooks {
-            if ep != 0 && self.shared.begin_native_release(ep) {
-                let unload_th = (hooks.spawn_unload)(ticket);
-                *self.release_job.lock().unwrap_or_else(|e| e.into_inner()) =
-                    Some(PendingSinkRelease { epoch: ep, unload_th });
+            // SAFETY: `ReleaseTicket` can only be issued by `&MainThread`.
+            let mt = unsafe { MainThread::assume() };
+            let mut sp = crate::native_executor::TeardownSpans::new();
+            let mut status = plx_playback_contract::ReleaseStatus::Closing;
+            let unload_th = if ep != 0 {
+                crate::native_executor::release_off_frame_with_ticket(
+                    &mt,
+                    ticket,
+                    ep,
+                    &mut sp,
+                    &mut status,
+                    &self.shared,
+                    &hooks,
+                )
             } else {
+                status = plx_playback_contract::ReleaseStatus::Released;
+                None
+            };
+            if let Some(unload_th) = unload_th {
                 *self.release_job.lock().unwrap_or_else(|e| e.into_inner()) =
-                    Some(PendingSinkRelease { epoch: ep, unload_th: None });
+                    Some(PendingSinkRelease {
+                        epoch: ep,
+                        unload_th,
+                        handed_off_at: Instant::now(),
+                    });
+            } else {
+                *self.phase.lock().unwrap_or_else(|e| e.into_inner()) = match status {
+                    plx_playback_contract::ReleaseStatus::Released => SinkPhase::Idle,
+                    plx_playback_contract::ReleaseStatus::Closing
+                    | plx_playback_contract::ReleaseStatus::Quarantined => SinkPhase::Quarantined,
+                };
             }
         }
         ReleaseOutcome::Released
@@ -1400,52 +1360,22 @@ impl PacketSink for StarfishPacketSink {
 
     fn finish_release(&self, mt: &MainThread) -> Poll<ReleaseTail> {
         let mut job_guard = self.release_job.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(mut job) = job_guard.take() {
-            if let Some(ref th) = job.unload_th {
-                if !th.is_finished() {
-                    *job_guard = Some(job);
-                    return Poll::Pending;
-                }
+        if let Some(job) = job_guard.take() {
+            if !job.unload_th.is_finished() {
+                *job_guard = Some(job);
+                return Poll::Pending;
             }
             let hooks = self
                 .release_hooks
                 .expect("release_job is only populated when release_hooks is Some");
-            let mut sp = crate::native_executor::TeardownSpans::new();
-            let status = if let Some(th) = job.unload_th.take() {
-                plx_base::task::join("sf-unload", th);
-                sp.mark("join");
-                let status = crate::native_executor::finish_unloaded_object_with(
-                    mt,
-                    job.epoch,
-                    &mut sp,
-                    &self.shared,
-                    &hooks,
-                );
-                crate::native_executor::destroy_native_window_with(mt, &mut sp, &hooks);
-                sp.emit("release");
-                status
-            } else if self.shared.native_releasing() {
-                let ticket = ReleaseTicket::issue(mt);
-                unsafe { (hooks.raw_sink)().unload(&ticket) };
-                sp.mark("sf_unload");
-                let status = crate::native_executor::finish_unloaded_object_with(
-                    mt,
-                    job.epoch,
-                    &mut sp,
-                    &self.shared,
-                    &hooks,
-                );
-                crate::native_executor::destroy_native_window_with(mt, &mut sp, &hooks);
-                status
-            } else {
-                crate::native_executor::release_native_object_timed(
-                    mt,
-                    job.epoch,
-                    &mut sp,
-                    &self.shared,
-                    &hooks,
-                )
-            };
+            plx_base::task::join("sf-unload", job.unload_th);
+            let status = crate::native_executor::run_release_tail_epoch(
+                mt,
+                job.epoch,
+                job.handed_off_at,
+                &self.shared,
+                &hooks,
+            );
             let tail = match status {
                 plx_playback_contract::ReleaseStatus::Released => {
                     *self.phase.lock().unwrap_or_else(|e| e.into_inner()) = SinkPhase::Idle;
@@ -1459,8 +1389,20 @@ impl PacketSink for StarfishPacketSink {
             };
             return Poll::Ready(tail);
         }
-        *self.phase.lock().unwrap_or_else(|e| e.into_inner()) = SinkPhase::Idle;
-        Poll::Ready(ReleaseTail::Done)
+        let mut phase_guard = self.phase.lock().unwrap_or_else(|e| e.into_inner());
+        match *phase_guard {
+            SinkPhase::Quarantined => Poll::Ready(ReleaseTail::Quarantined),
+            SinkPhase::Idle
+            | SinkPhase::Opening
+            | SinkPhase::Configuring
+            | SinkPhase::Priming
+            | SinkPhase::Prepared
+            | SinkPhase::Presenting
+            | SinkPhase::Releasing => {
+                *phase_guard = SinkPhase::Idle;
+                Poll::Ready(ReleaseTail::Done)
+            }
+        }
     }
 
     fn display_facts(&self) -> DisplayFacts {
@@ -2222,7 +2164,7 @@ mod tests {
 
     #[test]
     fn configure_timing_after_probe_join_and_abort_invariants() {
-        use plx_playback_contract::packet_sink::{OpenFailure, OpenFailureKind};
+        use plx_playback_contract::packet_sink::{OpenFacts, OpenFailure, OpenFailureKind};
         use plx_playback_contract::packet_sink_fake::{FakePacketSink, FakeSinkCall};
 
         let mt = unsafe { MainThread::assume() };
@@ -2248,7 +2190,7 @@ mod tests {
             ),
             OpenAnswer::Started
         );
-        join.arm(SinkEpoch(1));
+        join.arm(SinkEpoch(1), sink.traits().configure);
 
         join.on_sink_events(&[open_ok.clone()]);
         assert_eq!(join.maybe_configure(&sink, &mt), None);
@@ -2287,7 +2229,7 @@ mod tests {
             ),
             OpenAnswer::Started
         );
-        join2.arm(SinkEpoch(2));
+        join2.arm(SinkEpoch(2), sink2.traits().configure);
         join2.on_stream_facts(cfg.clone());
         assert_eq!(join2.maybe_configure(&sink2, &mt), None);
         join2.on_sink_events(&[open_ok]);
@@ -2313,7 +2255,7 @@ mod tests {
                 ),
                 OpenAnswer::Started
             );
-            join3.arm(SinkEpoch(3));
+            join3.arm(SinkEpoch(3), sink3.traits().configure);
             if err_first {
                 join3.on_sink_events(&[open_err.clone()]);
                 join3.on_stream_facts(cfg.clone());

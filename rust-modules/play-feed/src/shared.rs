@@ -981,7 +981,12 @@ impl Shared {
     }
 
     pub fn begin_native_media_discontinuity(&self, epoch: u32) -> bool {
-        self.native_session.begin_native_media_discontinuity(epoch)
+        let entered = self.native_session.begin_native_media_discontinuity(epoch);
+        if entered {
+            self.starfish_mailbox
+                .discard_queued_presentation_events(plx_playback_contract::packet_sink::SinkEpoch(epoch));
+        }
+        entered
     }
 
     #[cfg(feature = "test-support")]

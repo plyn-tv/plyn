@@ -211,6 +211,22 @@ impl StarfishMailbox {
         out.extend(inner.events.drain(..));
     }
 
+    /// Drop any queued pre-seek position ticks (`Position` and `Diagnostic("vpres_ms", _)`) when a
+    /// media discontinuity begins so a late-drained pre-seek tick cannot increment the seek-scoped
+    /// `frames` counter or overwrite the reset `playpos_ns`/`pres_fed`.
+    pub fn discard_queued_presentation_events(&self, epoch: SinkEpoch) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.epoch != Some(epoch) {
+            return;
+        }
+        inner.events.retain(|ev| {
+            !matches!(
+                ev,
+                SinkEvent::Position { .. } | SinkEvent::Diagnostic("vpres_ms", _)
+            )
+        });
+    }
+
     pub fn take_raw_for(&self, epoch: SinkEpoch) -> (Option<CString>, Option<Vec<u8>>) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.epoch != Some(epoch) {
@@ -857,5 +873,80 @@ mod tests {
         assert_eq!(carrier.queued_len(), 1);
         assert_eq!(HBR_SINK.accepted.load(Ordering::Relaxed), 1);
         carrier.disarm();
+    }
+
+    #[test]
+    fn discontinuity_discards_queued_presentation_events_while_keeping_session_events() {
+        let _serial = plx_base::testlock::serial();
+        let mt = unsafe { MainThread::assume() };
+        static DISC_SHARED: Shared = Shared::new();
+        DISC_SHARED.test_force_native_idle();
+        DISC_SHARED.reset_session();
+        let ep = DISC_SHARED.begin_native_session().expect("native epoch");
+
+        // Pre-seek callbacks queued in the mailbox before the main thread drained them.
+        crate::sf_event::sf_on_event_into(
+            &DISC_SHARED,
+            ep,
+            0,
+            7_000_000_000,
+            std::ptr::null(),
+            crate::shared::EventScope::Live,
+        );
+        crate::sf_event::sf_on_event_into(
+            &DISC_SHARED,
+            ep,
+            2,
+            0,
+            c"{\"loadCompleted\":true}".as_ptr(),
+            crate::shared::EventScope::Live,
+        );
+
+        assert!(DISC_SHARED.begin_native_media_discontinuity(ep));
+        DISC_SHARED.frames.store(0, Ordering::Relaxed);
+        DISC_SHARED.playpos_ns.store(1_000_000_000, Ordering::Relaxed);
+        DISC_SHARED.reported_playpos_ns.store(1_000_000_000, Ordering::Relaxed);
+        DISC_SHARED.pres_fed.store(PRES_NONE, Ordering::Relaxed);
+
+        let sink = StarfishPacketSink::for_shared(test_sink, &DISC_SHARED);
+        drain_shared_into(&DISC_SHARED, &sink, &mt);
+
+        assert_eq!(
+            DISC_SHARED.frames.load(Ordering::Relaxed),
+            0,
+            "pre-seek Position must not advance post-seek frames"
+        );
+        assert_eq!(DISC_SHARED.pres_fed.load(Ordering::Relaxed), PRES_NONE);
+        assert_eq!(DISC_SHARED.playpos_ns.load(Ordering::Relaxed), 1_000_000_000);
+        assert_eq!(
+            DISC_SHARED.reported_playpos_ns.load(Ordering::Relaxed),
+            1_000_000_000
+        );
+        assert_eq!(DISC_SHARED.dg_vpres_ct.load(Ordering::Relaxed), 0);
+        assert!(
+            DISC_SHARED.seen_frame.load(Ordering::Relaxed),
+            "FirstPicture is session-scoped and stays"
+        );
+        assert!(
+            DISC_SHARED.load_completed.load(Ordering::Relaxed),
+            "Opened(Ok) is session-scoped and stays"
+        );
+
+        assert!(DISC_SHARED.begin_native_presentation_probe(ep));
+        assert!(DISC_SHARED.commit_native_presentation_probe(ep, |_| {}));
+        crate::sf_event::sf_on_event_into(
+            &DISC_SHARED,
+            ep,
+            0,
+            8_000_000_000,
+            std::ptr::null(),
+            crate::shared::EventScope::Live,
+        );
+        drain_shared_into(&DISC_SHARED, &sink, &mt);
+        assert_eq!(DISC_SHARED.frames.load(Ordering::Relaxed), 1);
+        assert_eq!(DISC_SHARED.pres_fed.load(Ordering::Relaxed), 8_000_000_000);
+
+        assert!(DISC_SHARED.retire_native_session(ep));
+        DISC_SHARED.reset_session();
     }
 }

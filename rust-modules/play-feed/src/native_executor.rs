@@ -238,11 +238,13 @@ pub struct NativePrepared {
     pub(crate) dv_landing: plx_playback_contract::feed::DvLandingPlan,
     pub(crate) hbr_carrier: bool,
     pub(crate) no_audio: bool,
+    pub(crate) packet_sink: std::sync::Arc<StarfishPacketSink>,
 }
 
 impl NativePrepared {
     pub fn arm(
         shared: &'static PhysicalShared,
+        sink: fn() -> &'static dyn VideoSink,
         open: Option<PhysicalOpen>,
         sample: Option<Box<SampleBuf>>,
         stream: bool,
@@ -263,9 +265,15 @@ impl NativePrepared {
             plx_base::eventlog::log("start_bufferfeed: native session is not idle (refusing overlapping Load)");
             PrepareRefusal::NativeBusy
         })?;
+        let packet_sink = std::sync::Arc::new(StarfishPacketSink::for_engine(
+            sink,
+            shared,
+            native_start.epoch(),
+            hbr_carrier,
+        ));
         Ok(Self {
             open, sample, stream, payload_c, audio_lead, clock_start, native_start,
-            user_held, side_reader, dv_landing, hbr_carrier, no_audio,
+            user_held, side_reader, dv_landing, hbr_carrier, no_audio, packet_sink,
         })
     }
 
@@ -391,7 +399,7 @@ pub fn launch_native_open(
     hooks: &LaunchHooks,
 ) -> Result<(), ()> {
     let NativePrepared { mut open, sample, stream, payload_c, audio_lead, clock_start, native_start,
-        user_held, mut side_reader, dv_landing, hbr_carrier, no_audio } = prepared;
+        user_held, mut side_reader, dv_landing, hbr_carrier, no_audio, packet_sink } = prepared;
     let shared = feed.shared();
     // fd = -1 (CLOSED) so a teardown before/without http_open doesn't close(0)
     let mut hs = plx_net::stream::http_stream_boxed();
@@ -511,6 +519,12 @@ pub fn launch_native_open(
     shared.load_no_audio.store(no_audio, Ordering::Release);
 
     let (lead_at_start, lead_pending) = audio_lead.at_engine_start();
+    let release_hooks = ReleaseHooks {
+        spawn_unload: feed.unload_spawner().unwrap_or(feed.hooks().release.spawn_unload),
+        ..feed.hooks().release
+    };
+    packet_sink.set_release_hooks(release_hooks);
+    packet_sink.sync_epoch_for_stop(native_epoch);
     let eng = Engine {
         shared,
         attempt,
@@ -566,6 +580,7 @@ pub fn launch_native_open(
             (armed >= 0).then_some(armed)
         }),
         hbr_carrier,
+        packet_sink,
     };
     // Select this session's direct-play seek mode (`SeekMode`, seek.rs, whose SCOPE note argues why
     // it is per session). `feed_stream` can downgrade it to `Reload` mid-session (the pipeline was
@@ -665,57 +680,25 @@ pub fn begin_native_open(feed: &mut FeedResources, mt: &MainThread) -> bool {
     true
 }
 
-/// Start an off-frame Unload or complete it synchronously when the object cannot be handed off.
-pub fn release_off_frame(
+/// Synchronous fallback tail when `spawn_unload` returned `None` after `begin_native_release`.
+pub(crate) fn finish_unspawned_release(
     mt: &MainThread,
     epoch: u32,
-    sp: &mut TeardownSpans,
-    status: &mut plx_playback_contract::ReleaseStatus,
     shared: &PhysicalShared,
     hooks: &ReleaseHooks,
-) -> Option<std::thread::JoinHandle<()>> {
-    release_off_frame_with_ticket(
-        mt,
-        ReleaseTicket::issue(mt),
-        epoch,
-        sp,
-        status,
-        shared,
-        hooks,
-    )
+) -> plx_playback_contract::ReleaseStatus {
+    let mut sp = TeardownSpans::new();
+    plx_base::eventlog::log(
+        "native lifecycle: no thread for the off-frame Unload; unloading on the main thread",
+    );
+    unsafe { (hooks.raw_sink)().unload(&ReleaseTicket::issue(mt)) };
+    sp.mark("sf_unload");
+    let status = finish_unloaded_object_with(mt, epoch, &mut sp, shared, hooks);
+    destroy_native_window_with(mt, &mut sp, hooks);
+    status
 }
 
-/// Start an off-frame Unload with a caller-issued [`ReleaseTicket`] or complete it synchronously
-/// when the object cannot be handed off.
-pub fn release_off_frame_with_ticket(
-    mt: &MainThread,
-    ticket: ReleaseTicket,
-    epoch: u32,
-    sp: &mut TeardownSpans,
-    status: &mut plx_playback_contract::ReleaseStatus,
-    shared: &PhysicalShared,
-    hooks: &ReleaseHooks,
-) -> Option<std::thread::JoinHandle<()>> {
-    if unsafe { (hooks.raw_sink)().ready(mt) } == 0 || !shared.begin_native_release(epoch) {
-        *status = release_native_object_timed(mt, epoch, sp, shared, hooks);
-        return None;
-    }
-    let th = (hooks.spawn_unload)(ticket);
-    sp.mark("unload_handoff");
-    if th.is_none() {
-        plx_base::eventlog::log(
-            "native lifecycle: no thread for the off-frame Unload; unloading on the main thread",
-        );
-        unsafe { (hooks.raw_sink)().unload(&ReleaseTicket::issue(mt)) };
-        sp.mark("sf_unload");
-        *status = finish_unloaded_object_with(mt, epoch, sp, shared, hooks);
-        destroy_native_window_with(mt, sp, hooks);
-    }
-    th
-}
-
-/// Main-thread tail of a finished off-frame Unload (shared between `FeedStop::run_release_tail`
-/// and `StarfishPacketSink::finish_release`).
+/// Main-thread tail of a finished off-frame Unload (called via `StarfishPacketSink::finish_release`).
 pub(crate) fn run_release_tail_epoch(
     mt: &MainThread,
     epoch: u32,
@@ -734,16 +717,6 @@ pub(crate) fn run_release_tail_epoch(
         handed_off_at.elapsed().as_millis(),
     ));
     status
-}
-
-/// Main-thread tail of a finished off-frame Unload.
-pub fn run_release_tail(
-    mt: &MainThread,
-    p: PendingRelease,
-    shared: &PhysicalShared,
-    hooks: &ReleaseHooks,
-) -> plx_playback_contract::ReleaseStatus {
-    run_release_tail_epoch(mt, p.epoch, p.handed_off_at, shared, hooks)
 }
 
 /// Unload, close the C callback gate, retire the Rust epoch, then destroy or quarantine.
@@ -820,7 +793,6 @@ pub(crate) struct NativeStop {
     stream: bool,
     spans: TeardownSpans,
     abandoned_load: Option<std::thread::JoinHandle<()>>,
-    unload_th: Option<std::thread::JoinHandle<()>>,
     release_status: plx_playback_contract::ReleaseStatus,
     /// The logical playback ended under a kept session (`FeedStop::stop_begin`'s `terminal`): a
     /// Load still in the native call is parked, and the object is released off the frame, as for
@@ -833,7 +805,7 @@ impl NativeStop {
         let eng = feed.take().expect("main-thread live check and take are one transaction");
         feed.retire_load_attempt(eng.attempt);
         let stream = matches!(eng.source, Source::Stream { .. });
-        Self { eng, stream, spans: TeardownSpans::new(), abandoned_load: None, unload_th: None,
+        Self { eng, stream, spans: TeardownSpans::new(), abandoned_load: None,
             release_status: plx_playback_contract::ReleaseStatus::Closing, terminal }
     }
 
@@ -917,17 +889,35 @@ impl NativeStop {
                 _payload: std::mem::take(&mut self.eng.payload),
                 abandoned_at: std::time::Instant::now(),
             });
-        } else if !for_reload || self.terminal {
+        } else {
             // A per-owner spawner (a test's, or a composition's) replaces the default task start.
             let hooks = ReleaseHooks {
                 spawn_unload: feed.unload_spawner().unwrap_or(hooks.spawn_unload),
                 ..*hooks
             };
-            self.unload_th = release_off_frame(mt, self.eng.native_epoch, &mut self.spans,
-                &mut self.release_status, feed.shared(), &hooks);
-        } else {
-            self.release_status = release_native_object_timed(
-                mt, self.eng.native_epoch, &mut self.spans, feed.shared(), hooks);
+            self.eng.packet_sink.sync_epoch_for_stop(self.eng.native_epoch);
+            self.eng.packet_sink.set_release_hooks(hooks);
+            let sync_only = (for_reload && !self.terminal)
+                || unsafe { (hooks.raw_sink)().ready(mt) } == 0;
+            if sync_only {
+                self.eng.packet_sink.mark_sync_only_release();
+            }
+            let _ = self.eng.packet_sink.release(ReleaseTicket::issue(mt));
+            if self.eng.packet_sink.has_async_release_pending() {
+                self.spans.mark("unload_handoff");
+            } else {
+                self.release_status = match self.eng.packet_sink.finish_release(mt) {
+                    std::task::Poll::Ready(plx_playback_contract::packet_sink::ReleaseTail::Done) => {
+                        plx_playback_contract::ReleaseStatus::Released
+                    }
+                    std::task::Poll::Ready(
+                        plx_playback_contract::packet_sink::ReleaseTail::Quarantined,
+                    ) => plx_playback_contract::ReleaseStatus::Quarantined,
+                    std::task::Poll::Pending => {
+                        unreachable!("non-async release must settle synchronously in finish_release")
+                    }
+                };
+            }
         }
         if self.stream {
             drain_aq(&mut self.eng);
@@ -943,15 +933,20 @@ impl NativeStop {
     pub fn finish(mut self, for_reload: bool) -> Option<PendingRelease> {
         self.spans.mark("reset");
         self.spans.emit(if for_reload { "reload" } else { "stop" });
-        if let Some(unload_th) = self.unload_th.take() {
+        if self.eng.packet_sink.has_async_release_pending() {
+            let handed_off_at = self
+                .eng
+                .packet_sink
+                .async_release_handed_off_at()
+                .unwrap_or_else(std::time::Instant::now);
             plx_base::eventlog::log(&format!(
                 "stop_bufferfeed: torn down (native Unload epoch={} continues off-frame)",
                 self.eng.native_epoch,
             ));
             Some(PendingRelease {
                 epoch: self.eng.native_epoch,
-                unload_th: Some(unload_th),
-                handed_off_at: std::time::Instant::now(),
+                handed_off_at,
+                packet_sink: std::sync::Arc::clone(&self.eng.packet_sink),
                 _engine: self.eng,
             })
         } else {
@@ -2481,8 +2476,10 @@ pub fn prepare_native_open(
     })?;
     let native_epoch = native_start.epoch();
 
-    let packet_sink = StarfishPacketSink::for_engine(hooks.sink, shared, 0, false)
-        .with_exported_window_hook(hooks.on_exported_window_create);
+    let packet_sink = std::sync::Arc::new(
+        StarfishPacketSink::for_engine(hooks.sink, shared, native_epoch, false)
+            .with_exported_window_hook(hooks.on_exported_window_create),
+    );
     if packet_sink.open(mt, &session_open, SinkEpoch(native_epoch)) != OpenAnswer::Started {
         match packet_sink.take_open_refusal() {
             Some(OpenRefusalKind::UnsupportedVideo { .. })
@@ -2580,6 +2577,7 @@ pub fn prepare_native_open(
         dv_landing,
         hbr_carrier: built.hbr_carrier,
         no_audio: built.no_audio,
+        packet_sink,
     })
 }
 
@@ -3152,6 +3150,7 @@ mod receiver_open_tests {
                 None,
             ),
             hbr_carrier: false,
+            packet_sink: prepared.packet_sink.clone(),
         };
         let feed_hooks = FeedHooks {
             sink: capturing_sink,
@@ -3321,6 +3320,7 @@ mod receiver_open_tests {
                 None,
             ),
             hbr_carrier: true,
+            packet_sink: prepared.packet_sink.clone(),
         };
         let feed_hooks = FeedHooks {
             sink: capturing_sink,
@@ -3528,6 +3528,7 @@ mod receiver_open_tests {
                 None,
             ),
             hbr_carrier: false,
+            packet_sink: prepared.packet_sink.clone(),
         };
         let feed_hooks = FeedHooks {
             sink: capturing_sink,

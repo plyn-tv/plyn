@@ -872,6 +872,10 @@ impl Shared {
         Some(ep)
     }
 
+    pub fn arm_isolated_epoch(&self, epoch: u32) -> bool {
+        self.native_session.arm_isolated_epoch(epoch)
+    }
+
     pub(crate) fn from_sink_ns_local(&self, ns: i64) -> i64 {
         scale_ns(ns, self.applied_rate_permille.load(Ordering::Relaxed), RATE_NORMAL)
     }

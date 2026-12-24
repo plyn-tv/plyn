@@ -59,6 +59,13 @@ pub const STARFISH_TRAITS: SinkTraits = SinkTraits {
     track_switch: TrackSwitch::Reopen,
 };
 
+/// Variant of [`STARFISH_TRAITS`] advertised when off-frame release hooks are installed
+/// (`StarfishPacketSink::with_release_hooks` / `set_release_hooks`).
+pub const STARFISH_ASYNC_RELEASE_TRAITS: SinkTraits = SinkTraits {
+    release: ReleaseStyle::Async,
+    ..STARFISH_TRAITS
+};
+
 struct MailboxInner {
     epoch: Option<SinkEpoch>,
     events: VecDeque<SinkEvent>,
@@ -407,6 +414,9 @@ impl ConfigureJoin {
                 self.machine.step_into(cev, &mut self.pending);
             }
         }
+        if self.machine.aborted().is_some() {
+            self.pending.clear();
+        }
     }
 
     pub fn on_stream_facts(&mut self, config: StreamConfig) {
@@ -425,6 +435,10 @@ impl ConfigureJoin {
     /// Executes any queued [`ConfigureEffect::Configure`] against `sink` and feeds the verdict
     /// back into [`ConfigureJoinMachine`].
     pub fn maybe_configure(&mut self, sink: &dyn PacketSink, mt: &MainThread) -> Option<Verb> {
+        if self.machine.aborted().is_some() {
+            self.pending.clear();
+            return None;
+        }
         let pending = std::mem::take(&mut self.pending);
         let mut last = None;
         for fx in pending {
@@ -451,7 +465,8 @@ impl ConfigureJoin {
 
 struct PendingSinkRelease {
     epoch: u32,
-    unload_th: std::thread::JoinHandle<()>,
+    unload_th: Option<std::thread::JoinHandle<()>>,
+    joined_async: bool,
     handed_off_at: Instant,
 }
 
@@ -461,7 +476,9 @@ pub struct StarfishPacketSink {
     shared: SharedBinding,
     carrier: &'static crate::ff::receiver_carrier::SessionCarrier,
     on_exported_window_create: fn(),
-    release_hooks: Option<crate::native_executor::ReleaseHooks>,
+    release_hooks: Mutex<Option<crate::native_executor::ReleaseHooks>>,
+    has_release_hooks: AtomicBool,
+    sync_only_release: AtomicBool,
     release_job: Mutex<Option<PendingSinkRelease>>,
     epoch: AtomicU32,
     hbr_carrier: AtomicBool,
@@ -493,7 +510,9 @@ impl StarfishPacketSink {
             shared: SharedBinding::Static(shared),
             carrier: crate::ff::receiver_carrier::active_carrier(),
             on_exported_window_create: || {},
-            release_hooks: None,
+            release_hooks: Mutex::new(None),
+            has_release_hooks: AtomicBool::new(false),
+            sync_only_release: AtomicBool::new(false),
             release_job: Mutex::new(None),
             epoch: AtomicU32::new(epoch),
             hbr_carrier: AtomicBool::new(hbr_carrier),
@@ -516,9 +535,66 @@ impl StarfishPacketSink {
         self
     }
 
-    pub fn with_release_hooks(mut self, hooks: crate::native_executor::ReleaseHooks) -> Self {
-        self.release_hooks = Some(hooks);
+    pub fn with_release_hooks(self, hooks: crate::native_executor::ReleaseHooks) -> Self {
+        self.set_release_hooks(hooks);
         self
+    }
+
+    pub fn set_release_hooks(&self, hooks: crate::native_executor::ReleaseHooks) {
+        *self.release_hooks.lock().unwrap_or_else(|e| e.into_inner()) = Some(hooks);
+        self.has_release_hooks.store(true, Ordering::Release);
+    }
+
+    pub fn mark_sync_only_release(&self) {
+        self.sync_only_release.store(true, Ordering::Release);
+    }
+
+    pub fn sync_epoch_for_stop(&self, epoch: u32) {
+        if epoch != 0 {
+            self.epoch.store(epoch, Ordering::Release);
+        }
+    }
+
+    pub fn has_async_release_pending(&self) -> bool {
+        self.release_job
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|job| job.unload_th.is_some() || job.joined_async)
+    }
+
+    pub fn is_async_release_finished(&self) -> bool {
+        self.release_job
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_none_or(|job| job.unload_th.as_ref().is_none_or(|th| th.is_finished()))
+    }
+
+    pub fn join_async_release_worker(&self) {
+        let th = self
+            .release_job
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+            .and_then(|job| {
+                let th = job.unload_th.take();
+                if th.is_some() {
+                    job.joined_async = true;
+                }
+                th
+            });
+        if let Some(th) = th {
+            plx_base::task::join("sf-unload", th);
+        }
+    }
+
+    pub fn async_release_handed_off_at(&self) -> Option<Instant> {
+        self.release_job
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|job| job.handed_off_at)
     }
 
     pub fn set_allow_vp9_hdr(&self, allow: bool) {
@@ -541,7 +617,9 @@ impl StarfishPacketSink {
             shared: SharedBinding::Static(shared),
             carrier: crate::ff::receiver_carrier::active_carrier(),
             on_exported_window_create: || {},
-            release_hooks: None,
+            release_hooks: Mutex::new(None),
+            has_release_hooks: AtomicBool::new(false),
+            sync_only_release: AtomicBool::new(false),
             release_job: Mutex::new(None),
             epoch: AtomicU32::new(epoch),
             hbr_carrier: AtomicBool::new(false),
@@ -566,7 +644,9 @@ impl StarfishPacketSink {
             shared: SharedBinding::Owned(Box::new(Shared::new())),
             carrier: crate::ff::receiver_carrier::active_carrier(),
             on_exported_window_create: || {},
-            release_hooks: None,
+            release_hooks: Mutex::new(None),
+            has_release_hooks: AtomicBool::new(false),
+            sync_only_release: AtomicBool::new(false),
             release_job: Mutex::new(None),
             epoch: AtomicU32::new(0),
             hbr_carrier: AtomicBool::new(false),
@@ -989,7 +1069,11 @@ fn build_open_payload(
 
 impl PacketSink for StarfishPacketSink {
     fn traits(&self) -> &SinkTraits {
-        &STARFISH_TRAITS
+        if self.has_release_hooks.load(Ordering::Acquire) {
+            &STARFISH_ASYNC_RELEASE_TRAITS
+        } else {
+            &STARFISH_TRAITS
+        }
     }
 
     fn open(&self, mt: &MainThread, session: &SessionOpen, epoch: SinkEpoch) -> OpenAnswer {
@@ -1028,6 +1112,11 @@ impl PacketSink for StarfishPacketSink {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .step(BindEvent::Reset);
+        self.sync_only_release.store(false, Ordering::Release);
+        *self.release_job.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        if matches!(self.shared, SharedBinding::Owned(_)) {
+            let _ = self.shared.arm_isolated_epoch(epoch.0);
+        }
         self.shared.starfish_mailbox.arm_epoch(epoch);
         self.epoch.store(epoch.0, Ordering::Release);
         *phase = SinkPhase::Opening;
@@ -1321,61 +1410,76 @@ impl PacketSink for StarfishPacketSink {
         let ep = self.epoch.swap(0, Ordering::AcqRel);
         self.shared.starfish_mailbox.disarm();
         *self.phase.lock().unwrap_or_else(|e| e.into_inner()) = SinkPhase::Releasing;
-        if let Some(hooks) = self.release_hooks {
-            // SAFETY: `ReleaseTicket` can only be issued by `&MainThread`.
-            let mt = unsafe { MainThread::assume() };
-            let mut sp = crate::native_executor::TeardownSpans::new();
-            let mut status = plx_playback_contract::ReleaseStatus::Closing;
-            let unload_th = if ep != 0 {
-                crate::native_executor::release_off_frame_with_ticket(
-                    &mt,
-                    ticket,
-                    ep,
-                    &mut sp,
-                    &mut status,
-                    &self.shared,
-                    &hooks,
-                )
+        let sync_only = self.sync_only_release.swap(false, Ordering::AcqRel);
+        let hooks = *self.release_hooks.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hooks) = hooks {
+            let unload_th = if !sync_only && ep != 0 && self.shared.begin_native_release(ep) {
+                (hooks.spawn_unload)(ticket)
             } else {
-                status = plx_playback_contract::ReleaseStatus::Released;
                 None
             };
-            if let Some(unload_th) = unload_th {
-                *self.release_job.lock().unwrap_or_else(|e| e.into_inner()) =
-                    Some(PendingSinkRelease {
-                        epoch: ep,
-                        unload_th,
-                        handed_off_at: Instant::now(),
-                    });
-            } else {
-                *self.phase.lock().unwrap_or_else(|e| e.into_inner()) = match status {
-                    plx_playback_contract::ReleaseStatus::Released => SinkPhase::Idle,
-                    plx_playback_contract::ReleaseStatus::Closing
-                    | plx_playback_contract::ReleaseStatus::Quarantined => SinkPhase::Quarantined,
-                };
-            }
+            *self.release_job.lock().unwrap_or_else(|e| e.into_inner()) = Some(PendingSinkRelease {
+                epoch: ep,
+                unload_th,
+                joined_async: false,
+                handed_off_at: Instant::now(),
+            });
+        } else {
+            drop(ticket);
         }
         ReleaseOutcome::Released
     }
 
     fn finish_release(&self, mt: &MainThread) -> Poll<ReleaseTail> {
         let mut job_guard = self.release_job.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(job) = job_guard.take() {
-            if !job.unload_th.is_finished() {
-                *job_guard = Some(job);
-                return Poll::Pending;
+        if let Some(mut job) = job_guard.take() {
+            if let Some(ref th) = job.unload_th {
+                if !th.is_finished() {
+                    *job_guard = Some(job);
+                    return Poll::Pending;
+                }
             }
             let hooks = self
                 .release_hooks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
                 .expect("release_job is only populated when release_hooks is Some");
-            plx_base::task::join("sf-unload", job.unload_th);
-            let status = crate::native_executor::run_release_tail_epoch(
-                mt,
-                job.epoch,
-                job.handed_off_at,
-                &self.shared,
-                &hooks,
-            );
+            let status = if let Some(th) = job.unload_th.take() {
+                plx_base::task::join("sf-unload", th);
+                crate::native_executor::run_release_tail_epoch(
+                    mt,
+                    job.epoch,
+                    job.handed_off_at,
+                    &self.shared,
+                    &hooks,
+                )
+            } else if job.joined_async {
+                crate::native_executor::run_release_tail_epoch(
+                    mt,
+                    job.epoch,
+                    job.handed_off_at,
+                    &self.shared,
+                    &hooks,
+                )
+            } else if self.shared.native_releasing() {
+                crate::native_executor::finish_unspawned_release(
+                    mt,
+                    job.epoch,
+                    &self.shared,
+                    &hooks,
+                )
+            } else if job.epoch != 0 {
+                let mut sp = crate::native_executor::TeardownSpans::new();
+                crate::native_executor::release_native_object_timed(
+                    mt,
+                    job.epoch,
+                    &mut sp,
+                    &self.shared,
+                    &hooks,
+                )
+            } else {
+                plx_playback_contract::ReleaseStatus::Released
+            };
             let tail = match status {
                 plx_playback_contract::ReleaseStatus::Released => {
                     *self.phase.lock().unwrap_or_else(|e| e.into_inner()) = SinkPhase::Idle;
@@ -1700,6 +1804,7 @@ mod tests {
 
     #[test]
     fn starfish_packet_sink_passes_contract_conformance() {
+        use std::sync::mpsc;
         let _serial = plx_base::testlock::serial();
         TEST_SINK.full.store(false, Ordering::Release);
         TEST_SINK.accepted.store(0, Ordering::Release);
@@ -1707,9 +1812,83 @@ mod tests {
             || {
                 TEST_SINK.full.store(false, Ordering::Release);
                 TEST_SINK.accepted.store(0, Ordering::Release);
-                StarfishPacketSink::isolated(test_sink)
+                let s = StarfishPacketSink::isolated(test_sink);
+                assert_eq!(s.traits().release, ReleaseStyle::Blocking { off_frame: true });
+                s
             },
             &StarfishProbe,
+        );
+
+        // Also run conformance against an Async-release hooked StarfishPacketSink.
+        static ASYNC_UNLOAD_GATE: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>> =
+            Mutex::new(None);
+        static ASYNC_DONE_TX: Mutex<Option<mpsc::Sender<()>>> = Mutex::new(None);
+        static ASYNC_PLANE: plx_os::tv::plane::PlaneOwner = plx_os::tv::plane::PlaneOwner::new();
+        fn noop_step(_: crate::native_release::ReleaseStep) {}
+        fn noop_destroy() {}
+        fn spawn_conformance_unload(ticket: ReleaseTicket) -> Option<std::thread::JoinHandle<()>> {
+            let (done_tx, done_rx) = mpsc::channel();
+            let (go_tx, go_rx) = mpsc::channel();
+            *ASYNC_UNLOAD_GATE.lock().unwrap() = Some((go_tx, done_rx));
+            *ASYNC_DONE_TX.lock().unwrap() = Some(done_tx);
+            plx_base::task::spawn("conf-unload", move || {
+                let _ = go_rx.recv();
+                unsafe { test_sink().unload(&ticket) };
+                if let Some(tx) = ASYNC_DONE_TX.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+            })
+        }
+        struct AsyncStarfishProbe;
+        impl PacketSinkProbe<StarfishPacketSink> for AsyncStarfishProbe {
+            fn post_event(&self, sink: &StarfishPacketSink, epoch: SinkEpoch, event: SinkEvent) {
+                sink.post_event(epoch, event);
+            }
+            fn arm_backpressure(&self, _sink: &StarfishPacketSink) {
+                TEST_SINK.full.store(true, Ordering::Release);
+            }
+            fn clear_backpressure(&self, _sink: &StarfishPacketSink) {
+                TEST_SINK.full.store(false, Ordering::Release);
+            }
+            fn accepted_au_count(&self, _sink: &StarfishPacketSink) -> Option<usize> {
+                Some(TEST_SINK.accepted.load(Ordering::Relaxed))
+            }
+            fn complete_seek(&self, sink: &StarfishPacketSink, epoch: SinkEpoch, target: Timestamp) {
+                sink.post_event(epoch, SinkEvent::SeekReady { stream: StreamKind::Video, resume_from: target });
+                sink.post_event(epoch, SinkEvent::SeekDone);
+            }
+            fn complete_release(&self, sink: &StarfishPacketSink, epoch: SinkEpoch) {
+                sink.shared().with_native_session_scoped(
+                    epoch.0,
+                    crate::shared::NativeEventClass::UnloadCompleted,
+                    0,
+                    |_| {},
+                );
+                if let Some((go_tx, done_rx)) = ASYNC_UNLOAD_GATE.lock().unwrap().take() {
+                    let _ = go_tx.send(());
+                    let _ = done_rx.recv();
+                    while !sink.is_async_release_finished() {
+                        std::thread::yield_now();
+                    }
+                }
+            }
+        }
+        let hooks = crate::native_executor::ReleaseHooks {
+            raw_sink: test_sink,
+            plane: &ASYNC_PLANE,
+            on_release_step: noop_step,
+            on_exported_window_destroy: noop_destroy,
+            spawn_unload: spawn_conformance_unload,
+        };
+        run_packet_sink_conformance(
+            || {
+                TEST_SINK.full.store(false, Ordering::Release);
+                TEST_SINK.accepted.store(0, Ordering::Release);
+                let s = StarfishPacketSink::isolated(test_sink).with_release_hooks(hooks);
+                assert_eq!(s.traits().release, ReleaseStyle::Async);
+                s
+            },
+            &AsyncStarfishProbe,
         );
     }
 
@@ -2232,7 +2411,7 @@ mod tests {
         join2.arm(SinkEpoch(2), sink2.traits().configure);
         join2.on_stream_facts(cfg.clone());
         assert_eq!(join2.maybe_configure(&sink2, &mt), None);
-        join2.on_sink_events(&[open_ok]);
+        join2.on_sink_events(&[open_ok.clone()]);
         assert_eq!(join2.maybe_configure(&sink2, &mt), Some(Verb::Ok));
         assert_eq!(
             handle2
@@ -2271,6 +2450,29 @@ mod tests {
                 .iter()
                 .any(|c| matches!(c, FakeSinkCall::Configure { .. })));
         }
+
+        // 4) [StreamFacts, Opened(Ok), Opened(Err)] queued before maybe_configure -> abort
+        //    clears pending configure and never calls sink.configure().
+        let (sink4, handle4) = FakePacketSink::new(FakePacketSink::esplus_like_traits());
+        let mut join4 = ConfigureJoin::new();
+        assert_eq!(
+            sink4.open(
+                &mt,
+                &plx_playback_contract::packet_sink_fake::sample_session_open(),
+                SinkEpoch(4)
+            ),
+            OpenAnswer::Started
+        );
+        join4.arm(SinkEpoch(4), sink4.traits().configure);
+        join4.on_stream_facts(cfg);
+        join4.on_sink_events(&[open_ok, open_err]);
+        assert_eq!(join4.maybe_configure(&sink4, &mt), None);
+        assert!(join4.aborted().is_some());
+        assert!(!join4.configured());
+        assert!(!handle4
+            .calls()
+            .iter()
+            .any(|c| matches!(c, FakeSinkCall::Configure { .. })));
     }
 
     #[test]

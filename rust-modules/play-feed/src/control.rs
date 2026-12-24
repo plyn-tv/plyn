@@ -395,11 +395,21 @@ impl FeedStop for FeedBackend {
     }
 
     fn run_release_tail(&mut self, mt: &MainThread, epoch: u32) -> bool {
+        use plx_playback_contract::packet_sink::{PacketSink as _, ReleaseTail};
         let Some(release) = self.returned_release.take() else { return false; };
         debug_assert_eq!(release.epoch(), epoch);
         let attempt = release.attempt();
-        let status = crate::native_executor::run_release_tail(
-            mt, release, self.resources.shared(), &self.resources.hooks().release);
+        let status = match release.packet_sink.finish_release(mt) {
+            std::task::Poll::Ready(ReleaseTail::Done) => {
+                plx_playback_contract::ReleaseStatus::Released
+            }
+            std::task::Poll::Ready(ReleaseTail::Quarantined) => {
+                plx_playback_contract::ReleaseStatus::Quarantined
+            }
+            std::task::Poll::Pending => {
+                unreachable!("take_finished_release only pops a release whose worker finished")
+            }
+        };
         self.driver.note_release(attempt, status);
         true
     }

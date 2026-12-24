@@ -574,15 +574,134 @@ pub fn sample_session_open() -> SessionOpen {
     }
 }
 
+const SAMPLE_H264_SPS: [u8; 27] = [
+    0x67, 0x64, 0x00, 0x28, 0xac, 0xd9, 0x40, 0x78, 0x02, 0x27, 0xe5, 0xc0, 0x44, 0x00, 0x00,
+    0x03, 0x00, 0x04, 0x00, 0x00, 0x03, 0x00, 0xc0, 0x3c, 0x60, 0xc6, 0x58,
+];
+const SAMPLE_H264_PPS: [u8; 6] = [0x68, 0xeb, 0xe0, 0x65, 0x2c, 0x8b];
+
+const fn build_sample_h264_idr() -> [u8; 558] {
+    const HEAD: [u8; 51] = [
+        0x65, 0x88, 0x84, 0x00, 0xff, 0xf0, 0x7b, 0xe1, 0xa0, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03,
+        0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x00, 0xc3, 0xe0, 0x00, 0x00, 0x03, 0x00, 0x01,
+        0x32, 0xc0, 0x00, 0x00, 0x03, 0x00, 0x03, 0xc8, 0x00, 0x00, 0x03, 0x00, 0x00, 0x14, 0x48,
+        0x00, 0x00, 0x03, 0x00, 0x00, 0x94,
+    ];
+    let mut out = [0u8; 558];
+    let mut i = 0;
+    while i < HEAD.len() {
+        out[i] = HEAD[i];
+        i += 1;
+    }
+    let mut c = 0;
+    while c < 168 {
+        out[i] = 0x00;
+        out[i + 1] = 0x00;
+        out[i + 2] = 0x03;
+        i += 3;
+        c += 1;
+    }
+    out[i] = 0x00;
+    out[i + 1] = 0x09;
+    out[i + 2] = 0x99;
+    out
+}
+
+const fn build_sample_h264_avcc() -> [u8; 48] {
+    let mut out = [0u8; 48];
+    out[0] = 0x01; // configurationVersion
+    out[1] = 0x64; // High profile (100)
+    out[2] = 0x00; // profile_compatibility
+    out[3] = 0x28; // level 4.0 (40)
+    out[4] = 0xff; // lengthSizeMinusOne = 3 (4-byte NALU length)
+    out[5] = 0xe1; // numOfSequenceParameterSets = 1
+    out[6] = 0x00;
+    out[7] = SAMPLE_H264_SPS.len() as u8;
+    let mut i = 0;
+    while i < SAMPLE_H264_SPS.len() {
+        out[8 + i] = SAMPLE_H264_SPS[i];
+        i += 1;
+    }
+    let pps_off = 8 + SAMPLE_H264_SPS.len();
+    out[pps_off] = 0x01; // numOfPictureParameterSets = 1
+    out[pps_off + 1] = 0x00;
+    out[pps_off + 2] = SAMPLE_H264_PPS.len() as u8;
+    let mut j = 0;
+    while j < SAMPLE_H264_PPS.len() {
+        out[pps_off + 3 + j] = SAMPLE_H264_PPS[j];
+        j += 1;
+    }
+    let ext = pps_off + 3 + SAMPLE_H264_PPS.len();
+    out[ext] = 0xfd;
+    out[ext + 1] = 0xf8;
+    out[ext + 2] = 0xf8;
+    out[ext + 3] = 0x00;
+    out
+}
+
+const fn build_sample_h264_annexb_in_band() -> [u8; 603] {
+    let idr = build_sample_h264_idr();
+    let mut out = [0u8; 603];
+    let mut p = 0;
+    out[p + 3] = 0x01;
+    p += 4;
+    let mut i = 0;
+    while i < SAMPLE_H264_SPS.len() {
+        out[p + i] = SAMPLE_H264_SPS[i];
+        i += 1;
+    }
+    p += SAMPLE_H264_SPS.len();
+    out[p + 3] = 0x01;
+    p += 4;
+    let mut j = 0;
+    while j < SAMPLE_H264_PPS.len() {
+        out[p + j] = SAMPLE_H264_PPS[j];
+        j += 1;
+    }
+    p += SAMPLE_H264_PPS.len();
+    out[p + 3] = 0x01;
+    p += 4;
+    let mut k = 0;
+    while k < idr.len() {
+        out[p + k] = idr[k];
+        k += 1;
+    }
+    out
+}
+
+const fn build_sample_h264_annexb_idr() -> [u8; 562] {
+    let idr = build_sample_h264_idr();
+    let mut out = [0u8; 562];
+    out[3] = 0x01;
+    let mut k = 0;
+    while k < idr.len() {
+        out[4 + k] = idr[k];
+        k += 1;
+    }
+    out
+}
+
+const fn build_sample_h264_length_prefixed_idr() -> [u8; 562] {
+    let idr = build_sample_h264_idr();
+    let len = (idr.len() as u32).to_be_bytes();
+    let mut out = [0u8; 562];
+    out[0] = len[0];
+    out[1] = len[1];
+    out[2] = len[2];
+    out[3] = len[3];
+    let mut k = 0;
+    while k < idr.len() {
+        out[4 + k] = idr[k];
+        k += 1;
+    }
+    out
+}
+
 /// Minimal [`StreamConfig`] fixture for conformance tests.
 pub fn sample_stream_config(traits: &SinkTraits) -> StreamConfig {
+    static AVCC: [u8; 48] = build_sample_h264_avcc();
     let video_codec_data = match traits.bitstream.h264 {
-        BitstreamFormat::LengthPrefixed { needs_codec_data: true } => Some(vec![
-            // Minimal valid AVCDecoderConfigurationRecord (avcC): version 1, High@L3.1,
-            // 4-byte NALU length prefixes (0xFF), 1 SPS (0x67..), 1 PPS (0x68..).
-            0x01, 0x64, 0x00, 0x1f, 0xff, 0xe1, 0x00, 0x04, 0x67, 0x64, 0x00, 0x1f, 0x01, 0x00,
-            0x04, 0x68, 0xee, 0x3c, 0x80,
-        ]),
+        BitstreamFormat::LengthPrefixed { needs_codec_data: true } => Some(AVCC.to_vec()),
         BitstreamFormat::LengthPrefixed { needs_codec_data: false }
         | BitstreamFormat::AnnexB { .. } => None,
     };
@@ -614,14 +733,10 @@ pub fn sample_stream_config(traits: &SinkTraits) -> StreamConfig {
 }
 
 fn sample_video_au(pts: Timestamp, format: BitstreamFormat) -> AccessUnit<'static> {
-    // Annex-B start code + minimal IDR NALU vs 4-byte BE length-prefixed IDR NALU (matching avcC 0xFF).
-    static ANNEX_B_IN_BAND: [u8; 24] = [
-        0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x1f,
-        0x00, 0x00, 0x00, 0x01, 0x68, 0xee, 0x3c, 0x80,
-        0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21,
-    ];
-    static ANNEX_B_IDR: [u8; 8] = [0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21];
-    static LENGTH_PREFIXED_IDR: [u8; 8] = [0x00, 0x00, 0x00, 0x04, 0x65, 0x88, 0x84, 0x21];
+    // Valid 1920x1080 High@L4.0 H.264 IDR frame matching `sample_stream_config`'s SPS/PPS/avcC.
+    static ANNEX_B_IN_BAND: [u8; 603] = build_sample_h264_annexb_in_band();
+    static ANNEX_B_IDR: [u8; 562] = build_sample_h264_annexb_idr();
+    static LENGTH_PREFIXED_IDR: [u8; 562] = build_sample_h264_length_prefixed_idr();
     let data: &'static [u8] = match format {
         BitstreamFormat::AnnexB { in_band_params: true } => &ANNEX_B_IN_BAND,
         BitstreamFormat::AnnexB { in_band_params: false } => &ANNEX_B_IDR,
@@ -1016,8 +1131,22 @@ mod tests {
             .codec_data
             .as_ref()
             .expect("LengthPrefixed { needs_codec_data: true } must populate avcC codec_data");
+        assert_eq!(avcc.len(), 48);
         assert_eq!(avcc[0], 0x01, "avcC version must be 1");
+        assert_eq!(avcc[1], 0x64, "High profile_idc=100");
+        assert_eq!(avcc[3], 0x28, "Level 4.0");
         assert_eq!(avcc[4] & 0x03, 0x03, "4-byte NALU lengthSizeMinusOne=3");
+        let sps_len = u16::from_be_bytes([avcc[6], avcc[7]]) as usize;
+        assert_eq!(sps_len, SAMPLE_H264_SPS.len());
+        assert_eq!(avcc[8] & 0x1f, 7, "SPS NALU");
+        let pps_off = 8 + sps_len;
+        let pps_len = u16::from_be_bytes([avcc[pps_off + 1], avcc[pps_off + 2]]) as usize;
+        assert_eq!(pps_len, SAMPLE_H264_PPS.len());
+        assert_eq!(avcc[pps_off + 3] & 0x1f, 8, "PPS NALU");
+
+        let annex_b = sample_video_au(Timestamp(0), BitstreamFormat::AnnexB { in_band_params: true });
+        assert!(annex_b.data.starts_with(&[0x00, 0x00, 0x00, 0x01, 0x67]));
+        assert_eq!(annex_b.data.len(), 603);
 
         struct AvccInspectingSink {
             inner: FakePacketSink,

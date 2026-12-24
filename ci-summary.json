@@ -323,13 +323,13 @@
    "test": "plxnative_modules::app::bridge::home_retention_tests::home_worker_results_cross_the_addressed_dispatcher_ingest_once"
   }
  ],
- "generated": "2026-12-24T02:40:46Z",
+ "generated": "2026-12-24T03:11:48Z",
  "metrics": [
   {
-   "change30_pct": 12.5,
+   "change30_pct": 12.6,
    "change7_pct": -2.1,
-   "d30": 417,
-   "delta30": 52.0,
+   "d30": 416.5,
+   "delta30": 52.5,
    "delta7": -10.0,
    "group": "ci",
    "id": "pr_wait",
@@ -347,10 +347,10 @@
    "unit": "s"
   },
   {
-   "change30_pct": 17.0,
+   "change30_pct": 16.9,
    "change7_pct": 5.8,
-   "d30": 411.0,
-   "delta30": 70.0,
+   "d30": 411.5,
+   "delta30": 69.5,
    "delta7": 26.5,
    "group": "ci",
    "id": "push_wait",
@@ -454,8 +454,8 @@
   {
    "change30_pct": 9.8,
    "change7_pct": -0.2,
-   "d30": 2615,
-   "delta30": 256,
+   "d30": 2615.5,
+   "delta30": 255.5,
    "delta7": -7,
    "group": "ci",
    "id": "minutes",
@@ -494,10 +494,10 @@
    "unit": "s"
   },
   {
-   "change30_pct": 30.6,
+   "change30_pct": 30.0,
    "change7_pct": 16.5,
-   "d30": 353.5,
-   "delta30": 108.0,
+   "d30": 355,
+   "delta30": 106.5,
    "delta7": 65.5,
    "group": "ci",
    "id": "sim|Linux simulator build + launch",
@@ -578,10 +578,10 @@
    "unit": "s"
   },
   {
-   "change30_pct": 33.7,
+   "change30_pct": 33.2,
    "change7_pct": 15.4,
-   "d30": 249,
-   "delta30": 84,
+   "d30": 250,
+   "delta30": 83,
    "delta7": 44.5,
    "group": "ci",
    "id": "ci|host python/shell/C gates",
@@ -599,10 +599,10 @@
    "unit": "s"
   },
   {
-   "change30_pct": 13.3,
+   "change30_pct": 12.8,
    "change7_pct": -8.1,
-   "d30": 241,
-   "delta30": 32,
+   "d30": 242,
+   "delta30": 31,
    "delta7": -24.0,
    "group": "ci",
    "id": "ci|host unit tests (hostsim)",
@@ -620,10 +620,10 @@
    "unit": "s"
   },
   {
-   "change30_pct": 16.2,
+   "change30_pct": 16.7,
    "change7_pct": 13.2,
-   "d30": 222.0,
-   "delta30": 36.0,
+   "d30": 221,
+   "delta30": 37,
    "delta7": 30,
    "group": "ci",
    "id": "sim|macOS tests against bundled FFmpeg and ASS",
@@ -662,10 +662,10 @@
    "unit": "s"
   },
   {
-   "change30_pct": -0.4,
+   "change30_pct": -1.6,
    "change7_pct": -0.4,
-   "d30": 254,
-   "delta30": -1,
+   "d30": 257,
+   "delta30": -4,
    "delta7": -1.0,
    "group": "ci",
    "id": "ci|host harness tests",
@@ -683,10 +683,10 @@
    "unit": "s"
   },
   {
-   "change30_pct": -10.6,
+   "change30_pct": -11.4,
    "change7_pct": -32.4,
-   "d30": 249.0,
-   "delta30": -26.5,
+   "d30": 251,
+   "delta30": -28.5,
    "delta7": -106.5,
    "group": "ci",
    "id": "sim|macOS simulator build + launch",
@@ -769,7 +769,7 @@
   {
    "change30_pct": 5.0,
    "change7_pct": 0.0,
-   "d30": 20.0,
+   "d30": 20,
    "delta30": 1.0,
    "delta7": 0.0,
    "group": "ci",

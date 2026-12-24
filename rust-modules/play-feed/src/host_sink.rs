@@ -1,0 +1,771 @@
+//! Neutral [`PacketSink`] implementation for the desktop simulator (`plxnative-sim`) and
+//! host unit tests.
+//!
+//! `HostPacketSink` implements [`PacketSink`] directly without `ffi_host::HostSink`, `VideoSink`,
+//! Starfish JSON Load payloads, or ACB plane bindings. Video AUs are forwarded to an injected
+//! [`FrameSink`] (the simulator's `SimVideo` decoder on desktop, or [`NoFrames`] in tests), while a
+//! monotonic wall-clock timer advances the polled presentation clock from `start`/`resume` through
+//! `pause`, `set_rate`, `seek`, `stop_clock_at`, `FirstPicture`, and `Eos`.
+
+use crate::shared::FEED_SHARED;
+use plx_base::eventlog::log;
+use plx_base::task::MainThread;
+use plx_playback_contract::feed::SinkPhase;
+use plx_playback_contract::packet_sink::{
+    AccessUnit, BitstreamFormat, BitstreamPrefs, ClockKind, ClockSample, ConfigureTiming,
+    DisplayFacts, DisplayKind, OpenAnswer, OpenFacts, PacketSink, PictureSignal, PrerollStyle,
+    RateSupport, Rect, ReleaseOutcome, ReleaseStyle, ReleaseTail, ReleaseTicket, SeekAnswer,
+    SeekResume, SeekStyle, SessionOpen, SinkEpoch, SinkEvent, SinkTraits, Size, StreamConfig,
+    StreamKind, Submit, Timestamp, TrackSwitch, Verb,
+};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicI32, AtomicU8, Ordering};
+use std::sync::Mutex;
+use std::task::Poll;
+use std::time::Instant;
+
+/// Optional host-side decoded picture consumer. The desktop simulator supplies `SimVideo`; host
+/// unit tests supply [`NoFrames`].
+pub trait FrameSink: Sync {
+    fn load(&self, codec: &str, clock: fn() -> i64);
+    fn flush(&self);
+    fn feed(&self, au: &[u8], pts: i64);
+    fn stop(&self);
+}
+
+/// No-op [`FrameSink`] for headless host unit tests.
+pub struct NoFrames;
+
+impl FrameSink for NoFrames {
+    fn load(&self, _: &str, _: fn() -> i64) {}
+    fn flush(&self) {}
+    fn feed(&self, _: &[u8], _: i64) {}
+    fn stop(&self) {}
+}
+
+fn default_media_to_fed(media_ns: i64) -> i64 {
+    FEED_SHARED.media_to_fed(media_ns)
+}
+
+fn zero_frame_clock() -> i64 {
+    0
+}
+
+/// Composition hooks injected into [`HostPacketSink`].
+pub struct HostHooks {
+    pub media_to_fed: fn(i64) -> i64,
+    pub frames: &'static dyn FrameSink,
+    pub frame_clock: fn() -> i64,
+    pub use_triggers: bool,
+}
+
+impl HostHooks {
+    /// Always-armed hooks over `frames` for headless unit tests.
+    pub const fn over(frames: &'static dyn FrameSink) -> Self {
+        Self {
+            media_to_fed: default_media_to_fed,
+            frames,
+            frame_clock: zero_frame_clock,
+            use_triggers: false,
+        }
+    }
+
+    /// Trigger-gated desktop hooks (`plxnative-clocksink`, `plxnative-refuseload`) wired to the
+    /// simulator's `frame_clock` function.
+    pub const fn triggered(frames: &'static dyn FrameSink, frame_clock: fn() -> i64) -> Self {
+        Self {
+            media_to_fed: default_media_to_fed,
+            frames,
+            frame_clock,
+            use_triggers: true,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct HostState {
+    epoch: Option<SinkEpoch>,
+    phase: SinkPhase,
+    playing: bool,
+    base_ns: i64,
+    resumed_at: Option<Instant>,
+    rate_permille: i32,
+    fed_max_ns: i64,
+    stop_at_media_ns: i64,
+    volume: u8,
+    backpressure: bool,
+    first_picture_emitted: bool,
+    eos_pending: bool,
+    eos_emitted: bool,
+    accepted_aus: usize,
+    mailbox: VecDeque<(SinkEpoch, SinkEvent)>,
+}
+
+impl HostState {
+    const fn new() -> Self {
+        Self {
+            epoch: None,
+            phase: SinkPhase::Idle,
+            playing: false,
+            base_ns: 0,
+            resumed_at: None,
+            rate_permille: 1000,
+            fed_max_ns: i64::MIN,
+            stop_at_media_ns: i64::MAX,
+            volume: 100,
+            backpressure: false,
+            first_picture_emitted: false,
+            eos_pending: false,
+            eos_emitted: false,
+            accepted_aus: 0,
+            mailbox: VecDeque::new(),
+        }
+    }
+}
+
+/// Neutral simulator/test [`PacketSink`].
+pub struct HostPacketSink {
+    hooks: HostHooks,
+    state: Mutex<HostState>,
+    /// 0 = uninitialized, 1 = disabled, 2 = enabled (for `use_triggers`).
+    trigger_enabled: AtomicU8,
+    /// Remaining `plxnative-refuseload` refusals (`-1` = uninitialized).
+    refusals_left: AtomicI32,
+}
+
+impl HostPacketSink {
+    /// Canonical traits of the neutral host simulator sink.
+    pub const TRAITS: SinkTraits = SinkTraits {
+        bitstream: BitstreamPrefs {
+            h264: BitstreamFormat::AnnexB { in_band_params: true },
+            hevc: BitstreamFormat::AnnexB { in_band_params: true },
+            av1: BitstreamFormat::LengthPrefixed { needs_codec_data: false },
+            aac_adts: true,
+        },
+        clock: ClockKind::Polled,
+        first_picture: PictureSignal::Event,
+        presented_counter: false,
+        seek: SeekStyle::InPlace { resume: SeekResume::SameTarget },
+        preroll: PrerollStyle::PlayAtOpenUnlessPriming,
+        configure: ConfigureTiming::AtOpen,
+        release: ReleaseStyle::Blocking { off_frame: false },
+        display: DisplayKind::AppComposited,
+        rate: RateSupport::AtOpen { min_permille: 500, max_permille: 2000 },
+        audio_pts_offset: false,
+        track_switch: TrackSwitch::Reopen,
+    };
+
+    /// Always-armed host packet sink for unit tests.
+    pub const fn new(hooks: HostHooks) -> Self {
+        let use_triggers = hooks.use_triggers;
+        Self {
+            hooks,
+            state: Mutex::new(HostState::new()),
+            trigger_enabled: AtomicU8::new(if use_triggers { 0 } else { 2 }),
+            refusals_left: AtomicI32::new(if use_triggers { -1 } else { 0 }),
+        }
+    }
+
+    /// Trigger-gated desktop simulator host packet sink (`plxnative-clocksink` /
+    /// `plxnative-refuseload`).
+    pub const fn from_triggers(hooks: HostHooks) -> Self {
+        Self::new(hooks)
+    }
+
+    fn is_enabled(&self) -> bool {
+        match self.trigger_enabled.load(Ordering::Relaxed) {
+            2 => true,
+            1 => false,
+            _ => {
+                let on = !self.hooks.use_triggers || plx_base::devtrig::flag("clocksink");
+                if on && self.hooks.use_triggers {
+                    log(
+                        "clocksink: ARMED (HostPacketSink) — AUs are accepted and the presentation \
+                         clock runs cleanly",
+                    );
+                }
+                self.trigger_enabled
+                    .store(if on { 2 } else { 1 }, Ordering::Relaxed);
+                on
+            }
+        }
+    }
+
+    /// Override trigger enablement in tests that exercise `from_triggers`.
+    pub fn force_enabled_for_test(&self, on: bool) {
+        self.trigger_enabled
+            .store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    }
+
+    fn take_refusal_if_armed(&self) -> bool {
+        let mut left = self.refusals_left.load(Ordering::Relaxed);
+        if left < 0 {
+            let parsed = plx_base::devtrig::read("refuseload")
+                .map(|raw| raw.trim().parse::<i32>().unwrap_or(1).max(1))
+                .unwrap_or(0);
+            if parsed > 0 {
+                log(&format!(
+                    "clocksink: plxnative-refuseload armed — the next {parsed} Load(s) refuse"
+                ));
+            }
+            let _ = self.refusals_left.compare_exchange(
+                -1,
+                parsed,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+            left = self.refusals_left.load(Ordering::Relaxed);
+        }
+        if left > 0 {
+            let prev = self
+                .refusals_left
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                    (v > 0).then_some(v - 1)
+                });
+            if prev.is_ok() {
+                log(&format!(
+                    "clocksink: Load REFUSED by plxnative-refuseload ({} remaining)",
+                    left - 1
+                ));
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Arm (or clear with `None`) a media-timeline stop point for simulator screenshot harnesses.
+    pub fn stop_clock_at(&self, media_ns: Option<i64>) -> bool {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(media_ns) = media_ns else {
+            st.stop_at_media_ns = i64::MAX;
+            return false;
+        };
+        let pos = self.compute_position_ns(&mut st);
+        if pos > (self.hooks.media_to_fed)(media_ns) {
+            return false;
+        }
+        st.stop_at_media_ns = media_ns;
+        true
+    }
+
+    fn compute_position_ns(&self, st: &mut HostState) -> i64 {
+        let now = Instant::now();
+        let raw = if let Some(since) = st.resumed_at {
+            let elapsed_ns = (now.saturating_duration_since(since).as_nanos() as i128
+                * i128::from(st.rate_permille)
+                / 1000)
+                .min(i128::from(i64::MAX)) as i64;
+            st.base_ns.saturating_add(elapsed_ns)
+        } else {
+            st.base_ns
+        };
+        let mut clamped = if st.fed_max_ns == i64::MIN {
+            st.base_ns
+        } else {
+            raw.min(st.fed_max_ns.max(st.base_ns))
+        };
+        if st.stop_at_media_ns != i64::MAX {
+            let cap = (self.hooks.media_to_fed)(st.stop_at_media_ns).max(0);
+            clamped = clamped.min(cap);
+        }
+        if st.playing {
+            st.base_ns = clamped;
+            st.resumed_at = Some(now);
+        }
+        clamped
+    }
+
+    fn push_event(st: &mut HostState, event: SinkEvent) {
+        if let Some(epoch) = st.epoch {
+            st.mailbox.push_back((epoch, event));
+        }
+    }
+}
+
+impl PacketSink for HostPacketSink {
+    fn traits(&self) -> &SinkTraits {
+        &Self::TRAITS
+    }
+
+    fn open(&self, _mt: &MainThread, session: &SessionOpen, epoch: SinkEpoch) -> OpenAnswer {
+        if !self.is_enabled() || self.take_refusal_if_armed() {
+            return OpenAnswer::Refused;
+        }
+        let rate = if session.rate_permille == 0 {
+            1000
+        } else if (500..=2000).contains(&session.rate_permille) {
+            session.rate_permille
+        } else {
+            return OpenAnswer::Refused;
+        };
+        let codec = session.video.as_ref().map_or("", |v| v.codec.as_str());
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.mailbox.clear();
+            st.epoch = Some(epoch);
+            st.phase = SinkPhase::Priming;
+            st.playing = false;
+            st.base_ns = session.start.0.max(0);
+            st.resumed_at = None;
+            st.rate_permille = rate;
+            st.fed_max_ns = i64::MIN;
+            st.stop_at_media_ns = i64::MAX;
+            st.first_picture_emitted = false;
+            st.eos_pending = false;
+            st.eos_emitted = false;
+            st.accepted_aus = 0;
+            st.mailbox.push_back((
+                epoch,
+                SinkEvent::Opened(Ok(OpenFacts {
+                    audio_pts_offset_ns: 0,
+                    applied_rate_permille: rate,
+                })),
+            ));
+            st.mailbox.push_back((
+                epoch,
+                SinkEvent::ReadyForData {
+                    stream: StreamKind::Video,
+                },
+            ));
+            if !session.hints.no_audio && session.audio.is_some() {
+                st.mailbox.push_back((
+                    epoch,
+                    SinkEvent::ReadyForData {
+                        stream: StreamKind::Audio,
+                    },
+                ));
+            }
+        }
+        (self.hooks.frames).load(codec, self.hooks.frame_clock);
+        OpenAnswer::Started
+    }
+
+    fn configure(&self, _mt: &MainThread, _stream: &StreamConfig) -> Verb {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.epoch.is_some() && st.phase >= SinkPhase::Configuring && st.phase < SinkPhase::Releasing {
+            Verb::Ok
+        } else {
+            Verb::Refused(-1)
+        }
+    }
+
+    fn submit(&self, _mt: &MainThread, au: &AccessUnit<'_>) -> Submit {
+        let feed_video = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.epoch.is_none() || st.phase < SinkPhase::Priming || st.phase >= SinkPhase::Releasing {
+                return Submit::Rejected(-1);
+            }
+            if st.backpressure {
+                return Submit::Full;
+            }
+            st.accepted_aus += 1;
+            if au.stream == StreamKind::Video {
+                st.fed_max_ns = st.fed_max_ns.max(au.pts.0);
+                if st.playing && !st.first_picture_emitted {
+                    st.first_picture_emitted = true;
+                    Self::push_event(&mut st, SinkEvent::FirstPicture);
+                }
+                true
+            } else {
+                false
+            }
+        };
+        if feed_video {
+            (self.hooks.frames).feed(au.data, au.pts.0);
+        }
+        Submit::Accepted
+    }
+
+    fn start(&self, _mt: &MainThread) -> Verb {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.epoch.is_none() || st.phase < SinkPhase::Priming || st.phase >= SinkPhase::Releasing {
+            return Verb::Refused(-1);
+        }
+        st.phase = SinkPhase::Presenting;
+        st.playing = true;
+        if st.resumed_at.is_none() {
+            st.resumed_at = Some(Instant::now());
+        }
+        if st.fed_max_ns != i64::MIN && !st.first_picture_emitted {
+            st.first_picture_emitted = true;
+            Self::push_event(&mut st, SinkEvent::FirstPicture);
+        }
+        Verb::Ok
+    }
+
+    fn pause(&self, _mt: &MainThread) -> Verb {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.epoch.is_none() || st.phase >= SinkPhase::Releasing {
+            return Verb::Refused(-1);
+        }
+        let pos = self.compute_position_ns(&mut st);
+        st.base_ns = pos;
+        st.resumed_at = None;
+        st.playing = false;
+        Verb::Ok
+    }
+
+    fn resume(&self, _mt: &MainThread) -> Verb {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.epoch.is_none() || st.phase >= SinkPhase::Releasing {
+            return Verb::Refused(-1);
+        }
+        st.phase = SinkPhase::Presenting;
+        st.playing = true;
+        if st.resumed_at.is_none() {
+            st.resumed_at = Some(Instant::now());
+        }
+        if st.fed_max_ns != i64::MIN && !st.first_picture_emitted {
+            st.first_picture_emitted = true;
+            Self::push_event(&mut st, SinkEvent::FirstPicture);
+        }
+        Verb::Ok
+    }
+
+    fn set_volume(&self, _mt: &MainThread, percent: u8) -> Verb {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.epoch.is_none() || st.phase >= SinkPhase::Releasing {
+            return Verb::Refused(-1);
+        }
+        st.volume = percent;
+        Verb::Ok
+    }
+
+    fn set_rate(&self, _mt: &MainThread, permille: i32) -> Verb {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.epoch.is_none()
+            || st.phase >= SinkPhase::Releasing
+            || !(500..=2000).contains(&permille)
+        {
+            return Verb::Refused(-1);
+        }
+        let pos = self.compute_position_ns(&mut st);
+        st.base_ns = pos;
+        st.rate_permille = permille;
+        st.resumed_at = st.playing.then(Instant::now);
+        Verb::Ok
+    }
+
+    fn seek(&self, _mt: &MainThread, target: Timestamp) -> SeekAnswer {
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.epoch.is_none() || st.phase >= SinkPhase::Releasing {
+                return SeekAnswer::Refused;
+            }
+            st.base_ns = target.0.max(0);
+            st.resumed_at = st.playing.then(Instant::now);
+            st.fed_max_ns = i64::MIN;
+            st.first_picture_emitted = false;
+            st.eos_pending = false;
+            st.eos_emitted = false;
+            Self::push_event(
+                &mut st,
+                SinkEvent::SeekReady {
+                    stream: StreamKind::Video,
+                    resume_from: target,
+                },
+            );
+            Self::push_event(&mut st, SinkEvent::SeekDone);
+        }
+        (self.hooks.frames).flush();
+        SeekAnswer::Accepted
+    }
+
+    fn end_of_stream(&self, _mt: &MainThread, stream: StreamKind) -> Verb {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.epoch.is_none() || st.phase >= SinkPhase::Releasing {
+            return Verb::Refused(-1);
+        }
+        if stream == StreamKind::Video {
+            st.eos_pending = true;
+        }
+        Verb::Ok
+    }
+
+    fn place(&self, _mt: &MainThread, _src: Size, _dst: Rect) -> Verb {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.epoch.is_some() && st.phase < SinkPhase::Releasing {
+            Verb::Ok
+        } else {
+            Verb::Refused(-1)
+        }
+    }
+
+    fn clock(&self) -> ClockSample {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.epoch.is_none() || st.phase < SinkPhase::Priming || st.phase >= SinkPhase::Releasing {
+            return ClockSample::Unknown;
+        }
+        let pos = self.compute_position_ns(&mut st);
+        ClockSample::Known {
+            media: Timestamp(pos),
+            at: Instant::now(),
+        }
+    }
+
+    fn drain_events(&self, _mt: &MainThread, out: &mut Vec<SinkEvent>) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let active = st.epoch;
+        while let Some((ev_epoch, ev)) = st.mailbox.pop_front() {
+            if Some(ev_epoch) == active {
+                out.push(ev);
+            }
+        }
+        if active.is_some() && st.eos_pending && !st.eos_emitted && st.playing {
+            let pos = self.compute_position_ns(&mut st);
+            if st.fed_max_ns == i64::MIN || pos >= st.fed_max_ns {
+                st.eos_emitted = true;
+                out.push(SinkEvent::Eos);
+            }
+        }
+    }
+
+    fn release(&self, _ticket: ReleaseTicket) -> ReleaseOutcome {
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.epoch = None;
+            st.phase = SinkPhase::Releasing;
+            st.playing = false;
+            st.resumed_at = None;
+            st.mailbox.clear();
+        }
+        (self.hooks.frames).stop();
+        ReleaseOutcome::Released
+    }
+
+    fn finish_release(&self, _mt: &MainThread) -> Poll<ReleaseTail> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.phase = SinkPhase::Idle;
+        Poll::Ready(ReleaseTail::Done)
+    }
+
+    fn display_facts(&self) -> DisplayFacts {
+        DisplayFacts {
+            lacks_video_path: !self.is_enabled(),
+            mode_tag: "sim",
+            diag_label: "host simulator",
+            window_id_present: false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use plx_playback_contract::packet_sink::{AuSide, KeyKind};
+    use plx_playback_contract::packet_sink_fake::{
+        run_packet_sink_conformance, sample_session_open, PacketSinkProbe,
+    };
+    use std::sync::atomic::AtomicUsize;
+
+    const TEST_ANNEXB_AU: [u8; 8] = [0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21];
+
+    fn sample_video_au(pts: Timestamp) -> AccessUnit<'static> {
+        AccessUnit {
+            stream: StreamKind::Video,
+            data: &TEST_ANNEXB_AU,
+            pts,
+            duration: Some(std::time::Duration::from_millis(33)),
+            key: KeyKind::Key,
+            side: AuSide::None,
+        }
+    }
+
+    struct HostProbe;
+
+    impl PacketSinkProbe<HostPacketSink> for HostProbe {
+        fn post_event(&self, sink: &HostPacketSink, epoch: SinkEpoch, event: SinkEvent) {
+            let mut st = sink.state.lock().unwrap();
+            if st.epoch == Some(epoch) {
+                st.mailbox.push_back((epoch, event));
+            }
+        }
+
+        fn arm_backpressure(&self, sink: &HostPacketSink) {
+            sink.state.lock().unwrap().backpressure = true;
+        }
+
+        fn clear_backpressure(&self, sink: &HostPacketSink) {
+            sink.state.lock().unwrap().backpressure = false;
+        }
+
+        fn accepted_au_count(&self, sink: &HostPacketSink) -> Option<usize> {
+            Some(sink.state.lock().unwrap().accepted_aus)
+        }
+
+        fn complete_seek(&self, _sink: &HostPacketSink, _epoch: SinkEpoch, _target: Timestamp) {
+            // HostPacketSink::seek posts SeekReady + SeekDone synchronously.
+        }
+
+        fn complete_release(&self, _sink: &HostPacketSink, _epoch: SinkEpoch) {}
+    }
+
+    fn mt() -> MainThread {
+        unsafe { MainThread::assume() }
+    }
+
+    #[test]
+    fn host_packet_sink_passes_contract_conformance() {
+        run_packet_sink_conformance(|| HostPacketSink::new(HostHooks::over(&NoFrames)), &HostProbe);
+    }
+
+    #[test]
+    fn host_packet_sink_reports_desktop_traits_and_display_facts() {
+        let sink = HostPacketSink::new(HostHooks::over(&NoFrames));
+        let t = sink.traits();
+        assert_eq!(t.display, DisplayKind::AppComposited);
+        assert_eq!(t.clock, ClockKind::Polled);
+        assert_eq!(t.first_picture, PictureSignal::Event);
+        assert_eq!(t.configure, ConfigureTiming::AtOpen);
+        assert_eq!(t.release, ReleaseStyle::Blocking { off_frame: false });
+        assert_eq!(
+            t.seek,
+            SeekStyle::InPlace {
+                resume: SeekResume::SameTarget
+            }
+        );
+        assert_eq!(
+            sink.display_facts(),
+            DisplayFacts {
+                lacks_video_path: false,
+                mode_tag: "sim",
+                diag_label: "host simulator",
+                window_id_present: false,
+            }
+        );
+    }
+
+    #[test]
+    fn clock_polling_pause_resume_stop_clock_at_first_picture_eos_and_release() {
+        let sink = HostPacketSink::new(HostHooks::over(&NoFrames));
+        let m = mt();
+        assert_eq!(sink.clock(), ClockSample::Unknown);
+        assert_eq!(
+            sink.open(&m, &sample_session_open(), SinkEpoch(1)),
+            OpenAnswer::Started
+        );
+
+        let mut events = Vec::new();
+        sink.drain_events(&m, &mut events);
+        assert!(events.iter().any(|e| matches!(e, SinkEvent::Opened(Ok(_)))));
+
+        // Submit video AUs up to 40 ms and start playback.
+        let au = sample_video_au(Timestamp(40_000_000));
+        assert_eq!(sink.submit(&m, &au), Submit::Accepted);
+        assert_eq!(sink.start(&m), Verb::Ok);
+
+        events.clear();
+        sink.drain_events(&m, &mut events);
+        assert_eq!(events, [SinkEvent::FirstPicture]);
+
+        std::thread::sleep(std::time::Duration::from_millis(12));
+        let t1 = match sink.clock() {
+            ClockSample::Known { media, .. } => media.0,
+            ClockSample::Unknown => panic!("expected Known clock while playing"),
+        };
+        assert!(t1 > 0, "expected polled clock to advance: {t1}");
+
+        // Pause freezes the clock.
+        assert_eq!(sink.pause(&m), Verb::Ok);
+        let paused_at = match sink.clock() {
+            ClockSample::Known { media, .. } => media.0,
+            ClockSample::Unknown => panic!("expected Known clock while paused"),
+        };
+        std::thread::sleep(std::time::Duration::from_millis(12));
+        let after_pause = match sink.clock() {
+            ClockSample::Known { media, .. } => media.0,
+            ClockSample::Unknown => panic!("expected Known clock while paused"),
+        };
+        assert_eq!(after_pause, paused_at, "paused clock must remain stationary");
+
+        // Arm stop_clock_at ahead of current position; clock must freeze at the cap.
+        let cap_ns = paused_at + 5_000_000;
+        let au2 = sample_video_au(Timestamp(200_000_000));
+        assert_eq!(sink.submit(&m, &au2), Submit::Accepted);
+        assert!(sink.stop_clock_at(Some(cap_ns)));
+        assert!(!sink.stop_clock_at(Some(0)), "stop behind clock must return false");
+
+        assert_eq!(sink.resume(&m), Verb::Ok);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let capped = match sink.clock() {
+            ClockSample::Known { media, .. } => media.0,
+            ClockSample::Unknown => panic!("expected Known clock while stopped at cap"),
+        };
+        assert!(capped <= cap_ns, "clock {capped} exceeded stop_clock_at {cap_ns}");
+
+        // Lift cap and finish stream for Eos.
+        assert!(!sink.stop_clock_at(None));
+        let au_short = sample_video_au(Timestamp(capped + 5_000_000));
+        assert_eq!(sink.submit(&m, &au_short), Submit::Accepted);
+        assert_eq!(sink.end_of_stream(&m, StreamKind::Video), Verb::Ok);
+
+        // Drain once clock plays out past the last submitted AU (200 ms -> wait or test directly
+        // with seek near end).
+        assert_eq!(sink.seek(&m, Timestamp(200_000_000)), SeekAnswer::Accepted);
+        events.clear();
+        sink.drain_events(&m, &mut events);
+        assert!(events.contains(&SinkEvent::SeekReady {
+            stream: StreamKind::Video,
+            resume_from: Timestamp(200_000_000)
+        }));
+        assert!(events.contains(&SinkEvent::SeekDone));
+
+        assert_eq!(
+            sink.submit(&m, &sample_video_au(Timestamp(205_000_000))),
+            Submit::Accepted
+        );
+        assert_eq!(sink.end_of_stream(&m, StreamKind::Video), Verb::Ok);
+        std::thread::sleep(std::time::Duration::from_millis(12));
+        events.clear();
+        sink.drain_events(&m, &mut events);
+        assert!(events.contains(&SinkEvent::FirstPicture));
+        assert!(events.contains(&SinkEvent::Eos), "expected Eos after drain: {events:?}");
+
+        assert_eq!(sink.release(ReleaseTicket::issue(&m)), ReleaseOutcome::Released);
+        assert_eq!(sink.finish_release(&m), Poll::Ready(ReleaseTail::Done));
+        assert_eq!(sink.clock(), ClockSample::Unknown);
+    }
+
+    #[test]
+    fn frame_sink_hooks_receive_load_feed_flush_and_stop() {
+        static LOADS: AtomicUsize = AtomicUsize::new(0);
+        static FLUSHES: AtomicUsize = AtomicUsize::new(0);
+        static FEEDS: AtomicUsize = AtomicUsize::new(0);
+        static STOPS: AtomicUsize = AtomicUsize::new(0);
+
+        struct CountingFrames;
+        impl FrameSink for CountingFrames {
+            fn load(&self, codec: &str, _: fn() -> i64) {
+                assert_eq!(codec, "h264");
+                LOADS.fetch_add(1, Ordering::Relaxed);
+            }
+            fn flush(&self) {
+                FLUSHES.fetch_add(1, Ordering::Relaxed);
+            }
+            fn feed(&self, _: &[u8], _: i64) {
+                FEEDS.fetch_add(1, Ordering::Relaxed);
+            }
+            fn stop(&self) {
+                STOPS.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        static FRAMES: CountingFrames = CountingFrames;
+        let sink = HostPacketSink::new(HostHooks::over(&FRAMES));
+        let m = mt();
+        assert_eq!(
+            sink.open(&m, &sample_session_open(), SinkEpoch(1)),
+            OpenAnswer::Started
+        );
+        assert_eq!(
+            sink.submit(&m, &sample_video_au(Timestamp(0))),
+            Submit::Accepted
+        );
+        assert_eq!(sink.seek(&m, Timestamp(0)), SeekAnswer::Accepted);
+        assert_eq!(sink.release(ReleaseTicket::issue(&m)), ReleaseOutcome::Released);
+        assert_eq!(sink.finish_release(&m), Poll::Ready(ReleaseTail::Done));
+        assert_eq!(LOADS.load(Ordering::Relaxed), 1);
+        assert_eq!(FEEDS.load(Ordering::Relaxed), 1);
+        assert_eq!(FLUSHES.load(Ordering::Relaxed), 1);
+        assert_eq!(STOPS.load(Ordering::Relaxed), 1);
+    }
+}

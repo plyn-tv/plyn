@@ -730,7 +730,7 @@ mod hostsim {
     /// Closed through `stop` and one `drive`, as the engine's teardown does; the transport
     /// releases the bus at once.
     fn acb_plane_closed(complete_at_once: bool) -> (Rig, &'static plx_acb::sink::ScriptedPlaneSink, &'static plx_acb::plane::PlaneOwner) {
-        use plx_os::tv::{plane::{HandleSeat, PlaneFacts, PlaneHandle, PlaneOwner}, sink::{PlaneUnload, ScriptedPlaneSink}};
+        use plx_acb::{plane::{HandleSeat, PlaneFacts, PlaneHandle, PlaneOwner}, sink::{PlaneUnload, ScriptedPlaneSink}};
         let sink: &'static ScriptedPlaneSink = Box::leak(Box::new(ScriptedPlaneSink::new(PlaneUnload { rv: 1, task: 5 })));
         sink.complete_at_once.store(complete_at_once, Ordering::SeqCst);
         let plane: &'static PlaneOwner = Box::leak(Box::new(PlaneOwner::new()));

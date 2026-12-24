@@ -58,7 +58,7 @@ impl From<route::PcmFormat> for PcmFormat {
 /// Capture neutral [`SessionOpen`] from the route and read diagnostic overrides (`nofps`,
 /// `dvnonode`, `sinkmax`) ONCE at the IO open boundary (`StarfishPacketSink` never re-reads
 /// `/tmp/plxnative-*`).
-pub(super) fn capture_session_open(ps: &route::PlaybackSession, rate_permille: i32) -> SessionOpen {
+pub fn capture_session_open(ps: &route::PlaybackSession, rate_permille: i32) -> SessionOpen {
     let vcodec = route::stream_vcodec(ps);
     let max_raster = route::sink_max_raster(ps);
     let fps = route::stream_fps(ps);
@@ -449,7 +449,7 @@ fn play_dovi(d: plx_playback_contract::playurl::PlayDovi) -> plx_data::metadata:
     }
 }
 
-pub(super) fn install_synthetic_playurl(
+pub fn install_synthetic_playurl(
     ps: &mut crate::route::PlaybackSession,
     play: &plx_playback_contract::playurl::PlayUrl,
 ) -> Result<String, crate::route::RouteStartResult> {

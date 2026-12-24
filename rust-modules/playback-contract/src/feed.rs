@@ -952,7 +952,7 @@ pub trait FeedOpen {
         -> Result<(), Failure>;
     /// Drop the parked open after a start that was lost between `open_prepare` and `open_stage`,
     /// releasing its clock and epoch guards. A no-op with nothing parked.
-    fn open_abort(&mut self);
+    fn open_abort(&mut self, mt: &MainThread);
 }
 
 /// Which end of a Feed session a [`FeedStop::reset`] serves.

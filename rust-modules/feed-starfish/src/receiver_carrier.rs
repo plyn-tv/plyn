@@ -8,6 +8,7 @@
 //! variants, no loose flags or OS handles); [`SessionCarrier`] synchronizes access, owns the
 //! `/dev/earc_route` lease `File`, and executes the machine's effects.
 #![deny(clippy::wildcard_enum_match_arm)]
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use plx_media_codecs::iec61937::{CARRIER_BYTES, FRAME_NS};
 pub use plx_playback_contract::feed::HbrArmError;
@@ -91,6 +92,7 @@ enum CarrierEvent {
     /// Record that `epoch` intends to arm HBR on its Load thread.
     RequestEpoch { epoch: u32 },
     /// Unconditionally arm `epoch` (used by unit tests / `arm_with_lease`).
+    #[allow(dead_code)]
     ArmForce { epoch: u32 },
     /// Complete Load-thread arming ONLY if `epoch` is still the active `Requested` epoch.
     ArmIfRequested { epoch: u32 },
@@ -412,7 +414,7 @@ struct CarrierInner {
 
 /// Process-wide HBR carrier queue and substitution coordinator for the active Feed session.
 #[derive(Default)]
-pub(crate) struct SessionCarrier {
+pub struct SessionCarrier {
     inner: Mutex<CarrierInner>,
     writes: Mutex<()>,
 }
@@ -430,28 +432,28 @@ impl Drop for FeedRestoreGuard<'_> {
     }
 }
 
-#[cfg(all(target_arch = "arm", target_os = "linux", not(feature = "sim")))]
+#[cfg(all(target_arch = "arm", target_os = "linux"))]
 extern "C" {
     fn plx_kadp_feed_available() -> std::os::raw::c_int;
     fn plx_kadp_feed_set_armed(armed: std::os::raw::c_int);
 }
 
-#[cfg(all(target_arch = "arm", target_os = "linux", not(feature = "sim")))]
+#[cfg(all(target_arch = "arm", target_os = "linux"))]
 fn c_seam_available() -> bool {
     unsafe { plx_kadp_feed_available() != 0 }
 }
 
-#[cfg(not(all(target_arch = "arm", target_os = "linux", not(feature = "sim"))))]
+#[cfg(not(all(target_arch = "arm", target_os = "linux")))]
 fn c_seam_available() -> bool {
     false
 }
 
-#[cfg(all(target_arch = "arm", target_os = "linux", not(feature = "sim")))]
+#[cfg(all(target_arch = "arm", target_os = "linux"))]
 fn set_c_hook_armed(armed: bool) {
     unsafe { plx_kadp_feed_set_armed(i32::from(armed)) }
 }
 
-#[cfg(not(all(target_arch = "arm", target_os = "linux", not(feature = "sim"))))]
+#[cfg(not(all(target_arch = "arm", target_os = "linux")))]
 fn set_c_hook_armed(_armed: bool) {}
 
 impl SessionCarrier {
@@ -519,6 +521,7 @@ impl SessionCarrier {
     }
 
     /// Arm the carrier queue for `epoch` with an acquired kernel lease (or `None` in unit tests).
+    #[cfg(test)]
     pub(crate) fn arm_with_lease(&self, epoch: u32, lease: Option<std::fs::File>) {
         let old_lease = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -729,12 +732,12 @@ impl SessionCarrier {
     }
 }
 
-pub(crate) fn active_carrier() -> &'static SessionCarrier {
+pub fn active_carrier() -> &'static SessionCarrier {
     static CARRIER: OnceLock<SessionCarrier> = OnceLock::new();
     CARRIER.get_or_init(SessionCarrier::new)
 }
 
-#[cfg(all(target_arch = "arm", target_os = "linux", not(feature = "sim")))]
+#[cfg(all(target_arch = "arm", target_os = "linux"))]
 #[no_mangle]
 pub unsafe extern "C" fn plx_receiver_feed(
     handle: usize,

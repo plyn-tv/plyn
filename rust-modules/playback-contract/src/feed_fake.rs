@@ -305,7 +305,7 @@ impl FeedOpen for FakeFeed {
         -> Result<(), Failure> {
         self.answer(FeedCall::OpenStage { attempt, key }, |s| s.open_stage)
     }
-    fn open_abort(&mut self) {
+    fn open_abort(&mut self, _mt: &MainThread) {
         self.answer(FeedCall::OpenAbort, |_| ());
     }
 }

@@ -765,22 +765,30 @@ fn reload_transcode_start(ps: &mut crate::route::PlaybackSession, pa: &mut super
 /// path, which never wedges. Heavier than a flush (a ~1 s re-preroll) but correct.
 /// Every target `reload_at` was asked for (test probe, #568): proves a refused native Seek reloads
 /// exactly once, at the user's target.
-#[cfg(test)]
-pub(super) static RELOAD_AT_LOG: std::sync::Mutex<Vec<i64>> = std::sync::Mutex::new(Vec::new());
+#[cfg(any(test, feature = "test-support"))]
+pub static RELOAD_AT_LOG: std::sync::Mutex<Vec<i64>> = std::sync::Mutex::new(Vec::new());
 
 /// Whether the paused-seek preroll was open as each `reload_at` / `reload_transcode` was entered,
 /// before its teardown (test probe): the reload keeps it, so what the fresh session's feed gate and
 /// prime see is whatever the dispatcher left open here.
-#[cfg(test)]
-pub(super) static RELOAD_PREROLL_LOG: std::sync::Mutex<Vec<bool>> = std::sync::Mutex::new(Vec::new());
+#[cfg(any(test, feature = "test-support"))]
+pub static RELOAD_PREROLL_LOG: std::sync::Mutex<Vec<bool>> = std::sync::Mutex::new(Vec::new());
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
+pub static RELOAD_PREROLL_PROBE: std::sync::Mutex<Option<fn() -> bool>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(any(test, feature = "test-support"))]
 fn note_reload_preroll() {
-    RELOAD_PREROLL_LOG.lock().unwrap_or_else(|e| e.into_inner()).push(FEED_TX.seek_preroll_active());
+    let active = RELOAD_PREROLL_PROBE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some_and(|f| f());
+    RELOAD_PREROLL_LOG.lock().unwrap_or_else(|e| e.into_inner()).push(active);
 }
 
 pub fn reload_at(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapter::PlayerAdapter, target_ns: i64) -> ReloadOutcome {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     {
         RELOAD_AT_LOG.lock().unwrap_or_else(|e| e.into_inner()).push(target_ns);
         note_reload_preroll();
@@ -827,7 +835,7 @@ pub fn switch_audio_native(ps: &mut crate::route::PlaybackSession, pa: &mut supe
 /// start.mkv is already 0-based at `&offset`, so no av_seek — just set disp_base to the offset.
 /// route::retranscode has already set the URL + session + STREAM_VCODEC=h264 before this call.
 pub fn reload_transcode(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapter::PlayerAdapter, offset_ns: i64) -> ReloadOutcome {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     note_reload_preroll();
     if crate::route::url(ps).is_empty() {
         // The other abandonment path with the same hole: `request_seek` armed the spinner and
@@ -894,7 +902,7 @@ pub fn retire_if_server_stopped(ps: &mut crate::route::PlaybackSession, pa: &mut
 /// A server stop can retire a replacement Engine before it ever presents a frame, and a URI
 /// attempt the same. The session stays for the read-out (a reload-shaped teardown), but the
 /// release is the terminal kind: off the frame, with a Load still in the native call parked.
-pub(super) fn release_server_stopped_engine(
+pub fn release_server_stopped_engine(
     ps: &mut crate::route::PlaybackSession,
     pa: &mut super::adapter::PlayerAdapter,
 ) {
@@ -1284,8 +1292,8 @@ pub fn exit_native_with(
 }
 
 /// Test helper: finish the pending release the way the exit does, with no deadline concerns.
-#[cfg(test)]
-pub(crate) fn finish_release_for_test(pa: &mut super::adapter::PlayerAdapter) {
+#[cfg(any(test, feature = "test-support"))]
+pub fn finish_release_for_test(pa: &mut super::adapter::PlayerAdapter) {
     let mut ps = crate::route::PlaybackSession::IDLE;
     while pa.release_busy() {
         let fx = drive_release(&mut ps, pa, std::time::Instant::now(), None);

@@ -2030,6 +2030,8 @@ pub fn prepare_native_open(
     let no_audio_effective = stream_no_audio || session_open.hints.no_audio;
     let audio_diag = if no_audio_effective {
         0
+    } else if session_rate != crate::shared::RATE_NORMAL {
+        if session_open.audio.is_some() { 5 } else { 0 }
     } else {
         match session_open.audio.as_ref() {
             None => 0,
@@ -2906,6 +2908,76 @@ mod neutral_open_tests {
         assert!(crate::ff::pcm_lossy());
         normal_prep.abort(&mt);
         crate::set_pcm_out(None, false);
+        TEST_SHARED.reset_session();
+    }
+
+    #[test]
+    fn non_normal_speed_with_audio_codec_records_pcm_diag_code() {
+        let _serial = plx_base::testlock::serial();
+        TEST_SHARED.reset_session();
+        let mt = unsafe { MainThread::assume() };
+        let host_sink = std::sync::Arc::new(crate::host_sink::HostPacketSink::new(
+            crate::host_sink::HostHooks::over(&crate::host_sink::NoFrames),
+        ));
+        let sink_dyn: Arc<dyn PacketSink> = host_sink;
+        let ac3_open = || {
+            let mut open = dts_core_open();
+            open.sink_open.audio = Some(crate::RouteAudio {
+                kind: crate::RouteAudioKind::Codec("ac3".into()),
+                codec: "ac3".into(),
+                channels: 6,
+                atmos: false,
+                pcm_is_lossy: false,
+            });
+            open
+        };
+
+        let speed_prep = prepare_native_open(
+            &mt,
+            &TEST_SHARED,
+            false,
+            false,
+            Some(ac3_open()),
+            None,
+            false,
+            1500,
+            Box::new(NoSideReader),
+            false,
+            plx_playback_contract::feed::DvLandingPlan::INERT,
+            &HOOKS,
+            &sink_dyn,
+        )
+        .expect("1.5x AC3 prepare must succeed");
+        assert_eq!(
+            TEST_SHARED.dg_load_a.load(Ordering::Relaxed),
+            5,
+            "non-1x speed open converts audio to PCM (diag code 5)"
+        );
+        speed_prep.abort(&mt);
+        TEST_SHARED.reset_session();
+
+        let normal_prep = prepare_native_open(
+            &mt,
+            &TEST_SHARED,
+            false,
+            false,
+            Some(ac3_open()),
+            None,
+            false,
+            crate::shared::RATE_NORMAL,
+            Box::new(NoSideReader),
+            false,
+            plx_playback_contract::feed::DvLandingPlan::INERT,
+            &HOOKS,
+            &sink_dyn,
+        )
+        .expect("1.0x AC3 prepare must succeed");
+        assert_eq!(
+            TEST_SHARED.dg_load_a.load(Ordering::Relaxed),
+            1,
+            "1.0x AC3 open preserves AC3 diag code (1)"
+        );
+        normal_prep.abort(&mt);
         TEST_SHARED.reset_session();
     }
 

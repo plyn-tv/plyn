@@ -232,7 +232,7 @@ if [ -n "$HOST" ]; then
   set -- --prefix=/plx
 elif [ "$TIZEN_ARCH" = "x86_64" ]; then
   set -- --prefix=/plx \
-    --arch=x86_64 --target-os=linux --cc=cc \
+    --arch=x86_64 --target-os=linux --cc=cc --disable-x86asm \
     --extra-ldflags='-Wl,--build-id=sha1'
 else
   # `--build-id=sha1` gives each shared object the same stable identity the app binary carries

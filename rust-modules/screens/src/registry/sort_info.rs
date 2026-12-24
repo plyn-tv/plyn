@@ -290,8 +290,8 @@ mod tests {
         form.replace("{count}", &count.to_string()).replace(' ', "\u{a0}")
     }
 
-    /// "N <noun>" in every shipped language's plural categories: the line a count draws is the language's
-    /// own catalogue phrase for the count's category with a no-break space between number and noun, and
+    /// The count line in every shipped language's plural categories: the line a count draws is the language's
+    /// own catalogue phrase for the count's category with every space a no-break space, and
     /// the counts cross the plural boundaries (one / other, and one / few / many by the last digits) so a
     /// form pinned to the wrong category, or one rule for every language, shows. `line` words a count
     /// through the code under test; 0 is not asked (nothing draws at 0).

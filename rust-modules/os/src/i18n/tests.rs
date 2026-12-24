@@ -272,9 +272,9 @@ fn settings_replies_are_typed_and_refusals_do_not_look_like_success() {
 }
 #[test]
 fn all_catalog_glyphs_exist_in_the_shipped_text_faces() {
-    // The corpus is drawn through the renderer's fallback chain, not one face: Chinese needs
-    // `appfont-cjk.ttf`, everything else in the shipped catalogs is in Inter. Asserting only the
-    // base face would pass the Latin/Cyrillic half and fail on the first Han character.
+    // The corpus is drawn through the renderer's fallback chain, not one face: Chinese and
+    // Korean need `appfont-cjk.ttf`, everything else in the shipped catalogs is in Inter. Asserting
+    // only the base face would pass the Latin/Cyrillic half and fail on the first Han or Hangul character.
     let cjk = plx_base::fontcov::shipped("appfont-cjk.ttf").as_ref().unwrap();
     for name in ["appfont.ttf", "appfont-bold.ttf"] {
         let cov = plx_base::fontcov::shipped(name).as_ref().unwrap();

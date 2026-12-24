@@ -107,7 +107,7 @@ pub(crate) fn is_started(ps: &plx_media::route::PlaybackSession) -> Option<bool>
 
 enum MoreTarget<'a> {
     Pages(&'a mut plx_ui::dispatch::Dispatcher<super::bridge::AppHost>),
-    #[cfg(any(test, feature = "devtriggers"))]
+    #[cfg(any(test, feature = "devtriggers", feature = "test-support"))]
     Present(&'a mut plx_machine::present::Present),
 }
 
@@ -199,7 +199,7 @@ fn apply_quality_with_pages(
                 ps, pa, bridge.metadata_mut(), Some(pages),
                 plx_media::player::Recovery::PickQuality(quality), || {},
             ),
-            #[cfg(any(test, feature = "devtriggers"))]
+            #[cfg(any(test, feature = "devtriggers", feature = "test-support"))]
             MoreTarget::Present(_) => perform_recovery_with_pages(
                 ps, pa, bridge.metadata_mut(), None,
                 plx_media::player::Recovery::PickQuality(quality), || {},
@@ -209,7 +209,7 @@ fn apply_quality_with_pages(
             Recovered::Started => {
                 let present = match target {
                     MoreTarget::Pages(pages) => &mut pages.present,
-                    #[cfg(any(test, feature = "devtriggers"))]
+                    #[cfg(any(test, feature = "devtriggers", feature = "test-support"))]
                     MoreTarget::Present(present) => present,
                 };
                 present.note_in_scope(

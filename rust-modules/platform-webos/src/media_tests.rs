@@ -1,5 +1,7 @@
 // Product URI boot and resolve regressions using the app lifecycle loopback rig.
 
+// Loopback fixture servers use plaintext `http://127.0.0.1` (`CredentialPolicy::AllowPlaintext` under `devtriggers`).
+#[cfg(feature = "devtriggers")]
 mod uri_boot_tests {
     use crate::media::{
         install_and_publish_uri_product, install_uri_backend_with_ports, ProductQualifier,

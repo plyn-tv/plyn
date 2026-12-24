@@ -10,7 +10,9 @@ use super::ass::{self, Content, Event, Font, Origin, Source};
 use super::text_ass::{self, Align, AlignClass, ClipCue, TextDialect};
 use super::text_style::TextStyle;
 use plx_plex::plex::session::SubtitleTone;
-use std::collections::BTreeMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap};
+use std::ops::Range;
 use std::sync::{Arc, MutexGuard};
 
 // What can be shown is never cut by a count. Every ASS track of the file keeps its header (a
@@ -82,9 +84,6 @@ struct AuthoredTrack {
     /// header reads false under a colour that already took them), so a per-frame poll never parses.
     takes_colour: bool,
     queued: Queue,
-    /// The start of the newest packet the demuxer delivered, one the window already held included:
-    /// what lies well past it is still to be read again ([`retire_to_fit`]).
-    read_to_ms: i64,
 }
 
 /// The packets of an authored track that its published `Source` does not hold yet, in arrival order.
@@ -180,32 +179,44 @@ impl TextTrack {
 }
 
 /// Which of `items` (start_ms, end_ms, bytes) to retire so that at most `MAX_EVENTS` and `budget`
-/// bytes remain. In order: items far AHEAD of `frontier`, the packet just read (left by a backward
-/// seek; the demuxer reads them again, farthest first), then the earliest-ending, which keeps the
-/// useful forward window. `true` = retire.
-fn retire_to_fit(items: &[(i64, i64, usize)], frontier: i64, budget: usize) -> Vec<bool> {
-    let mut bytes: usize = items.iter().map(|i| i.2).sum();
-    let mut left = items.len();
+/// bytes remain. Those at `read` are packets just read, in the order they came; the others were held
+/// before them. Each packet makes room for itself from where the demuxer was when it read it: first
+/// items far AHEAD of it go (left by a backward seek; the demuxer reads them again, farthest first),
+/// then the earliest-ending, which keeps the useful forward window. `true` = retire.
+fn retire_to_fit(items: &[(i64, i64, usize)], read: Range<usize>, budget: usize) -> Vec<bool> {
+    let bytes_of = |items: &[(i64, i64, usize)]| items.iter().map(|i| i.2).sum::<usize>();
     let mut retire = vec![false; items.len()];
+    let (mut left, mut bytes) = (items.len(), bytes_of(items));
     if left <= MAX_EVENTS && bytes <= budget {
         return retire;
     }
-    let mut order: Vec<usize> = (0..items.len()).collect();
-    order.sort_by_key(|&i| {
-        let (start, end, _) = items[i];
-        if start > frontier.saturating_add(STALE_AHEAD_MS) {
-            (0u8, -start)
-        } else {
-            (1u8, end)
+    left -= read.len();
+    bytes -= bytes_of(&items[read.clone()]);
+    let held = || (0..items.len()).filter(|i| !read.contains(i));
+    let mut farthest: BinaryHeap<(i64, Reverse<usize>)> = held().map(|i| (items[i].0, Reverse(i))).collect();
+    let mut earliest: BinaryHeap<Reverse<(i64, usize)>> = held().map(|i| Reverse((items[i].1, i))).collect();
+    for new in read {
+        let (frontier, end, size) = items[new];
+        farthest.push((frontier, Reverse(new)));
+        earliest.push(Reverse((end, new)));
+        left += 1;
+        bytes += size;
+        while left > MAX_EVENTS || bytes > budget {
+            // Each heap still holds what the other one retired.
+            while farthest.peek().is_some_and(|&(_, Reverse(i))| retire[i]) {
+                farthest.pop();
+            }
+            while earliest.peek().is_some_and(|&Reverse((_, i))| retire[i]) {
+                earliest.pop();
+            }
+            let (Some(&(start, Reverse(far))), Some(&Reverse((_, early)))) = (farthest.peek(), earliest.peek()) else {
+                break;
+            };
+            let i = if start > frontier.saturating_add(STALE_AHEAD_MS) { far } else { early };
+            retire[i] = true;
+            left -= 1;
+            bytes -= items[i].2;
         }
-    });
-    for &i in &order {
-        if left <= MAX_EVENTS && bytes <= budget {
-            break;
-        }
-        retire[i] = true;
-        bytes -= items[i].2;
-        left -= 1;
     }
     retire
 }
@@ -429,7 +440,7 @@ impl Store {
                     let file: Arc<[u8]> = header.into();
                     let held = super::ass_ink::recolour(&file, style.tone).map_or_else(|| file.clone(), Arc::from);
                     let takes_colour = super::ass_ink::takes_colour(&file);
-                    self.authored.insert(track, AuthoredTrack { file, tone: style.tone, takes_colour, queued: Queue::default(), read_to_ms: 0 });
+                    self.authored.insert(track, AuthoredTrack { file, tone: style.tone, takes_colour, queued: Queue::default() });
                     (Origin::Authored, held, events)
                 }
                 TrackHeader::Text(dialect) => {
@@ -473,13 +484,17 @@ impl Store {
             return;
         }
         // A text track's events are the view of its raw cues; only `push_text` writes them.
-        let Some(authored) = self.authored.get_mut(&track) else {
+        if !self.authored.contains_key(&track) {
             return;
-        };
-        authored.read_to_ms = event.start_ms;
+        }
+        // The queue may retire this very event to make room, and it is not read a third time.
+        if self.seen.get(&track).is_some_and(|seen| seen.contains(&event)) {
+            self.publish(track);
+        }
         if !self.seen.entry(track).or_default().insert(event.clone()) {
             return; // reread after a backward seek: preserve one source event and its budget
         }
+        let Some(authored) = self.authored.get_mut(&track) else { return };
         self.revision = self.revision.wrapping_add(1);
         authored.queued.push(event, floor_ms);
         let (count, bytes) = (authored.queued.events.len(), authored.queued.bytes);
@@ -496,7 +511,6 @@ impl Store {
         if queued.events.is_empty() {
             return;
         }
-        let frontier = authored.read_to_ms;
         let budget = self.event_budget(track);
         let (Some(old), Some(seen)) = (self.tracks.get(&track), self.seen.get_mut(&track)) else {
             return;
@@ -513,6 +527,7 @@ impl Store {
                 seen.remove(e);
             }
         }
+        let held = kept.len();
         kept.extend(queued.events);
         // Dense karaoke can carry many events at one timestamp. Bound BYTES as well as count.
         // Each individual native source also fits the renderer's 8 MiB script bound.
@@ -520,7 +535,7 @@ impl Store {
             .iter()
             .map(|e| (e.start_ms, e.start_ms.saturating_add(e.duration_ms), e.payload.len()))
             .collect();
-        let retire = retire_to_fit(&items, frontier, budget);
+        let retire = retire_to_fit(&items, held..items.len(), budget);
         if retire.contains(&true) {
             // Surviving events keep their arrival order.
             let mut i = 0;
@@ -656,7 +671,8 @@ impl Store {
         let held = self.text.get_mut(&track)?;
         let items: Vec<(i64, i64, usize)> =
             held.raw.iter().map(|((start, end, _), cue)| (*start, *end, cue.payload.len())).collect();
-        let retire = retire_to_fit(&items, start_ms, budget);
+        let new = held.raw.range(..&key).count();
+        let retire = retire_to_fit(&items, new..new + 1, budget);
         if retire.contains(&true) {
             let mut i = 0;
             held.raw.retain(|_, _| {
@@ -1484,6 +1500,37 @@ mod tests {
         assert!(held.contains(window.last().unwrap()), "the last event was read twice and is not read again");
     }
 
+    /// A batch can start well behind a full window and end near it. Each packet must be ranked from where
+    /// the demuxer was when it read that packet: the window is read again, the lines of the batch are not.
+    #[test]
+    fn a_rewind_batch_that_nears_the_old_window_keeps_the_lines_it_read() {
+        for (first_ms, last_ms) in [(90_000, 97_000), (94_000, 96_000)] {
+            let headers = || vec![(0, TrackHeader::Authored(b"header".to_vec()))];
+            let (mut batched, mut single) = (Store::new(), Store::new());
+            let g = batched.begin("fixture", headers(), vec![]);
+            assert_eq!(single.begin("fixture", headers(), vec![]), g);
+            let at = |start_ms, n| Event { start_ms, duration_ms: 400, ..timed(n) };
+            let window: Vec<Event> = (0..MAX_EVENTS as i64).map(|n| at(100_000 + n / 8, n)).collect();
+            let mut read: Vec<Event> = (0..QUEUED_EVENTS as i64 - 1).map(|n| at(first_ms, 1_000_000 + n)).collect();
+            read.push(at(last_ms, 2_000_000));
+            let mut push = |events: &[Event]| {
+                for e in events {
+                    batched.push(g, 0, e.clone(), 0);
+                    single.push(g, 0, e.clone(), 0);
+                    single.publish(0);
+                }
+                (embedded(&mut batched, 0), embedded(&mut single, 0))
+            };
+            push(&window);
+            let (held, one_by_one) = push(&read);
+            let kept = read.iter().filter(|e| held.contains(e)).count();
+            assert!(kept >= read.len() - 1, "from {first_ms} ms: {kept} of {} lines read after the seek are left", read.len());
+            assert!(held == one_by_one, "from {first_ms} ms: a batch retires what single packets do");
+            let (held, one_by_one) = push(&window);
+            assert!(held == one_by_one, "from {first_ms} ms: and so does reading the window again");
+        }
+    }
+
     /// Matroska does not resend a line that started before a seek's target, and a reopen of the same
     /// file resumes at a video cue, so it may not resend one either: a queued packet is a received one.
     #[test]
@@ -1897,12 +1944,12 @@ mod tests {
     #[test]
     fn the_event_count_bound_retires_the_earliest_ending_then_the_far_ahead() {
         let items: Vec<(i64, i64, usize)> = (0..MAX_EVENTS as i64 + 3).map(|i| (i * 3000, i * 3000 + 2000, 10)).collect();
-        let retire = retire_to_fit(&items, items.len() as i64 * 3000, usize::MAX);
+        let retire = retire_to_fit(&items, MAX_EVENTS..items.len(), usize::MAX);
         assert_eq!(retire.iter().filter(|r| **r).count(), 3);
         assert!(retire[..3].iter().all(|r| *r), "the earliest-ending went");
         // A cue far ahead of the packet just read is what a backward seek left behind: it goes first.
         let ahead = [(0, 1000, 10), (100_000, 101_000, 10), (1000, 2000, 10)];
-        let retire = retire_to_fit(&ahead, 2000, 20);
+        let retire = retire_to_fit(&ahead, 2..3, 20);
         assert_eq!(retire, [false, true, false]);
     }
 

@@ -1927,8 +1927,12 @@ pub fn prepare_native_open(
         ));
     }
 
-    let mut session_open = if stream {
-        open.as_ref().expect("stream request was captured").sink_open.clone()
+    let mut session_open = if let Some(o) = open.as_ref() {
+        let mut s = o.sink_open.clone();
+        if o.original_dv.present {
+            s.hints.original_dv = o.original_dv;
+        }
+        s
     } else {
         SessionOpen {
             start: Timestamp(0),
@@ -1952,6 +1956,7 @@ pub fn prepare_native_open(
                 is_sample: true,
                 force_direct_play: false,
                 envelope_override: None,
+                original_dv: Default::default(),
             },
         }
     };
@@ -2010,7 +2015,9 @@ pub fn prepare_native_open(
         let codec = open.as_ref().map_or("", |o| o.audio_codec());
         if let Some(audio) = session_open.audio.as_ref() {
             match &audio.kind {
-                plx_playback_contract::packet_sink::RouteAudioKind::Pcm(Ok(f)) => {
+                plx_playback_contract::packet_sink::RouteAudioKind::Pcm(Ok(f))
+                    if session_rate == crate::shared::RATE_NORMAL =>
+                {
                     crate::set_pcm_out(
                         Some(crate::ff_pcm::PcmOut {
                             rate: f.sample_rate,
@@ -2018,7 +2025,7 @@ pub fn prepare_native_open(
                             channels: f.channels,
                             source_rate: f.source_rate,
                         }),
-                        audio.pcm_is_lossy && session_rate == crate::shared::RATE_NORMAL,
+                        audio.pcm_is_lossy,
                     );
                     plx_base::eventlog::log(&format!(
                         "ffmpeg: app-decoded {codec} -> PCM {}Hz {}bit {}ch (lossy={})",
@@ -2052,7 +2059,7 @@ pub fn prepare_native_open(
                     }
                 }
                 plx_playback_contract::packet_sink::RouteAudioKind::Iec61937(_)
-                | plx_playback_contract::packet_sink::RouteAudioKind::Pcm(Err(_))
+                | plx_playback_contract::packet_sink::RouteAudioKind::Pcm(_)
                 | plx_playback_contract::packet_sink::RouteAudioKind::Codec(_) => {}
             }
         }
@@ -2060,22 +2067,10 @@ pub fn prepare_native_open(
 
     if stream {
         let open = open.as_ref().expect("stream request was captured");
-        let dv = open.original_dv;
         let vcodec = session_open.video.as_ref().map_or("", |v| v.codec.as_str());
         let acodec = open.audio_codec();
-        let src_fps = session_open.video.as_ref().map_or(0.0, |v| v.fps);
-        let immersive = session_open.audio.as_ref().is_some_and(|a| a.atmos);
         plx_base::eventlog::log(&format!(
-            "load: v={} a={} no_audio={} fps={:.3} dv=present:{} P{}/{} el:{} atmos:{}",
-            vcodec,
-            acodec,
-            no_audio_effective,
-            src_fps,
-            dv.present as i32,
-            dv.profile,
-            dv.bl_compat,
-            dv.el_present as i32,
-            immersive as i32,
+            "load: neutral v={vcodec} a={acodec} no_audio={no_audio_effective}"
         ));
     }
 
@@ -2300,6 +2295,7 @@ mod neutral_open_tests {
                     is_sample: false,
                     force_direct_play: false,
                     envelope_override: None,
+                    original_dv: Default::default(),
                 },
             },
             original_dv: crate::open::OriginalDvFacts {
@@ -2592,6 +2588,7 @@ mod neutral_open_tests {
                 is_sample: false,
                 force_direct_play: false,
                 envelope_override: None,
+                original_dv: Default::default(),
             },
         };
         assert_eq!(host_sink.open(&mt, &session_open, SinkEpoch(1)), OpenAnswer::Started);
@@ -2785,6 +2782,94 @@ mod neutral_open_tests {
         )
         .expect("retry prepare after abort_open_sink must succeed");
         retry.abort(&mt);
+        TEST_SHARED.reset_session();
+    }
+
+    #[test]
+    fn non_normal_speed_with_pcm_audio_leaves_normal_pcm_out_unset_for_speed_decoder() {
+        let _serial = plx_base::testlock::serial();
+        TEST_SHARED.reset_session();
+        let mt = unsafe { MainThread::assume() };
+        let host_sink = std::sync::Arc::new(crate::host_sink::HostPacketSink::new(
+            crate::host_sink::HostHooks::over(&crate::host_sink::NoFrames),
+        ));
+        let sink_dyn: Arc<dyn PacketSink> = host_sink;
+        let pcm_fmt = plx_playback_contract::feed::PcmFormat {
+            sample_rate: 48_000,
+            bits: 16,
+            channels: 6,
+            source_rate: 48_000,
+        };
+        let mut open = dts_core_open();
+        open.sink_open.audio = Some(crate::RouteAudio {
+            kind: crate::RouteAudioKind::Pcm(Ok(pcm_fmt)),
+            codec: "dts".into(),
+            channels: 6,
+            atmos: false,
+            pcm_is_lossy: true,
+        });
+
+        let speed_prep = prepare_native_open(
+            &mt,
+            &TEST_SHARED,
+            false,
+            false,
+            Some(open),
+            None,
+            false,
+            1500,
+            Box::new(NoSideReader),
+            false,
+            plx_playback_contract::feed::DvLandingPlan::INERT,
+            &HOOKS,
+            &sink_dyn,
+        )
+        .expect("1.5x prepare with app-decoded PCM must succeed");
+        assert_eq!(
+            crate::ff::pcm_out(),
+            None,
+            "SpeedDecoder owns audio at non-normal speed; normal pcm_out must stay None"
+        );
+        assert!(!crate::ff::pcm_lossy());
+        speed_prep.abort(&mt);
+        TEST_SHARED.reset_session();
+
+        let mut normal_open = dts_core_open();
+        normal_open.sink_open.audio = Some(crate::RouteAudio {
+            kind: crate::RouteAudioKind::Pcm(Ok(pcm_fmt)),
+            codec: "dts".into(),
+            channels: 6,
+            atmos: false,
+            pcm_is_lossy: true,
+        });
+        let normal_prep = prepare_native_open(
+            &mt,
+            &TEST_SHARED,
+            false,
+            false,
+            Some(normal_open),
+            None,
+            false,
+            crate::shared::RATE_NORMAL,
+            Box::new(NoSideReader),
+            false,
+            plx_playback_contract::feed::DvLandingPlan::INERT,
+            &HOOKS,
+            &sink_dyn,
+        )
+        .expect("1x prepare with app-decoded PCM must succeed");
+        assert_eq!(
+            crate::ff::pcm_out(),
+            Some(crate::ff_pcm::PcmOut {
+                rate: 48_000,
+                bits: 16,
+                channels: 6,
+                source_rate: 48_000,
+            })
+        );
+        assert!(crate::ff::pcm_lossy());
+        normal_prep.abort(&mt);
+        crate::set_pcm_out(None, false);
         TEST_SHARED.reset_session();
     }
 }

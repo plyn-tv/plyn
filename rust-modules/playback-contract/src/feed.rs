@@ -117,7 +117,7 @@ pub enum HbrArmError {
 }
 
 /// Evidence about the unchanged source wire, separate from the native Load presentation.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OriginalDvFacts {
     pub present: bool,
     pub profile: i64,

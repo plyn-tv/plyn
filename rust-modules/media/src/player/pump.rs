@@ -4430,6 +4430,7 @@ mod flight_tests {
                 is_sample: true,
                 force_direct_play: false,
                 envelope_override: None,
+                original_dv: Default::default(),
             },
         };
         let _ = plx_playback_contract::packet_sink::PacketSink::open(

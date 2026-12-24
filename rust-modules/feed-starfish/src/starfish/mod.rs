@@ -1011,6 +1011,25 @@ impl PacketSink for StarfishPacketSink {
         }
 
         let hbr_carrier = built.hbr_carrier;
+        let load_log = (!session.hints.is_sample).then(|| {
+            let dv = session.hints.original_dv;
+            let src_fps = session.video.as_ref().map_or(0.0, |v| v.fps);
+            let immersive = session.audio.as_ref().is_some_and(|a| a.atmos);
+            format!(
+                "load: v={} a={:?} fps={:.3} dv=present:{} P{}/{} el:{} atmos:{} max={}x{}@{}",
+                built.video_declared,
+                built.audio_declared,
+                src_fps,
+                dv.present as i32,
+                dv.profile,
+                dv.bl_compat,
+                dv.el_present as i32,
+                immersive as i32,
+                built.sink_env.w,
+                built.sink_env.h,
+                built.sink_env.fps,
+            )
+        });
         let payload_ptr = SendPtr(built.payload_c.as_ptr() as *mut c_char);
         *self.open_payload.lock().unwrap_or_else(|e| e.into_inner()) = Some(built);
 
@@ -1048,6 +1067,9 @@ impl PacketSink for StarfishPacketSink {
             }
         }
 
+        if let Some(line) = load_log {
+            log(&line);
+        }
         *phase = SinkPhase::Opening;
         OpenAnswer::Started
     }
@@ -1635,7 +1657,12 @@ impl PacketSink for StarfishPacketSink {
         }
         self.seek_preroll_open
             .store(seek_preroll, Ordering::Release);
-        if self.bind_is_opening() && self.shared.load_completed.load(Ordering::Relaxed) {
+        let ep = self.epoch.load(Ordering::Acquire);
+        let load_returned = ep != 0 && self.shared.native_load_returned(ep);
+        if self.bind_is_opening()
+            && load_returned
+            && self.shared.load_completed.load(Ordering::Relaxed)
+        {
             let fx = self.bind_step(BindEvent::LoadCompleted {
                 exported: self.display_mode() == DisplayMode::Exported,
                 raster: self.shared.video_raster(),
@@ -3624,6 +3651,7 @@ mod tests {
                 is_sample: false,
                 force_direct_play: false,
                 envelope_override: None,
+                original_dv: Default::default(),
             },
         };
         assert_eq!(sink.open(&mt, &session, SinkEpoch(1)), OpenAnswer::Started);
@@ -3678,6 +3706,7 @@ mod tests {
                 is_sample: false,
                 force_direct_play: false,
                 envelope_override: None,
+                original_dv: Default::default(),
             },
         };
         assert_eq!(sink.open(&mt, &session, SinkEpoch(1)), OpenAnswer::Started);
@@ -3752,6 +3781,7 @@ mod tests {
                 is_sample: false,
                 force_direct_play: false,
                 envelope_override: None,
+                original_dv: Default::default(),
             },
         };
         assert_eq!(sink.open(&mt, &session, SinkEpoch(1)), OpenAnswer::Started);
@@ -3789,6 +3819,7 @@ mod tests {
                 is_sample: false,
                 force_direct_play: false,
                 envelope_override: None,
+                original_dv: Default::default(),
             },
         };
         assert_eq!(
@@ -3838,6 +3869,7 @@ mod tests {
                 is_sample: false,
                 force_direct_play: false,
                 envelope_override: None,
+                original_dv: Default::default(),
             },
         };
         assert_eq!(sink.open(mt, &session, SinkEpoch(1)), OpenAnswer::Started);
@@ -3952,6 +3984,7 @@ mod tests {
         // Even if phase were already Priming, bind_is_opening() still drives LoadCompleted.
         acb_sink.set_phase_for_test(SinkPhase::Priming);
         acb_sink.shared().load_completed.store(true, Ordering::Release);
+        acb_sink.shared().mark_native_load_returned(1, None);
         acb_sink
             .shared()
             .sink_mailbox
@@ -3976,6 +4009,7 @@ mod tests {
         assert_eq!(exported_sink.phase(), SinkPhase::Opening);
         exported_sink.set_phase_for_test(SinkPhase::Priming);
         exported_sink.shared().load_completed.store(true, Ordering::Release);
+        exported_sink.shared().mark_native_load_returned(2, None);
         exported_sink.on_begin_playback(&mt, false, false);
         assert_eq!(exported_sink.phase(), SinkPhase::Presenting);
         assert_eq!(exported_sink.bind_placed_src(), (1920, 1080));
@@ -4262,5 +4296,137 @@ mod tests {
         assert!(!sink.carrier.is_armed());
         assert!(!sink.carrier.has_lease());
         FEED_SHARED.reset_session();
+    }
+
+    #[test]
+    fn load_completed_before_load_returns_does_not_bind_until_load_returns() {
+        let _serial = plx_base::testlock::serial();
+        let mt = unsafe { MainThread::assume() };
+        let session = plx_playback_contract::packet_sink_fake::sample_session_open();
+
+        // ACB: synchronous loadCompleted during a still-running Load must NOT bind ACB or advance
+        // BindMachine until the matching epoch's Load returns.
+        SCRIPTED_PLANE_SINK.reset(VP_ACB);
+        static TEST_PLANE: PlaneOwner = PlaneOwner::new();
+        TEST_PLANE.ensure_handle(
+            &SCRIPTED_PLANE_SINK,
+            &mt,
+            PlaneHandle::Feed,
+            Some(c"com.test"),
+            plx_acb::plane::DEFAULT_PLAYER_TYPE,
+        );
+        let acb_sink = StarfishPacketSink::isolated(scripted_plane_sink)
+            .with_release_hooks(ReleaseHooks::over(scripted_plane_sink, &TEST_PLANE));
+        assert_eq!(acb_sink.open(&mt, &session, SinkEpoch(10)), OpenAnswer::Started);
+        acb_sink.shared().load_completed.store(true, Ordering::Release);
+        acb_sink
+            .shared()
+            .sink_mailbox
+            .post_raw_media_id(SinkEpoch(10), std::ffi::CString::new("acb-id-10").unwrap());
+        plx_play_feed::shared::drain_raw_for_epoch(acb_sink.shared(), SinkEpoch(10));
+
+        // Load has not returned yet (and a stale epoch's Load return must not satisfy epoch 10).
+        assert!(acb_sink.shared().mark_native_load_returned(9, None).is_none());
+        acb_sink.on_begin_playback(&mt, false, false);
+        assert!(acb_sink.bind_is_opening());
+        assert_eq!(acb_sink.bind_phase(), SinkPhase::Opening);
+        assert!(SCRIPTED_PLANE_SINK.take_calls().is_empty());
+
+        // Once epoch 10's Load returns, on_begin_playback advances BindMachine and binds ACB.
+        assert!(acb_sink.shared().mark_native_load_returned(10, None).is_some());
+        acb_sink.on_begin_playback(&mt, false, false);
+        assert_eq!(acb_sink.bind_phase(), SinkPhase::Prepared);
+        assert!(SCRIPTED_PLANE_SINK
+            .take_calls()
+            .contains(&PlaneCall::PlaneBind));
+
+        // Exported: same invariant — PlaceWindow waits until Load returns for the active epoch.
+        SCRIPTED_PLANE_SINK.reset(VP_EXPORTED);
+        let exported_sink = StarfishPacketSink::isolated(scripted_plane_sink)
+            .with_open_hooks(OpenHooks {
+                spawn_load: false,
+                on_exported_window_create: || {},
+            })
+            .with_release_hooks(ReleaseHooks::over(scripted_plane_sink, &TEST_PLANE));
+        assert_eq!(exported_sink.open(&mt, &session, SinkEpoch(11)), OpenAnswer::Started);
+        let _ = SCRIPTED_PLANE_SINK.take_calls();
+        exported_sink.shared().load_completed.store(true, Ordering::Release);
+        exported_sink.on_begin_playback(&mt, false, false);
+        assert!(exported_sink.bind_is_opening());
+        assert!(SCRIPTED_PLANE_SINK.take_calls().is_empty());
+
+        assert!(exported_sink.shared().mark_native_load_returned(11, None).is_some());
+        exported_sink.on_begin_playback(&mt, false, false);
+        assert_eq!(exported_sink.phase(), SinkPhase::Presenting);
+        assert!(SCRIPTED_PLANE_SINK
+            .take_calls()
+            .iter()
+            .any(|c| matches!(c, PlaneCall::PlaceWindow { sw: 1920, sh: 1080, .. })));
+    }
+
+    #[test]
+    fn stream_open_emits_load_declaration_line_matching_harness_re_load() {
+        let _serial = plx_base::testlock::serial();
+        let mt = unsafe { MainThread::assume() };
+        let sink = StarfishPacketSink::isolated(test_sink);
+        let session = SessionOpen {
+            start: Timestamp(0),
+            rate_permille: RATE_NORMAL,
+            video: Some(RouteVideo {
+                codec: "hevc".into(),
+                max_raster: (3840, 2160),
+                fps: 23.976,
+                bit_depth: 10,
+                dovi: Some(plx_playback_contract::packet_sink::DoviConfig {
+                    profile_id: 8,
+                    track_type: "HEVC",
+                    encryption_type: "none",
+                }),
+                force_direct_play: false,
+            }),
+            audio: Some(RouteAudio {
+                kind: RouteAudioKind::Iec61937(
+                    plx_playback_contract::feed::ReceiverAudioPlan::HbrTrueHd {
+                        output: "external_arc".into(),
+                    },
+                ),
+                codec: "truehd".into(),
+                channels: 8,
+                atmos: true,
+                pcm_is_lossy: false,
+            }),
+            hints: OpenHints {
+                app_id: "com.beb.plxnative".into(),
+                with_fps: true,
+                suppress_dv_node: false,
+                start_paused: false,
+                seek_preroll: false,
+                no_audio: false,
+                is_sample: false,
+                force_direct_play: false,
+                envelope_override: None,
+                original_dv: plx_playback_contract::feed::OriginalDvFacts {
+                    present: true,
+                    profile: 8,
+                    bl_compat: 1,
+                    el_present: false,
+                },
+            },
+        };
+        let log_text = plx_base::eventlog::with_private_log(|| {
+            assert_eq!(sink.open(&mt, &session, SinkEpoch(1)), OpenAnswer::Started);
+            std::fs::read_to_string(plx_base::eventlog::events_log()).unwrap_or_default()
+        });
+        let load_line = log_text
+            .lines()
+            .find(|l| l.contains("load: v="))
+            .expect("StarfishPacketSink::open must emit `load: v=...` matching tests/run.py::RE_LOAD");
+        assert!(
+            load_line.ends_with(
+                r#"load: v=H265 a="AC3 PLUS" fps=23.976 dv=present:1 P8/1 el:0 atmos:1 max=3840x2160@60"#
+            ),
+            "unexpected load declaration line: {load_line}"
+        );
+        let _ = sink.release(ReleaseTicket::issue(&mt));
     }
 }

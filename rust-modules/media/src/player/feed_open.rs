@@ -130,6 +130,7 @@ pub fn capture_session_open(ps: &route::PlaybackSession, rate_permille: i32) -> 
         parsed
     });
 
+    let original_dv = original_dv(route::stream_dovi(ps));
     SessionOpen {
         start: Timestamp(0),
         rate_permille,
@@ -145,6 +146,7 @@ pub fn capture_session_open(ps: &route::PlaybackSession, rate_permille: i32) -> 
             is_sample: false,
             force_direct_play,
             envelope_override,
+            original_dv,
         },
     }
 }
@@ -154,7 +156,7 @@ impl FeedOpenRequest {
     /// Worker tickets are captured alongside the same projection consumed by Load.
     pub fn capture(ps: &route::PlaybackSession, url: String) -> Self {
         let sink_open = capture_session_open(ps, super::RATE_NORMAL);
-        let original_dv = original_dv(route::stream_dovi(ps));
+        let original_dv = sink_open.hints.original_dv;
         let source = plx_plex::plex::StreamUrl::parse(&url);
         let (video_bytes, audio_bytes) = super::aq_caps();
         let (video_lead_ms, audio_lead_ms) = super::feed_leads_ms();

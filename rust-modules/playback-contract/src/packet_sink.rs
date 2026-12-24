@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use plx_base::task::MainThread;
 
 pub use crate::feed::DisplayFacts;
-use crate::feed::{PcmFormat, ReceiverAudioPlan};
+use crate::feed::{OriginalDvFacts, PcmFormat, ReceiverAudioPlan};
 use crate::video::ContainerHdr;
 
 /// Video envelope dimensions and frame-rate override carried in [`OpenHints::envelope_override`].
@@ -225,6 +225,7 @@ pub struct OpenHints {
     pub is_sample: bool,
     pub force_direct_play: bool,
     pub envelope_override: Option<SinkEnvelope>,
+    pub original_dv: OriginalDvFacts,
 }
 
 #[derive(Clone, Debug, PartialEq)]

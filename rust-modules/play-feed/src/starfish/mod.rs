@@ -211,20 +211,29 @@ impl StarfishMailbox {
         out.extend(inner.events.drain(..));
     }
 
-    /// Drop any queued pre-seek position ticks (`Position` and `Diagnostic("vpres_ms", _)`) when a
-    /// media discontinuity begins so a late-drained pre-seek tick cannot increment the seek-scoped
-    /// `frames` counter or overwrite the reset `playpos_ns`/`pres_fed`.
+    /// Drop any queued pre-seek position ticks (`Position` and `Diagnostic("vpres_ms", _)`) and
+    /// pre-seek `Eos` markers when a media discontinuity begins so a late-drained pre-seek tick or
+    /// EOS cannot corrupt the post-seek state.
     pub fn discard_queued_presentation_events(&self, epoch: SinkEpoch) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.epoch != Some(epoch) {
             return;
         }
+        inner.seen_eos = false;
         inner.events.retain(|ev| {
             !matches!(
                 ev,
-                SinkEvent::Position { .. } | SinkEvent::Diagnostic("vpres_ms", _)
+                SinkEvent::Position { .. } | SinkEvent::Diagnostic("vpres_ms", _) | SinkEvent::Eos
             )
         });
+    }
+
+    /// Clear `seen_eos` and drop any queued `SinkEvent::Eos` when a seek clears `pipeline_eos`,
+    /// so reaching the end of the file again after seeking back still emits `SinkEvent::Eos`.
+    pub fn reset_eos(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.seen_eos = false;
+        inner.events.retain(|ev| !matches!(ev, SinkEvent::Eos));
     }
 
     pub fn take_raw_for(&self, epoch: SinkEpoch) -> (Option<CString>, Option<Vec<u8>>) {
@@ -948,5 +957,63 @@ mod tests {
 
         assert!(DISC_SHARED.retire_native_session(ep));
         DISC_SHARED.reset_session();
+    }
+
+    #[test]
+    fn seek_resets_eos_so_second_end_of_stream_still_surfaces() {
+        let _serial = plx_base::testlock::serial();
+        let mt = unsafe { MainThread::assume() };
+        shared::FEED_SHARED.test_force_native_idle();
+        shared::FEED_SHARED.reset_session();
+        let ep = shared::FEED_SHARED.begin_native_session().expect("native epoch");
+        let sink = StarfishPacketSink::for_shared(test_sink, &shared::FEED_SHARED);
+
+        // First picture + first EOS.
+        crate::sf_event::sf_on_event_into(
+            &shared::FEED_SHARED,
+            ep,
+            0,
+            7_000_000_000,
+            std::ptr::null(),
+            crate::shared::EventScope::Live,
+        );
+        crate::sf_event::sf_on_event_into(
+            &shared::FEED_SHARED,
+            ep,
+            28,
+            1,
+            c"true".as_ptr(),
+            crate::shared::EventScope::Live,
+        );
+        drain_shared_into(&shared::FEED_SHARED, &sink, &mt);
+        assert!(shared::FEED_SHARED.starfish_mailbox.seen_eos(SinkEpoch(ep)));
+        assert!(shared::FEED_SHARED.pipeline_eos.load(Ordering::Relaxed));
+
+        // Viewer seeks back: both `seek_requested` and `begin_native_media_discontinuity` clear EOS.
+        crate::feed_pump::seek_requested(1, 1_000_000_000, 1_000_000_000);
+        assert!(!shared::FEED_SHARED.pipeline_eos.load(Ordering::Relaxed));
+        assert!(!shared::FEED_SHARED.starfish_mailbox.seen_eos(SinkEpoch(ep)));
+        assert!(shared::FEED_SHARED.begin_native_media_discontinuity(ep));
+
+        // Reaching EOS again emits `SinkEvent::Eos` and sets `pipeline_eos = true` on drain.
+        crate::sf_event::sf_on_event_into(
+            &shared::FEED_SHARED,
+            ep,
+            28,
+            1,
+            c"true".as_ptr(),
+            crate::shared::EventScope::Live,
+        );
+        let mut drained = Vec::new();
+        StarfishPacketSink::for_shared(test_sink, &shared::FEED_SHARED).drain_events(&mt, &mut drained);
+        assert!(
+            drained.contains(&SinkEvent::Eos),
+            "second EOS after seek must emit SinkEvent::Eos, got {drained:?}"
+        );
+        apply_events_to_shared(&shared::FEED_SHARED, &drained);
+        assert!(shared::FEED_SHARED.pipeline_eos.load(Ordering::Relaxed));
+
+        assert!(shared::FEED_SHARED.retire_native_session(ep));
+        shared::FEED_SHARED.reset_session();
     }
 }

@@ -1607,6 +1607,7 @@ pub fn tick_presentation(feed: &mut FeedResources, mt: &MainThread,
 /// readout counts how many requests it folded (`coalesced=`).
 pub fn seek_requested(epoch: u32, target_ns: i64, display_ns: i64) {
     FEED_SHARED.pipeline_eos.store(false, Relaxed);
+    FEED_SHARED.starfish_mailbox.reset_eos();
     FEED_SHARED.seek_display_ns.store(display_ns, Relaxed);
     FEED_SHARED.seek_epoch.store(epoch, Relaxed);
     FEED_SHARED.seeking.store(true, Release);

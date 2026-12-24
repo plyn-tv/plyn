@@ -1562,17 +1562,21 @@ impl DisplaySink for HostSink {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub const PIPELINE_DEFAULT_VOLUME: c_int = plx_os::tv::sink::PIPELINE_DEFAULT_VOLUME;
 
+#[cfg(any(test, feature = "test-support"))]
 pub fn acb_ok_for_test() -> bool {
     plx_os::tv::plane::installed().any_handle()
 }
 
 /// Zero-sized proxy over a [`VideoSink`] provider for `plx_media`'s host tests so they can
 /// exercise the host seam without importing `plx_os::tv::sink::VideoSink`.
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Clone, Copy)]
 pub struct HostSinkProxy(pub fn() -> &'static dyn VideoSink);
 
+#[cfg(any(test, feature = "test-support"))]
 impl HostSinkProxy {
     /// # Safety
     /// Forwards to [`VideoSink::load`] with the same NUL-terminated payload contract.
@@ -1604,17 +1608,22 @@ impl HostSinkProxy {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 static NO_FRAMES_HOST_SINK: HostSink = HostSink::new(Hooks::over(&NoFrames));
 
+#[cfg(any(test, feature = "test-support"))]
 pub fn raw_no_frames_sink() -> &'static dyn VideoSink { &NO_FRAMES_HOST_SINK }
 
+#[cfg(any(test, feature = "test-support"))]
 static NO_FRAMES_FENCE: crate::sink_fence::SinkFence = crate::sink_fence::SinkFence::new(
     raw_no_frames_sink,
     &plx_os::tv::sink::RefusingSink(raw_no_frames_sink),
 );
 
+#[cfg(any(test, feature = "test-support"))]
 pub fn fenced_no_frames_sink() -> &'static dyn VideoSink { NO_FRAMES_FENCE.current() }
 
+#[cfg(any(test, feature = "test-support"))]
 pub fn fenced_load_thread(
     payload: crate::SendPtr<c_char>,
     native_epoch: u32,
@@ -1624,6 +1633,7 @@ pub fn fenced_load_thread(
     crate::native_load::load_thread(fenced_no_frames_sink, payload, native_epoch, receipt, pcm_lead);
 }
 
+#[cfg(any(test, feature = "test-support"))]
 #[allow(clippy::too_many_arguments)]
 pub const fn no_frames_test_hooks(
     demux_transport: fn() -> crate::ff::DemuxTransport,

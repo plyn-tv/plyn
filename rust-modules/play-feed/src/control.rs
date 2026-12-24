@@ -183,6 +183,13 @@ impl FeedLoad for FeedBackend {
                 }
             }
         }
+        if !self.resources.has_pending_release()
+            && sink.release_pending()
+            && sink.release_worker_finished()
+        {
+            sink.join_release_worker();
+            let _ = sink.finish_release(mt);
+        }
         if let Some(cfg) = shared
             .probed_stream_config
             .lock()

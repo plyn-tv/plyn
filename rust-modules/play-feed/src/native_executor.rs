@@ -155,20 +155,23 @@ pub struct NativePrepared {
     pub(crate) packet_sink: Arc<dyn PacketSink>,
 }
 
-/// Clean up an already-started [`PacketSink`] when startup aborts before an Engine installs.
+/// Clean up an already-started [`PacketSink`] without blocking the main thread when startup aborts.
+///
+/// An in-flight open worker is parked via `join_open_worker(true)` (abandoning its epoch and
+/// disarming any HBR carrier) for `reap_abandoned_open`; a finished open starts non-blocking
+/// `release` + `finish_release`, leaving any still-running async `Unload` worker to be finalized
+/// once finished.
 pub fn abort_open_sink(
     mt: &MainThread,
     shared: &'static PhysicalShared,
     packet_sink: &Arc<dyn PacketSink>,
 ) {
     shared.hbr_carrier_epoch.store(0, Ordering::Release);
-    let _ = packet_sink.join_open_worker(false);
-    packet_sink.prepare_release(false);
-    let _ = packet_sink.release(ReleaseTicket::issue(mt));
-    if packet_sink.release_pending() {
-        packet_sink.join_release_worker();
+    if !packet_sink.join_open_worker(true) {
+        packet_sink.prepare_release(false);
+        let _ = packet_sink.release(ReleaseTicket::issue(mt));
+        let _ = packet_sink.finish_release(mt);
     }
-    let _ = packet_sink.finish_release(mt);
 }
 
 impl NativePrepared {
@@ -2870,6 +2873,105 @@ mod neutral_open_tests {
         assert!(crate::ff::pcm_lossy());
         normal_prep.abort(&mt);
         crate::set_pcm_out(None, false);
+        TEST_SHARED.reset_session();
+    }
+
+    #[test]
+    fn abort_open_sink_does_not_block_when_open_or_release_worker_is_in_flight() {
+        use std::sync::atomic::{AtomicBool, Ordering as AOrd};
+        use std::task::Poll;
+        let _serial = plx_base::testlock::serial();
+        TEST_SHARED.reset_session();
+        let mt = unsafe { MainThread::assume() };
+
+        struct AsyncStubSink {
+            open_finished: AtomicBool,
+            join_may_abandon: std::sync::Mutex<Vec<bool>>,
+            release_called: AtomicBool,
+            release_pending: AtomicBool,
+            release_joined: AtomicBool,
+            finish_calls: std::sync::atomic::AtomicUsize,
+        }
+        impl AsyncStubSink {
+            fn new(open_finished: bool) -> Self {
+                Self {
+                    open_finished: AtomicBool::new(open_finished),
+                    join_may_abandon: std::sync::Mutex::new(Vec::new()),
+                    release_called: AtomicBool::new(false),
+                    release_pending: AtomicBool::new(true),
+                    release_joined: AtomicBool::new(false),
+                    finish_calls: std::sync::atomic::AtomicUsize::new(0),
+                }
+            }
+        }
+        impl PacketSink for AsyncStubSink {
+            fn traits(&self) -> &plx_playback_contract::packet_sink::SinkTraits {
+                &crate::host_sink::HostPacketSink::TRAITS
+            }
+            fn open(&self, _mt: &MainThread, _s: &SessionOpen, _e: SinkEpoch) -> OpenAnswer {
+                OpenAnswer::Started
+            }
+            fn configure(&self, _mt: &MainThread, _s: &plx_playback_contract::packet_sink::StreamConfig) -> Verb { Verb::Ok }
+            fn submit(&self, _mt: &MainThread, _au: &AccessUnit<'_>) -> Submit { Submit::Accepted }
+            fn start(&self, _mt: &MainThread) -> Verb { Verb::Ok }
+            fn pause(&self, _mt: &MainThread) -> Verb { Verb::Ok }
+            fn resume(&self, _mt: &MainThread) -> Verb { Verb::Ok }
+            fn set_volume(&self, _mt: &MainThread, _p: u8) -> Verb { Verb::Ok }
+            fn set_rate(&self, _mt: &MainThread, _r: i32) -> Verb { Verb::Ok }
+            fn seek(&self, _mt: &MainThread, _t: Timestamp) -> SeekAnswer { SeekAnswer::Accepted }
+            fn end_of_stream(&self, _mt: &MainThread, _s: StreamKind) -> Verb { Verb::Ok }
+            fn place(&self, _mt: &MainThread, _s: plx_playback_contract::packet_sink::Size, _d: plx_playback_contract::packet_sink::Rect) -> Verb { Verb::Ok }
+            fn clock(&self) -> ClockSample { ClockSample::Unknown }
+            fn drain_events(&self, _mt: &MainThread, _out: &mut Vec<plx_playback_contract::packet_sink::SinkEvent>) {}
+            fn release(&self, _t: ReleaseTicket) -> plx_playback_contract::packet_sink::ReleaseOutcome {
+                self.release_called.store(true, AOrd::Release);
+                plx_playback_contract::packet_sink::ReleaseOutcome::Released
+            }
+            fn finish_release(&self, _mt: &MainThread) -> Poll<ReleaseTail> {
+                self.finish_calls.fetch_add(1, AOrd::AcqRel);
+                if self.release_pending.load(AOrd::Acquire) {
+                    Poll::Pending
+                } else {
+                    Poll::Ready(ReleaseTail::Done)
+                }
+            }
+            fn display_facts(&self) -> plx_playback_contract::feed::DisplayFacts {
+                plx_playback_contract::feed::DisplayFacts::NONE
+            }
+            fn join_open_worker(&self, may_abandon: bool) -> bool {
+                self.join_may_abandon.lock().unwrap().push(may_abandon);
+                !self.open_finished.load(AOrd::Acquire)
+            }
+            fn release_pending(&self) -> bool {
+                self.release_pending.load(AOrd::Acquire)
+            }
+            fn release_worker_finished(&self) -> bool {
+                !self.release_pending.load(AOrd::Acquire)
+            }
+            fn join_release_worker(&self) {
+                self.release_joined.store(true, AOrd::Release);
+            }
+        }
+
+        // Case 1: open worker still in flight -> parks without calling release() or join_release_worker().
+        let inflight_open = Arc::new(AsyncStubSink::new(false));
+        let dyn1: Arc<dyn PacketSink> = inflight_open.clone();
+        TEST_SHARED.hbr_carrier_epoch.store(9, Ordering::Release);
+        abort_open_sink(&mt, &TEST_SHARED, &dyn1);
+        assert_eq!(TEST_SHARED.hbr_carrier_epoch.load(Ordering::Acquire), 0);
+        assert_eq!(*inflight_open.join_may_abandon.lock().unwrap(), vec![true]);
+        assert!(!inflight_open.release_called.load(AOrd::Acquire));
+        assert!(!inflight_open.release_joined.load(AOrd::Acquire));
+
+        // Case 2: open worker finished, async release still pending -> starts release + finish_release
+        // without blocking on join_release_worker().
+        let inflight_release = Arc::new(AsyncStubSink::new(true));
+        let dyn2: Arc<dyn PacketSink> = inflight_release.clone();
+        abort_open_sink(&mt, &TEST_SHARED, &dyn2);
+        assert_eq!(*inflight_release.join_may_abandon.lock().unwrap(), vec![true]);
+        assert!(inflight_release.release_called.load(AOrd::Acquire));
+        assert_eq!(inflight_release.finish_calls.load(AOrd::Acquire), 1);
+        assert!(!inflight_release.release_joined.load(AOrd::Acquire));
         TEST_SHARED.reset_session();
     }
 }

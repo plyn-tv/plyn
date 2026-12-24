@@ -1604,6 +1604,16 @@ impl PacketSink for StarfishPacketSink {
         } else {
             ReleaseStatus::Released
         };
+        let _ = self.epoch.compare_exchange(
+            parked.epoch,
+            0,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        *self.phase.lock().unwrap_or_else(|e| e.into_inner()) = match status {
+            ReleaseStatus::Released => SinkPhase::Idle,
+            ReleaseStatus::Closing | ReleaseStatus::Quarantined => SinkPhase::Quarantined,
+        };
         Some(status)
     }
 
@@ -1818,6 +1828,14 @@ impl PacketSink for StarfishPacketSink {
             .take()
         {
             std::mem::forget(parked);
+        }
+        if let Some(job) = self
+            .release_job
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            std::mem::forget(job);
         }
     }
 }
@@ -4164,15 +4182,24 @@ mod tests {
         );
         assert_eq!(sink.peek_open_payload_str(), payload_before);
 
-        // Let first Load finish, clean up via abort_open_sink, and verify clean retry.
+        // Let first Load finish, then abort_open_sink starts non-blocking release cleanly.
         {
             let (lock, cv) = &GATE;
             let mut st = lock.lock().unwrap();
             st.1 = true;
             cv.notify_all();
         }
+        while !sink.open_worker_finished() {
+            std::thread::yield_now();
+        }
         let sink_dyn: std::sync::Arc<dyn PacketSink> = sink.clone();
         plx_play_feed::native_executor::abort_open_sink(&mt, &FEED_SHARED, &sink_dyn);
+        while !sink.release_worker_finished() {
+            std::thread::yield_now();
+        }
+        while matches!(sink.finish_release(&mt), Poll::Pending) {
+            std::thread::yield_now();
+        }
         assert_eq!(sink.phase(), SinkPhase::Idle);
         assert_eq!(DESTROYS.load(Ordering::Relaxed), 1);
 
@@ -4428,5 +4455,230 @@ mod tests {
             "unexpected load declaration line: {load_line}"
         );
         let _ = sink.release(ReleaseTicket::issue(&mt));
+    }
+
+    #[test]
+    fn abort_open_sink_does_not_block_on_in_flight_load_or_async_unload_and_reaps_cleanly() {
+        use std::sync::{Condvar, Mutex as StdMutex};
+        let _serial = plx_base::testlock::serial();
+        FEED_SHARED.reset_session();
+        let mt = unsafe { MainThread::assume() };
+
+        struct BlockedBothSink;
+        static LOAD_GATE: (StdMutex<(bool, bool)>, Condvar) =
+            (StdMutex::new((false, false)), Condvar::new());
+        static UNLOAD_GATE: (StdMutex<(bool, bool)>, Condvar) =
+            (StdMutex::new((false, false)), Condvar::new());
+        static BLOCK_LOAD: AtomicBool = AtomicBool::new(true);
+        static BLOCK_UNLOAD: AtomicBool = AtomicBool::new(false);
+        static DESTROYS: AtomicUsize = AtomicUsize::new(0);
+        static LAST_EP: AtomicU32 = AtomicU32::new(0);
+
+        impl DisplaySink for BlockedBothSink {
+            fn window_mode(&self) -> c_int { VP_ACB }
+            fn window_id(&self) -> &'static CStr { c"" }
+            unsafe fn create_window(&self, _mt: &MainThread) -> *const c_char { std::ptr::null() }
+            unsafe fn place_window(&self, _mt: &MainThread, _sw: c_int, _sh: c_int, _dx: c_int, _dy: c_int, _dw: c_int, _dh: c_int) -> c_int { 1 }
+            unsafe fn destroy_window(&self, _mt: &MainThread) {}
+            unsafe fn plane_create(&self, _mt: &MainThread, _app_id: *const c_char, _pt: c_int) -> c_long { 1 }
+            unsafe fn plane_initialized(&self, _mt: &MainThread) -> bool { true }
+            #[cfg(feature = "devtriggers")]
+            unsafe fn plane_probe_dass_available(&self, _mt: &MainThread) -> bool { false }
+            unsafe fn plane_media_id(&self, _mt: &MainThread, _id: *const c_char) -> c_int { 1 }
+            unsafe fn plane_loaded(&self, _mt: &MainThread) -> c_int { 1 }
+            #[cfg(feature = "devtriggers")]
+            unsafe fn plane_probe_connect_dass(&self, _mt: &MainThread) -> c_int { 0 }
+            unsafe fn plane_finish(&self, _mt: &MainThread) -> PlaneFinish { PlaneFinish::REFUSED }
+            unsafe fn plane_bind(&self, _mt: &MainThread, _id: *const c_char) {}
+            unsafe fn plane_send_video_data(&self, _mt: &MainThread, _si: *const c_char) -> c_int { 1 }
+            unsafe fn plane_send_atmos(&self, _mt: &MainThread, _id: *const c_char) -> c_int { 1 }
+            unsafe fn plane_start(&self, _mt: &MainThread, _x: c_long, _y: c_long, _w: c_long, _h: c_long) {}
+            unsafe fn plane_unload(&self, _mt: &MainThread) -> PlaneUnload { PlaneUnload::NOT_REGISTERED }
+            fn plane_completions(&self, _mt: &MainThread) -> Vec<PlaneCompletion> { Vec::new() }
+            unsafe fn plane_pause(&self, _mt: &MainThread) {}
+            unsafe fn plane_resume(&self, _mt: &MainThread) {}
+        }
+        impl StarfishSeam for BlockedBothSink {
+            fn lacks_video_path(&self) -> bool { false }
+            unsafe fn load(&self, _payload: *const c_char, epoch: u32) -> c_int {
+                LAST_EP.store(epoch, Ordering::Release);
+                if BLOCK_LOAD.load(Ordering::Acquire) {
+                    let (lock, cv) = &LOAD_GATE;
+                    let mut st = lock.lock().unwrap();
+                    st.0 = true;
+                    cv.notify_all();
+                    while !st.1 {
+                        st = cv.wait(st).unwrap();
+                    }
+                }
+                1
+            }
+            unsafe fn ready(&self, _mt: &MainThread) -> c_int { 1 }
+            unsafe fn is_load_completed(&self, _mt: &MainThread) -> c_int { 1 }
+            unsafe fn play(&self, _mt: &MainThread) -> c_int { 1 }
+            unsafe fn pause(&self, _mt: &MainThread) -> c_int { 1 }
+            unsafe fn set_volume(&self, _mt: &MainThread, _volume: c_int) -> c_int { 1 }
+            unsafe fn flush(&self, _mt: &MainThread) -> c_int { 1 }
+            unsafe fn push_eos(&self, _mt: &MainThread) -> c_int { 1 }
+            unsafe fn set_time_to_decode(&self, _mt: &MainThread, _position_ns: i64) -> c_int { 1 }
+            unsafe fn set_content_info(&self, _mt: &MainThread, _position_ns: i64) -> c_int { 1 }
+            unsafe fn send_segment(&self, _mt: &MainThread) -> c_int { 1 }
+            unsafe fn seek(&self, _mt: &MainThread, _ms: c_long) -> c_int { 1 }
+            fn feed_abi_is_cow(&self) -> bool { false }
+            unsafe fn feed(&self, _mt: &MainThread, _data: *const u8, _len: u32, _pts: i64, _es: c_int) -> c_char { b'O' as c_char }
+            unsafe fn unload(&self, _ticket: &ReleaseTicket) {
+                if BLOCK_UNLOAD.load(Ordering::Acquire) {
+                    let (lock, cv) = &UNLOAD_GATE;
+                    let mut st = lock.lock().unwrap();
+                    st.0 = true;
+                    cv.notify_all();
+                    while !st.1 {
+                        st = cv.wait(st).unwrap();
+                    }
+                }
+                let ep = LAST_EP.load(Ordering::Acquire);
+                if ep != 0 {
+                    FEED_SHARED.with_native_session_scoped(
+                        ep,
+                        plx_play_feed::shared::NativeEventClass::UnloadCompleted,
+                        0,
+                        |scope| {
+                            crate::sf_event::sf_on_event_into(
+                                &FEED_SHARED,
+                                ep,
+                                23,
+                                0,
+                                std::ptr::null(),
+                                scope,
+                            );
+                        },
+                    );
+                }
+            }
+            unsafe fn callback_gate_retire(&self, _mt: &MainThread) -> c_int { 1 }
+            unsafe fn callback_intercepts(&self, _mt: &MainThread) -> u32 { 0 }
+            unsafe fn destroy(&self, _mt: &MainThread) -> c_int {
+                DESTROYS.fetch_add(1, Ordering::Relaxed);
+                1
+            }
+            unsafe fn quarantine(&self, _mt: &MainThread) {}
+        }
+
+        static BLOCKED_SINK: BlockedBothSink = BlockedBothSink;
+        static REFUSING: RefusingStarfish = RefusingStarfish(|| &BLOCKED_SINK);
+        static TEST_PLANE: PlaneOwner = PlaneOwner::new();
+        fn blocked_seam() -> &'static dyn StarfishSeam { &BLOCKED_SINK }
+        fn spawn_unload(ticket: ReleaseTicket) -> Option<JoinHandle<()>> {
+            plx_base::task::spawn("sf-unload", move || unsafe {
+                BLOCKED_SINK.unload(&ticket);
+            })
+        }
+
+        *LOAD_GATE.0.lock().unwrap() = (false, false);
+        *UNLOAD_GATE.0.lock().unwrap() = (false, false);
+        BLOCK_LOAD.store(true, Ordering::Release);
+        BLOCK_UNLOAD.store(false, Ordering::Release);
+        DESTROYS.store(0, Ordering::Release);
+
+        let sink = std::sync::Arc::new(StarfishPacketSink::for_tv(
+            blocked_seam,
+            &REFUSING,
+            &FEED_SHARED,
+            OpenHooks { spawn_load: true, on_exported_window_create: || {} },
+            ReleaseHooks {
+                raw_sink: blocked_seam,
+                plane: &TEST_PLANE,
+                on_release_step: |_| {},
+                on_exported_window_destroy: || {},
+                spawn_unload,
+            },
+        ));
+        let sink_dyn: std::sync::Arc<dyn PacketSink> = sink.clone();
+
+        // Part 1: blocked Load + armed HBR carrier -> abort_open_sink returns immediately without
+        // blocking, parks abandoned_open, and disarms HBR carrier.
+        let session = plx_playback_contract::packet_sink_fake::sample_session_open();
+        let ep1 = FEED_SHARED.begin_native_session().expect("ep1");
+        assert_eq!(sink.open(&mt, &session, SinkEpoch(ep1)), OpenAnswer::Started);
+        {
+            let (lock, cv) = &LOAD_GATE;
+            let mut st = lock.lock().unwrap();
+            while !st.0 {
+                st = cv.wait(st).unwrap();
+            }
+        }
+        FEED_SHARED.hbr_carrier_epoch.store(ep1, Ordering::Release);
+        sink.carrier.request_epoch(ep1);
+        assert!(sink
+            .carrier
+            .arm_for_load_with(ep1, true, || std::fs::File::open("/dev/null"))
+            .expect("arm"));
+        assert!(sink.carrier.is_armed() && sink.carrier.has_lease());
+
+        plx_play_feed::native_executor::abort_open_sink(&mt, &FEED_SHARED, &sink_dyn);
+        assert!(sink.has_abandoned_open());
+        assert!(!sink.carrier.is_armed() && !sink.carrier.has_lease());
+        assert_eq!(FEED_SHARED.hbr_carrier_epoch.load(Ordering::Acquire), 0);
+
+        // Unblock Load and reap via reap_abandoned_open -> Idle & destroyed.
+        {
+            let (lock, cv) = &LOAD_GATE;
+            let mut st = lock.lock().unwrap();
+            st.1 = true;
+            cv.notify_all();
+        }
+        while sink.reap_abandoned_open(&mt).is_none() {
+            std::thread::yield_now();
+        }
+        assert!(!sink.has_abandoned_open());
+        assert_eq!(sink.phase(), SinkPhase::Idle);
+        assert_eq!(DESTROYS.load(Ordering::Relaxed), 1);
+
+        // Part 2: finished Load + blocked Unload -> abort_open_sink returns immediately with
+        // release_pending() == true, open() refuses Busy, then open() finalizes once Unload finishes.
+        BLOCK_LOAD.store(false, Ordering::Release);
+        BLOCK_UNLOAD.store(true, Ordering::Release);
+        let ep2 = FEED_SHARED.begin_native_session().expect("ep2");
+        assert_eq!(sink.open(&mt, &session, SinkEpoch(ep2)), OpenAnswer::Started);
+        while !sink.open_worker_finished() {
+            std::thread::yield_now();
+        }
+        plx_play_feed::native_executor::abort_open_sink(&mt, &FEED_SHARED, &sink_dyn);
+        {
+            let (lock, cv) = &UNLOAD_GATE;
+            let mut st = lock.lock().unwrap();
+            while !st.0 {
+                st = cv.wait(st).unwrap();
+            }
+        }
+        assert!(sink.release_pending());
+        assert!(!sink.release_worker_finished());
+        assert_eq!(sink.phase(), SinkPhase::Releasing);
+        let ep_busy = ep2 + 1;
+        assert_eq!(sink.open(&mt, &session, SinkEpoch(ep_busy)), OpenAnswer::Busy);
+
+        // Unblock Unload; once finished, next open() finalizes the release and succeeds cleanly.
+        {
+            let (lock, cv) = &UNLOAD_GATE;
+            let mut st = lock.lock().unwrap();
+            st.1 = true;
+            cv.notify_all();
+        }
+        while !sink.release_worker_finished() {
+            std::thread::yield_now();
+        }
+        BLOCK_UNLOAD.store(false, Ordering::Release);
+        assert_eq!(sink.open(&mt, &session, SinkEpoch(ep2 + 1)), OpenAnswer::Started);
+        assert_eq!(DESTROYS.load(Ordering::Relaxed), 2);
+
+        while !sink.open_worker_finished() {
+            std::thread::yield_now();
+        }
+        let _ = sink.release(ReleaseTicket::issue(&mt));
+        while !sink.release_worker_finished() {
+            std::thread::yield_now();
+        }
+        let _ = sink.finish_release(&mt);
+        FEED_SHARED.reset_session();
     }
 }

@@ -1049,12 +1049,14 @@ impl Shared {
     /// taken before the plane was connected, so it is not a picture on the panel.
     pub fn forget_displayed_before_bind(&self) {
         self.sink_displayed_live.store(false, Ordering::Relaxed);
+        self.starfish_mailbox.mark_bind_fence();
     }
 
     /// Has the sink counted a displayed frame since the plane bind (or since the session began,
     /// where there is no bind to wait for)?
     pub fn displayed_after_bind(&self) -> bool {
         self.sink_displayed_live.load(Ordering::Relaxed)
+            && self.starfish_mailbox.post_bind_displayed_ok()
     }
 
     pub fn publish_video_raster(&self, width: i32, height: i32) {

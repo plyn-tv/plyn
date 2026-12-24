@@ -10,7 +10,7 @@ use std::collections::VecDeque;
 use std::ffi::CString;
 use std::ops::Deref;
 use std::os::raw::c_int;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Mutex;
 use std::task::Poll;
 use std::time::Instant;
@@ -102,6 +102,11 @@ pub struct StarfishMailbox {
     /// epoch. Sampled by `SegmentPlay` before `Play` so an already-queued callback drained later
     /// cannot satisfy post-Play landing confirmation.
     displayed_receipt_seq: AtomicU32,
+    /// Receipt-time ACB bind fence: armed when the plane connects (`forget_displayed_before_bind`)
+    /// so callbacks that arrived before the bind and drain afterward cannot count as post-bind.
+    bind_fence_active: AtomicBool,
+    post_bind_position_seen: AtomicBool,
+    post_bind_displayed_seen: AtomicBool,
 }
 
 impl StarfishMailbox {
@@ -109,6 +114,9 @@ impl StarfishMailbox {
         Self {
             inner: Mutex::new(MailboxInner::new()),
             displayed_receipt_seq: AtomicU32::new(0),
+            bind_fence_active: AtomicBool::new(false),
+            post_bind_position_seen: AtomicBool::new(false),
+            post_bind_displayed_seen: AtomicBool::new(false),
         }
     }
 
@@ -116,12 +124,37 @@ impl StarfishMailbox {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.reset_epoch_state(Some(epoch));
         self.displayed_receipt_seq.store(0, Ordering::Release);
+        self.bind_fence_active.store(false, Ordering::Release);
+        self.post_bind_position_seen.store(false, Ordering::Release);
+        self.post_bind_displayed_seen.store(false, Ordering::Release);
     }
 
     pub fn disarm(&self) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.reset_epoch_state(None);
         self.displayed_receipt_seq.store(0, Ordering::Release);
+        self.bind_fence_active.store(false, Ordering::Release);
+        self.post_bind_position_seen.store(false, Ordering::Release);
+        self.post_bind_displayed_seen.store(false, Ordering::Release);
+    }
+
+    pub fn mark_bind_fence(&self) {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.epoch.is_some() {
+            self.post_bind_position_seen.store(false, Ordering::Release);
+            self.post_bind_displayed_seen.store(false, Ordering::Release);
+            self.bind_fence_active.store(true, Ordering::Release);
+        }
+    }
+
+    pub fn post_bind_position_ok(&self) -> bool {
+        !self.bind_fence_active.load(Ordering::Acquire)
+            || self.post_bind_position_seen.load(Ordering::Acquire)
+    }
+
+    pub fn post_bind_displayed_ok(&self) -> bool {
+        !self.bind_fence_active.load(Ordering::Acquire)
+            || self.post_bind_displayed_seen.load(Ordering::Acquire)
     }
 
     pub fn displayed_sequence(&self) -> u32 {
@@ -137,16 +170,23 @@ impl StarfishMailbox {
         if inner.epoch != Some(epoch) {
             return false;
         }
+        let fenced = self.bind_fence_active.load(Ordering::Acquire);
         match &event {
             SinkEvent::FirstPicture => inner.seen_first_frame = true,
             SinkEvent::Position { .. } => {
                 inner.seen_first_frame = true;
                 inner.last_clock_at = Some(Instant::now());
+                if fenced {
+                    self.post_bind_position_seen.store(true, Ordering::Release);
+                }
             }
             SinkEvent::Opened(Ok(_)) => inner.seen_load_completed = true,
             SinkEvent::Eos => inner.seen_eos = true,
             SinkEvent::Presented { displayed } if *displayed > 0 => {
                 self.displayed_receipt_seq.fetch_add(1, Ordering::Release);
+                if fenced {
+                    self.post_bind_displayed_seen.store(true, Ordering::Release);
+                }
             }
             SinkEvent::Presented { .. }
             | SinkEvent::Opened(Err(_))
@@ -1077,5 +1117,85 @@ mod tests {
 
         assert!(DISPLAYED_SHARED.retire_native_session(ep));
         DISPLAYED_SHARED.reset_session();
+    }
+
+    #[test]
+    fn queued_pre_bind_callbacks_drained_after_bind_do_not_satisfy_panel_picture_gates() {
+        let _serial = plx_base::testlock::serial();
+        let mt = unsafe { MainThread::assume() };
+        static BIND_SHARED: Shared = Shared::new();
+        BIND_SHARED.test_force_native_idle();
+        BIND_SHARED.reset_session();
+        let ep = BIND_SHARED.begin_native_session().expect("native epoch");
+        let displayed_ty =
+            crate::sf_event::displayed_counter_type(plx_os::tv::device::info().major);
+
+        // Pre-bind callbacks arrive in the mailbox before `forget_displayed_before_bind()`,
+        // before the main thread drains them.
+        crate::sf_event::sf_on_event_into(
+            &BIND_SHARED,
+            ep,
+            0,
+            5_000_000_000,
+            std::ptr::null(),
+            crate::shared::EventScope::Live,
+        );
+        crate::sf_event::sf_on_event_into(
+            &BIND_SHARED,
+            ep,
+            displayed_ty,
+            24,
+            std::ptr::null(),
+            crate::shared::EventScope::Live,
+        );
+
+        let bound_at = BIND_SHARED.frames.load(Ordering::Relaxed);
+        BIND_SHARED.forget_displayed_before_bind();
+        assert!(!BIND_SHARED.starfish_mailbox.post_bind_position_ok());
+        assert!(!BIND_SHARED.displayed_after_bind());
+
+        // Draining queued pre-bind events advances `frames` past `bound_at` and flips
+        // `sink_displayed_live`, yet the bind fence keeps both post-bind gates false.
+        let sink = StarfishPacketSink::for_shared(test_sink, &BIND_SHARED);
+        drain_shared_into(&BIND_SHARED, &sink, &mt);
+        assert_ne!(BIND_SHARED.frames.load(Ordering::Relaxed), bound_at);
+        assert!(!BIND_SHARED.starfish_mailbox.post_bind_position_ok());
+        assert!(!BIND_SHARED.displayed_after_bind());
+        assert!(!crate::feed_pump::picture_on_panel(
+            &BIND_SHARED,
+            true,
+            crate::shared::Stage::Streaming,
+            Some(bound_at),
+        ));
+
+        // Genuine post-bind Position and Displayed callbacks clear both gates once drained.
+        crate::sf_event::sf_on_event_into(
+            &BIND_SHARED,
+            ep,
+            0,
+            5_200_000_000,
+            std::ptr::null(),
+            crate::shared::EventScope::Live,
+        );
+        crate::sf_event::sf_on_event_into(
+            &BIND_SHARED,
+            ep,
+            displayed_ty,
+            25,
+            std::ptr::null(),
+            crate::shared::EventScope::Live,
+        );
+        drain_shared_into(&BIND_SHARED, &sink, &mt);
+        assert!(BIND_SHARED.starfish_mailbox.post_bind_position_ok());
+        assert!(BIND_SHARED.displayed_after_bind());
+        assert!(crate::feed_pump::picture_on_panel(
+            &BIND_SHARED,
+            true,
+            crate::shared::Stage::Streaming,
+            Some(bound_at),
+        ));
+
+        assert!(BIND_SHARED.retire_native_session(ep));
+        BIND_SHARED.reset_session();
     }
 }

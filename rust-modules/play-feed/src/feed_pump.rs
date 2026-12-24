@@ -479,7 +479,9 @@ pub fn user_resume(feed: &mut FeedResources, mt: &MainThread) -> UserResumeOutco
 /// Resume), because the pause stops the ticks the bind is waiting on. So the landing needs the
 /// bind complete AND one tick after it (`Engine::bound_at_frames`).
 pub(crate) fn plane_shows_the_picture(eng: &Engine, hooks: &NativeHooks) -> bool {
-    plane_shows(hooks.release.plane.handle(), eng.stage, eng.bound_at_frames, eng.shared.frames.load(Relaxed))
+    let acb_plane = hooks.release.plane.handle();
+    plane_shows(acb_plane, eng.stage, eng.bound_at_frames, eng.shared.frames.load(Relaxed))
+        && (!acb_plane || eng.shared.starfish_mailbox.post_bind_position_ok())
 }
 
 /// The pure rule of [`plane_shows_the_picture`], over the facts it reads.
@@ -502,6 +504,7 @@ pub(crate) fn picture_on_panel(
     shared: &crate::shared::Shared, acb_plane: bool, stage: Stage, bound_at_frames: Option<i32>,
 ) -> bool {
     plane_shows(acb_plane, stage, bound_at_frames, shared.frames.load(Relaxed))
+        && (!acb_plane || shared.starfish_mailbox.post_bind_position_ok())
         && shared.displayed_after_bind()
 }
 
@@ -1522,7 +1525,7 @@ pub fn tick_presentation(feed: &mut FeedResources, mt: &MainThread,
     // window + PLAYING (setMediaVideoData -> setDisplayWindow -> setState PLAYING) ----------
     if let Some(at) = eng.bound_at_frames {
         // The tick the landing owes after the bind has arrived (or `frames` was reset since).
-        if FEED_SHARED.frames.load(Relaxed) != at {
+        if FEED_SHARED.frames.load(Relaxed) != at && FEED_SHARED.starfish_mailbox.post_bind_position_ok() {
             eng.bound_at_frames = None;
         }
     }

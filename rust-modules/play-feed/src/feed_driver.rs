@@ -69,12 +69,13 @@ impl FeedDriver {
                     return DispatchResult::Refused(Failure::Stale);
                 };
                 if self.active.is_some() || feed.is_live() {
+                    prepared.abort(mt);
                     self.release_refused_start(attempt);
                     return DispatchResult::Refused(Failure::Busy);
                 }
                 let hooks = feed.hooks();
                 match launch_native_open(
-                    feed, &FEED_TX, attempt, prepared, hooks) {
+                    feed, mt, &FEED_TX, attempt, prepared, hooks) {
                     Ok(()) => {
                         self.arm_attempt(attempt);
                         DispatchResult::Queued

@@ -155,6 +155,22 @@ pub struct NativePrepared {
     pub(crate) packet_sink: Arc<dyn PacketSink>,
 }
 
+/// Clean up an already-started [`PacketSink`] when startup aborts before an Engine installs.
+pub fn abort_open_sink(
+    mt: &MainThread,
+    shared: &'static PhysicalShared,
+    packet_sink: &Arc<dyn PacketSink>,
+) {
+    shared.hbr_carrier_epoch.store(0, Ordering::Release);
+    let _ = packet_sink.join_open_worker(false);
+    packet_sink.prepare_release(false);
+    let _ = packet_sink.release(ReleaseTicket::issue(mt));
+    if packet_sink.release_pending() {
+        packet_sink.join_release_worker();
+    }
+    let _ = packet_sink.finish_release(mt);
+}
+
 impl NativePrepared {
     pub fn native_epoch(&self) -> u32 {
         self.native_start.epoch()
@@ -171,9 +187,7 @@ impl NativePrepared {
     }
 
     pub fn abort(self, mt: &MainThread) {
-        let _ = self.packet_sink.join_open_worker(false);
-        let _ = self.packet_sink.release(ReleaseTicket::issue(mt));
-        let _ = self.packet_sink.finish_release(mt);
+        abort_open_sink(mt, self.native_start.shared, &self.packet_sink);
         drop(self.native_start);
         drop(self.clock_start);
     }
@@ -285,6 +299,7 @@ pub fn stream_open_log_line(origin_log_form: &str, path: &str) -> String {
 /// Launch workers against the route's exact attempt; this owns no route/session policy.
 pub fn launch_native_open(
     feed: &mut FeedResources,
+    mt: &MainThread,
     transport: &Transport,
     attempt: plx_playback_contract::AttemptId,
     prepared: NativePrepared,
@@ -357,6 +372,7 @@ pub fn launch_native_open(
                 // about to drop with this early return, so retract the pointer first — the pump
                 // and teardown both read it straight off shared.
                 shared.hs_ptr.store(std::ptr::null_mut(), Ordering::Release);
+                abort_open_sink(mt, shared, &packet_sink);
                 return Err(());
             }
         }
@@ -2710,6 +2726,65 @@ mod neutral_open_tests {
         );
 
         drop(prepared);
+        TEST_SHARED.reset_session();
+    }
+
+    #[test]
+    fn abort_open_sink_releases_and_joins_started_sink_for_clean_retry() {
+        let _serial = plx_base::testlock::serial();
+        TEST_SHARED.reset_session();
+        let mt = unsafe { MainThread::assume() };
+        let host_sink = std::sync::Arc::new(crate::host_sink::HostPacketSink::new(
+            crate::host_sink::HostHooks::over(&crate::host_sink::NoFrames),
+        ));
+        let sink_dyn: Arc<dyn PacketSink> = host_sink.clone();
+        let open = dts_core_open();
+        let prepared = prepare_native_open(
+            &mt,
+            &TEST_SHARED,
+            false,
+            false,
+            Some(open),
+            None,
+            false,
+            crate::shared::RATE_NORMAL,
+            Box::new(NoSideReader),
+            false,
+            plx_playback_contract::feed::DvLandingPlan::INERT,
+            &HOOKS,
+            &sink_dyn,
+        )
+        .expect("initial prepare must succeed");
+
+        let worker_ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_flag = std::sync::Arc::clone(&worker_ran);
+        host_sink.set_open_worker(std::thread::spawn(move || {
+            worker_flag.store(true, Ordering::Release);
+        }));
+        assert!(matches!(host_sink.clock(), ClockSample::Known { .. }));
+        prepared.abort(&mt);
+        assert!(worker_ran.load(Ordering::Acquire));
+        assert!(host_sink.take_open_worker().is_none());
+        assert_eq!(host_sink.clock(), ClockSample::Unknown);
+        assert_eq!(TEST_SHARED.hbr_carrier_epoch.load(Ordering::Relaxed), 0);
+
+        let retry = prepare_native_open(
+            &mt,
+            &TEST_SHARED,
+            false,
+            false,
+            Some(dts_core_open()),
+            None,
+            false,
+            crate::shared::RATE_NORMAL,
+            Box::new(NoSideReader),
+            false,
+            plx_playback_contract::feed::DvLandingPlan::INERT,
+            &HOOKS,
+            &sink_dyn,
+        )
+        .expect("retry prepare after abort_open_sink must succeed");
+        retry.abort(&mt);
         TEST_SHARED.reset_session();
     }
 }

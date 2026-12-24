@@ -8,7 +8,6 @@
 //! variants, no loose flags or OS handles); [`SessionCarrier`] synchronizes access, owns the
 //! `/dev/earc_route` lease `File`, and executes the machine's effects.
 #![deny(clippy::wildcard_enum_match_arm)]
-#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use plx_media_codecs::iec61937::{CARRIER_BYTES, FRAME_NS};
 pub use plx_playback_contract::feed::HbrArmError;
@@ -92,7 +91,7 @@ enum CarrierEvent {
     /// Record that `epoch` intends to arm HBR on its Load thread.
     RequestEpoch { epoch: u32 },
     /// Unconditionally arm `epoch` (used by unit tests / `arm_with_lease`).
-    #[allow(dead_code)]
+    #[cfg(test)]
     ArmForce { epoch: u32 },
     /// Complete Load-thread arming ONLY if `epoch` is still the active `Requested` epoch.
     ArmIfRequested { epoch: u32 },
@@ -197,6 +196,7 @@ impl CarrierMachine {
                 }
                 self.state = CarrierState::Requested { epoch };
             }
+            #[cfg(test)]
             CarrierEvent::ArmForce { epoch } => {
                 self.state = CarrierState::Armed {
                     epoch,
@@ -737,8 +737,7 @@ pub fn active_carrier() -> &'static SessionCarrier {
     CARRIER.get_or_init(SessionCarrier::new)
 }
 
-#[cfg(all(target_arch = "arm", target_os = "linux"))]
-#[no_mangle]
+#[cfg_attr(all(target_arch = "arm", target_os = "linux"), no_mangle)]
 pub unsafe extern "C" fn plx_receiver_feed(
     handle: usize,
     param: *mut LxAudRenderFeed,

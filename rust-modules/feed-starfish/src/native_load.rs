@@ -10,9 +10,7 @@ use std::os::raw::{c_char, c_int};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-#[repr(transparent)]
-pub struct SendPtr<T>(pub *mut T);
-unsafe impl<T> Send for SendPtr<T> {}
+pub use plx_play_feed::SendPtr;
 
 /// Epoch-scoped physical operations the Load worker needs.
 pub trait NativeLoadPort {

@@ -180,48 +180,7 @@ impl native_release::NativeReleasePort for SinkReleasePort<'_> {
     }
 }
 
-pub struct TeardownSpans {
-    t0: Instant,
-    last: Instant,
-    out: String,
-}
-
-impl TeardownSpans {
-    pub fn new() -> Self {
-        let now = Instant::now();
-        Self {
-            t0: now,
-            last: now,
-            out: String::new(),
-        }
-    }
-
-    pub fn mark(&mut self, label: &str) {
-        use std::fmt::Write as _;
-        let now = Instant::now();
-        let ms = now.duration_since(self.last).as_secs_f64() * 1000.0;
-        self.last = now;
-        let _ = write!(
-            self.out,
-            "{}{label}:{ms:.1}",
-            if self.out.is_empty() { "" } else { "," }
-        );
-    }
-
-    pub fn emit(&self, what: &str) {
-        log(&format!(
-            "teardown spans: {what} total={:.1} {}",
-            self.t0.elapsed().as_secs_f64() * 1000.0,
-            self.out,
-        ));
-    }
-}
-
-impl Default for TeardownSpans {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+pub use plx_play_feed::native_executor::TeardownSpans;
 
 pub(crate) fn finish_unloaded_object_with(
     mt: &MainThread,
@@ -855,20 +814,28 @@ impl StarfishPacketSink {
                 None
             }
         });
+        let mut rewrote = None;
         if let Some(h) = hdr {
             if self.allow_vp9_hdr.load(Ordering::Acquire)
-                && !self.vp9_hdr_rewritten.swap(true, Ordering::AcqRel)
+                && !self.vp9_hdr_rewritten.load(Ordering::Acquire)
             {
                 if let Some(rewritten) = vp9_hdr::rewrite_source_info(&bytes, &h) {
-                    log(&vp9_hdr::log_line(&h));
                     bytes = rewritten;
+                    rewrote = Some(h);
                 }
             }
         }
-        unsafe {
+        let rc = unsafe {
             self.fenced_sink()
                 .plane_send_video_data(mt, bytes.as_ptr() as *const c_char)
+        };
+        if rc >= 0 {
+            if let Some(h) = rewrote {
+                log(&vp9_hdr::log_line(&h));
+                self.vp9_hdr_rewritten.store(true, Ordering::Release);
+            }
         }
+        rc
     }
 
     pub fn post_event(&self, epoch: SinkEpoch, event: SinkEvent) -> bool {
@@ -2320,6 +2287,8 @@ mod tests {
         win_seq: AtomicUsize,
         active_win: Mutex<String>,
         calls: Mutex<Vec<PlaneCall>>,
+        fail_next_send_video: AtomicBool,
+        sent_video_data: Mutex<Vec<Vec<u8>>>,
     }
 
     impl ScriptedPlaneSink {
@@ -2329,6 +2298,8 @@ mod tests {
                 win_seq: AtomicUsize::new(0),
                 active_win: Mutex::new(String::new()),
                 calls: Mutex::new(Vec::new()),
+                fail_next_send_video: AtomicBool::new(false),
+                sent_video_data: Mutex::new(Vec::new()),
             }
         }
 
@@ -2337,6 +2308,8 @@ mod tests {
             self.win_seq.store(0, Ordering::Release);
             self.active_win.lock().unwrap().clear();
             self.calls.lock().unwrap().clear();
+            self.fail_next_send_video.store(false, Ordering::Release);
+            self.sent_video_data.lock().unwrap().clear();
         }
 
         fn take_calls(&self) -> Vec<PlaneCall> {
@@ -2429,8 +2402,16 @@ mod tests {
         unsafe fn plane_bind(&self, _mt: &MainThread, _id: *const c_char) {
             self.calls.lock().unwrap().push(PlaneCall::PlaneBind);
         }
-        unsafe fn plane_send_video_data(&self, _mt: &MainThread, _si: *const c_char) -> c_int {
-            1
+        unsafe fn plane_send_video_data(&self, _mt: &MainThread, si: *const c_char) -> c_int {
+            if !si.is_null() {
+                let bytes = unsafe { CStr::from_ptr(si) }.to_bytes().to_vec();
+                self.sent_video_data.lock().unwrap().push(bytes);
+            }
+            if self.fail_next_send_video.swap(false, Ordering::AcqRel) {
+                -1
+            } else {
+                1
+            }
         }
         unsafe fn plane_send_atmos(&self, _mt: &MainThread, _id: *const c_char) -> c_int {
             1
@@ -2782,6 +2763,61 @@ mod tests {
         assert!(
             after_str.contains(r#""hdrType":"HDR10""#),
             "VP9 configure must rewrite hdrType to HDR10: {after_str}"
+        );
+    }
+
+    #[test]
+    fn send_vp9_source_info_keeps_hdr_rewrite_when_plane_send_refuses_and_succeeds_on_retry() {
+        let _serial = plx_base::testlock::serial();
+        SCRIPTED_PLANE_SINK.reset(VP_ACB);
+        let mt = unsafe { MainThread::assume() };
+        let sink = StarfishPacketSink::isolated(scripted_plane_sink);
+        let session = plx_playback_contract::packet_sink_fake::sample_session_open();
+        assert_eq!(sink.open(&mt, &session, SinkEpoch(14)), OpenAnswer::Started);
+
+        let pq_hdr = ContainerHdr {
+            trc: vp9_hdr::TRC_PQ,
+            pri: 9,
+            mc: 9,
+            mastering: Some(plx_playback_contract::video::Mastering {
+                primaries: [
+                    [(34000, 50000), (16000, 50000)],
+                    [(13250, 50000), (34500, 50000)],
+                    [(7500, 50000), (3000, 50000)],
+                ],
+                white_point: [(15635, 50000), (16450, 50000)],
+                min_luminance: (100, 10_000),
+                max_luminance: (10_000_000, 10_000),
+                has_primaries: true,
+                has_luminance: true,
+            }),
+            cll: Some((1000, 400)),
+        };
+        sink.allow_vp9_hdr.store(true, Ordering::Release);
+        *sink.shared().container_hdr.lock().unwrap() = Some(pq_hdr);
+        let raw_si = b"{\"context\":\"ctx\",\"video\":{\"hdrType\":\"none\"}}\0".to_vec();
+
+        SCRIPTED_PLANE_SINK
+            .fail_next_send_video
+            .store(true, Ordering::Release);
+        assert_eq!(sink.send_vp9_source_info(&mt, raw_si.clone(), true), -1);
+        assert!(
+            !sink.vp9_hdr_rewritten.load(Ordering::Acquire),
+            "refused plane_send_video_data (-1) must not latch vp9_hdr_rewritten"
+        );
+
+        assert_eq!(sink.send_vp9_source_info(&mt, raw_si, true), 1);
+        assert!(
+            sink.vp9_hdr_rewritten.load(Ordering::Acquire),
+            "accepted retry latches vp9_hdr_rewritten"
+        );
+
+        let sent = SCRIPTED_PLANE_SINK.sent_video_data.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        let retry_str = std::str::from_utf8(&sent[1]).unwrap();
+        assert!(
+            retry_str.contains(r#""hdrType":"HDR10""#),
+            "retry after refused plane_send_video_data must still send HDR10, not SDR: {retry_str}"
         );
     }
 

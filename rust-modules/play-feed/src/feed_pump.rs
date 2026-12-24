@@ -135,7 +135,7 @@ impl LandingFacts {
             clock_advanced: FEED_SHARED.dg_pos_ticks.load(Acquire) != play.position_tick,
             position: FEED_SHARED.pres_fed.load(Relaxed),
             runway,
-            displayed: FEED_SHARED.sink_displayed_sequence.load(Acquire) != play.displayed,
+            displayed: FEED_SHARED.starfish_mailbox.displayed_sequence() != play.displayed,
             counter_present: FEED_SHARED.sink_counter_seen.load(Relaxed),
         }
     }

@@ -98,23 +98,34 @@ impl MailboxInner {
 /// [`StarfishPacketSink::drain_events`].
 pub struct StarfishMailbox {
     inner: Mutex<MailboxInner>,
+    /// Receipt-time monotonic sequence for positive `Presented` callbacks admitted in the current
+    /// epoch. Sampled by `SegmentPlay` before `Play` so an already-queued callback drained later
+    /// cannot satisfy post-Play landing confirmation.
+    displayed_receipt_seq: AtomicU32,
 }
 
 impl StarfishMailbox {
     pub const fn new() -> Self {
         Self {
             inner: Mutex::new(MailboxInner::new()),
+            displayed_receipt_seq: AtomicU32::new(0),
         }
     }
 
     pub fn arm_epoch(&self, epoch: SinkEpoch) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.reset_epoch_state(Some(epoch));
+        self.displayed_receipt_seq.store(0, Ordering::Release);
     }
 
     pub fn disarm(&self) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.reset_epoch_state(None);
+        self.displayed_receipt_seq.store(0, Ordering::Release);
+    }
+
+    pub fn displayed_sequence(&self) -> u32 {
+        self.displayed_receipt_seq.load(Ordering::Acquire)
     }
 
     pub fn current_epoch(&self) -> Option<SinkEpoch> {
@@ -134,11 +145,14 @@ impl StarfishMailbox {
             }
             SinkEvent::Opened(Ok(_)) => inner.seen_load_completed = true,
             SinkEvent::Eos => inner.seen_eos = true,
-            SinkEvent::Opened(Err(_))
+            SinkEvent::Presented { displayed } if *displayed > 0 => {
+                self.displayed_receipt_seq.fetch_add(1, Ordering::Release);
+            }
+            SinkEvent::Presented { .. }
+            | SinkEvent::Opened(Err(_))
             | SinkEvent::ReadyForData { .. }
             | SinkEvent::Prepared { .. }
             | SinkEvent::PictureRouted
-            | SinkEvent::Presented { .. }
             | SinkEvent::Dropped { .. }
             | SinkEvent::SeekReady { .. }
             | SinkEvent::SeekDone
@@ -1015,5 +1029,53 @@ mod tests {
 
         assert!(shared::FEED_SHARED.retire_native_session(ep));
         shared::FEED_SHARED.reset_session();
+    }
+
+    #[test]
+    fn queued_displayed_callback_drained_after_play_baseline_does_not_confirm_landing() {
+        let _serial = plx_base::testlock::serial();
+        let mt = unsafe { MainThread::assume() };
+        static DISPLAYED_SHARED: Shared = Shared::new();
+        DISPLAYED_SHARED.test_force_native_idle();
+        DISPLAYED_SHARED.reset_session();
+        let ep = DISPLAYED_SHARED.begin_native_session().expect("native epoch");
+        let displayed_ty =
+            crate::sf_event::displayed_counter_type(plx_os::tv::device::info().major);
+
+        // Pre-Play positive Displayed arrives before SegmentPlay snapshots its baseline, still
+        // sitting queued in the mailbox (not yet drained onto Shared).
+        crate::sf_event::sf_on_event_into(
+            &DISPLAYED_SHARED,
+            ep,
+            displayed_ty,
+            24,
+            std::ptr::null(),
+            crate::shared::EventScope::Live,
+        );
+        let baseline = DISPLAYED_SHARED.starfish_mailbox.displayed_sequence();
+
+        // Draining the already-queued event advances Shared::sink_displayed_sequence, but must NOT
+        // advance the receipt-time baseline.
+        let sink = StarfishPacketSink::for_shared(test_sink, &DISPLAYED_SHARED);
+        drain_shared_into(&DISPLAYED_SHARED, &sink, &mt);
+        assert_eq!(
+            DISPLAYED_SHARED.starfish_mailbox.displayed_sequence(),
+            baseline,
+            "draining a pre-baseline Presented event must not advance displayed_sequence"
+        );
+
+        // A genuinely new post-Play Presented event DOES advance displayed_sequence.
+        crate::sf_event::sf_on_event_into(
+            &DISPLAYED_SHARED,
+            ep,
+            displayed_ty,
+            25,
+            std::ptr::null(),
+            crate::shared::EventScope::Live,
+        );
+        assert_ne!(DISPLAYED_SHARED.starfish_mailbox.displayed_sequence(), baseline);
+
+        assert!(DISPLAYED_SHARED.retire_native_session(ep));
+        DISPLAYED_SHARED.reset_session();
     }
 }

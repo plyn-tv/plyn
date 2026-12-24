@@ -288,7 +288,7 @@ pub(crate) fn install_uri_product_with_ports(
 
 /// A host rig's composition of the product URI driver over its own ports, published as the boot
 /// publishes.
-#[cfg(all(test, feature = "sim", feature = "play-feed", feature = "play-uri", feature = "test-support"))]
+#[cfg(all(test, feature = "sim", feature = "play-feed", feature = "play-uri", feature = "devtriggers", feature = "test-support"))]
 pub(crate) fn install_and_publish_uri_product(
     adapter: &mut PlayerAdapter,
     session: &mut plx_media::route::PlaybackSession,

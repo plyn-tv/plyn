@@ -2581,12 +2581,38 @@ pub fn prepare_native_open_with_sink(
             shared.fail_demux_latch(hooks.load_refusal_latch);
             return Err(PrepareRefusal::Refused);
         }
-        shared
-            .dg_load_v
-            .store(u8::from(session_open.video.is_some()), Ordering::Relaxed);
-        shared
-            .dg_load_a
-            .store(u8::from(!stream_no_audio && session_open.audio.is_some()), Ordering::Relaxed);
+        let video_diag = session_open
+            .video
+            .as_ref()
+            .and_then(|v| crate::LoadVideo::of_stream(&v.codec))
+            .map_or(0, |lv| lv.diag_code());
+        let audio_diag = if stream_no_audio || session_open.hints.no_audio {
+            0
+        } else {
+            match session_open.audio.as_ref() {
+                None => 0,
+                Some(plx_playback_contract::packet_sink::RouteAudio {
+                    kind: plx_playback_contract::packet_sink::RouteAudioKind::Pcm(_),
+                    ..
+                }) => 5,
+                Some(plx_playback_contract::packet_sink::RouteAudio {
+                    kind: plx_playback_contract::packet_sink::RouteAudioKind::Iec61937(plan),
+                    ..
+                }) => {
+                    if plan.declares_hbr_carrier() {
+                        2
+                    } else {
+                        5
+                    }
+                }
+                Some(plx_playback_contract::packet_sink::RouteAudio {
+                    kind: plx_playback_contract::packet_sink::RouteAudioKind::Codec(c),
+                    ..
+                }) => crate::audio_payload_codec(c).map_or(0, |(_, code)| code),
+            }
+        };
+        shared.dg_load_v.store(video_diag, Ordering::Relaxed);
+        shared.dg_load_a.store(audio_diag, Ordering::Relaxed);
         if !stream_no_audio {
             if let Some(plx_playback_contract::packet_sink::RouteAudio {
                 kind: plx_playback_contract::packet_sink::RouteAudioKind::Pcm(Ok(fmt)),
@@ -3857,6 +3883,72 @@ mod receiver_open_tests {
         ));
 
         drop(eng);
+        TEST_SHARED.reset_session();
+    }
+
+    #[test]
+    fn neutral_sink_prepare_records_canonical_video_and_audio_diag_codes() {
+        let _serial = plx_base::testlock::serial();
+        TEST_SHARED.reset_session();
+        let mt = unsafe { MainThread::assume() };
+        let host_sink = std::sync::Arc::new(crate::host_sink::HostPacketSink::new(
+            crate::host_sink::HostHooks::over(&crate::host_sink::NoFrames),
+        ));
+        let neutral_dyn: std::sync::Arc<dyn plx_playback_contract::packet_sink::PacketSink> =
+            host_sink;
+        let prepare_hooks = PrepareHooks {
+            sink: capturing_sink,
+            on_exported_window_create: no_window,
+            load_refusal_latch: 0,
+            receiver_lease_refused_latch: 0,
+            receiver_seam_unavailable_latch: 0,
+            side_reader_job: &NO_SIDE_JOB,
+        };
+        let mut open = dts_core_open();
+        open.sink_open.video = Some(plx_playback_contract::packet_sink::RouteVideo {
+            codec: "hevc".into(),
+            max_raster: (3840, 2160),
+            fps: 24.0,
+            bit_depth: 10,
+            dovi: None,
+            force_direct_play: false,
+        });
+        open.sink_open.audio = Some(plx_playback_contract::packet_sink::RouteAudio {
+            kind: plx_playback_contract::packet_sink::RouteAudioKind::Codec("aac".into()),
+            codec: "aac".into(),
+            channels: 6,
+            atmos: false,
+            pcm_is_lossy: false,
+        });
+        let prepared = prepare_native_open_with_sink(
+            &mt,
+            &TEST_SHARED,
+            false,
+            false,
+            Some(open),
+            None,
+            true,
+            crate::shared::RATE_NORMAL,
+            Box::new(NoSideReader),
+            false,
+            plx_playback_contract::feed::DvLandingPlan::INERT,
+            &prepare_hooks,
+            Some(&neutral_dyn),
+        )
+        .expect("HEVC + AAC neutral prepare must succeed");
+
+        assert_eq!(
+            TEST_SHARED.dg_load_v.load(Ordering::Relaxed),
+            crate::LoadVideo::H265.diag_code(),
+            "HEVC must record H265 diag code (2), not H264 (1)"
+        );
+        assert_eq!(
+            TEST_SHARED.dg_load_a.load(Ordering::Relaxed),
+            3,
+            "AAC must record AAC diag code (3), not AC3 (1)"
+        );
+
+        drop(prepared);
         TEST_SHARED.reset_session();
     }
 }

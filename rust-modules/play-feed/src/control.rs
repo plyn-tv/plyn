@@ -223,9 +223,14 @@ impl FeedLoad for FeedBackend {
                     };
                     if should_tick {
                         self.last_polled_clock = Some((at, media.0));
-                        let pos_event =
-                            [plx_playback_contract::packet_sink::SinkEvent::Position { media }];
-                        crate::starfish::apply_events_to_shared(shared, &pos_event);
+                        let pos_events = [
+                            plx_playback_contract::packet_sink::SinkEvent::Diagnostic(
+                                "vpres_ms",
+                                crate::shared::vclock_ms().to_string(),
+                            ),
+                            plx_playback_contract::packet_sink::SinkEvent::Position { media },
+                        ];
+                        crate::starfish::apply_events_to_shared(shared, &pos_events);
                     }
                 }
             }
@@ -1248,6 +1253,125 @@ pub(crate) mod tests {
             )),
             "expected Observation::Presented on HostPacketSink FirstPicture: {events:?}"
         );
+
+        let _ = backend.dispatch(
+            BackendKind::Feed,
+            &mt,
+            attempt,
+            CommandId::for_test(2),
+            Operation::Stop(StopReason::Stop),
+        );
+        let control: &mut dyn FeedControl = &mut backend;
+        control.stop_begin(true);
+        control.stop_side_reader(false);
+        control.stop_unblock();
+        control.stop_report_dispatched();
+        control.stop_release(&mt, false);
+        assert!(control.stop_finish(false).is_none());
+        FEED_SHARED.reset_session();
+    }
+
+    #[test]
+    fn polled_clock_ticks_update_vpres_stamps_alongside_playpos() {
+        use crate::demux_clock::{DemuxMediaHooks, FeedDemuxSession};
+        use plx_playback_contract::demux::DemuxSubtitle;
+        use plx_playback_contract::packet_sink::{
+            AccessUnit, AuSide, KeyKind, PacketSink, StreamKind, Submit, Timestamp,
+        };
+        use plx_playback_contract::subtitle::{DecodeKind, Manifest, RawCue, TrackInfo};
+        use plx_playback_contract::{
+            Fidelity, Requirements, SourceKind, StopReason, TrackChoice,
+        };
+        struct NoSub;
+        impl DemuxSubtitle for NoSub {
+            fn plan(&mut self, _: &[TrackInfo]) -> Vec<DecodeKind> { Vec::new() }
+            fn max_header_bytes(&self) -> usize { 0 }
+            fn begin_sources(&mut self, _: &str, _: Manifest) -> Option<u64> { None }
+            fn record_tracks(&self) {}
+            fn selected_track(&self) -> i32 { -1 }
+            fn bitmap_budget(&self) -> usize { 0 }
+            fn emit(&mut self, _: u64, _: RawCue) {}
+            fn seek(&mut self, _: u64) {}
+        }
+
+        let _serial = plx_base::testlock::serial();
+        FEED_SHARED.reset_session();
+        let mt = unsafe { MainThread::assume() };
+        let host_sink = std::sync::Arc::new(crate::host_sink::HostPacketSink::new(
+            crate::host_sink::HostHooks::over(&crate::host_sink::NoFrames),
+        ));
+        let mut backend = FeedBackend::new(FeedResources::with_packet_sink(
+            &FEED_SHARED,
+            &HOOKS,
+            host_sink.clone(),
+        ));
+        let attempt = AttemptId::new(1, 2);
+        let key = SourceKey::new(2);
+        assert!(backend.open_begin(&mt));
+        let epoch = backend.open_prepare(&mt, sample_request()).expect("open prepares");
+        let session = FeedDemuxSession::capture(
+            attempt,
+            epoch,
+            DemuxMediaHooks {
+                exit_latch: |_| 0,
+                replace_track_names: |n| n,
+            },
+            |_| NoSub,
+        );
+        backend
+            .open_stage(attempt, key, session)
+            .expect("open stages");
+        let requirements = Requirements {
+            source: SourceKind::PacketFeed,
+            video: Fidelity::Exact,
+            audio: Fidelity::Exact,
+            audio_track: TrackChoice::Unspecified,
+            subtitle_track: TrackChoice::Off,
+        };
+        assert_eq!(
+            backend.dispatch(
+                BackendKind::Feed,
+                &mt,
+                attempt,
+                CommandId::for_test(1),
+                Operation::Start {
+                    source: key,
+                    requirements,
+                },
+            ),
+            DispatchResult::Queued
+        );
+        let _ = backend.tick_load(&mt, 0, false, 0, true);
+        let _ = backend.poll(&mt);
+
+        // Submit video AUs up to 120 ms, start clock, and poll twice across >50 ms so polled clock ticks.
+        let au = AccessUnit {
+            stream: StreamKind::Video,
+            data: &[0x00, 0x00, 0x00, 0x01, 0x65, 0x88],
+            pts: Timestamp(120_000_000),
+            duration: Some(std::time::Duration::from_millis(33)),
+            key: KeyKind::Key,
+            side: AuSide::None,
+        };
+        assert_eq!(host_sink.submit(&mt, &au), Submit::Accepted);
+        assert_eq!(
+            host_sink.start(&mt),
+            plx_playback_contract::packet_sink::Verb::Ok
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let _ = backend.poll(&mt);
+        assert_eq!(FEED_SHARED.dg_vpres_ct.load(std::sync::atomic::Ordering::Relaxed), 1);
+        let first_vpres_at = FEED_SHARED.dg_vpres_at.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(first_vpres_at > 0);
+        let first_ticks = FEED_SHARED.dg_pos_ticks.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(first_ticks, 1);
+
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        let _ = backend.poll(&mt);
+        assert_eq!(FEED_SHARED.dg_vpres_ct.load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert!(FEED_SHARED.dg_vpres_at.load(std::sync::atomic::Ordering::Relaxed) > first_vpres_at);
+        assert_eq!(FEED_SHARED.dg_pos_ticks.load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert!(FEED_SHARED.playpos_ns.load(std::sync::atomic::Ordering::Relaxed) > 0);
 
         let _ = backend.dispatch(
             BackendKind::Feed,

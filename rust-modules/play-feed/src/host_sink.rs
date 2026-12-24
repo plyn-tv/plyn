@@ -13,13 +13,13 @@ use plx_base::task::MainThread;
 use plx_playback_contract::feed::SinkPhase;
 use plx_playback_contract::packet_sink::{
     AccessUnit, BitstreamFormat, BitstreamPrefs, ClockKind, ClockSample, ConfigureTiming,
-    DisplayFacts, DisplayKind, OpenAnswer, OpenFacts, PacketSink, PictureSignal, PrerollStyle,
-    RateSupport, Rect, ReleaseOutcome, ReleaseStyle, ReleaseTail, ReleaseTicket, SeekAnswer,
-    SeekResume, SeekStyle, SessionOpen, SinkEpoch, SinkEvent, SinkTraits, Size, StreamConfig,
-    StreamKind, Submit, Timestamp, TrackSwitch, Verb,
+    DisplayFacts, DisplayKind, OpenAnswer, OpenFacts, OpenFailure, OpenFailureKind, PacketSink,
+    PictureSignal, PrerollStyle, RateSupport, Rect, ReleaseOutcome, ReleaseStyle, ReleaseTail,
+    ReleaseTicket, SeekAnswer, SeekResume, SeekStyle, SessionOpen, SinkEpoch, SinkErrorClass,
+    SinkEvent, SinkTraits, Size, StreamConfig, StreamKind, Submit, Timestamp, TrackSwitch, Verb,
 };
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicI32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU8, Ordering};
 use std::sync::Mutex;
 use std::task::Poll;
 use std::time::Instant;
@@ -129,8 +129,8 @@ pub struct HostPacketSink {
     state: Mutex<HostState>,
     /// 0 = uninitialized, 1 = disabled, 2 = enabled (for `use_triggers`).
     trigger_enabled: AtomicU8,
-    /// Remaining `plxnative-refuseload` refusals (`-1` = uninitialized).
-    refusals_left: AtomicI32,
+    /// Remaining `plxnative-refuseload` refusals (`-1` = uninitialized, `i64::MAX` = unlimited).
+    refusals_left: AtomicI64,
 }
 
 impl HostPacketSink {
@@ -162,7 +162,7 @@ impl HostPacketSink {
             hooks,
             state: Mutex::new(HostState::new()),
             trigger_enabled: AtomicU8::new(if use_triggers { 0 } else { 2 }),
-            refusals_left: AtomicI32::new(if use_triggers { -1 } else { 0 }),
+            refusals_left: AtomicI64::new(if use_triggers { -1 } else { 0 }),
         }
     }
 
@@ -197,15 +197,32 @@ impl HostPacketSink {
             .store(if on { 2 } else { 1 }, Ordering::Relaxed);
     }
 
+    fn parse_refusal_spec(spec: Option<&str>) -> i64 {
+        match spec {
+            None => 0,
+            Some(v) if v.trim().is_empty() => i64::MAX,
+            Some(v) => v.trim().parse::<i64>().unwrap_or(0).max(0),
+        }
+    }
+
+    #[cfg(test)]
+    fn force_refusals_for_test(&self, spec: Option<&str>) {
+        self.refusals_left
+            .store(Self::parse_refusal_spec(spec), Ordering::Relaxed);
+    }
+
     fn take_refusal_if_armed(&self) -> bool {
-        let mut left = self.refusals_left.load(Ordering::Relaxed);
-        if left < 0 {
-            let parsed = plx_base::devtrig::read("refuseload")
-                .map(|raw| raw.trim().parse::<i32>().unwrap_or(1).max(1))
-                .unwrap_or(0);
+        if self.refusals_left.load(Ordering::Relaxed) < 0 {
+            let parsed = Self::parse_refusal_spec(plx_base::devtrig::read("refuseload").as_deref());
             if parsed > 0 {
                 log(&format!(
-                    "clocksink: plxnative-refuseload armed — the next {parsed} Load(s) refuse"
+                    "clocksink: plxnative-refuseload armed — the next {} Load(s) get async refusal \
+                     code 601 after open returns Started",
+                    if parsed == i64::MAX {
+                        "∞".to_string()
+                    } else {
+                        parsed.to_string()
+                    }
                 ));
             }
             let _ = self.refusals_left.compare_exchange(
@@ -214,23 +231,29 @@ impl HostPacketSink {
                 Ordering::Relaxed,
                 Ordering::Relaxed,
             );
-            left = self.refusals_left.load(Ordering::Relaxed);
         }
-        if left > 0 {
-            let prev = self
+        loop {
+            let left = self.refusals_left.load(Ordering::Relaxed);
+            if left <= 0 {
+                return false;
+            }
+            let next = if left == i64::MAX { left } else { left - 1 };
+            if self
                 .refusals_left
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                    (v > 0).then_some(v - 1)
-                });
-            if prev.is_ok() {
+                .compare_exchange(left, next, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
                 log(&format!(
-                    "clocksink: Load REFUSED by plxnative-refuseload ({} remaining)",
-                    left - 1
+                    "clocksink: Load async-REFUSED by plxnative-refuseload ({} remaining)",
+                    if next == i64::MAX {
+                        "∞".to_string()
+                    } else {
+                        next.to_string()
+                    }
                 ));
                 return true;
             }
         }
-        false
     }
 
     fn fed_to_sink_ns(fed_ns: i64, rate_permille: i32) -> i64 {
@@ -312,7 +335,7 @@ impl PacketSink for HostPacketSink {
     }
 
     fn open(&self, _mt: &MainThread, session: &SessionOpen, epoch: SinkEpoch) -> OpenAnswer {
-        if !self.is_enabled() || self.take_refusal_if_armed() {
+        if !self.is_enabled() {
             return OpenAnswer::Refused;
         }
         let rate = if session.rate_permille == 0 {
@@ -322,12 +345,12 @@ impl PacketSink for HostPacketSink {
         } else {
             return OpenAnswer::Refused;
         };
+        let refused = self.take_refusal_if_armed();
         let codec = session.video.as_ref().map_or("", |v| v.codec.as_str());
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.mailbox.clear();
             st.epoch = Some(epoch);
-            st.phase = SinkPhase::Priming;
             st.playing = false;
             // `feed_stream` rebases initial opens (including resumes) to fed-pts 0 via `pts_shift`,
             // so the sink wall-clock starts at 0 rather than `session.start`.
@@ -340,29 +363,50 @@ impl PacketSink for HostPacketSink {
             st.eos_pending = false;
             st.eos_emitted = false;
             st.accepted_aus = 0;
-            st.mailbox.push_back((
-                epoch,
-                SinkEvent::Opened(Ok(OpenFacts {
-                    audio_pts_offset_ns: 0,
-                    applied_rate_permille: rate,
-                })),
-            ));
-            st.mailbox.push_back((
-                epoch,
-                SinkEvent::ReadyForData {
-                    stream: StreamKind::Video,
-                },
-            ));
-            if !session.hints.no_audio && session.audio.is_some() {
+            if refused {
+                st.phase = SinkPhase::Opening;
+                st.mailbox.push_back((
+                    epoch,
+                    SinkEvent::Error {
+                        class: SinkErrorClass::Pipeline,
+                        code: 601,
+                    },
+                ));
+                st.mailbox.push_back((
+                    epoch,
+                    SinkEvent::Opened(Err(OpenFailure {
+                        kind: OpenFailureKind::Refused,
+                        code: 601,
+                    })),
+                ));
+            } else {
+                st.phase = SinkPhase::Priming;
+                st.mailbox.push_back((
+                    epoch,
+                    SinkEvent::Opened(Ok(OpenFacts {
+                        audio_pts_offset_ns: 0,
+                        applied_rate_permille: rate,
+                    })),
+                ));
                 st.mailbox.push_back((
                     epoch,
                     SinkEvent::ReadyForData {
-                        stream: StreamKind::Audio,
+                        stream: StreamKind::Video,
                     },
                 ));
+                if !session.hints.no_audio && session.audio.is_some() {
+                    st.mailbox.push_back((
+                        epoch,
+                        SinkEvent::ReadyForData {
+                            stream: StreamKind::Audio,
+                        },
+                    ));
+                }
             }
         }
-        (self.hooks.frames).load(codec, self.hooks.frame_clock);
+        if !refused {
+            (self.hooks.frames).load(codec, self.hooks.frame_clock);
+        }
         OpenAnswer::Started
     }
 
@@ -855,5 +899,78 @@ mod tests {
             ),
             ClockSample::Unknown => panic!("expected Known clock under stop_clock_at"),
         }
+    }
+
+    #[test]
+    fn refuseload_bare_flag_refuses_every_load_asynchronously_with_601() {
+        let sink = HostPacketSink::new(HostHooks::over(&NoFrames));
+        sink.force_refusals_for_test(Some(""));
+        let m = mt();
+        let session = sample_session_open();
+
+        for epoch in 1..=3 {
+            assert_eq!(
+                sink.open(&m, &session, SinkEpoch(epoch)),
+                OpenAnswer::Started,
+                "refuseload returns Started synchronously then posts async Error/Opened(Err)"
+            );
+            let mut events = Vec::new();
+            sink.drain_events(&m, &mut events);
+            assert_eq!(
+                events,
+                [
+                    SinkEvent::Error {
+                        class: SinkErrorClass::Pipeline,
+                        code: 601,
+                    },
+                    SinkEvent::Opened(Err(OpenFailure {
+                        kind: OpenFailureKind::Refused,
+                        code: 601,
+                    })),
+                ],
+                "unlimited refuseload must emit async Error(601) + Opened(Err(601)) on epoch {epoch}"
+            );
+            assert_eq!(sink.release(ReleaseTicket::issue(&m)), ReleaseOutcome::Released);
+            assert_eq!(sink.finish_release(&m), Poll::Ready(ReleaseTail::Done));
+        }
+    }
+
+    #[test]
+    fn refuseload_counted_flag_refuses_n_times_then_allows_open() {
+        let sink = HostPacketSink::new(HostHooks::over(&NoFrames));
+        sink.force_refusals_for_test(Some("2"));
+        let m = mt();
+        let session = sample_session_open();
+
+        for epoch in 1..=2 {
+            assert_eq!(sink.open(&m, &session, SinkEpoch(epoch)), OpenAnswer::Started);
+            let mut events = Vec::new();
+            sink.drain_events(&m, &mut events);
+            assert_eq!(
+                events,
+                [
+                    SinkEvent::Error {
+                        class: SinkErrorClass::Pipeline,
+                        code: 601,
+                    },
+                    SinkEvent::Opened(Err(OpenFailure {
+                        kind: OpenFailureKind::Refused,
+                        code: 601,
+                    })),
+                ]
+            );
+            assert_eq!(sink.release(ReleaseTicket::issue(&m)), ReleaseOutcome::Released);
+            assert_eq!(sink.finish_release(&m), Poll::Ready(ReleaseTail::Done));
+        }
+
+        // 3rd attempt succeeds normally with Opened(Ok).
+        assert_eq!(sink.open(&m, &session, SinkEpoch(3)), OpenAnswer::Started);
+        let mut events = Vec::new();
+        sink.drain_events(&m, &mut events);
+        assert!(
+            events.iter().any(|e| matches!(e, SinkEvent::Opened(Ok(_)))),
+            "3rd open after count=2 refusal must succeed: {events:?}"
+        );
+        assert!(!events.iter().any(|e| matches!(e, SinkEvent::Error { .. })));
     }
 }

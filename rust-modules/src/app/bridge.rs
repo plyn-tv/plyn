@@ -6599,8 +6599,7 @@ pub(crate) fn player(d: &Dispatcher<AppHost>) -> Option<&plx_screens::player::Pl
 }
 
 /// Fixture construction only; production cannot borrow a mutable logical player.
-#[cfg(any(test, feature = "test-support"))]
-#[cfg_attr(all(not(test), feature = "test-support"), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn player_mut(
     d: &mut Dispatcher<AppHost>,
 ) -> Option<&mut plx_screens::player::PlayerScreen> {

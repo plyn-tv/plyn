@@ -437,6 +437,7 @@ impl Rig {
         );
     }
 
+    #[cfg(test)]
     pub(crate) fn due_up_next(&mut self) -> Frame {
         self.request();
         self.resolve();
@@ -444,6 +445,7 @@ impl Rig {
     }
 
     /// The resolved item's Player page, mounted, with its Up Next countdown run out.
+    #[cfg(test)]
     pub(crate) fn expire_up_next_countdown(&mut self) -> Frame {
         super::super::bridge::nav_push(&mut self.app.pages, AppArg::Player);
         frame(&mut self.app, 16);
@@ -452,6 +454,7 @@ impl Rig {
 
     /// The Up Next countdown of the Player page already on screen (an Engine started through
     /// `accept_start` has mounted it), run out.
+    #[cfg(test)]
     pub(crate) fn expire_countdown_on_mounted_player(&mut self) -> Frame {
         let player = super::super::bridge::player_mut(&mut self.app.pages).unwrap();
         let slot = plx_appkit::player_hud::ControlSlot::UpNext(plx_data::metadata::Marker {
@@ -551,6 +554,7 @@ impl Rig {
 
     /// Advance to the queue's next episode the way the countdown does (the loop's
     /// `play_up_next`, run by `playback_tick` once the countdown expires), and wait for its plan.
+    #[cfg(test)]
     pub(crate) fn advance_to_next_episode(&mut self) {
         let mut fr = self.expire_up_next_countdown();
         unsafe {

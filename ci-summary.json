@@ -323,13 +323,13 @@
    "test": "plxnative_modules::app::bridge::home_retention_tests::home_worker_results_cross_the_addressed_dispatcher_ingest_once"
   }
  ],
- "generated": "2026-12-24T20:06:29Z",
+ "generated": "2026-12-24T20:20:11Z",
  "metrics": [
   {
-   "change30_pct": 17.3,
+   "change30_pct": 17.1,
    "change7_pct": 3.4,
-   "d30": 417,
-   "delta30": 72,
+   "d30": 417.5,
+   "delta30": 71.5,
    "delta7": 16,
    "group": "ci",
    "id": "pr_wait",
@@ -473,18 +473,18 @@
    "unit": "s"
   },
   {
-   "change30_pct": 12.3,
-   "change7_pct": -0.2,
+   "change30_pct": 12.0,
+   "change7_pct": -0.5,
    "d30": 1151.0,
-   "delta30": 141.5,
-   "delta7": -2.5,
+   "delta30": 138.0,
+   "delta7": -6,
    "group": "ci",
    "id": "nightly|ARM build + gates / build + verify",
    "kind": "job",
    "label": "Nightly: ARM build + gates / build + verify",
-   "n_now": 16,
+   "n_now": 17,
    "n_prev": 9,
-   "now": 1292.5,
+   "now": 1289,
    "prev7": 1295,
    "shown": true,
    "state": "flat",
@@ -515,10 +515,10 @@
    "unit": "s"
   },
   {
-   "change30_pct": 17.6,
+   "change30_pct": 17.4,
    "change7_pct": -0.1,
-   "d30": 353,
-   "delta30": 62.0,
+   "d30": 353.5,
+   "delta30": 61.5,
    "delta7": -0.5,
    "group": "ci",
    "id": "ci|host unit tests (default features)",
@@ -536,10 +536,10 @@
    "unit": "s"
   },
   {
-   "change30_pct": 2.2,
+   "change30_pct": 2.4,
    "change7_pct": -2.1,
-   "d30": 401,
-   "delta30": 9.0,
+   "d30": 400.5,
+   "delta30": 9.5,
    "delta7": -9.0,
    "group": "ci",
    "id": "ci|armv7 cross-build and artifact assertions",
@@ -557,18 +557,18 @@
    "unit": "s"
   },
   {
-   "change30_pct": 20.3,
-   "change7_pct": -1.0,
+   "change30_pct": 21.5,
+   "change7_pct": 0.0,
    "d30": 313.5,
-   "delta30": 63.5,
-   "delta7": -4.0,
+   "delta30": 67.5,
+   "delta7": 0,
    "group": "ci",
    "id": "nightly|build Samsung nightly / Tizen package (armv7)",
    "kind": "job",
    "label": "Nightly: build Samsung nightly / Tizen package (armv7)",
-   "n_now": 16,
+   "n_now": 17,
    "n_prev": 9,
-   "now": 377.0,
+   "now": 381,
    "prev7": 381,
    "shown": true,
    "state": "flat",
@@ -578,10 +578,10 @@
    "unit": "s"
   },
   {
-   "change30_pct": 25.3,
+   "change30_pct": 24.8,
    "change7_pct": 2.6,
-   "d30": 255,
-   "delta30": 64.5,
+   "d30": 256.0,
+   "delta30": 63.5,
    "delta7": 8.0,
    "group": "ci",
    "id": "ci|host python/shell/C gates",
@@ -601,7 +601,7 @@
   {
    "change30_pct": 10.7,
    "change7_pct": -4.9,
-   "d30": 248,
+   "d30": 248.0,
    "delta30": 26.5,
    "delta7": -14.0,
    "group": "ci",
@@ -620,10 +620,10 @@
    "unit": "s"
   },
   {
-   "change30_pct": -0.6,
+   "change30_pct": -0.8,
    "change7_pct": 2.6,
-   "d30": 260,
-   "delta30": -1.5,
+   "d30": 260.5,
+   "delta30": -2.0,
    "delta7": 6.5,
    "group": "ci",
    "id": "ci|host harness tests",
@@ -662,10 +662,10 @@
    "unit": "s"
   },
   {
-   "change30_pct": -0.2,
+   "change30_pct": 0.4,
    "change7_pct": 4.1,
-   "d30": 255,
-   "delta30": -0.5,
+   "d30": 253.5,
+   "delta30": 1.0,
    "delta7": 10.0,
    "group": "ci",
    "id": "ci|host lint + type-checks",
@@ -725,18 +725,18 @@
    "unit": "s"
   },
   {
-   "change30_pct": 24.2,
-   "change7_pct": -3.8,
+   "change30_pct": 25.8,
+   "change7_pct": -2.5,
    "d30": 31.0,
-   "delta30": 7.5,
-   "delta7": -1.5,
+   "delta30": 8.0,
+   "delta7": -1,
    "group": "ci",
    "id": "nightly|publish nightly prerelease",
    "kind": "job",
    "label": "Nightly: publish nightly prerelease",
-   "n_now": 16,
+   "n_now": 17,
    "n_prev": 9,
-   "now": 38.5,
+   "now": 39,
    "prev7": 40,
    "shown": false,
    "state": "flat",
@@ -746,18 +746,18 @@
    "unit": "s"
   },
   {
-   "change30_pct": 14.5,
-   "change7_pct": 1.6,
+   "change30_pct": 12.7,
+   "change7_pct": 0.0,
    "d30": 27.5,
-   "delta30": 4.0,
-   "delta7": 0.5,
+   "delta30": 3.5,
+   "delta7": 0,
    "group": "ci",
    "id": "nightly|plan today's nightly",
    "kind": "job",
    "label": "Nightly: plan today's nightly",
-   "n_now": 16,
+   "n_now": 17,
    "n_prev": 9,
-   "now": 31.5,
+   "now": 31,
    "prev7": 31,
    "shown": false,
    "state": "flat",
@@ -790,7 +790,7 @@
   {
    "change30_pct": 0.0,
    "change7_pct": 0.0,
-   "d30": 5,
+   "d30": 5.0,
    "delta30": 0.0,
    "delta7": 0.0,
    "group": "ci",
@@ -832,7 +832,7 @@
   {
    "change30_pct": 0.0,
    "change7_pct": 0.0,
-   "d30": 3,
+   "d30": 3.0,
    "delta30": 0.0,
    "delta7": 0.0,
    "group": "ci",
@@ -853,7 +853,7 @@
   {
    "change30_pct": 0.0,
    "change7_pct": -25.0,
-   "d30": 3,
+   "d30": 3.0,
    "delta30": 0.0,
    "delta7": -1.0,
    "group": "ci",
@@ -900,7 +900,7 @@
    "group": "ci",
    "id": "nightly|ARM build + gates / build + verify",
    "label": "Nightly: ARM build + gates / build + verify",
-   "now": 1292.5
+   "now": 1289
   },
   {
    "group": "ci",
@@ -924,7 +924,7 @@
    "group": "ci",
    "id": "nightly|build Samsung nightly / Tizen package (armv7)",
    "label": "Nightly: build Samsung nightly / Tizen package (armv7)",
-   "now": 377.0
+   "now": 381
   }
  ],
  "slowest_local": [

@@ -1299,6 +1299,15 @@ pub fn try_prime(
             // always the pipeline default: the volume is never read back).
             transport.note_preroll_muted(PREROLL_RESTORE_VOLUME);
         }
+        // Drain any pre-Play events (queued during Flush/Segment) before snapshotting the Play
+        // clock baseline so stale pre-Play Position callbacks cannot falsely advance it after Play.
+        if eng.segment_landing.as_ref().is_some_and(|seek| seek.play.is_none()) {
+            let mut pre_play = Vec::new();
+            eng.packet_sink.drain_events(mt, &mut pre_play);
+            if !pre_play.is_empty() {
+                crate::shared::apply_events_to_shared(shared, &pre_play);
+            }
+        }
         // Snapshot before the call so a callback delivered synchronously by Play counts, but
         // one queued during Flush/Segment does not establish the new clock by itself.
         let landing = eng.segment_landing.as_mut().filter(|seek| seek.play.is_none());

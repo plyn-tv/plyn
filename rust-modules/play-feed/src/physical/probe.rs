@@ -110,8 +110,8 @@ impl DriverSet for SharedFeedSet {
 
     fn poll(&mut self, mt: &MainThread) -> Vec<BackendEvent> { self.0.borrow_mut().poll(mt) }
 
-    fn discard_staged(&mut self, backend: BackendKind, attempt: AttemptId, key: SourceKey) {
-        self.0.borrow_mut().discard_staged(backend, attempt, key);
+    fn discard_staged(&mut self, backend: BackendKind, mt: &MainThread, attempt: AttemptId, key: SourceKey) {
+        self.0.borrow_mut().discard_staged(backend, mt, attempt, key);
     }
 
     fn exit_disposition(&self) -> ExitDisposition { self.0.borrow().exit_disposition() }

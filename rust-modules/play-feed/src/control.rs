@@ -93,8 +93,11 @@ impl DriverSet for FeedBackend {
         self.driver.poll(&mut self.resources)
     }
 
-    fn discard_staged(&mut self, backend: BackendKind, attempt: AttemptId, key: SourceKey) {
-        if backend == BackendKind::Feed { self.driver.discard_staged(attempt, key); }
+    fn discard_staged(&mut self, backend: BackendKind, mt: &MainThread, attempt: AttemptId, key: SourceKey) {
+        if backend == BackendKind::Feed {
+            self.driver.discard_staged(&self.resources, mt, attempt, key);
+            self.probe_join.reset();
+        }
     }
 
     fn exit_disposition(&self) -> ExitDisposition {
@@ -300,7 +303,13 @@ impl FeedOpen for FeedBackend {
         -> Result<(), Failure> {
         let Some(mut prepared) = self.prepared.take() else { return Err(Failure::Stale); };
         prepared.bind_demux_session(session);
-        self.driver.stage(attempt, key, prepared)
+        match self.driver.stage(attempt, key, prepared) {
+            Ok(()) => Ok(()),
+            Err(rejected) => {
+                self.prepared = Some(rejected);
+                Err(Failure::Busy)
+            }
+        }
     }
 
     fn open_abort(&mut self, mt: &MainThread) -> Option<ReleaseHandoff> {
@@ -1051,7 +1060,7 @@ pub(crate) mod tests {
         assert_eq!(backend.capabilities(BackendKind::Uri), None);
         assert!(backend.poll(&mt).is_empty());
         assert_eq!(backend.exit_disposition(), ExitDisposition::Clean);
-        backend.discard_staged(BackendKind::Feed, AttemptId::new(1, 1), SourceKey::new(1));
+        backend.discard_staged(BackendKind::Feed, &mt, AttemptId::new(1, 1), SourceKey::new(1));
         assert_eq!(backend.take_transport_action(), None);
     }
 
@@ -1369,6 +1378,102 @@ pub(crate) mod tests {
         assert!(FEED_SHARED.native_releasing());
         assert_eq!(backend.take_returned_release(), None);
 
+        sink.unload_finished.store(true, AOrd::Release);
+        assert_eq!(backend.take_returned_release(), Some(epoch));
+        assert!(sink.joined.load(AOrd::Acquire));
+        assert!(backend.run_release_tail(&mt, epoch));
+        assert!(sink.finished.load(AOrd::Acquire));
+        assert_eq!(backend.exit_disposition(), ExitDisposition::Clean);
+        FEED_SHARED.retire_native_session(epoch);
+        FEED_SHARED.reset_session();
+    }
+
+    #[test]
+    fn discard_staged_aborts_open_and_parks_pending_release_preserving_epoch() {
+        use crate::demux_clock::{DemuxMediaHooks, FeedDemuxSession};
+        use plx_playback_contract::demux::DemuxSubtitle;
+        use plx_playback_contract::packet_sink::{
+            AccessUnit, ClockSample, OpenAnswer, PacketSink, Rect, ReleaseOutcome, ReleaseTail,
+            ReleaseTicket, SeekAnswer, SessionOpen, SinkEpoch, SinkEvent, SinkTraits, Size,
+            StreamConfig, StreamKind, Submit, Timestamp, Verb,
+        };
+        use plx_playback_contract::subtitle::{DecodeKind, Manifest, RawCue, TrackInfo};
+        use std::sync::atomic::{AtomicBool, Ordering as AOrd};
+        use std::sync::Arc;
+        use std::task::Poll;
+
+        struct NoSub;
+        impl DemuxSubtitle for NoSub {
+            fn plan(&mut self, _: &[TrackInfo]) -> Vec<DecodeKind> { Vec::new() }
+            fn max_header_bytes(&self) -> usize { 0 }
+            fn begin_sources(&mut self, _: &str, _: Manifest) -> Option<u64> { None }
+            fn record_tracks(&self) {}
+            fn selected_track(&self) -> i32 { -1 }
+            fn bitmap_budget(&self) -> usize { 0 }
+            fn emit(&mut self, _: u64, _: RawCue) {}
+            fn seek(&mut self, _: u64) {}
+        }
+        struct AsyncStagedDiscardSink {
+            unload_finished: AtomicBool,
+            joined: AtomicBool,
+            finished: AtomicBool,
+        }
+        impl PacketSink for AsyncStagedDiscardSink {
+            fn traits(&self) -> &SinkTraits { &crate::host_sink::HostPacketSink::TRAITS }
+            fn open(&self, _mt: &MainThread, _s: &SessionOpen, _e: SinkEpoch) -> OpenAnswer { OpenAnswer::Started }
+            fn configure(&self, _mt: &MainThread, _c: &StreamConfig) -> Verb { Verb::Ok }
+            fn submit(&self, _mt: &MainThread, _au: &AccessUnit<'_>) -> Submit { Submit::Accepted }
+            fn start(&self, _mt: &MainThread) -> Verb { Verb::Ok }
+            fn pause(&self, _mt: &MainThread) -> Verb { Verb::Ok }
+            fn resume(&self, _mt: &MainThread) -> Verb { Verb::Ok }
+            fn set_volume(&self, _mt: &MainThread, _p: u8) -> Verb { Verb::Ok }
+            fn set_rate(&self, _mt: &MainThread, _r: i32) -> Verb { Verb::Ok }
+            fn seek(&self, _mt: &MainThread, _t: Timestamp) -> SeekAnswer { SeekAnswer::Accepted }
+            fn end_of_stream(&self, _mt: &MainThread, _k: StreamKind) -> Verb { Verb::Ok }
+            fn place(&self, _mt: &MainThread, _s: Size, _r: Rect) -> Verb { Verb::Ok }
+            fn clock(&self) -> ClockSample { ClockSample::Unknown }
+            fn drain_events(&self, _mt: &MainThread, _out: &mut Vec<SinkEvent>) {}
+            fn release(&self, _t: ReleaseTicket) -> ReleaseOutcome { ReleaseOutcome::Released }
+            fn finish_release(&self, _mt: &MainThread) -> Poll<ReleaseTail> {
+                self.finished.store(true, AOrd::Release);
+                Poll::Ready(ReleaseTail::Done)
+            }
+            fn display_facts(&self) -> DisplayFacts { DisplayFacts::NONE }
+            fn join_open_worker(&self, _may_abandon: bool) -> bool { false }
+            fn release_pending(&self) -> bool { !self.finished.load(AOrd::Acquire) }
+            fn release_worker_finished(&self) -> bool { self.unload_finished.load(AOrd::Acquire) }
+            fn join_release_worker(&self) { self.joined.store(true, AOrd::Release); }
+        }
+
+        let _serial = plx_base::testlock::serial();
+        FEED_SHARED.reset_session();
+        let mt = unsafe { MainThread::assume() };
+        let sink = Arc::new(AsyncStagedDiscardSink {
+            unload_finished: AtomicBool::new(false),
+            joined: AtomicBool::new(false),
+            finished: AtomicBool::new(false),
+        });
+        let mut backend = FeedBackend::new(FeedResources::new(
+            &FEED_SHARED,
+            &HOOKS,
+            Arc::clone(&sink) as Arc<dyn PacketSink>,
+        ));
+        let attempt = AttemptId::new(2, 1);
+        let key = SourceKey::new(9);
+        assert!(backend.open_begin(&mt));
+        let epoch = backend.open_prepare(&mt, sample_request()).expect("open prepares");
+        let session = FeedDemuxSession::capture(
+            attempt,
+            epoch,
+            DemuxMediaHooks { exit_latch: |_| 0, replace_track_names: |n| n },
+            |_| NoSub,
+        );
+        backend.open_stage(attempt, key, session).expect("open stages");
+        backend.discard_staged(BackendKind::Feed, &mt, attempt, key);
+
+        assert_eq!(backend.pending_release_handoff().map(|h| h.epoch), Some(epoch));
+        assert_eq!(backend.exit_disposition(), ExitDisposition::PreserveNativeOwnership);
+        assert!(FEED_SHARED.begin_native_release(epoch), "epoch stays active until async release finishes");
         sink.unload_finished.store(true, AOrd::Release);
         assert_eq!(backend.take_returned_release(), Some(epoch));
         assert!(sink.joined.load(AOrd::Acquire));

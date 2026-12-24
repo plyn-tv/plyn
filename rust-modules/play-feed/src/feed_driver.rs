@@ -54,8 +54,8 @@ impl FeedDriver {
     }
 
     pub fn stage(&mut self, attempt: AttemptId, key: SourceKey,
-        prepared: NativePrepared) -> Result<(), Failure> {
-        if self.staged.contains_key(&(attempt, key)) { return Err(Failure::Busy); }
+        prepared: NativePrepared) -> Result<(), NativePrepared> {
+        if self.staged.contains_key(&(attempt, key)) { return Err(prepared); }
         self.staged.insert((attempt, key), prepared);
         Ok(())
     }
@@ -324,8 +324,13 @@ impl FeedDriver {
         }
     }
 
-    pub fn discard_staged(&mut self, attempt: AttemptId, key: SourceKey) {
-        self.staged.remove(&(attempt, key));
+    pub fn discard_staged(&mut self, feed: &FeedResources, mt: &MainThread,
+        attempt: AttemptId, key: SourceKey) {
+        if let Some(prepared) = self.staged.remove(&(attempt, key)) {
+            if let Some(release) = prepared.abort(mt) {
+                feed.park_release(release);
+            }
+        }
     }
 
     pub fn exit_disposition(&self, feed: &FeedResources) -> ExitDisposition {

@@ -2734,7 +2734,7 @@ mod uri_stop_refusal_tests {
         fn poll(&mut self, _: &MainThread) -> Vec<BackendEvent> {
             self.0.take().into_iter().collect()
         }
-        fn discard_staged(&mut self, _: BackendKind, _: plx_playback_contract::AttemptId,
+        fn discard_staged(&mut self, _: BackendKind, _: &MainThread, _: plx_playback_contract::AttemptId,
             _: SourceKey) {}
         fn exit_disposition(&self) -> ExitDisposition { ExitDisposition::Clean }
     }

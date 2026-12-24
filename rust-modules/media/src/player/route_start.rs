@@ -2014,5 +2014,62 @@ mod feed_start_controls_tests {
         );
         FEED_SHARED.retire_native_session(ep2);
         FEED_SHARED.reset_session();
+
+        // Case 3: A staged Start rejected by the contract runner (Fx::DiscardStaged + Fx::Rejected)
+        // aborts its staged NativePrepared, hands off UnloadHandedOff, and exit_native_with waits.
+        let mut ps3 = crate::route::PlaybackSession::IDLE;
+        let (mut pa3, sink3) = build_adapter();
+        assert!(pa3.open_begin());
+        let ep3 = pa3.open_prepare(sample_req()).expect("open3 prepares");
+        let attempt3 = crate::route::RouteStartAttempt::fixture();
+        let source3 = pa3.next_source_key();
+        let demux3 = pa3
+            .capture_demux_session(attempt3.contract_id(), ep3)
+            .expect("capture demux3");
+        pa3.open_stage(attempt3.contract_id(), source3, demux3)
+            .expect("stage3 succeeds");
+        let rejected = pa3.backend_send_at(
+            &mut ps3,
+            plx_playback_contract::Intent::Start {
+                backend: plx_playback_contract::BackendKind::Feed,
+                attempt: attempt3.contract_id(),
+                source: source3,
+                // ProgressiveUri is unsupported by FeedDriver -> contract emits DiscardStaged + Rejected.
+                requirements: plx_playback_contract::Requirements {
+                    source: plx_playback_contract::SourceKind::ProgressiveUri,
+                    video: plx_playback_contract::Fidelity::Exact,
+                    audio: plx_playback_contract::Fidelity::Exact,
+                    audio_track: plx_playback_contract::TrackChoice::Unspecified,
+                    subtitle_track: plx_playback_contract::TrackChoice::Unspecified,
+                },
+                initial: plx_playback_contract::InitialPlayback {
+                    position: None,
+                    paused: false,
+                },
+            },
+            super::super::attempt_metrics::Origin::Fresh,
+            pa3.backend_tick(),
+        );
+        assert!(
+            rejected
+                .playback
+                .iter()
+                .any(|fx| matches!(fx, plx_playback_contract::Fx::Rejected { .. })),
+            "unsupported Start must trigger Fx::DiscardStaged + Fx::Rejected"
+        );
+        assert!(pa3.release_busy(), "rejected staged Start hands off async Unload to ReleaseMachine");
+        assert!(FEED_SHARED.begin_native_release(ep3), "ep3 stays alive across DiscardStaged");
+        let mut idles3 = 0usize;
+        let exit3 = exit_native_with(&mut ps3, &mut pa3, std::time::Instant::now, || {
+            idles3 += 1;
+            if idles3 >= 2 {
+                sink3.unload_done.store(true, AOrd::Release);
+            }
+        });
+        assert_eq!(exit3, NativeExit::Clean);
+        assert!(idles3 >= 2, "exit must wait for discarded staged Start's async Unload");
+        assert_eq!(sink3.finish_calls.load(AOrd::Acquire), 1);
+        FEED_SHARED.retire_native_session(ep3);
+        FEED_SHARED.reset_session();
     }
 }

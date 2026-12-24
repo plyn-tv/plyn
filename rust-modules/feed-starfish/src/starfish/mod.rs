@@ -1183,7 +1183,7 @@ impl PacketSink for StarfishPacketSink {
                 }) {
                     log("rebase: native presentation probe lost its epoch after accepted Feed");
                 }
-                drain_raw_for_epoch(&self.shared, SinkEpoch(epoch_now));
+                drain_shared_into(&self.shared, self, mt);
             } else if !self.shared.reject_native_presentation_probe(epoch_now) {
                 log("rebase: native presentation probe lost its epoch after rejected Feed");
             }
@@ -4724,5 +4724,143 @@ mod tests {
         }
         let _ = sink.finish_release(&mt);
         FEED_SHARED.reset_session();
+    }
+
+    #[test]
+    fn presentation_probe_drains_replayed_position_before_segment_play_baseline() {
+        static PROBE_SHARED: Shared = Shared::new();
+        struct ReplayOnFeedSink;
+        impl DisplaySink for ReplayOnFeedSink {
+            fn window_mode(&self) -> c_int { VP_ACB }
+            fn window_id(&self) -> &'static CStr { c"" }
+            unsafe fn create_window(&self, _mt: &MainThread) -> *const c_char { std::ptr::null() }
+            unsafe fn place_window(&self, _mt: &MainThread, _sw: c_int, _sh: c_int, _dx: c_int, _dy: c_int, _dw: c_int, _dh: c_int) -> c_int { 1 }
+            unsafe fn destroy_window(&self, _mt: &MainThread) {}
+            unsafe fn plane_create(&self, _mt: &MainThread, _app_id: *const c_char, _pt: c_int) -> c_long { 1 }
+            unsafe fn plane_initialized(&self, _mt: &MainThread) -> bool { true }
+            #[cfg(feature = "devtriggers")]
+            unsafe fn plane_probe_dass_available(&self, _mt: &MainThread) -> bool { false }
+            unsafe fn plane_media_id(&self, _mt: &MainThread, _id: *const c_char) -> c_int { 1 }
+            unsafe fn plane_loaded(&self, _mt: &MainThread) -> c_int { 1 }
+            #[cfg(feature = "devtriggers")]
+            unsafe fn plane_probe_connect_dass(&self, _mt: &MainThread) -> c_int { 0 }
+            unsafe fn plane_finish(&self, _mt: &MainThread) -> PlaneFinish { PlaneFinish::REFUSED }
+            unsafe fn plane_bind(&self, _mt: &MainThread, _id: *const c_char) {}
+            unsafe fn plane_send_video_data(&self, _mt: &MainThread, _si: *const c_char) -> c_int { 1 }
+            unsafe fn plane_send_atmos(&self, _mt: &MainThread, _id: *const c_char) -> c_int { 1 }
+            unsafe fn plane_start(&self, _mt: &MainThread, _x: c_long, _y: c_long, _w: c_long, _h: c_long) {}
+            unsafe fn plane_unload(&self, _mt: &MainThread) -> PlaneUnload { PlaneUnload::NOT_REGISTERED }
+            fn plane_completions(&self, _mt: &MainThread) -> Vec<PlaneCompletion> { Vec::new() }
+            unsafe fn plane_pause(&self, _mt: &MainThread) {}
+            unsafe fn plane_resume(&self, _mt: &MainThread) {}
+        }
+        impl StarfishSeam for ReplayOnFeedSink {
+            fn lacks_video_path(&self) -> bool { false }
+            unsafe fn load(&self, _payload: *const c_char, _epoch: u32) -> c_int { 1 }
+            unsafe fn ready(&self, _mt: &MainThread) -> c_int { 1 }
+            unsafe fn is_load_completed(&self, _mt: &MainThread) -> c_int { 1 }
+            unsafe fn play(&self, _mt: &MainThread) -> c_int { 1 }
+            unsafe fn pause(&self, _mt: &MainThread) -> c_int { 1 }
+            unsafe fn set_volume(&self, _mt: &MainThread, _p: c_int) -> c_int { 1 }
+            unsafe fn flush(&self, _mt: &MainThread) -> c_int { 1 }
+            unsafe fn push_eos(&self, _mt: &MainThread) -> c_int { 1 }
+            unsafe fn set_time_to_decode(&self, _mt: &MainThread, _position_ns: i64) -> c_int { 1 }
+            unsafe fn set_content_info(&self, _mt: &MainThread, _position_ns: i64) -> c_int { 1 }
+            unsafe fn send_segment(&self, _mt: &MainThread) -> c_int { 1 }
+            unsafe fn seek(&self, _mt: &MainThread, _ms: i64) -> c_int { 1 }
+            fn feed_abi_is_cow(&self) -> bool { false }
+            unsafe fn feed(&self, _mt: &MainThread, _d: *const u8, _l: u32, pts: i64, es: c_int) -> c_char {
+                if es == 1 {
+                    // Simulate firmware firing a pre-Play type=0 callback inside the post-seek keyframe Feed.
+                    let handled = PROBE_SHARED.with_native_session(
+                        1,
+                        NativeEventClass::Presentation,
+                        pts,
+                        || {},
+                    );
+                    assert!(
+                        handled.is_none(),
+                        "PendingArm latches pre-Play position for replay when submit accepts"
+                    );
+                }
+                b'O' as c_char
+            }
+            unsafe fn unload(&self, _t: &ReleaseTicket) {}
+            unsafe fn callback_gate_retire(&self, _mt: &MainThread) -> c_int { 0 }
+            unsafe fn callback_intercepts(&self, _mt: &MainThread) -> u32 { 0 }
+            unsafe fn destroy(&self, _mt: &MainThread) -> c_int { 1 }
+            unsafe fn quarantine(&self, _mt: &MainThread) {}
+        }
+        static REPLAY_SINK: ReplayOnFeedSink = ReplayOnFeedSink;
+        fn replay_seam() -> &'static dyn StarfishSeam { &REPLAY_SINK }
+        static LOCAL_PLANE: PlaneOwner = PlaneOwner::new();
+        static LOCAL_REFUSING: RefusingStarfish = RefusingStarfish(replay_seam);
+        fn local_noop_unload(_: ReleaseTicket) -> Option<std::thread::JoinHandle<()>> { None }
+
+        let _serial = plx_base::testlock::serial();
+        PROBE_SHARED.reset_session();
+        let mt = unsafe { MainThread::assume() };
+        let sink = std::sync::Arc::new(StarfishPacketSink::for_tv(
+            replay_seam,
+            &LOCAL_REFUSING,
+            &PROBE_SHARED,
+            OpenHooks { spawn_load: false, on_exported_window_create: || {} },
+            ReleaseHooks {
+                raw_sink: replay_seam,
+                plane: &LOCAL_PLANE,
+                on_release_step: |_| {},
+                on_exported_window_destroy: || {},
+                spawn_unload: local_noop_unload,
+            },
+        ));
+        assert!(PROBE_SHARED.arm_isolated_epoch(1));
+        let session = plx_playback_contract::packet_sink_fake::sample_session_open();
+        assert_eq!(sink.open(&mt, &session, SinkEpoch(1)), OpenAnswer::Started);
+        assert!(PROBE_SHARED.mark_native_load_returned(1, None).is_some());
+
+        // Arm presentation re-arm probe for post-seek keyframe (as post-seek rebase does).
+        sink.presentation_rearm_pending.store(true, Ordering::Release);
+        let key_au = AccessUnit {
+            stream: StreamKind::Video,
+            data: &[0x00, 0x00, 0x01, 0x65],
+            pts: Timestamp(5_000_000_000),
+            duration: None,
+            key: KeyKind::Key,
+            side: AuSide::None,
+        };
+        assert_eq!(sink.submit(&mt, &key_au), Submit::Accepted);
+
+        // The replayed pre-Play Position must ALREADY have been drained & applied to PROBE_SHARED
+        // before try_prime snapshots the SegmentPlay baseline.
+        assert_eq!(PROBE_SHARED.dg_pos_ticks.load(Ordering::Acquire), 1);
+        assert_eq!(PROBE_SHARED.pres_fed.load(Ordering::Relaxed), 5_000_000_000);
+        let baseline_pos_tick = PROBE_SHARED.dg_pos_ticks.load(Ordering::Acquire);
+        assert_eq!(sink.start(&mt), Verb::Ok);
+
+        // Next drain_events() has no leftover pre-Play Position to mistakenly bump pos_ticks.
+        let mut after_play = Vec::new();
+        sink.drain_events(&mt, &mut after_play);
+        assert!(after_play.is_empty());
+        assert_eq!(
+            PROBE_SHARED.dg_pos_ticks.load(Ordering::Acquire),
+            baseline_pos_tick,
+            "stuck seek must not see pre-Play replayed Position advance the Play clock baseline"
+        );
+
+        // A genuine post-Play Position callback advances the counter beyond baseline.
+        crate::sf_event::sf_on_event_into(
+            &PROBE_SHARED,
+            1,
+            0,
+            5_100_000_000,
+            std::ptr::null(),
+            EventScope::Live,
+        );
+        drain_shared_into(&PROBE_SHARED, &sink, &mt);
+        assert!(PROBE_SHARED.dg_pos_ticks.load(Ordering::Acquire) > baseline_pos_tick);
+
+        let _ = sink.release(ReleaseTicket::issue(&mt));
+        let _ = sink.finish_release(&mt);
+        PROBE_SHARED.reset_session();
     }
 }

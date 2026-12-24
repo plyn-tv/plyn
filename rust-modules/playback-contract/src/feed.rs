@@ -1120,9 +1120,9 @@ impl DriverSet for UriOnlySet {
         self.uri.as_mut().map_or_else(Vec::new, |driver| driver.poll(ctx))
     }
 
-    fn discard_staged(&mut self, backend: BackendKind, attempt: AttemptId, key: SourceKey) {
+    fn discard_staged(&mut self, backend: BackendKind, ctx: &MainThread, attempt: AttemptId, key: SourceKey) {
         if let (BackendKind::Uri, Some(driver)) = (backend, self.uri.as_mut()) {
-            driver.discard_staged(BackendKind::Uri, attempt, key);
+            driver.discard_staged(BackendKind::Uri, ctx, attempt, key);
         }
     }
 
@@ -1221,7 +1221,7 @@ mod tests {
             DispatchResult::Refused(Failure::Unavailable)
         }
         fn poll(&mut self, _ctx: &MainThread) -> Vec<BackendEvent> { Vec::new() }
-        fn discard_staged(&mut self, _backend: BackendKind, _attempt: AttemptId, _key: SourceKey) {}
+        fn discard_staged(&mut self, _backend: BackendKind, _ctx: &MainThread, _attempt: AttemptId, _key: SourceKey) {}
         fn exit_disposition(&self) -> ExitDisposition { ExitDisposition::Clean }
     }
 
@@ -1249,9 +1249,9 @@ mod tests {
         handle.queue([DriverEvent::Release { attempt, status: ReleaseStatus::Released }]);
         let events = set.poll(&mt);
         assert_eq!((events.len(), events[0].backend), (1, BackendKind::Uri));
-        set.discard_staged(BackendKind::Feed, attempt, key);
+        set.discard_staged(BackendKind::Feed, &mt, attempt, key);
         assert!(handle.discarded().is_empty(), "a feed discard never reaches the URI driver");
-        set.discard_staged(BackendKind::Uri, attempt, key);
+        set.discard_staged(BackendKind::Uri, &mt, attempt, key);
         assert_eq!(handle.discarded(), [(attempt, key)]);
         assert_eq!(set.exit_disposition(), ExitDisposition::Clean);
         handle.set_exit_preserved(true);

@@ -113,7 +113,7 @@ enum MoreTarget<'a> {
 
 /// Perform what the `…` popover reported. Shared by the OK key and the pointer click, so
 /// the two paths can never come to disagree about what a row does.
-#[cfg(all(test, feature = "sim", feature = "play-feed"))]
+#[cfg(all(feature = "test-support", feature = "sim", feature = "play-feed"))]
 pub(crate) fn apply_more_action(ps: &mut plx_media::route::PlaybackSession, pa: &mut plx_media::player::adapter::PlayerAdapter, bridge: &mut super::bridge::Bridge, a: plx_appkit::more_menu::Action, present: &mut plx_machine::present::Present) {
     apply_more_action_with_pages(ps, pa, bridge, MoreTarget::Present(present), a);
 }

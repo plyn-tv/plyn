@@ -1,4 +1,4 @@
-{"updated":"2026-12-24T16:46:02Z",
+{"updated":"2026-12-24T16:53:23Z",
 "ci":[
 {"id":36082705416,"at":"2026-09-25T01:41:10Z","sha":"150377aa2","title":"docs/pms-api: document the image request the code sends and minSize=1's cover shape","pr":234,"event":"pull_request","conclusion":"success","attempt":2,"jobs":{"host checks (NOT a device gate)":780,"cross-build (armv7) + artifact assertions":253},"wall":1110},
 {"id":36083197749,"at":"2026-09-25T01:42:42Z","sha":"523e032ea","title":"ci: install rust-src for make check-ffmpeg on the macOS simulator job","pr":235,"event":"pull_request","conclusion":"success","attempt":1,"jobs":{"cross-build (armv7) + artifact assertions":238,"host checks (NOT a device gate)":1560}},
@@ -6675,7 +6675,8 @@
 {"id":51605062567,"at":"2026-12-24T14:30:15Z","sha":"e4c237d2c","title":"Focus: a remembered card whose key changed still takes the focus back","pr":1852,"event":"pull_request","conclusion":"success","attempt":1,"jobs":{"which macOS simulator gates apply":5,"Windows launcher syntax":22,"Linux tests against bundled FFmpeg and ASS":180,"Linux simulator build + launch":504}},
 {"id":51605446364,"at":"2026-12-24T14:32:27Z","sha":"b8f72e4e1","title":"Forced only: draw a forced subtitle that is a sidecar","pr":1853,"event":"pull_request","conclusion":"success","attempt":1,"jobs":{"Windows launcher syntax":17,"Linux tests against bundled FFmpeg and ASS":171,"which macOS simulator gates apply":6,"Linux simulator build + launch":428}},
 {"id":51619274740,"at":"2026-12-24T15:54:42Z","sha":"c33c194f5","title":"Focus: a remembered card whose key changed still takes the focus back","pr":1852,"event":"pull_request","conclusion":"success","attempt":1,"jobs":{"Windows launcher syntax":20,"Linux tests against bundled FFmpeg and ASS":170,"which macOS simulator gates apply":4,"Linux simulator build + launch":395}},
-{"id":51627031069,"at":"2026-12-24T16:41:29Z","sha":"bdb1a6fed","title":"TEMP: align certificate pin for branch update","pr":1850,"event":"pull_request","conclusion":"failure","attempt":1,"jobs":{}}
+{"id":51627031069,"at":"2026-12-24T16:41:29Z","sha":"bdb1a6fed","title":"TEMP: align certificate pin for branch update","pr":1850,"event":"pull_request","conclusion":"failure","attempt":1,"jobs":{}},
+{"id":51627690631,"at":"2026-12-24T16:45:35Z","sha":"bdb1a6fed","title":"TEMP: align certificate pin for branch update","pr":1854,"event":"pull_request","conclusion":"success","attempt":1,"jobs":{"Linux tests against bundled FFmpeg and ASS":162,"Windows launcher syntax":24,"which macOS simulator gates apply":4,"Linux simulator build + launch":434}}
 ],
 "nightly":[
 {"id":36082847111,"at":"2026-09-25T01:37:43Z","sha":"c409d5885","title":"ffmpeg: build with zlib so compressed Matroska subtitle tracks decode","pr":235,"event":"pull_request","conclusion":"success","attempt":1,"jobs":{"plan today's nightly":10,"ARM build + gates / build + verify":658,"publish nightly prerelease":17}},

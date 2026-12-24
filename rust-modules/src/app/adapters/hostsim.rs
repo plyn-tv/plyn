@@ -9,13 +9,9 @@
 mod sim_video;
 
 use plx_play_feed::host_sink::{HostHooks, HostPacketSink};
-use plx_playback_contract::packet_sink::{ClockSample, PacketSink};
 
 fn sim_clock_ns() -> i64 {
-    match HOST_SINK.clock() {
-        ClockSample::Known { media, .. } => media.0,
-        ClockSample::Unknown => 0,
-    }
+    HOST_SINK.sink_clock_ns()
 }
 
 /// The simulator's neutral packet sink, built with the simulator's decoded picture.

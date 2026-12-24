@@ -233,6 +233,26 @@ impl HostPacketSink {
         false
     }
 
+    fn fed_to_sink_ns(fed_ns: i64, rate_permille: i32) -> i64 {
+        ((i128::from(fed_ns) * 1000) / i128::from(rate_permille.max(1)))
+            .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+    }
+
+    fn sink_to_fed_ns(sink_ns: i64, rate_permille: i32) -> i64 {
+        ((i128::from(sink_ns) * i128::from(rate_permille)) / 1000)
+            .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+    }
+
+    /// Current sink-timeline clock position (ns), for decoded frame consumers (`SimVideo`) whose
+    /// fed `au.pts` values arrive in sink wall-clock units (`to_sink_ns`).
+    pub fn sink_clock_ns(&self) -> i64 {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.epoch.is_none() || st.phase < SinkPhase::Priming || st.phase >= SinkPhase::Releasing {
+            return 0;
+        }
+        self.compute_position_ns(&mut st)
+    }
+
     /// Arm (or clear with `None`) a media-timeline stop point for simulator screenshot harnesses.
     pub fn stop_clock_at(&self, media_ns: Option<i64>) -> bool {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -240,21 +260,24 @@ impl HostPacketSink {
             st.stop_at_media_ns = i64::MAX;
             return false;
         };
-        let pos = self.compute_position_ns(&mut st);
-        if pos > (self.hooks.media_to_fed)(media_ns) {
+        let pos_sink = self.compute_position_ns(&mut st);
+        let cap_fed = (self.hooks.media_to_fed)(media_ns).max(0);
+        let cap_sink = Self::fed_to_sink_ns(cap_fed, st.rate_permille).max(0);
+        if pos_sink > cap_sink {
             return false;
         }
         st.stop_at_media_ns = media_ns;
         true
     }
 
+    /// Advance and clamp the internal clock in **sink wall-clock units** (`au.pts` / `seek` units).
     fn compute_position_ns(&self, st: &mut HostState) -> i64 {
         let now = Instant::now();
         let raw = if let Some(since) = st.resumed_at {
-            let elapsed_ns = (now.saturating_duration_since(since).as_nanos() as i128
-                * i128::from(st.rate_permille)
-                / 1000)
-                .min(i128::from(i64::MAX)) as i64;
+            let elapsed_ns = now
+                .saturating_duration_since(since)
+                .as_nanos()
+                .min(i128::from(i64::MAX) as u128) as i64;
             st.base_ns.saturating_add(elapsed_ns)
         } else {
             st.base_ns
@@ -265,8 +288,9 @@ impl HostPacketSink {
             raw.min(st.fed_max_ns.max(st.base_ns))
         };
         if st.stop_at_media_ns != i64::MAX {
-            let cap = (self.hooks.media_to_fed)(st.stop_at_media_ns).max(0);
-            clamped = clamped.min(cap);
+            let cap_fed = (self.hooks.media_to_fed)(st.stop_at_media_ns).max(0);
+            let cap_sink = Self::fed_to_sink_ns(cap_fed, st.rate_permille).max(0);
+            clamped = clamped.min(cap_sink);
         }
         if st.playing {
             st.base_ns = clamped;
@@ -305,7 +329,9 @@ impl PacketSink for HostPacketSink {
             st.epoch = Some(epoch);
             st.phase = SinkPhase::Priming;
             st.playing = false;
-            st.base_ns = session.start.0.max(0);
+            // `feed_stream` rebases initial opens (including resumes) to fed-pts 0 via `pts_shift`,
+            // so the sink wall-clock starts at 0 rather than `session.start`.
+            st.base_ns = 0;
             st.resumed_at = None;
             st.rate_permille = rate;
             st.fed_max_ns = i64::MIN;
@@ -440,7 +466,9 @@ impl PacketSink for HostPacketSink {
             return Verb::Refused(-1);
         }
         let pos = self.compute_position_ns(&mut st);
-        st.base_ns = pos;
+        let old_rate = st.rate_permille;
+        st.base_ns = ((i128::from(pos) * i128::from(old_rate)) / i128::from(permille))
+            .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
         st.rate_permille = permille;
         st.resumed_at = st.playing.then(Instant::now);
         Verb::Ok
@@ -496,9 +524,10 @@ impl PacketSink for HostPacketSink {
         if st.epoch.is_none() || st.phase < SinkPhase::Priming || st.phase >= SinkPhase::Releasing {
             return ClockSample::Unknown;
         }
-        let pos = self.compute_position_ns(&mut st);
+        let sink_pos = self.compute_position_ns(&mut st);
+        let fed_pos = Self::sink_to_fed_ns(sink_pos, st.rate_permille);
         ClockSample::Known {
-            media: Timestamp(pos),
+            media: Timestamp(fed_pos),
             at: Instant::now(),
         }
     }
@@ -767,5 +796,64 @@ mod tests {
         assert_eq!(FEEDS.load(Ordering::Relaxed), 1);
         assert_eq!(FLUSHES.load(Ordering::Relaxed), 1);
         assert_eq!(STOPS.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn playback_speed_scales_fed_clock_without_scaling_sink_timeline() {
+        let sink = HostPacketSink::new(HostHooks::over(&NoFrames));
+        let m = mt();
+        let mut session = sample_session_open();
+        session.rate_permille = 1500;
+        session.start = Timestamp(30_000_000_000);
+        assert_eq!(sink.open(&m, &session, SinkEpoch(1)), OpenAnswer::Started);
+
+        // Initial open starts sink clock at 0 so pts_shift-rebased frames at 0 never clamp below base.
+        assert_eq!(sink.sink_clock_ns(), 0);
+        assert!(matches!(
+            sink.clock(),
+            ClockSample::Known {
+                media: Timestamp(0),
+                ..
+            }
+        ));
+
+        // Seek close to 60 s sink wall time (90 s fed media time at 1.5x) and submit up to 60 s sink.
+        assert_eq!(sink.seek(&m, Timestamp(59_990_000_000)), SeekAnswer::Accepted);
+        assert_eq!(
+            sink.submit(&m, &sample_video_au(Timestamp(60_000_000_000))),
+            Submit::Accepted
+        );
+        assert_eq!(sink.start(&m), Verb::Ok);
+
+        // Wait past the remaining 10 ms wall time; sink clock clamps to 60 s, fed clock returns 90 s.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert_eq!(sink.sink_clock_ns(), 60_000_000_000);
+        match sink.clock() {
+            ClockSample::Known { media, .. } => assert_eq!(media, Timestamp(90_000_000_000)),
+            ClockSample::Unknown => panic!("expected Known clock at 1.5x clamp"),
+        }
+
+        // Eos compares sink wall position (60 s) against fed_max_ns (60 s).
+        assert_eq!(sink.end_of_stream(&m, StreamKind::Video), Verb::Ok);
+        let mut events = Vec::new();
+        sink.drain_events(&m, &mut events);
+        assert!(events.contains(&SinkEvent::Eos), "expected Eos at 60s sink wall limit: {events:?}");
+
+        // stop_clock_at converts fed media cap (90 s -> 60 s sink, or 89.995 s -> 59.9966 s sink).
+        assert_eq!(sink.seek(&m, Timestamp(59_990_000_000)), SeekAnswer::Accepted);
+        assert_eq!(
+            sink.submit(&m, &sample_video_au(Timestamp(60_000_000_000))),
+            Submit::Accepted
+        );
+        assert!(sink.stop_clock_at(Some(89_994_000_000)));
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        match sink.clock() {
+            ClockSample::Known { media, .. } => assert!(
+                media.0 <= 89_994_000_000,
+                "expected fed clock <= 89.994s under stop_clock_at, got {}",
+                media.0
+            ),
+            ClockSample::Unknown => panic!("expected Known clock under stop_clock_at"),
+        }
     }
 }

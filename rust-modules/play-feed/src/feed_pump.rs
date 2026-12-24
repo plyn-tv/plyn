@@ -513,12 +513,29 @@ pub(crate) fn plane_shows(acb_plane: bool, stage: SinkPhase, bound_at_frames: Op
 /// is never enough: it is a 5 Hz clock sample, and one counted before the plane bind left the
 /// panel black on the device. Necessary-condition evidence, not photon proof; a firmware that
 /// never delivers the counter (`era callbacks: no displayed-frame counter`) never presents.
+pub(crate) fn picture_confirmed(
+    shared: &crate::shared::Shared,
+    acb_plane: bool,
+    stage: SinkPhase,
+    bound_at_frames: Option<i32>,
+    requires_counter: bool,
+) -> bool {
+    let sink_evidence = if requires_counter {
+        shared.displayed_after_bind()
+    } else {
+        shared.seen_frame.load(Relaxed)
+    };
+    plane_shows(acb_plane, stage, bound_at_frames, shared.frames.load(Relaxed))
+        && (!acb_plane || shared.starfish_mailbox.post_bind_position_ok())
+        && sink_evidence
+}
+
+/// Starfish variant of [`picture_confirmed`] requiring displayed-frame counters.
+#[cfg(test)]
 pub(crate) fn picture_on_panel(
     shared: &crate::shared::Shared, acb_plane: bool, stage: SinkPhase, bound_at_frames: Option<i32>,
 ) -> bool {
-    plane_shows(acb_plane, stage, bound_at_frames, shared.frames.load(Relaxed))
-        && (!acb_plane || shared.starfish_mailbox.post_bind_position_ok())
-        && shared.displayed_after_bind()
+    picture_confirmed(shared, acb_plane, stage, bound_at_frames, true)
 }
 
 

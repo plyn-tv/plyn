@@ -1819,6 +1819,9 @@ fn feed_stream(mt: &MainThread, eng: &mut Engine, transport: &Transport, hooks: 
                     };
                     match seek_ans {
                         SeekAnswer::Accepted => {
+                            if eng.starfish.is_none() {
+                                shared.pts_shift.store(0, Ordering::Relaxed);
+                            }
                             segment_installed = true;
                             eng.flushed = false;
                         }
@@ -3723,6 +3726,137 @@ mod receiver_open_tests {
         drop(eng);
         drop(prepared);
         crate::set_feed_audio(true);
+        TEST_SHARED.reset_session();
+    }
+
+    #[test]
+    fn neutral_sink_in_place_seek_clears_resume_pts_shift_and_aligns_clock() {
+        let _serial = plx_base::testlock::serial();
+        TEST_SHARED.reset_session();
+        let mt = unsafe { MainThread::assume() };
+        let host_sink = std::sync::Arc::new(crate::host_sink::HostPacketSink::new(
+            crate::host_sink::HostHooks::over(&crate::host_sink::NoFrames),
+        ));
+        let neutral_dyn: std::sync::Arc<dyn plx_playback_contract::packet_sink::PacketSink> =
+            host_sink.clone();
+        let session_open = SessionOpen {
+            start: Timestamp(30_000_000_000),
+            rate_permille: crate::shared::RATE_NORMAL,
+            video: Some(plx_playback_contract::packet_sink::RouteVideo {
+                codec: "h264".into(),
+                max_raster: (1920, 1080),
+                fps: 24.0,
+                bit_depth: 8,
+                dovi: None,
+                force_direct_play: false,
+            }),
+            audio: None,
+            hints: OpenHints {
+                app_id: "com.beb.plxnative".into(),
+                with_fps: false,
+                suppress_dv_node: false,
+                start_paused: false,
+                seek_preroll: false,
+                no_audio: true,
+                is_sample: false,
+                force_direct_play: false,
+                envelope_override: None,
+            },
+        };
+        assert_eq!(
+            host_sink.open(&mt, &session_open, SinkEpoch(1)),
+            OpenAnswer::Started
+        );
+
+        let mut qv = aq::aq_new(64 * 1024);
+        let qv_p: *mut aq::AuQueue = &mut *qv;
+        let sample = [0x00u8, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21];
+        // Resume initially landed at 30 s (`pts_shift = -30 s`); now an in-place seek lands at 60 s.
+        TEST_SHARED.pts_shift.store(-30_000_000_000, Ordering::Release);
+        TEST_SHARED.disp_base.store(0, Ordering::Relaxed);
+        TEST_SHARED.seek_target_ns.store(60_000_000_000, Ordering::Relaxed);
+        TEST_SHARED.applied_rate_permille.store(crate::shared::RATE_NORMAL, Ordering::Relaxed);
+        assert_eq!(
+            aq::aq_push(qv_p, sample.as_ptr(), sample.len() as c_int, 60_000_000_000, 1, 1),
+            0
+        );
+
+        let mut eng = Engine {
+            shared: &TEST_SHARED,
+            attempt: plx_playback_contract::AttemptId::new(1, 2),
+            native_epoch: 1,
+            stage: SinkPhase::Presenting,
+            video_info_sent: true,
+            bind_machine: StarfishAcbBindMachine::new(),
+            eos_pushed: false,
+            rebase_pending: true,
+            rebase_drops: 0,
+            seek_armed_at: 0,
+            segment_landing: None,
+            seek_retries: 0,
+            flushed: true,
+            presentation_rearm_pending: false,
+            progressive_hold: crate::feed_state::ProgressiveHoldWatch::default(),
+            hls_debt: crate::feed_state::ProgressiveHoldWatch::default(),
+            hls_video_headroom_granted: false,
+            max_fed_video_pts: 0,
+            max_fed_audio_pts: 0,
+            audio_start_fp: None,
+            audio_stale_dropped: 0,
+            pcm_sink_lead_ns: 0,
+            pcm_lead_pending: false,
+            feed_pace: FeedPace::default(),
+            seek_base_pts: 0,
+            prime_play: true,
+            startup_controlled: false,
+            startup_user_held: false,
+            startup_play_commanded: false,
+            startup_first_play_done: false,
+            startup_play_refused: false,
+            startup_immediate_play: false,
+            aq_video: Some(qv),
+            aq_audio: None,
+            hs: plx_net::stream::http_stream_boxed(),
+            pending_video: None,
+            pending_audio: None,
+            payload: CString::default(),
+            source: Source::Stream,
+            stream_th: None,
+            load_th: None,
+            side_reader: Box::new(NoSideReader),
+            preview_abandon: false,
+            era_watch: crate::era_callbacks::Watch::new(),
+            dv_start: crate::dv_start::Guard::from_plan(
+                plx_playback_contract::feed::DvLandingPlan::INERT,
+                None,
+            ),
+            hbr_carrier: false,
+            packet_sink: neutral_dyn,
+            starfish: None,
+        };
+        let feed_hooks = FeedHooks {
+            sink: capturing_sink,
+            mirror_playstate: no_mirror,
+            mute_for_preroll: no_mute,
+            feed_clock_us: zero_clock_us,
+        };
+        let transport = Transport::new();
+        feed_both_lanes(&mt, &mut eng, &transport, &feed_hooks);
+
+        assert_eq!(TEST_SHARED.pts_shift.load(Ordering::Relaxed), 0);
+        assert!(!eng.flushed);
+        assert!(!eng.rebase_pending);
+        assert_eq!(eng.max_fed_video_pts, 60_000_000_000 + pts_nudge_ns());
+        assert_eq!(host_sink.sink_clock_ns(), 60_000_000_000);
+        assert!(matches!(
+            host_sink.clock(),
+            ClockSample::Known {
+                media: Timestamp(60_000_000_000),
+                ..
+            }
+        ));
+
+        drop(eng);
         TEST_SHARED.reset_session();
     }
 }

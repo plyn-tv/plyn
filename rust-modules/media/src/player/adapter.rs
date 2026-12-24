@@ -2166,6 +2166,10 @@ impl PlayerAdapter {
     /// Address the physical callback snapshot to the current route-owned attempt.
     pub(super) fn publish_feed_attempt_view(&mut self, ps: &mut crate::route::PlaybackSession) {
         let Some(attempt) = self.active_feed_attempt() else { return; };
+        let mt = &self.mt;
+        if let Some(feed) = self.physical.feed() {
+            feed.drain_events(mt);
+        }
         let Some(facts) = self.sample_feed() else { return; };
         let _ = ps.ingest_feed_facts(attempt, facts);
     }

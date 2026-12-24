@@ -104,23 +104,67 @@ impl MailboxInner {
 /// [`StarfishPacketSink::drain_events`].
 pub struct StarfishMailbox {
     inner: Mutex<MailboxInner>,
+    /// Receipt-time monotonic sequence for positive `Presented` callbacks admitted in the current
+    /// epoch. Sampled by `SegmentPlay` before `Play` so an already-queued callback drained later
+    /// cannot satisfy post-Play landing confirmation.
+    displayed_receipt_seq: AtomicU32,
+    /// Receipt-time ACB bind fence: armed when the plane connects (`forget_displayed_before_bind`)
+    /// so callbacks that arrived before the bind and drain afterward cannot count as post-bind.
+    bind_fence_active: AtomicBool,
+    post_bind_position_seen: AtomicBool,
+    post_bind_displayed_seen: AtomicBool,
 }
 
 impl StarfishMailbox {
     pub const fn new() -> Self {
         Self {
             inner: Mutex::new(MailboxInner::new()),
+            displayed_receipt_seq: AtomicU32::new(0),
+            bind_fence_active: AtomicBool::new(false),
+            post_bind_position_seen: AtomicBool::new(false),
+            post_bind_displayed_seen: AtomicBool::new(false),
         }
     }
 
     pub fn arm_epoch(&self, epoch: SinkEpoch) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.reset_epoch_state(Some(epoch));
+        self.displayed_receipt_seq.store(0, Ordering::Release);
+        self.bind_fence_active.store(false, Ordering::Release);
+        self.post_bind_position_seen.store(false, Ordering::Release);
+        self.post_bind_displayed_seen.store(false, Ordering::Release);
     }
 
     pub fn disarm(&self) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.reset_epoch_state(None);
+        self.displayed_receipt_seq.store(0, Ordering::Release);
+        self.bind_fence_active.store(false, Ordering::Release);
+        self.post_bind_position_seen.store(false, Ordering::Release);
+        self.post_bind_displayed_seen.store(false, Ordering::Release);
+    }
+
+    pub fn mark_bind_fence(&self) {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.epoch.is_some() {
+            self.post_bind_position_seen.store(false, Ordering::Release);
+            self.post_bind_displayed_seen.store(false, Ordering::Release);
+            self.bind_fence_active.store(true, Ordering::Release);
+        }
+    }
+
+    pub fn post_bind_position_ok(&self) -> bool {
+        !self.bind_fence_active.load(Ordering::Acquire)
+            || self.post_bind_position_seen.load(Ordering::Acquire)
+    }
+
+    pub fn post_bind_displayed_ok(&self) -> bool {
+        !self.bind_fence_active.load(Ordering::Acquire)
+            || self.post_bind_displayed_seen.load(Ordering::Acquire)
+    }
+
+    pub fn displayed_sequence(&self) -> u32 {
+        self.displayed_receipt_seq.load(Ordering::Acquire)
     }
 
     pub fn current_epoch(&self) -> Option<SinkEpoch> {
@@ -132,19 +176,29 @@ impl StarfishMailbox {
         if inner.epoch != Some(epoch) {
             return false;
         }
+        let fenced = self.bind_fence_active.load(Ordering::Acquire);
         match &event {
             SinkEvent::FirstPicture => inner.seen_first_frame = true,
             SinkEvent::Position { .. } => {
                 inner.seen_first_frame = true;
                 inner.last_clock_at = Some(Instant::now());
+                if fenced {
+                    self.post_bind_position_seen.store(true, Ordering::Release);
+                }
             }
             SinkEvent::Opened(Ok(_)) => inner.seen_load_completed = true,
             SinkEvent::Eos => inner.seen_eos = true,
-            SinkEvent::Opened(Err(_))
+            SinkEvent::Presented { displayed } if *displayed > 0 => {
+                self.displayed_receipt_seq.fetch_add(1, Ordering::Release);
+                if fenced {
+                    self.post_bind_displayed_seen.store(true, Ordering::Release);
+                }
+            }
+            SinkEvent::Presented { .. }
+            | SinkEvent::Opened(Err(_))
             | SinkEvent::ReadyForData { .. }
             | SinkEvent::Prepared { .. }
             | SinkEvent::PictureRouted
-            | SinkEvent::Presented { .. }
             | SinkEvent::Dropped { .. }
             | SinkEvent::SeekReady { .. }
             | SinkEvent::SeekDone
@@ -215,6 +269,31 @@ impl StarfishMailbox {
             return;
         }
         out.extend(inner.events.drain(..));
+    }
+
+    /// Drop any queued pre-seek position ticks (`Position` and `Diagnostic("vpres_ms", _)`) and
+    /// pre-seek `Eos` markers when a media discontinuity begins so a late-drained pre-seek tick or
+    /// EOS cannot corrupt the post-seek state.
+    pub fn discard_queued_presentation_events(&self, epoch: SinkEpoch) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.epoch != Some(epoch) {
+            return;
+        }
+        inner.seen_eos = false;
+        inner.events.retain(|ev| {
+            !matches!(
+                ev,
+                SinkEvent::Position { .. } | SinkEvent::Diagnostic("vpres_ms", _) | SinkEvent::Eos
+            )
+        });
+    }
+
+    /// Clear `seen_eos` and drop any queued `SinkEvent::Eos` when a seek clears `pipeline_eos`,
+    /// so reaching the end of the file again after seeking back still emits `SinkEvent::Eos`.
+    pub fn reset_eos(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.seen_eos = false;
+        inner.events.retain(|ev| !matches!(ev, SinkEvent::Eos));
     }
 
     pub fn take_raw_for(&self, epoch: SinkEpoch) -> (Option<CString>, Option<Vec<u8>>) {
@@ -2562,5 +2641,266 @@ mod tests {
             OpenAnswer::Busy
         );
         SHARED.test_force_native_idle();
+    }
+
+    #[test]
+    fn discontinuity_discards_queued_presentation_events_while_keeping_session_events() {
+        let _serial = plx_base::testlock::serial();
+        let mt = unsafe { MainThread::assume() };
+        static DISC_SHARED: Shared = Shared::new();
+        DISC_SHARED.test_force_native_idle();
+        DISC_SHARED.reset_session();
+        let ep = DISC_SHARED.begin_native_session().expect("native epoch");
+
+        // Pre-seek callbacks queued in the mailbox before the main thread drained them.
+        crate::sf_event::sf_on_event_into(
+            &DISC_SHARED,
+            ep,
+            0,
+            7_000_000_000,
+            std::ptr::null(),
+            crate::shared::EventScope::Live,
+        );
+        crate::sf_event::sf_on_event_into(
+            &DISC_SHARED,
+            ep,
+            2,
+            0,
+            c"{\"loadCompleted\":true}".as_ptr(),
+            crate::shared::EventScope::Live,
+        );
+
+        assert!(DISC_SHARED.begin_native_media_discontinuity(ep));
+        DISC_SHARED.frames.store(0, Ordering::Relaxed);
+        DISC_SHARED.playpos_ns.store(1_000_000_000, Ordering::Relaxed);
+        DISC_SHARED.reported_playpos_ns.store(1_000_000_000, Ordering::Relaxed);
+        DISC_SHARED.pres_fed.store(PRES_NONE, Ordering::Relaxed);
+
+        let sink = StarfishPacketSink::for_shared(test_sink, &DISC_SHARED);
+        drain_shared_into(&DISC_SHARED, &sink, &mt);
+
+        assert_eq!(
+            DISC_SHARED.frames.load(Ordering::Relaxed),
+            0,
+            "pre-seek Position must not advance post-seek frames"
+        );
+        assert_eq!(DISC_SHARED.pres_fed.load(Ordering::Relaxed), PRES_NONE);
+        assert_eq!(DISC_SHARED.playpos_ns.load(Ordering::Relaxed), 1_000_000_000);
+        assert_eq!(
+            DISC_SHARED.reported_playpos_ns.load(Ordering::Relaxed),
+            1_000_000_000
+        );
+        assert_eq!(DISC_SHARED.dg_vpres_ct.load(Ordering::Relaxed), 0);
+        assert!(
+            DISC_SHARED.seen_frame.load(Ordering::Relaxed),
+            "FirstPicture is session-scoped and stays"
+        );
+        assert!(
+            DISC_SHARED.load_completed.load(Ordering::Relaxed),
+            "Opened(Ok) is session-scoped and stays"
+        );
+
+        assert!(DISC_SHARED.begin_native_presentation_probe(ep));
+        assert!(DISC_SHARED.commit_native_presentation_probe(ep, |_| {}));
+        crate::sf_event::sf_on_event_into(
+            &DISC_SHARED,
+            ep,
+            0,
+            8_000_000_000,
+            std::ptr::null(),
+            crate::shared::EventScope::Live,
+        );
+        drain_shared_into(&DISC_SHARED, &sink, &mt);
+        assert_eq!(DISC_SHARED.frames.load(Ordering::Relaxed), 1);
+        assert_eq!(DISC_SHARED.pres_fed.load(Ordering::Relaxed), 8_000_000_000);
+
+        assert!(DISC_SHARED.retire_native_session(ep));
+        DISC_SHARED.reset_session();
+    }
+
+    #[test]
+    fn seek_resets_eos_so_second_end_of_stream_still_surfaces() {
+        let _serial = plx_base::testlock::serial();
+        let mt = unsafe { MainThread::assume() };
+        shared::FEED_SHARED.test_force_native_idle();
+        shared::FEED_SHARED.reset_session();
+        let ep = shared::FEED_SHARED.begin_native_session().expect("native epoch");
+        let sink = StarfishPacketSink::for_shared(test_sink, &shared::FEED_SHARED);
+
+        // First picture + first EOS.
+        crate::sf_event::sf_on_event_into(
+            &shared::FEED_SHARED,
+            ep,
+            0,
+            7_000_000_000,
+            std::ptr::null(),
+            crate::shared::EventScope::Live,
+        );
+        crate::sf_event::sf_on_event_into(
+            &shared::FEED_SHARED,
+            ep,
+            28,
+            1,
+            c"true".as_ptr(),
+            crate::shared::EventScope::Live,
+        );
+        drain_shared_into(&shared::FEED_SHARED, &sink, &mt);
+        assert!(shared::FEED_SHARED.starfish_mailbox.seen_eos(SinkEpoch(ep)));
+        assert!(shared::FEED_SHARED.pipeline_eos.load(Ordering::Relaxed));
+
+        // Viewer seeks back: both `seek_requested` and `begin_native_media_discontinuity` clear EOS.
+        crate::feed_pump::seek_requested(1, 1_000_000_000, 1_000_000_000);
+        assert!(!shared::FEED_SHARED.pipeline_eos.load(Ordering::Relaxed));
+        assert!(!shared::FEED_SHARED.starfish_mailbox.seen_eos(SinkEpoch(ep)));
+        assert!(shared::FEED_SHARED.begin_native_media_discontinuity(ep));
+
+        // Reaching EOS again emits `SinkEvent::Eos` and sets `pipeline_eos = true` on drain.
+        crate::sf_event::sf_on_event_into(
+            &shared::FEED_SHARED,
+            ep,
+            28,
+            1,
+            c"true".as_ptr(),
+            crate::shared::EventScope::Live,
+        );
+        let mut drained = Vec::new();
+        StarfishPacketSink::for_shared(test_sink, &shared::FEED_SHARED).drain_events(&mt, &mut drained);
+        assert!(
+            drained.contains(&SinkEvent::Eos),
+            "second EOS after seek must emit SinkEvent::Eos, got {drained:?}"
+        );
+        apply_events_to_shared(&shared::FEED_SHARED, &drained);
+        assert!(shared::FEED_SHARED.pipeline_eos.load(Ordering::Relaxed));
+
+        assert!(shared::FEED_SHARED.retire_native_session(ep));
+        shared::FEED_SHARED.reset_session();
+    }
+
+    #[test]
+    fn queued_displayed_callback_drained_after_play_baseline_does_not_confirm_landing() {
+        let _serial = plx_base::testlock::serial();
+        let mt = unsafe { MainThread::assume() };
+        static DISPLAYED_SHARED: Shared = Shared::new();
+        DISPLAYED_SHARED.test_force_native_idle();
+        DISPLAYED_SHARED.reset_session();
+        let ep = DISPLAYED_SHARED.begin_native_session().expect("native epoch");
+        let displayed_ty =
+            crate::sf_event::displayed_counter_type(plx_os::tv::device::info().major);
+
+        // Pre-Play positive Displayed arrives before SegmentPlay snapshots its baseline, still
+        // sitting queued in the mailbox (not yet drained onto Shared).
+        crate::sf_event::sf_on_event_into(
+            &DISPLAYED_SHARED,
+            ep,
+            displayed_ty,
+            24,
+            std::ptr::null(),
+            crate::shared::EventScope::Live,
+        );
+        let baseline = DISPLAYED_SHARED.starfish_mailbox.displayed_sequence();
+
+        // Draining the already-queued event advances Shared::sink_displayed_sequence, but must NOT
+        // advance the receipt-time baseline.
+        let sink = StarfishPacketSink::for_shared(test_sink, &DISPLAYED_SHARED);
+        drain_shared_into(&DISPLAYED_SHARED, &sink, &mt);
+        assert_eq!(
+            DISPLAYED_SHARED.starfish_mailbox.displayed_sequence(),
+            baseline,
+            "draining a pre-baseline Presented event must not advance displayed_sequence"
+        );
+
+        // A genuinely new post-Play Presented event DOES advance displayed_sequence.
+        crate::sf_event::sf_on_event_into(
+            &DISPLAYED_SHARED,
+            ep,
+            displayed_ty,
+            25,
+            std::ptr::null(),
+            crate::shared::EventScope::Live,
+        );
+        assert_ne!(DISPLAYED_SHARED.starfish_mailbox.displayed_sequence(), baseline);
+
+        assert!(DISPLAYED_SHARED.retire_native_session(ep));
+        DISPLAYED_SHARED.reset_session();
+    }
+
+    #[test]
+    fn queued_pre_bind_callbacks_drained_after_bind_do_not_satisfy_panel_picture_gates() {
+        let _serial = plx_base::testlock::serial();
+        let mt = unsafe { MainThread::assume() };
+        static BIND_SHARED: Shared = Shared::new();
+        BIND_SHARED.test_force_native_idle();
+        BIND_SHARED.reset_session();
+        let ep = BIND_SHARED.begin_native_session().expect("native epoch");
+        let displayed_ty =
+            crate::sf_event::displayed_counter_type(plx_os::tv::device::info().major);
+
+        // Pre-bind callbacks arrive in the mailbox before `forget_displayed_before_bind()`,
+        // before the main thread drains them.
+        crate::sf_event::sf_on_event_into(
+            &BIND_SHARED,
+            ep,
+            0,
+            5_000_000_000,
+            std::ptr::null(),
+            crate::shared::EventScope::Live,
+        );
+        crate::sf_event::sf_on_event_into(
+            &BIND_SHARED,
+            ep,
+            displayed_ty,
+            24,
+            std::ptr::null(),
+            crate::shared::EventScope::Live,
+        );
+
+        let bound_at = BIND_SHARED.frames.load(Ordering::Relaxed);
+        BIND_SHARED.forget_displayed_before_bind();
+        assert!(!BIND_SHARED.starfish_mailbox.post_bind_position_ok());
+        assert!(!BIND_SHARED.displayed_after_bind());
+
+        // Draining queued pre-bind events advances `frames` past `bound_at` and flips
+        // `sink_displayed_live`, yet the bind fence keeps both post-bind gates false.
+        let sink = StarfishPacketSink::for_shared(test_sink, &BIND_SHARED);
+        drain_shared_into(&BIND_SHARED, &sink, &mt);
+        assert_ne!(BIND_SHARED.frames.load(Ordering::Relaxed), bound_at);
+        assert!(!BIND_SHARED.starfish_mailbox.post_bind_position_ok());
+        assert!(!BIND_SHARED.displayed_after_bind());
+        assert!(!crate::feed_pump::picture_on_panel(
+            &BIND_SHARED,
+            true,
+            SinkPhase::Presenting,
+            Some(bound_at),
+        ));
+
+        // Genuine post-bind Position and Displayed callbacks clear both gates once drained.
+        crate::sf_event::sf_on_event_into(
+            &BIND_SHARED,
+            ep,
+            0,
+            5_200_000_000,
+            std::ptr::null(),
+            crate::shared::EventScope::Live,
+        );
+        crate::sf_event::sf_on_event_into(
+            &BIND_SHARED,
+            ep,
+            displayed_ty,
+            25,
+            std::ptr::null(),
+            crate::shared::EventScope::Live,
+        );
+        drain_shared_into(&BIND_SHARED, &sink, &mt);
+        assert!(BIND_SHARED.starfish_mailbox.post_bind_position_ok());
+        assert!(BIND_SHARED.displayed_after_bind());
+        assert!(crate::feed_pump::picture_on_panel(
+            &BIND_SHARED,
+            true,
+            SinkPhase::Presenting,
+            Some(bound_at),
+        ));
+
+        assert!(BIND_SHARED.retire_native_session(ep));
+        BIND_SHARED.reset_session();
     }
 }

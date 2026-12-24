@@ -1530,7 +1530,7 @@ pub fn try_prime(mt: &MainThread, eng: &mut Engine, transport: &Transport, hooks
         let landing = eng.segment_landing.as_mut().filter(|seek| seek.play.is_none());
         let baseline = landing.is_some().then(|| crate::feed_state::SegmentPlay {
             position_tick: shared.dg_pos_ticks.load(Ordering::Acquire),
-            displayed: shared.sink_displayed_sequence.load(Ordering::Acquire),
+            displayed: shared.starfish_mailbox.displayed_sequence(),
             waiting_since: None,
         });
         let packet_sink = StarfishPacketSink::for_engine(

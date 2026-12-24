@@ -554,9 +554,10 @@ pub struct Shared {
     // playback state machine may ever branch on one, or a diagnostic becomes load-bearing. The one
     // exception is `dg_pos_ticks`, which the Segment seek landing compares to its Play-time baseline
     // (#1313: `native_executor`'s Play, `feed_pump::stuck_seek_due`).
-    /// `SinkPhase` as u8 — where the bind/play sequence has got to. Unlike the expensive queue
-    /// mirrors below, this scalar is always current enough for a terminal error report even when
-    /// Stats for Nerds is closed.
+    /// Canonical `PipelineClass::from_stage` / HUD diagnostic stage (`0` Loading/Opening,
+    /// `1` Playing/Priming, `2` Bound/Prepared, `3` Streaming/Presenting). Unlike the expensive
+    /// queue mirrors below, this scalar is always current enough for a terminal error report even
+    /// when Stats for Nerds is closed.
     pub dg_stage: AtomicU8,
     /// Starfish callbacks seen this session. A count of 0 with a completed Load is the pipeline
     /// never speaking to us — the sharpest single symptom there is. The TYPE of the last callback
@@ -983,7 +984,12 @@ impl Shared {
     }
 
     pub fn begin_native_media_discontinuity(&self, epoch: u32) -> bool {
-        self.native_session.begin_native_media_discontinuity(epoch)
+        let entered = self.native_session.begin_native_media_discontinuity(epoch);
+        if entered {
+            self.starfish_mailbox
+                .discard_queued_presentation_events(plx_playback_contract::packet_sink::SinkEpoch(epoch));
+        }
+        entered
     }
 
     #[cfg(feature = "test-support")]
@@ -1046,12 +1052,14 @@ impl Shared {
     /// taken before the plane was connected, so it is not a picture on the panel.
     pub fn forget_displayed_before_bind(&self) {
         self.sink_displayed_live.store(false, Ordering::Relaxed);
+        self.starfish_mailbox.mark_bind_fence();
     }
 
     /// Has the sink counted a displayed frame since the plane bind (or since the session began,
     /// where there is no bind to wait for)?
     pub fn displayed_after_bind(&self) -> bool {
         self.sink_displayed_live.load(Ordering::Relaxed)
+            && self.starfish_mailbox.post_bind_displayed_ok()
     }
 
     pub fn publish_video_raster(&self, width: i32, height: i32) {

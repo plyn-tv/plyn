@@ -576,6 +576,16 @@ pub fn sample_session_open() -> SessionOpen {
 
 /// Minimal [`StreamConfig`] fixture for conformance tests.
 pub fn sample_stream_config(traits: &SinkTraits) -> StreamConfig {
+    let video_codec_data = match traits.bitstream.h264 {
+        BitstreamFormat::LengthPrefixed { needs_codec_data: true } => Some(vec![
+            // Minimal valid AVCDecoderConfigurationRecord (avcC): version 1, High@L3.1,
+            // 4-byte NALU length prefixes (0xFF), 1 SPS (0x67..), 1 PPS (0x68..).
+            0x01, 0x64, 0x00, 0x1f, 0xff, 0xe1, 0x00, 0x04, 0x67, 0x64, 0x00, 0x1f, 0x01, 0x00,
+            0x04, 0x68, 0xee, 0x3c, 0x80,
+        ]),
+        BitstreamFormat::LengthPrefixed { needs_codec_data: false }
+        | BitstreamFormat::AnnexB { .. } => None,
+    };
     let audio_codec_data = if traits.bitstream.aac_adts {
         None
     } else {
@@ -585,7 +595,7 @@ pub fn sample_stream_config(traits: &SinkTraits) -> StreamConfig {
     StreamConfig {
         video: Some(VideoConfig {
             codec: "h264".into(),
-            codec_data: None,
+            codec_data: video_codec_data,
             bitstream: traits.bitstream.h264,
             coded_size: Size { w: 1920, h: 1080 },
             fps_num: 24,
@@ -603,11 +613,23 @@ pub fn sample_stream_config(traits: &SinkTraits) -> StreamConfig {
     }
 }
 
-fn sample_video_au(pts: Timestamp) -> AccessUnit<'static> {
-    static DATA: [u8; 4] = [0x00, 0x00, 0x00, 0x01];
+fn sample_video_au(pts: Timestamp, format: BitstreamFormat) -> AccessUnit<'static> {
+    // Annex-B start code + minimal IDR NALU vs 4-byte BE length-prefixed IDR NALU (matching avcC 0xFF).
+    static ANNEX_B_IN_BAND: [u8; 24] = [
+        0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x1f,
+        0x00, 0x00, 0x00, 0x01, 0x68, 0xee, 0x3c, 0x80,
+        0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21,
+    ];
+    static ANNEX_B_IDR: [u8; 8] = [0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21];
+    static LENGTH_PREFIXED_IDR: [u8; 8] = [0x00, 0x00, 0x00, 0x04, 0x65, 0x88, 0x84, 0x21];
+    let data: &'static [u8] = match format {
+        BitstreamFormat::AnnexB { in_band_params: true } => &ANNEX_B_IN_BAND,
+        BitstreamFormat::AnnexB { in_band_params: false } => &ANNEX_B_IDR,
+        BitstreamFormat::LengthPrefixed { .. } => &LENGTH_PREFIXED_IDR,
+    };
     AccessUnit {
         stream: StreamKind::Video,
-        data: &DATA,
+        data,
         pts,
         duration: Some(Duration::from_millis(41)),
         key: KeyKind::Key,
@@ -692,7 +714,10 @@ fn open_and_start_for_seek<S: PacketSink, P: PacketSinkProbe<S> + ?Sized>(
             assert!(matches!(sink.start(&mt), Verb::Ok | Verb::NoOp));
         }
         PrerollStyle::FeedUntilPrepared { per_stream } => {
-            assert_eq!(sink.submit(&mt, &sample_video_au(Timestamp(0))), Submit::Accepted);
+            assert_eq!(
+                sink.submit(&mt, &sample_video_au(Timestamp(0), sink.traits().bitstream.h264)),
+                Submit::Accepted
+            );
             if per_stream {
                 assert_eq!(
                     sink.submit(&mt, &sample_audio_au(Timestamp(0), sink.traits().bitstream.aac_adts)),
@@ -776,7 +801,7 @@ fn conformance_backpressure_preserves_aus_and_emits_no_error<
     let mt = mt();
     open_and_prime(sink, probe, SinkEpoch(1));
 
-    let au = sample_video_au(Timestamp(1_000_000));
+    let au = sample_video_au(Timestamp(1_000_000), sink.traits().bitstream.h264);
     probe.arm_backpressure(sink);
     assert_eq!(sink.submit(&mt, &au), Submit::Full);
 
@@ -879,9 +904,15 @@ fn conformance_submit_does_not_drain_or_corrupt_events<
     probe.post_event(sink, SinkEpoch(1), e1.clone());
     probe.post_event(sink, SinkEpoch(1), e2.clone());
 
-    assert_eq!(sink.submit(&mt, &sample_video_au(Timestamp(2_000_000))), Submit::Accepted);
+    assert_eq!(
+        sink.submit(&mt, &sample_video_au(Timestamp(2_000_000), sink.traits().bitstream.h264)),
+        Submit::Accepted
+    );
     probe.arm_backpressure(sink);
-    assert_eq!(sink.submit(&mt, &sample_video_au(Timestamp(3_000_000))), Submit::Full);
+    assert_eq!(
+        sink.submit(&mt, &sample_video_au(Timestamp(3_000_000), sink.traits().bitstream.h264)),
+        Submit::Full
+    );
     probe.clear_backpressure(sink);
 
     let mut events = Vec::new();
@@ -973,6 +1004,120 @@ mod tests {
     }
 
     #[test]
+    fn conformance_supplies_avcc_and_length_prefixed_nalu_for_after_probe_avcc_sink() {
+        let mut traits = FakePacketSink::esplus_like_traits();
+        traits.bitstream.h264 = BitstreamFormat::LengthPrefixed { needs_codec_data: true };
+
+        let cfg = sample_stream_config(&traits);
+        let avcc = cfg
+            .video
+            .as_ref()
+            .expect("video config")
+            .codec_data
+            .as_ref()
+            .expect("LengthPrefixed { needs_codec_data: true } must populate avcC codec_data");
+        assert_eq!(avcc[0], 0x01, "avcC version must be 1");
+        assert_eq!(avcc[4] & 0x03, 0x03, "4-byte NALU lengthSizeMinusOne=3");
+
+        struct AvccInspectingSink {
+            inner: FakePacketSink,
+            saw_avcc: std::sync::atomic::AtomicBool,
+            saw_length_prefixed_au: std::sync::atomic::AtomicBool,
+        }
+        struct ArcSink(std::sync::Arc<AvccInspectingSink>);
+        impl PacketSink for ArcSink {
+            fn traits(&self) -> &SinkTraits { self.0.inner.traits() }
+            fn open(&self, mt: &MainThread, session: &SessionOpen, epoch: SinkEpoch) -> OpenAnswer {
+                self.0.inner.open(mt, session, epoch)
+            }
+            fn configure(&self, mt: &MainThread, streams: &StreamConfig) -> Verb {
+                let video = streams.video.as_ref().expect("video stream");
+                assert!(
+                    video.codec_data.as_ref().is_some_and(|b| b.first() == Some(&0x01)),
+                    "configure() must receive valid avcC codec_data: {:?}",
+                    video.codec_data
+                );
+                self.0.saw_avcc.store(true, std::sync::atomic::Ordering::Relaxed);
+                self.0.inner.configure(mt, streams)
+            }
+            fn submit(&self, mt: &MainThread, au: &AccessUnit<'_>) -> Submit {
+                if au.stream == StreamKind::Video {
+                    assert!(au.data.len() > 4);
+                    let nal_len = u32::from_be_bytes([au.data[0], au.data[1], au.data[2], au.data[3]]) as usize;
+                    assert_eq!(
+                        nal_len,
+                        au.data.len() - 4,
+                        "sample_video_au must use 4-byte BE length prefix, got {:?}",
+                        au.data
+                    );
+                    assert_eq!(au.data[4] & 0x1f, 5, "sample video AU should carry IDR slice NALU");
+                    self.0.saw_length_prefixed_au.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                self.0.inner.submit(mt, au)
+            }
+            fn start(&self, mt: &MainThread) -> Verb { self.0.inner.start(mt) }
+            fn pause(&self, mt: &MainThread) -> Verb { self.0.inner.pause(mt) }
+            fn resume(&self, mt: &MainThread) -> Verb { self.0.inner.resume(mt) }
+            fn set_volume(&self, mt: &MainThread, percent: u8) -> Verb { self.0.inner.set_volume(mt, percent) }
+            fn set_rate(&self, mt: &MainThread, permille: i32) -> Verb { self.0.inner.set_rate(mt, permille) }
+            fn seek(&self, mt: &MainThread, target: Timestamp) -> SeekAnswer { self.0.inner.seek(mt, target) }
+            fn end_of_stream(&self, mt: &MainThread, stream: StreamKind) -> Verb {
+                self.0.inner.end_of_stream(mt, stream)
+            }
+            fn place(&self, mt: &MainThread, src: Size, dst: Rect) -> Verb { self.0.inner.place(mt, src, dst) }
+            fn clock(&self) -> ClockSample { self.0.inner.clock() }
+            fn drain_events(&self, mt: &MainThread, out: &mut Vec<SinkEvent>) {
+                self.0.inner.drain_events(mt, out)
+            }
+            fn release(&self, ticket: ReleaseTicket) -> ReleaseOutcome { self.0.inner.release(ticket) }
+            fn finish_release(&self, mt: &MainThread) -> Poll<ReleaseTail> { self.0.inner.finish_release(mt) }
+            fn display_facts(&self) -> DisplayFacts { self.0.inner.display_facts() }
+        }
+        struct ArcProbe;
+        impl PacketSinkProbe<ArcSink> for ArcProbe {
+            fn post_event(&self, sink: &ArcSink, epoch: SinkEpoch, event: SinkEvent) {
+                FakeSinkProbe.post_event(&sink.0.inner, epoch, event);
+            }
+            fn arm_backpressure(&self, sink: &ArcSink) {
+                FakeSinkProbe.arm_backpressure(&sink.0.inner);
+            }
+            fn clear_backpressure(&self, sink: &ArcSink) {
+                FakeSinkProbe.clear_backpressure(&sink.0.inner);
+            }
+            fn accepted_au_count(&self, sink: &ArcSink) -> Option<usize> {
+                FakeSinkProbe.accepted_au_count(&sink.0.inner)
+            }
+            fn complete_seek(&self, sink: &ArcSink, epoch: SinkEpoch, target: Timestamp) {
+                FakeSinkProbe.complete_seek(&sink.0.inner, epoch, target);
+            }
+            fn complete_release(&self, sink: &ArcSink, epoch: SinkEpoch) {
+                FakeSinkProbe.complete_release(&sink.0.inner, epoch);
+            }
+        }
+
+        let created = std::cell::RefCell::new(Vec::new());
+        run_packet_sink_conformance(
+            || {
+                let (inner, h) = FakePacketSink::new(traits);
+                h.script(|s| s.async_release_pending = true);
+                let wrapper = std::sync::Arc::new(AvccInspectingSink {
+                    inner,
+                    saw_avcc: std::sync::atomic::AtomicBool::new(false),
+                    saw_length_prefixed_au: std::sync::atomic::AtomicBool::new(false),
+                });
+                created.borrow_mut().push(std::sync::Arc::clone(&wrapper));
+                ArcSink(wrapper)
+            },
+            &ArcProbe,
+        );
+        let created = created.into_inner();
+        assert_eq!(created.len(), 5);
+        // Case 2 is conformance_seek_protocol (FeedUntilPrepared calls configure + submit).
+        assert!(created[2].saw_avcc.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(created[2].saw_length_prefixed_au.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
     fn configure_timing_at_open_vs_after_probe_tracks_phase() {
         let m = mt();
         let session = sample_session_open();
@@ -1051,11 +1196,11 @@ mod tests {
         handle.post_event(SinkEpoch(7), SinkEvent::FirstPicture);
 
         handle.script(|s| s.backpressure = true);
-        assert_eq!(sink.submit(&m, &sample_video_au(Timestamp(1_000))), Submit::Full);
+        assert_eq!(sink.submit(&m, &sample_video_au(Timestamp(1_000), sink.traits().bitstream.h264)), Submit::Full);
         assert!(handle.accepted_aus().is_empty());
 
         handle.script(|s| s.backpressure = false);
-        assert_eq!(sink.submit(&m, &sample_video_au(Timestamp(1_000))), Submit::Accepted);
+        assert_eq!(sink.submit(&m, &sample_video_au(Timestamp(1_000), sink.traits().bitstream.h264)), Submit::Accepted);
         assert_eq!(handle.accepted_aus().len(), 1);
 
         let mut events = Vec::new();

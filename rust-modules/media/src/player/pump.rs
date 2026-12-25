@@ -1398,6 +1398,15 @@ fn pump_frame(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapter::P
     if maybe_withdraw_receiver(ps, pa, now) {
         return;
     }
+    if ps.readout().raw().speed_audio_ok == Some(false)
+        && ps.readout().raw().applied_rate_permille != plx_playback_contract::RATE_NORMAL
+    {
+        let load = pa.tick_feed_load(now, crate::route::uses_hls_transport(ps), SPEED_AUDIO_DEADLINE_MS);
+        if let Some(reason) = load.speed_fallback {
+            super::fall_back_from_speed(ps, pa, reason);
+            return;
+        }
+    }
     // `sf_load == 0` may leave no callable object, so this must precede the sf_ready wait below;
     // otherwise the pump returns Connecting forever and never consumes the explicit failure.
     if ps.readout().raw().flags.load_failed {
@@ -1900,7 +1909,8 @@ fn pump_frame(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapter::P
         // belongs to was applied in an earlier frame, so the pump-start sample holds it.
         let tgt = if pending >= 0 { pending } else { ps.readout().raw().seek_target_ns.unwrap_or(-1) }.max(0);
         if pending >= 0 { crate::route::commit_user_seek(); }
-        match pa.retry_stuck_seek(now, tgt, !seek_reloads(seek_style(ps))) {
+        let requeued_reload = ps.readout().raw().seek_requeue.epoch != 0;
+        match pa.retry_stuck_seek(now, tgt, !(seek_reloads(seek_style(ps)) || requeued_reload)) {
             plx_playback_contract::feed::StuckSeekAction::Retried(retries) => {
                 super::log(&format!(
                     "seek: in-place stuck → retry reopen at {}s (#{}) coalesced={}",
@@ -1919,8 +1929,10 @@ fn pump_frame(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapter::P
     // A live transcode has NO Content-Length (file_size stays -1), so gate it on duration
     // only and seek by RESTARTING the transcode at a time &offset (below). Direct-play
     // seeks in place via av_seek.
+    let requeued_reload = ps.readout().raw().seek_requeue.epoch != 0;
+    let reload_seek = seek_reloads(seek_style(ps)) || requeued_reload;
     let is_transcode = crate::route::is_transcoding(ps);
-    if pa.pending_seek_ready(seek_reloads(seek_style(ps)))
+    if pa.pending_seek_ready(reload_seek)
         && t >= 0
         && !crate::route::original_recovery_pending()
         && !crate::route::flight_outstanding() // see the SEEK_STUCK_MS branch's doc above
@@ -1959,7 +1971,7 @@ fn pump_frame(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapter::P
         // plx_play_feed::seek::select_seek_mode), or set by feed_stream when sendSegmentEvent can't find the
         // pipeline or a native Seek is refused — is reload-per-seek. reload_at REPLACES the ENGINE,
         // so `eng` dangles after it: return immediately.
-        if seek_must_reload(seek_style(ps), super::play_rate_permille(ps), rate_reload) {
+        if seek_must_reload(seek_style(ps), super::play_rate_permille(ps), rate_reload) || requeued_reload {
             crate::route::commit_user_seek();
             own_seek_under_pause(ps, pa, t);
             settle_reload(super::engine::reload_at(ps, pa, t), "direct seek reload", ps);
@@ -5318,6 +5330,35 @@ mod flight_tests {
         });
     }
 
+    #[test]
+    fn needs_reopen_requeue_triggers_reload_immediately_without_stuck_seek_retries() {
+        let mut rig = Rig::direct(60);
+        let initial_epoch = engine_epoch(&mut rig).expect("initial engine");
+        {
+            let mut eng = rig.pa.engine().expect("engine");
+            eng.flushed = true;
+            eng.rebase_pending = true;
+        }
+        FEED_SHARED.file_size.store(100_000_000, Relaxed);
+        FEED_SHARED.seek_requeue_target.store(15_000_000_000, Relaxed);
+        FEED_SHARED.seek_requeue_epoch.fetch_add(1, Release);
+
+        // Even with FlushAndRefeed effective_seek_style (e.g. a NeedsReopen race), the very next
+        // pump frame reloads cleanly instead of waiting through 1200ms stuck-seek retries.
+        let (requeued, pending) = {
+            rig.frame();
+            (
+                engine_epoch(&mut rig).expect("reloaded engine"),
+                rig.ps.readout().pending_seek(),
+            )
+        };
+        assert_ne!(
+            requeued, initial_epoch,
+            "NeedsReopen requeue must reload Engine immediately without waiting for stuck-seek retries"
+        );
+        assert_eq!(pending, None);
+    }
+
     // ---- S4 enable: the app decodes what the pipeline refused --------------------------------------
 
     /// [`dts_announcing_start`] on a table that was read: the lossy policy admits DTS (it is measured).
@@ -8017,6 +8058,41 @@ mod end_of_film_tests {
             FEED_SHARED.pipeline_eos.load(Relaxed),
             "it ended on the pipeline's word, not on the arithmetic: {}",
             rig.facts()
+        );
+    }
+
+    #[test]
+    fn speed_audio_refusal_triggers_fall_back_from_speed_before_load_failed() {
+        use plx_playback_contract::RATE_NORMAL;
+
+        let _serial = plx_base::testlock::serial();
+        let mut rig = Rig::new();
+        FEED_SHARED.playpos_ns.store(42_000_000_000, Relaxed);
+        rig.pa.publish_feed_attempt_view(&mut rig.ps);
+        rig.ps
+            .step_readout(super::super::readout::ReadoutEvent::RateSelected { permille: 1500 });
+        FEED_SHARED
+            .applied_rate_permille
+            .store(1500, Relaxed);
+        FEED_SHARED
+            .speed_audio_verdict
+            .store(plx_play_feed::shared::SPEED_AUDIO_BAD, Relaxed);
+        // Simulate a sink that also poisoned load_failed on the same failure:
+        // pump_frame must prefer fall_back_from_speed over recover_failed_open.
+        FEED_SHARED.load_failed.store(true, Release);
+
+        crate::player::pump(&mut rig.ps, &mut rig.pa, rig.now);
+
+        assert!(
+            rig.ps.readout().speed_unsupported(),
+            "speed_audio_ok=false must trigger fall_back_from_speed rather than recover_failed_open"
+        );
+        assert_eq!(rig.ps.readout().play_rate_permille(), RATE_NORMAL);
+        assert!(rig.ps.readout().rate_reload());
+        assert_eq!(FEED_TX.seek_to_ns.load(Relaxed), 42_000_000_000);
+        assert!(
+            !crate::route::recovery_flight_outstanding(),
+            "speed fallback must not initiate failed-open server transcode recovery"
         );
     }
 }

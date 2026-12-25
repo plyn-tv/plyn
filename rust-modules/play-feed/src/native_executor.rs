@@ -14,9 +14,9 @@ use crate::SendPtr;
 use plx_base::task::MainThread;
 use plx_net::stream::HttpStream;
 use plx_playback_contract::packet_sink::{
-    AccessUnit, AuSide, ClockSample, KeyKind, OpenAnswer, OpenHints, PacketSink, ReleaseTail,
-    ReleaseTicket, RouteVideo, SeekAnswer, SeekStyle, SessionOpen, SinkEpoch, StreamKind, Submit,
-    Timestamp, Verb,
+    AccessUnit, AuSide, ClockSample, KeyKind, OpenAnswer, OpenHints, PacketSink, PrerollStyle,
+    ReleaseTail, ReleaseTicket, RouteVideo, SeekAnswer, SeekStyle, SessionOpen, SinkEpoch,
+    StreamKind, Submit, Timestamp, Verb,
 };
 use std::os::raw::{c_int, c_void};
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -175,7 +175,7 @@ pub fn abort_prepared_open(
         native_start.commit();
         return None;
     }
-    packet_sink.prepare_release(false);
+    packet_sink.prepare_release(mt, false);
     let _ = packet_sink.release(ReleaseTicket::issue(mt));
     if packet_sink.release_pending() {
         return Some(PendingRelease {
@@ -389,14 +389,27 @@ pub fn launch_native_open(
             // `teardown(true) + start_bufferfeed()` (reload_at / reload_transcode /
             // switch_audio_native), which respawns this thread with the new value.
             let acodec = open.audio_codec().to_string();
-            let demux_transport =
-                (hooks.demux_transport)().with_bitstream(packet_sink.traits().bitstream);
-            let session = open.session.take().expect("one demux session per captured feed open");
+            let demux_transport = (hooks.demux_transport)()
+                .with_bitstream(packet_sink.traits().bitstream)
+                .with_pcm_s16le_only(packet_sink.traits().pcm_s16le_only);
+            let mut session = open.session.take().expect("one demux session per captured feed open");
             let abr = open.hls_abr.take();
             let auto_original = open.auto_original.take();
             // A clock-only reader (a sidecar) reads no subtitle: the demuxer keeps what it enumerates.
             shared.side_subs_owner.store(side_reader.embedded_owner(), Ordering::Release);
+            let sink_for_demux = Arc::clone(&packet_sink);
             stream_th = plx_base::task::spawn_off_frame_keeping("demux", move |off| {
+                if !sink_for_demux.ensure_demux_ready() {
+                    session
+                        .media()
+                        .record("demux: refusing — packet sink FFmpeg/demux readiness failed");
+                    session.media().publish(plx_playback_contract::demux::DemuxEffect::FailFault(
+                        plx_playback_contract::demux::DemuxFault::NoAccessUnits,
+                    ));
+                    crate::aq::aq_set_stopped(aqp.0);
+                    crate::aq::aq_set_stopped(aqap.0);
+                    return;
+                }
                 crate::demux(off, origin, path, acodec, demux_transport, session, abr, auto_original, aqp, aqap, hsp)
             });
             if stream_th.is_none() {
@@ -423,9 +436,20 @@ pub fn launch_native_open(
     // `prepare_native_open`.
     let native_epoch = native_start.epoch();
     let receipt = feed.load_receipt(attempt, native_epoch);
-    if packet_sink.open_worker_finished() && !shared.native_load_returned(native_epoch) {
-        shared.mark_native_load_returned(native_epoch, None);
-        receipt.deliver(native_epoch, true, Some(0));
+    if !shared.native_load_returned(native_epoch) {
+        if packet_sink.open_worker_finished() {
+            shared.mark_native_load_returned(native_epoch, None);
+            receipt.deliver(native_epoch, true, Some(0));
+        } else if packet_sink.open_completes_by_event() {
+            feed.park_load_receipt(native_epoch, receipt);
+        } else {
+            // Worker-owned async sinks (StarfishPacketSink) signal Load completion directly
+            // from their open thread via `mark_native_load_returned` + `record_native_load_result`;
+            // never park an event-driven receipt that could settle from a pre-return callback.
+            feed.cancel_load_receipt(receipt.token());
+        }
+    } else {
+        feed.cancel_load_receipt(receipt.token());
     }
     // The side subtitle reader (dev trigger `plxnative-subside`), started once the demuxer is
     // spawned and the open is staged: it waits for the demuxer's first keyframe before it
@@ -451,6 +475,7 @@ pub fn launch_native_open(
         seek_retries: 0,
         flushed: false,
         presentation_rearm_pending: false,
+        seek_clock_gated: false,
         progressive_hold: crate::feed_state::ProgressiveHoldWatch::default(),
         hls_debt: crate::feed_state::ProgressiveHoldWatch::default(),
         hls_video_headroom_granted: false,
@@ -648,7 +673,7 @@ impl NativeStop {
         if self.abandoned_load {
             feed.note_abandoned_attempt(self.eng.attempt);
         } else {
-            self.eng.packet_sink.prepare_release(for_reload && !self.terminal);
+            self.eng.packet_sink.prepare_release(mt, for_reload && !self.terminal);
             let _ = self.eng.packet_sink.release(ReleaseTicket::issue(mt));
             if self.eng.packet_sink.release_pending() {
                 self.async_release = true;
@@ -1063,6 +1088,15 @@ pub fn hls_candidate_snapshot_stable(start: u64, end: u64) -> bool {
 /// The same clock reservation and completion rule is used by the progressive legacy fixture.
 /// `Some(false)` is a native refusal; `None` means the clock gate deferred the verb.
 pub fn play_initial_now(mt: &MainThread, eng: &mut Engine) -> Option<bool> {
+    if matches!(
+        eng.packet_sink.traits().preroll,
+        PrerollStyle::FeedUntilPrepared { .. }
+    ) && eng.packet_sink.phase() < SinkPhase::Prepared
+    {
+        eng.prime_play = true;
+        plx_base::eventlog::log("SMP Play deferred until Prepared; priming before start");
+        return None;
+    }
     let shared = eng.shared;
     let generation = shared.hls_candidate_generation.load(Ordering::Acquire);
     let recovery = shared.hls_recovery();
@@ -1278,10 +1312,28 @@ pub fn try_prime(
         }
         _ => None,
     };
+    let feed_until_prepared = matches!(
+        eng.packet_sink.traits().preroll,
+        PrerollStyle::FeedUntilPrepared { .. }
+    );
+    let sink_phase = eng.packet_sink.phase();
+    if feed_until_prepared && sink_phase < SinkPhase::Prepared {
+        return;
+    }
+    let producer_eof = producer_done
+        && eng.pending_video.is_none()
+        && aq::aq_bytes(vq) == 0
+        && (!audio_expected || (eng.pending_audio.is_none() && aq::aq_bytes(aq_audio) == 0));
     let ready = match prime_kind {
         HlsPrimeKind::ProgressiveRebuffer { .. } => progressive_release.is_some(),
         HlsPrimeKind::Rebuffer if producer_done => true,
-        _ => decoder_ready && boundary_ready,
+        HlsPrimeKind::Fresh
+            if feed_until_prepared
+                && (producer_eof || (!eng.rebase_pending && observed_runway_ns == 0)) =>
+        {
+            true
+        }
+        _ => (decoder_ready && boundary_ready) || (feed_until_prepared && producer_eof),
     };
     if ready && transport.feed_allowed() {
         let Some((play_token, recovery)) = shared.reserve_hls_prime_play_with_drawdown(
@@ -1316,7 +1368,11 @@ pub fn try_prime(
             displayed: shared.sink_mailbox.displayed_sequence(),
             waiting_since: None,
         });
-        let played = eng.packet_sink.resume(mt) == Verb::Ok;
+        let played = if feed_until_prepared && sink_phase == SinkPhase::Prepared {
+            eng.packet_sink.start(mt) == Verb::Ok
+        } else {
+            eng.packet_sink.resume(mt) == Verb::Ok
+        };
         match shared.complete_hls_prime_play(play_token, played) {
             HlsPlayCompletion::Accepted { resume_acb } => {
                 if resume_acb {
@@ -1418,8 +1474,23 @@ pub fn feed_both_lanes(
     transport: &Transport,
     feed_clock_us: fn() -> u64,
 ) {
-    feed_stream(mt, eng, transport, feed_clock_us);
-    feed_audio_lane(mt, eng, feed_clock_us);
+    feed_both_lanes_gated(mt, eng, transport, feed_clock_us, true, true);
+}
+
+pub fn feed_both_lanes_gated(
+    mt: &MainThread,
+    eng: &mut Engine,
+    transport: &Transport,
+    feed_clock_us: fn() -> u64,
+    allow_video: bool,
+    allow_audio: bool,
+) {
+    if allow_video {
+        feed_stream(mt, eng, transport, feed_clock_us);
+    }
+    if allow_audio {
+        feed_audio_lane(mt, eng, feed_clock_us);
+    }
     try_prime(mt, eng, transport, feed_clock_us);
 }
 
@@ -1524,6 +1595,7 @@ fn feed_stream(
                             shared.pts_shift.store(0, Ordering::Relaxed);
                             segment_installed = true;
                             eng.flushed = false;
+                            eng.seek_clock_gated = false;
                         }
                         SeekAnswer::Refused => {
                             // `Segment` mode `sendSegment=0`: future seeks of this session
@@ -1531,6 +1603,7 @@ fn feed_stream(
                             // presentation probes.
                             segment_installed = false;
                             eng.flushed = false;
+                            eng.seek_clock_gated = false;
                         }
                         SeekAnswer::NeedsReopen => {
                             if !was_reload {
@@ -2065,10 +2138,11 @@ pub fn prepare_native_open(
                 plx_playback_contract::packet_sink::RouteAudioKind::Pcm(Ok(f))
                     if session_rate == crate::shared::RATE_NORMAL =>
                 {
+                    let bits = if sink.traits().pcm_s16le_only { 16 } else { f.bits };
                     crate::set_pcm_out(
                         Some(crate::ff_pcm::PcmOut {
                             rate: f.sample_rate,
-                            bits: f.bits,
+                            bits,
                             channels: f.channels,
                             source_rate: f.source_rate,
                         }),
@@ -2077,7 +2151,7 @@ pub fn prepare_native_open(
                     plx_base::eventlog::log(&format!(
                         "ffmpeg: app-decoded {codec} -> PCM {}Hz {}bit {}ch (lossy={})",
                         f.sample_rate,
-                        f.bits,
+                        bits,
                         f.channels,
                         audio.pcm_is_lossy as i32
                     ));
@@ -2416,6 +2490,7 @@ mod neutral_open_tests {
             seek_retries: 0,
             flushed: false,
             presentation_rearm_pending: false,
+            seek_clock_gated: false,
             progressive_hold: crate::feed_state::ProgressiveHoldWatch::default(),
             hls_debt: crate::feed_state::ProgressiveHoldWatch::default(),
             hls_video_headroom_granted: false,
@@ -2549,6 +2624,7 @@ mod neutral_open_tests {
             seek_retries: 0,
             flushed: false,
             presentation_rearm_pending: false,
+            seek_clock_gated: false,
             progressive_hold: crate::feed_state::ProgressiveHoldWatch::default(),
             hls_debt: crate::feed_state::ProgressiveHoldWatch::default(),
             hls_video_headroom_granted: false,
@@ -2662,6 +2738,7 @@ mod neutral_open_tests {
             seek_retries: 0,
             flushed: true,
             presentation_rearm_pending: false,
+            seek_clock_gated: false,
             progressive_hold: crate::feed_state::ProgressiveHoldWatch::default(),
             hls_debt: crate::feed_state::ProgressiveHoldWatch::default(),
             hls_video_headroom_granted: false,
@@ -3100,6 +3177,241 @@ mod neutral_open_tests {
         assert!(TEST_SHARED.begin_native_release(ep2), "ep2 stays un-retired while PendingRelease owns the guard");
         assert!(TEST_SHARED.native_releasing(), "ep2 enters Releasing cleanly");
         drop(rel2);
+        TEST_SHARED.reset_session();
+    }
+
+    #[test]
+    fn demux_worker_aborts_cleanly_without_ffmpeg_when_ensure_demux_ready_returns_false() {
+        use plx_playback_contract::demux::{
+            DemuxAdaptive, DemuxClock, DemuxEffect, DemuxFault, DemuxMedia, DemuxObserver,
+            DemuxSession, DemuxSubtitle,
+        };
+        use plx_playback_contract::packet_sink::{
+            AccessUnit, ClockSample, OpenAnswer, PacketSink, ReleaseOutcome, ReleaseTail,
+            ReleaseTicket, SeekAnswer, SessionOpen, SinkEpoch, SinkEvent, StreamKind, Submit,
+            Timestamp, Verb,
+        };
+        use plx_playback_contract::subtitle::{DecodeKind, Manifest, RawCue, TrackInfo};
+        use std::sync::atomic::Ordering as AOrd;
+        use std::task::Poll;
+
+        static TEST_SHARED: PhysicalShared = PhysicalShared::new();
+
+        struct NotReadySink {
+            ready_calls: std::sync::atomic::AtomicUsize,
+        }
+        impl PacketSink for NotReadySink {
+            fn traits(&self) -> &plx_playback_contract::packet_sink::SinkTraits {
+                &crate::host_sink::HostPacketSink::TRAITS
+            }
+            fn open(&self, _mt: &MainThread, _s: &SessionOpen, _e: SinkEpoch) -> OpenAnswer {
+                OpenAnswer::Started
+            }
+            fn configure(&self, _mt: &MainThread, _s: &plx_playback_contract::packet_sink::StreamConfig) -> Verb { Verb::Ok }
+            fn submit(&self, _mt: &MainThread, _au: &AccessUnit<'_>) -> Submit { Submit::Accepted }
+            fn start(&self, _mt: &MainThread) -> Verb { Verb::Ok }
+            fn pause(&self, _mt: &MainThread) -> Verb { Verb::Ok }
+            fn resume(&self, _mt: &MainThread) -> Verb { Verb::Ok }
+            fn set_volume(&self, _mt: &MainThread, _p: u8) -> Verb { Verb::Ok }
+            fn set_rate(&self, _mt: &MainThread, _r: i32) -> Verb { Verb::Ok }
+            fn seek(&self, _mt: &MainThread, _t: Timestamp) -> SeekAnswer { SeekAnswer::Accepted }
+            fn end_of_stream(&self, _mt: &MainThread, _s: StreamKind) -> Verb { Verb::Ok }
+            fn place(&self, _mt: &MainThread, _s: plx_playback_contract::packet_sink::Size, _d: plx_playback_contract::packet_sink::Rect) -> Verb { Verb::Ok }
+            fn clock(&self) -> ClockSample { ClockSample::Unknown }
+            fn drain_events(&self, _mt: &MainThread, _out: &mut Vec<SinkEvent>) {}
+            fn release(&self, _t: ReleaseTicket) -> ReleaseOutcome { ReleaseOutcome::Released }
+            fn finish_release(&self, _mt: &MainThread) -> Poll<ReleaseTail> { Poll::Ready(ReleaseTail::Done) }
+            fn display_facts(&self) -> plx_playback_contract::feed::DisplayFacts {
+                plx_playback_contract::feed::DisplayFacts::NONE
+            }
+            fn ensure_demux_ready(&self) -> bool {
+                self.ready_calls.fetch_add(1, AOrd::AcqRel);
+                false
+            }
+        }
+
+        struct NoSubs;
+        impl DemuxSubtitle for NoSubs {
+            fn plan(&mut self, _: &[TrackInfo]) -> Vec<DecodeKind> { Vec::new() }
+            fn max_header_bytes(&self) -> usize { 0 }
+            fn begin_sources(&mut self, _: &str, _: Manifest) -> Option<u64> { None }
+            fn record_tracks(&self) {}
+            fn selected_track(&self) -> i32 { -1 }
+            fn bitmap_budget(&self) -> usize { 0 }
+            fn emit(&mut self, _: u64, _: RawCue) {}
+            fn seek(&mut self, _: u64) {}
+        }
+        struct RecordingMedia {
+            inner: Box<dyn DemuxSession>,
+            faults: Arc<std::sync::Mutex<Vec<DemuxFault>>>,
+        }
+        impl DemuxMedia for RecordingMedia {
+            fn publish(&mut self, effect: DemuxEffect) {
+                if let DemuxEffect::FailFault(f) = effect {
+                    self.faults.lock().unwrap().push(f);
+                }
+                self.inner.media().publish(effect);
+            }
+            fn record(&self, _line: &str) {}
+        }
+        struct RecordingSession(RecordingMedia);
+        impl DemuxSession for RecordingSession {
+            fn observer(&self) -> Arc<dyn DemuxObserver> { self.0.inner.observer() }
+            fn clock(&self) -> &dyn DemuxClock { self.0.inner.clock() }
+            fn clock_mut(&mut self) -> &mut dyn DemuxClock { self.0.inner.clock_mut() }
+            fn adaptive_ref(&self) -> &dyn DemuxAdaptive { self.0.inner.adaptive_ref() }
+            fn adaptive(&mut self) -> &mut dyn DemuxAdaptive { self.0.inner.adaptive() }
+            fn media(&mut self) -> &mut dyn DemuxMedia { &mut self.0 }
+            fn subtitle(&mut self) -> &mut dyn DemuxSubtitle { self.0.inner.subtitle() }
+        }
+
+        struct NoSideReader;
+        impl SideReaderPort for NoSideReader {
+            fn embedded_owner(&self) -> bool { false }
+            fn start_after_load_spawn(&mut self) {}
+            fn stop_before_demux_join(&mut self, _: &str) {}
+        }
+        struct NoSideJob;
+        impl plx_playback_contract::subtitle::SideReaderJobPort for NoSideJob {
+            fn read_once(
+                &self, _: &plx_playback_contract::subtitle::ReadCfg,
+                _: &std::sync::Arc<crate::side_reader::SideStop>,
+                _: &plx_playback_contract::subtitle::Anchor, _: &mut Option<i64>,
+                _: &dyn Fn(i64) -> i64, _: &dyn Fn() -> i64, _: &dyn Fn() -> (i64, i64),
+                _: &dyn Fn() -> plx_playback_contract::subtitle::CaptionRetention,
+                _: &dyn Fn(i64), _: &dyn Fn(i64),
+            ) -> crate::side_reader::RunEnd { crate::side_reader::RunEnd::Stopped }
+            fn desired_sub_idx(&self) -> i32 { -1 }
+            fn request_subtitle(&self, _: i32) {}
+            fn clear_bitmaps(&self) {}
+        }
+        static NO_SIDE_JOB: NoSideJob = NoSideJob;
+
+        fn test_transport() -> DemuxTransport {
+            struct NoRange;
+            impl plx_net::range_io::RangeFactory for NoRange {
+                fn reserve_open(
+                    &self,
+                ) -> Result<plx_net::range_io::OpenReservation, plx_net::range_io::OpenErr> {
+                    unreachable!("must not touch transport when ensure_demux_ready fails")
+                }
+                fn open_reserved(
+                    &self,
+                    _: &str,
+                    _: i64,
+                    _: plx_net::range_io::OpenReservation,
+                ) -> Result<Box<dyn plx_net::range_io::RangeReader>, plx_net::range_io::OpenErr> {
+                    unreachable!("must not touch transport when ensure_demux_ready fails")
+                }
+                fn open_reserved_on_origin(
+                    &self,
+                    _: &str,
+                    _: &plx_net::net::origin::Origin,
+                    _: plx_net::range_io::OpenReservation,
+                    _: Option<std::time::Instant>,
+                    _: &mut dyn plx_base::checkpoint::Checkpoint,
+                ) -> Result<Box<dyn plx_net::range_io::RangeReader>, plx_net::range_io::OpenErr> {
+                    unreachable!("must not touch transport when ensure_demux_ready fails")
+                }
+            }
+            fn no_gate(_: &plx_net::net::origin::Origin, _: &str, _: &[&str]) -> bool { false }
+            DemuxTransport::new(Arc::new(NoRange), no_gate)
+        }
+        fn test_clock() -> u64 { 0 }
+        fn no_latch(_: DemuxFault) -> u8 { 7 }
+        fn keep_names(n: plx_playback_contract::tracks::TrackNames) -> plx_playback_contract::tracks::TrackNames { n }
+
+        let _serial = plx_base::testlock::serial();
+        TEST_SHARED.reset_session();
+        let mt = unsafe { MainThread::assume() };
+        let sink = Arc::new(NotReadySink {
+            ready_calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        static HOOKS: FeedEngineHooks = FeedEngineHooks {
+            demux_transport: test_transport,
+            load_refusal_latch: 1,
+            receiver_lease_refused_latch: 2,
+            receiver_seam_unavailable_latch: 3,
+            side_reader_job: &NO_SIDE_JOB,
+            feed_clock_us: test_clock,
+        };
+        let mut feed = FeedResources::new(&TEST_SHARED, &HOOKS, sink.clone());
+        let transport = Transport::new();
+        let clock_start = ClockStartGuard::arm(&TEST_SHARED, false, false).expect("clock_start");
+        let native_start = NativeSessionStartGuard::arm(&TEST_SHARED).expect("native_start");
+        let attempt = plx_playback_contract::AttemptId::new(1, 1);
+        let faults = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let inner = crate::demux_clock::FeedDemuxSession::capture(
+            attempt,
+            native_start.epoch(),
+            crate::demux_clock::DemuxMediaHooks {
+                exit_latch: no_latch,
+                replace_track_names: keep_names,
+            },
+            |_| NoSubs,
+        );
+        let mut open = PhysicalOpen {
+            origin: plx_net::net::origin::Origin::parse("http://127.0.0.1:1/").expect("origin"),
+            path: "/library/parts/1/file.mkv".into(),
+            sink_open: SessionOpen {
+                start: Timestamp(0),
+                rate_permille: 1000,
+                video: None,
+                audio: None,
+                hints: OpenHints {
+                    app_id: "test".into(),
+                    with_fps: false,
+                    suppress_dv_node: false,
+                    start_paused: false,
+                    seek_preroll: false,
+                    no_audio: true,
+                    is_sample: false,
+                    force_direct_play: false,
+                    envelope_override: None,
+                    original_dv: Default::default(),
+                },
+            },
+            hls_abr: None,
+            auto_original: None,
+            original_dv: Default::default(),
+            session: Some(Box::new(RecordingSession(RecordingMedia {
+                inner,
+                faults: faults.clone(),
+            }))),
+        };
+        let _ = &mut open;
+        let prepared = NativePrepared {
+            open: Some(open),
+            sample: None,
+            stream: true,
+            clock_start,
+            native_start,
+            user_held: false,
+            side_reader: Box::new(NoSideReader),
+            dv_landing: plx_playback_contract::feed::DvLandingPlan::INERT,
+            no_audio: true,
+            packet_sink: sink.clone(),
+        };
+        assert!(launch_native_open(&mut feed, &mt, &transport, attempt, prepared, &HOOKS).is_ok());
+        let mut eng = feed.take().expect("engine installed");
+        let thread = eng.stream_th.take().expect("demux thread spawned");
+        plx_base::task::join("demux", thread);
+
+        assert_eq!(sink.ready_calls.load(AOrd::Acquire), 1);
+        assert_eq!(*faults.lock().unwrap(), vec![DemuxFault::NoAccessUnits]);
+        let aqv = eng.aq_video.as_mut().expect("video queue");
+        let aqa = eng.aq_audio.as_mut().expect("audio queue");
+        assert!(crate::aq::aq_producer_done(&mut **aqv));
+        assert!(crate::aq::aq_producer_done(&mut **aqa));
+        let mut v_eof = 0;
+        assert!(crate::aq::aq_pop(&mut **aqv, &mut v_eof).is_null());
+        assert_eq!(v_eof, 0, "failed readiness must stop video queue without clean EOF");
+        let mut a_eof = 0;
+        assert!(crate::aq::aq_pop(&mut **aqa, &mut a_eof).is_null());
+        assert_eq!(a_eof, 0, "failed readiness must stop audio queue without clean EOF");
+        drain_aq(&mut eng);
+        crate::aq::aq_destroy(&mut **eng.aq_video.as_mut().unwrap());
+        crate::aq::aq_destroy(&mut **eng.aq_audio.as_mut().unwrap());
         TEST_SHARED.reset_session();
     }
 }

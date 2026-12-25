@@ -505,7 +505,7 @@ impl Store {
     }
 
     /// One packet of an authored track. It joins the track's log, and the selected track's `Source` follows
-    /// at once: the frame thread builds one (chunk pointers only) no oftener than a track is picked or reopened.
+    /// at once: the frame thread builds one (chunk pointers only) only after a pick, a seek or a reopen.
     fn push(&mut self, generation: u64, track: i32, event: Event, floor_ms: i64) {
         if generation != self.generation
             || event.payload.len() > MAX_PACKET_BYTES

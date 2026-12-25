@@ -247,7 +247,7 @@
   "settings.audio.prefer_forced.short": "강제 자막 우선",
   "settings.audio.group_profile": "이 프로필",
   "settings.audio.automatic_forced": "오디오에 맞춘 강제 자막",
-  "settings.audio.automatic_forced.copy": "재생 중인 오디오 언어와 일치하는 내장 강제 자막을 사용합니다. 없으면 자막을 표시하지 않습니다(전체 자막은 사용 안 함). 이 TV에만 적용되며 Plex 계정은 바뀌지 않습니다. 플레이어나 재생 전에 고른 자막, 시리즈별로 기억된 선택, 선택한 외부 자막이 우선합니다.",
+  "settings.audio.automatic_forced.copy": "재생 중인 오디오 언어와 일치하는 강제 자막을 사용합니다. 없으면 자막을 표시하지 않습니다(전체 자막은 사용 안 함). 이 TV에만 적용되며 Plex 계정은 바뀌지 않습니다. 플레이어나 재생 전에 고른 자막, 시리즈별로 기억된 선택, 선택한 외부 자막이 우선합니다.",
   "settings.audio.local_override_detail": "여기서는 사용 안 함",
   "settings.audio.local_override_focus": "이 값은 다른 앱을 위해 계속 Plex와 동기화됩니다. 이 TV에서는 ‘오디오에 맞춘 강제 자막’이 Plex의 자동 설정보다 우선합니다.",
   "settings.audio.only_forced": "강제 자막만",

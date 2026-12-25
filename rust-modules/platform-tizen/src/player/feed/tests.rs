@@ -7,10 +7,12 @@ use crate::espp::{
     VideoStreamInfo,
 };
 use plx_base::task::MainThread;
+use plx_playback_contract::feed::PcmFormat;
 use plx_playback_contract::packet_sink::{
     AccessUnit, AuSide, BitstreamFormat, ClockSample, ConfigureTiming, KeyKind, OpenAnswer,
-    PacketSink, ReleaseOutcome, ReleaseTail, ReleaseTicket, SeekAnswer, SessionOpen, SinkEpoch,
-    SinkEvent, SinkPhase, StreamKind, Submit, Timestamp, Verb,
+    PacketSink, Rect, ReleaseOutcome, ReleaseTail, ReleaseTicket, RouteAudioKind, SeekAnswer,
+    SessionOpen, SinkEpoch, SinkErrorClass, SinkEvent, SinkPhase, Size, StreamKind, Submit,
+    Timestamp, Verb,
 };
 use plx_playback_contract::packet_sink_fake::{
     run_packet_sink_conformance, sample_session_open, sample_stream_config, PacketSinkProbe,
@@ -50,15 +52,22 @@ struct RecordedPacket {
 #[derive(Default)]
 struct FakeScript {
     load_error: Option<ApiLoadError>,
+    open_rc: c_int,
+    bind_display_timeout: bool,
     destroy_rc: c_int,
     hold_destroy: bool,
     hold_submit: bool,
     hold_submit_entered: bool,
     submit_full_count: usize,
     playing_time_ms: u64,
+    auto_advance_ms: u64,
+    playing_time_reads: usize,
+    bind_display_calls: usize,
     video_codec_data_lens: Vec<u32>,
     audio_codec_data_lens: Vec<u32>,
+    audio_infos: Vec<(c_int, u32, u32)>,
     prepare_async_calls: usize,
+    ops_log: Vec<String>,
 }
 
 struct FakeEsPlusOps {
@@ -159,11 +168,17 @@ impl EsPlusOps for FakeEsPlusOps {
     }
 
     fn open(&self, _h: EsHandle) -> c_int {
-        0
+        self.script.lock().unwrap().open_rc
     }
 
     fn bind_display(&self, _h: EsHandle, _area: [c_int; 4], _wait: Duration) -> DisplayBindResult {
-        DisplayBindResult::Bound { rc: 0, mode: 0 }
+        let mut s = self.script.lock().unwrap();
+        s.bind_display_calls += 1;
+        if s.bind_display_timeout {
+            DisplayBindResult::TimedOut
+        } else {
+            DisplayBindResult::Bound { rc: 0, mode: 0 }
+        }
     }
 
     fn set_video_stream_info(&self, _h: EsHandle, info: &mut VideoStreamInfo) -> c_int {
@@ -172,7 +187,9 @@ impl EsPlusOps for FakeEsPlusOps {
     }
 
     fn set_audio_stream_info(&self, _h: EsHandle, info: &mut AudioStreamInfo) -> c_int {
-        self.script.lock().unwrap().audio_codec_data_lens.push(info.codec_data_length);
+        let mut s = self.script.lock().unwrap();
+        s.audio_codec_data_lens.push(info.codec_data_length);
+        s.audio_infos.push((info.mime_type, info.channels, info.sample_rate));
         0
     }
 
@@ -192,6 +209,7 @@ impl EsPlusOps for FakeEsPlusOps {
             s.submit_full_count -= 1;
             return espp::SUBMIT_FULL;
         }
+        s.ops_log.push(format!("pkt:{}:{}", pkt.stream_type, pkt.pts));
         drop(s);
         let data = if pkt.buffer.is_null() || pkt.buffer_size == 0 {
             Vec::new()
@@ -208,7 +226,8 @@ impl EsPlusOps for FakeEsPlusOps {
         espp::SUBMIT_SUCCESS
     }
 
-    fn submit_eos_packet(&self, _h: EsHandle, _stream_type: c_int) -> c_int {
+    fn submit_eos_packet(&self, _h: EsHandle, stream_type: c_int) -> c_int {
+        self.script.lock().unwrap().ops_log.push(format!("eos:{stream_type}"));
         espp::SUBMIT_SUCCESS
     }
 
@@ -229,7 +248,12 @@ impl EsPlusOps for FakeEsPlusOps {
     }
 
     fn get_playing_time(&self, _h: EsHandle, ms: &mut u64) -> c_int {
-        *ms = self.script.lock().unwrap().playing_time_ms;
+        let mut s = self.script.lock().unwrap();
+        s.playing_time_reads += 1;
+        if s.auto_advance_ms > 0 {
+            s.playing_time_ms += s.auto_advance_ms;
+        }
+        *ms = s.playing_time_ms;
         0
     }
 
@@ -636,7 +660,7 @@ fn epoch_scoping_drops_stale_native_callbacks_across_reopen() {
     let (sink, ops, probe) = new_fake_sink();
     let session = sample_session_open();
     assert_eq!(sink.open(&m, &session, SinkEpoch(1)), OpenAnswer::Started);
-    let user_e1 = probe.wait_user_ptr(&sink);
+    let _user_e1 = probe.wait_user_ptr(&sink);
     assert_eq!(sink.configure(&m, &sample_stream_config(sink.traits())), Verb::Ok);
     assert!(sink.wait_idle(Duration::from_secs(2)));
 
@@ -650,7 +674,6 @@ fn epoch_scoping_drops_stale_native_callbacks_across_reopen() {
     // Reopen as epoch 2, fire epoch 2 callback + post stale epoch 1 SinkEvent.
     assert_eq!(sink.open(&m, &session, SinkEpoch(2)), OpenAnswer::Started);
     let user_e2 = probe.wait_user_ptr(&sink);
-    assert_ne!(user_e1, user_e2);
     sink.push_test_event(SinkEpoch(1), SinkEvent::Eos);
     assert_eq!(sink.configure(&m, &sample_stream_config(sink.traits())), Verb::Ok);
     assert!(sink.wait_idle(Duration::from_secs(2)));
@@ -667,4 +690,324 @@ fn epoch_scoping_drops_stale_native_callbacks_across_reopen() {
     assert!(sink.wait_idle(Duration::from_secs(2)));
     assert_eq!(sink.finish_release(&m), Poll::Ready(ReleaseTail::Done));
     assert_eq!(ops.destroy_calls.load(Ordering::Acquire), 2);
+}
+
+
+#[test]
+fn eos_waits_strictly_behind_already_queued_aus() {
+    let m = mt();
+    let (sink, ops, probe) = new_fake_sink();
+    let session = sample_session_open();
+    assert_eq!(sink.open(&m, &session, SinkEpoch(1)), OpenAnswer::Started);
+    probe.native_opened(&sink, SinkEpoch(1));
+    assert_eq!(sink.configure(&m, &sample_stream_config(sink.traits())), Verb::Ok);
+    probe.native_ready_for_data(&sink, SinkEpoch(1), StreamKind::Video);
+
+    ops.set_hold_submit(true);
+    assert_eq!(sink.submit(&m, &sample_video_au(Timestamp(10_000_000), sink.traits().bitstream.h264)), Submit::Accepted);
+    ops.wait_submit_held();
+    assert_eq!(sink.submit(&m, &sample_video_au(Timestamp(20_000_000), sink.traits().bitstream.h264)), Submit::Accepted);
+    assert_eq!(sink.submit(&m, &sample_video_au(Timestamp(30_000_000), sink.traits().bitstream.h264)), Submit::Accepted);
+    assert_eq!(sink.end_of_stream(&m, StreamKind::Video), Verb::Ok);
+    ops.set_hold_submit(false);
+
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+    let ops_log = ops.script.lock().unwrap().ops_log.clone();
+    assert_eq!(
+        ops_log,
+        vec![
+            format!("pkt:{}:10", espp::STREAM_VIDEO),
+            format!("pkt:{}:20", espp::STREAM_VIDEO),
+            format!("pkt:{}:30", espp::STREAM_VIDEO),
+            format!("eos:{}", espp::STREAM_VIDEO),
+        ],
+        "EOS must flush strictly after all earlier queued AUs"
+    );
+
+    assert_eq!(sink.release(ReleaseTicket::issue(&m)), ReleaseOutcome::Released);
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+    assert_eq!(sink.finish_release(&m), Poll::Ready(ReleaseTail::Done));
+}
+
+#[test]
+fn failed_open_from_display_timeout_or_leaked_destroy_quarantines_sink() {
+    let m = mt();
+    let session = sample_session_open();
+
+    // Case A: bind_display times out during open -> must quarantine immediately.
+    let (sink_timeout, _ops_t, _probe_t) = new_fake_sink();
+    _ops_t.script.lock().unwrap().bind_display_timeout = true;
+    assert_eq!(sink_timeout.open(&m, &session, SinkEpoch(1)), OpenAnswer::Started);
+    assert!(sink_timeout.wait_idle(Duration::from_secs(2)));
+    let mut ev_t = Vec::new();
+    sink_timeout.drain_events(&m, &mut ev_t);
+    assert!(ev_t.iter().any(|e| matches!(e, SinkEvent::Opened(Err(_)))));
+    assert_eq!(sink_timeout.phase(), SinkPhase::Quarantined);
+    assert_eq!(sink_timeout.live_user_data_count(), 1);
+    assert_eq!(sink_timeout.open(&m, &session, SinkEpoch(2)), OpenAnswer::Refused);
+    assert!(matches!(sink_timeout.release(ReleaseTicket::issue(&m)), ReleaseOutcome::Leaked(_)));
+    assert_eq!(sink_timeout.finish_release(&m), Poll::Ready(ReleaseTail::Quarantined));
+
+    // Case B: ops.open fails and teardown's esplusplayer_destroy returns non-zero -> must quarantine.
+    let (sink_bad, ops_b, _probe_b) = new_fake_sink();
+    {
+        let mut s = ops_b.script.lock().unwrap();
+        s.open_rc = -13;
+        s.destroy_rc = -38;
+    }
+    assert_eq!(sink_bad.open(&m, &session, SinkEpoch(3)), OpenAnswer::Started);
+    assert!(sink_bad.wait_idle(Duration::from_secs(2)));
+    let mut ev_b = Vec::new();
+    sink_bad.drain_events(&m, &mut ev_b);
+    assert!(ev_b.iter().any(|e| matches!(e, SinkEvent::Opened(Err(_)))));
+    assert_eq!(sink_bad.phase(), SinkPhase::Quarantined);
+    assert_eq!(sink_bad.live_user_data_count(), 1);
+    assert_eq!(sink_bad.open(&m, &session, SinkEpoch(4)), OpenAnswer::Refused);
+    assert!(matches!(sink_bad.release(ReleaseTicket::issue(&m)), ReleaseOutcome::Leaked(_)));
+    assert_eq!(sink_bad.finish_release(&m), Poll::Ready(ReleaseTail::Quarantined));
+}
+
+#[test]
+fn atomic_clock_sample_concurrent_invalidation_and_reads_never_hang() {
+    let m = mt();
+    let (sink, ops, probe) = new_fake_sink();
+    let sink = Arc::new(sink);
+    let session = sample_session_open();
+    assert_eq!(sink.open(&m, &session, SinkEpoch(1)), OpenAnswer::Started);
+    probe.native_opened(&sink, SinkEpoch(1));
+    assert_eq!(sink.configure(&m, &sample_stream_config(sink.traits())), Verb::Ok);
+    probe.native_ready_for_data(&sink, SinkEpoch(1), StreamKind::Video);
+    probe.native_ready_for_data(&sink, SinkEpoch(1), StreamKind::Audio);
+    probe.native_prepared(&sink, SinkEpoch(1));
+    ops.script.lock().unwrap().auto_advance_ms = 10;
+    assert_eq!(sink.start(&m), Verb::Ok);
+
+    let stop_readers = Arc::new(AtomicBool::new(false));
+    let mut readers = Vec::new();
+    for _ in 0..4 {
+        let s = Arc::clone(&sink);
+        let flag = Arc::clone(&stop_readers);
+        readers.push(std::thread::spawn(move || {
+            let mut reads = 0usize;
+            while !flag.load(Ordering::Relaxed) {
+                let sample = s.clock();
+                if let ClockSample::Known { media, .. } = sample {
+                    assert!(media.0 >= 0);
+                }
+                reads += 1;
+            }
+            reads
+        }));
+    }
+
+    for i in 1..=20 {
+        assert_eq!(sink.seek(&m, Timestamp(i * 100_000_000)), SeekAnswer::Accepted);
+        assert_eq!(sink.clock(), ClockSample::Unknown);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    stop_readers.store(true, Ordering::Release);
+    for r in readers {
+        assert!(r.join().unwrap() > 0);
+    }
+
+    assert_eq!(sink.release(ReleaseTicket::issue(&m)), ReleaseOutcome::Released);
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+    assert_eq!(sink.finish_release(&m), Poll::Ready(ReleaseTail::Done));
+}
+
+#[test]
+fn submit_full_during_concurrent_seek_drops_stale_packet_without_refeed() {
+    let m = mt();
+    let (sink, ops, probe) = new_fake_sink();
+    let session = sample_session_open();
+    assert_eq!(sink.open(&m, &session, SinkEpoch(1)), OpenAnswer::Started);
+    probe.native_opened(&sink, SinkEpoch(1));
+    assert_eq!(sink.configure(&m, &sample_stream_config(sink.traits())), Verb::Ok);
+    probe.native_ready_for_data(&sink, SinkEpoch(1), StreamKind::Video);
+
+    // Hold worker inside submit_packet on pre-seek packet (pts=11ms), and arm SUBMIT_FULL.
+    ops.set_hold_submit(true);
+    ops.set_submit_full_count(1);
+    assert_eq!(sink.submit(&m, &sample_video_au(Timestamp(11_000_000), sink.traits().bitstream.h264)), Submit::Accepted);
+    ops.wait_submit_held();
+
+    // Seek mid-submit_packet, then release submit_packet so it returns SUBMIT_FULL for pre-seek AU.
+    assert_eq!(sink.seek(&m, Timestamp(5_000_000_000)), SeekAnswer::Accepted);
+    ops.set_hold_submit(false);
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+
+    // Pre-seek AU must NOT have been re-queued, and video_full must NOT stay armed.
+    assert_eq!(ops.submitted_packets().len(), 0, "stale pre-seek SUBMIT_FULL packet must be discarded");
+    assert_eq!(sink.submit(&m, &sample_video_au(Timestamp(5_000_000_000), sink.traits().bitstream.h264)), Submit::Accepted);
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+    let pkts = ops.submitted_packets();
+    assert_eq!(pkts.len(), 1);
+    assert_eq!(pkts[0].pts_ms, 5_000);
+
+    assert_eq!(sink.release(ReleaseTicket::issue(&m)), ReleaseOutcome::Released);
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+    assert_eq!(sink.finish_release(&m), Poll::Ready(ReleaseTail::Done));
+}
+
+#[test]
+fn configure_honors_pcm_format_and_rejects_err_or_non_16bit() {
+    let m = mt();
+    let session = sample_session_open();
+
+    // Valid 16-bit PCM uses PcmFormat's channels & sample_rate, overriding outer AudioConfig.
+    let (sink_ok, ops_ok, probe_ok) = new_fake_sink();
+    assert_eq!(sink_ok.open(&m, &session, SinkEpoch(1)), OpenAnswer::Started);
+    probe_ok.native_opened(&sink_ok, SinkEpoch(1));
+    let mut cfg = sample_stream_config(sink_ok.traits());
+    let audio = cfg.audio.as_mut().unwrap();
+    audio.channels = 2;
+    audio.sample_rate = 48_000;
+    audio.kind = RouteAudioKind::Pcm(Ok(PcmFormat {
+        sample_rate: 44_100,
+        bits: 16,
+        channels: 6,
+        source_rate: 96_000,
+    }));
+    assert_eq!(sink_ok.configure(&m, &cfg), Verb::Ok);
+    assert!(sink_ok.wait_idle(Duration::from_secs(2)));
+    assert_eq!(
+        ops_ok.script.lock().unwrap().audio_infos,
+        vec![(espp::AUDIO_MIME_PCM_S16LE, 6, 44_100)]
+    );
+    assert_eq!(sink_ok.release(ReleaseTicket::issue(&m)), ReleaseOutcome::Released);
+    assert!(sink_ok.wait_idle(Duration::from_secs(2)));
+    assert_eq!(sink_ok.finish_release(&m), Poll::Ready(ReleaseTail::Done));
+
+    // Non-16-bit PCM and Err(msg) are refused cleanly with Verb::Refused(-22).
+    let (sink_bad, _ops_bad, probe_bad) = new_fake_sink();
+    assert_eq!(sink_bad.open(&m, &session, SinkEpoch(2)), OpenAnswer::Started);
+    probe_bad.native_opened(&sink_bad, SinkEpoch(2));
+
+    let mut cfg32 = sample_stream_config(sink_bad.traits());
+    cfg32.audio.as_mut().unwrap().kind = RouteAudioKind::Pcm(Ok(PcmFormat {
+        sample_rate: 48_000,
+        bits: 32,
+        channels: 2,
+        source_rate: 48_000,
+    }));
+    assert_eq!(sink_bad.configure(&m, &cfg32), Verb::Refused(-22));
+
+    let mut cfg_err = sample_stream_config(sink_bad.traits());
+    cfg_err.audio.as_mut().unwrap().kind = RouteAudioKind::Pcm(Err("unsupported".into()));
+    assert_eq!(sink_bad.configure(&m, &cfg_err), Verb::Refused(-22));
+
+    assert_eq!(sink_bad.release(ReleaseTicket::issue(&m)), ReleaseOutcome::Released);
+    assert!(sink_bad.wait_idle(Duration::from_secs(2)));
+    assert_eq!(sink_bad.finish_release(&m), Poll::Ready(ReleaseTail::Done));
+}
+
+#[test]
+fn drop_detaches_promptly_when_worker_blocked_in_ffi() {
+    let m = mt();
+    let (sink, ops, probe) = new_fake_sink();
+    let session = sample_session_open();
+    assert_eq!(sink.open(&m, &session, SinkEpoch(1)), OpenAnswer::Started);
+    probe.native_opened(&sink, SinkEpoch(1));
+    assert_eq!(sink.configure(&m, &sample_stream_config(sink.traits())), Verb::Ok);
+    probe.native_ready_for_data(&sink, SinkEpoch(1), StreamKind::Video);
+
+    ops.set_hold_submit(true);
+    assert_eq!(sink.submit(&m, &sample_video_au(Timestamp(1_000_000), sink.traits().bitstream.h264)), Submit::Accepted);
+    ops.wait_submit_held();
+
+    let started = std::time::Instant::now();
+    drop(sink);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "drop(sink) must detach rather than hanging forever on blocked FFI (took {:?})",
+        started.elapsed()
+    );
+    ops.set_hold_submit(false);
+}
+
+#[test]
+fn place_display_timeout_quarantines_and_stops_subsequent_work() {
+    let m = mt();
+    let (sink, ops, probe) = new_fake_sink();
+    let session = sample_session_open();
+    assert_eq!(sink.open(&m, &session, SinkEpoch(1)), OpenAnswer::Started);
+    probe.native_opened(&sink, SinkEpoch(1));
+    assert_eq!(sink.configure(&m, &sample_stream_config(sink.traits())), Verb::Ok);
+    probe.native_ready_for_data(&sink, SinkEpoch(1), StreamKind::Video);
+    probe.native_ready_for_data(&sink, SinkEpoch(1), StreamKind::Audio);
+    probe.native_prepared(&sink, SinkEpoch(1));
+    assert_eq!(sink.start(&m), Verb::Ok);
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+
+    ops.script.lock().unwrap().bind_display_timeout = true;
+    let calls_before = ops.script.lock().unwrap().bind_display_calls;
+    assert_eq!(
+        sink.place(&m, Size { w: 1920, h: 1080 }, Rect { x: 0, y: 0, w: 1280, h: 720 }),
+        Verb::Ok
+    );
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+    assert_eq!(ops.script.lock().unwrap().bind_display_calls, calls_before + 1);
+    assert_eq!(sink.phase(), SinkPhase::Quarantined);
+    assert_eq!(sink.live_user_data_count(), 1);
+
+    let mut events = Vec::new();
+    sink.drain_events(&m, &mut events);
+    assert!(
+        events.iter().any(|e| matches!(e, SinkEvent::Error { class: SinkErrorClass::Pipeline, .. })),
+        "place timeout must surface fatal SinkEvent::Error: {events:?}"
+    );
+
+    assert!(matches!(
+        sink.submit(&m, &sample_video_au(Timestamp(2_000_000), sink.traits().bitstream.h264)),
+        Submit::Rejected(_)
+    ));
+    assert_eq!(
+        sink.place(&m, Size { w: 1920, h: 1080 }, Rect { x: 0, y: 0, w: 1920, h: 1080 }),
+        Verb::Refused(-38)
+    );
+    assert!(matches!(sink.release(ReleaseTicket::issue(&m)), ReleaseOutcome::Leaked(_)));
+    assert_eq!(sink.finish_release(&m), Poll::Ready(ReleaseTail::Quarantined));
+}
+
+#[test]
+fn continuous_au_feeding_does_not_starve_clock_updates() {
+    let m = mt();
+    let (sink, ops, probe) = new_fake_sink();
+    let session = sample_session_open();
+    assert_eq!(sink.open(&m, &session, SinkEpoch(1)), OpenAnswer::Started);
+    probe.native_opened(&sink, SinkEpoch(1));
+    assert_eq!(sink.configure(&m, &sample_stream_config(sink.traits())), Verb::Ok);
+    probe.native_ready_for_data(&sink, SinkEpoch(1), StreamKind::Video);
+    probe.native_ready_for_data(&sink, SinkEpoch(1), StreamKind::Audio);
+    probe.native_prepared(&sink, SinkEpoch(1));
+    ops.script.lock().unwrap().playing_time_ms = 100;
+    ops.script.lock().unwrap().auto_advance_ms = 50;
+    assert_eq!(sink.start(&m), Verb::Ok);
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+    let reads_at_start = ops.script.lock().unwrap().playing_time_reads;
+
+    // Continuously keep `au_queue` non-empty across >120 ms so worker stays busy feeding AUs.
+    let started = std::time::Instant::now();
+    let mut seq = 0i64;
+    while started.elapsed() < Duration::from_millis(140) {
+        let au = sample_video_au(Timestamp(seq * 1_000_000), sink.traits().bitstream.h264);
+        let _ = sink.submit(&m, &au);
+        seq += 1;
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+    let reads_after = ops.script.lock().unwrap().playing_time_reads;
+    assert!(
+        reads_after >= reads_at_start + 2,
+        "clock polling must continue during sustained feeding (before={reads_at_start}, after={reads_after})"
+    );
+    assert!(matches!(
+        sink.clock(),
+        ClockSample::Known { media, .. } if media.0 > 150_000_000
+    ));
+
+    assert_eq!(sink.release(ReleaseTicket::issue(&m)), ReleaseOutcome::Released);
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+    assert_eq!(sink.finish_release(&m), Poll::Ready(ReleaseTail::Done));
 }

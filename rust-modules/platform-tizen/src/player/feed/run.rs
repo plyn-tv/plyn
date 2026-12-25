@@ -23,9 +23,9 @@ use plx_base::task::{self, MainThread};
 use plx_playback_contract::packet_sink::{
     AccessUnit, AuSide, BitstreamFormat, BitstreamPrefs, ClockKind, ClockSample, ConfigureTiming,
     DisplayFacts, DisplayKind, OpenAnswer, PacketSink, PictureSignal, PrerollStyle, RateSupport,
-    Rect, ReleaseOutcome, ReleaseTail, ReleaseTicket, RouteAudioKind, SeekAnswer, SeekStyle,
-    SessionOpen, SinkEpoch, SinkErrorClass, SinkEvent, SinkPhase, SinkTraits, Size, StreamConfig,
-    StreamKind, Submit, Timestamp, TrackSwitch, Verb,
+    Rect, ReleaseOutcome, ReleaseStyle, ReleaseTail, ReleaseTicket, RouteAudioKind, SeekAnswer,
+    SeekStyle, SessionOpen, SinkEpoch, SinkErrorClass, SinkEvent, SinkPhase, SinkTraits, Size,
+    StreamConfig, StreamKind, Submit, Timestamp, TrackSwitch, Verb,
 };
 use plx_playback_contract::video::ContainerHdr;
 use std::collections::VecDeque;
@@ -42,6 +42,7 @@ pub const MAX_QUEUED_AUS: usize = 64;
 const CLOCK_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const BACKPRESSURE_RETRY_WAIT: Duration = Duration::from_millis(5);
 const IDLE_WORKER_WAIT: Duration = Duration::from_millis(250);
+const DROP_JOIN_WAIT: Duration = Duration::from_millis(250);
 const CLOCK_UNKNOWN_NS: i64 = i64::MIN;
 
 pub const ESPLUS_TRAITS: SinkTraits = SinkTraits {
@@ -64,11 +65,14 @@ pub const ESPLUS_TRAITS: SinkTraits = SinkTraits {
     track_switch: TrackSwitch::Reopen,
 };
 
-use plx_playback_contract::packet_sink::ReleaseStyle;
-
+/// Single-writer seqlock for `ClockSample` paired with a wait-free atomic `invalidation_gen`
+/// bumped by main-thread control transitions (`open`/`seek`/`release`) so `seq` parity is owned
+/// strictly by the worker thread and concurrent `clock()` readers never spin on torn writes.
 struct AtomicClockSample {
     origin: Instant,
+    invalidation_gen: AtomicU64,
     seq: AtomicU64,
+    sample_gen: AtomicU64,
     media_ns: AtomicI64,
     at_ns: AtomicU64,
 }
@@ -77,26 +81,34 @@ impl AtomicClockSample {
     fn new() -> Self {
         Self {
             origin: Instant::now(),
+            invalidation_gen: AtomicU64::new(0),
             seq: AtomicU64::new(0),
+            sample_gen: AtomicU64::new(0),
             media_ns: AtomicI64::new(CLOCK_UNKNOWN_NS),
             at_ns: AtomicU64::new(0),
         }
     }
 
-    fn store_unknown(&self) {
-        let s = self.seq.load(Ordering::Relaxed);
-        self.seq.store(s.wrapping_add(1), Ordering::Relaxed);
-        std::sync::atomic::fence(Ordering::Release);
-        self.media_ns.store(CLOCK_UNKNOWN_NS, Ordering::Relaxed);
-        self.seq.store(s.wrapping_add(2), Ordering::Release);
+    /// Wait-free invalidation safe from any thread without touching `seq`.
+    fn invalidate(&self) {
+        self.invalidation_gen.fetch_add(1, Ordering::AcqRel);
     }
 
-    fn store_known(&self, media: Timestamp, at: Instant) {
+    fn current_gen(&self) -> u64 {
+        self.invalidation_gen.load(Ordering::Acquire)
+    }
+
+    /// Strictly single-writer (called only from `esplus-worker`).
+    fn store_known(&self, expected_gen: u64, media: Timestamp, at: Instant) {
+        if self.invalidation_gen.load(Ordering::Acquire) != expected_gen {
+            return;
+        }
         let ns = if media.0 == CLOCK_UNKNOWN_NS { CLOCK_UNKNOWN_NS + 1 } else { media.0 };
         let elapsed = at.saturating_duration_since(self.origin).as_nanos().min(u64::MAX as u128) as u64;
         let s = self.seq.load(Ordering::Relaxed);
         self.seq.store(s.wrapping_add(1), Ordering::Relaxed);
         std::sync::atomic::fence(Ordering::Release);
+        self.sample_gen.store(expected_gen, Ordering::Relaxed);
         self.media_ns.store(ns, Ordering::Relaxed);
         self.at_ns.store(elapsed, Ordering::Relaxed);
         self.seq.store(s.wrapping_add(2), Ordering::Release);
@@ -104,17 +116,20 @@ impl AtomicClockSample {
 
     fn load(&self) -> ClockSample {
         loop {
+            let want_gen = self.invalidation_gen.load(Ordering::Acquire);
             let s1 = self.seq.load(Ordering::Acquire);
             if s1 & 1 != 0 {
                 std::hint::spin_loop();
                 continue;
             }
+            let sample_gen = self.sample_gen.load(Ordering::Relaxed);
             let media_ns = self.media_ns.load(Ordering::Relaxed);
             let at_ns = self.at_ns.load(Ordering::Relaxed);
             std::sync::atomic::fence(Ordering::Acquire);
             let s2 = self.seq.load(Ordering::Relaxed);
             if s1 == s2 {
-                if media_ns == CLOCK_UNKNOWN_NS {
+                let now_gen = self.invalidation_gen.load(Ordering::Acquire);
+                if sample_gen != want_gen || now_gen != want_gen || media_ns == CLOCK_UNKNOWN_NS {
                     return ClockSample::Unknown;
                 }
                 return ClockSample::Known {
@@ -134,8 +149,6 @@ struct PreparedVideo {
     height: u32,
     fps_num: u32,
     fps_den: u32,
-    bit_depth: u8,
-    color: Option<ContainerHdr>,
 }
 
 struct PreparedAudio {
@@ -159,6 +172,7 @@ enum QueuedSide {
 
 struct QueuedAu {
     epoch: SinkEpoch,
+    seek_gen: u64,
     stream: StreamKind,
     data: Vec<u8>,
     pts_ms: u64,
@@ -173,7 +187,6 @@ enum WorkerCmd {
     Pause { epoch: SinkEpoch },
     Resume { epoch: SinkEpoch },
     Seek { epoch: SinkEpoch, target_ms: u64 },
-    Eos { epoch: SinkEpoch, stream: StreamKind },
     Place { epoch: SinkEpoch, area: [c_int; 4] },
     Teardown { epoch: SinkEpoch },
 }
@@ -181,9 +194,12 @@ enum WorkerCmd {
 struct SinkCore {
     machine: EsPlusMachine,
     live_drain_epoch: Option<SinkEpoch>,
+    seek_gen: u64,
     cmds: VecDeque<WorkerCmd>,
     callbacks: VecDeque<(SinkEpoch, EsCallback)>,
     au_queue: VecDeque<QueuedAu>,
+    pending_video_eos: Option<(SinkEpoch, u64)>,
+    pending_audio_eos: Option<(SinkEpoch, u64)>,
     events: VecDeque<(SinkEpoch, SinkEvent)>,
     video_full: bool,
     audio_full: bool,
@@ -200,9 +216,12 @@ impl SinkCore {
         Self {
             machine: EsPlusMachine::new(),
             live_drain_epoch: None,
+            seek_gen: 0,
             cmds: VecDeque::new(),
             callbacks: VecDeque::new(),
             au_queue: VecDeque::new(),
+            pending_video_eos: None,
+            pending_audio_eos: None,
             events: VecDeque::new(),
             video_full: false,
             audio_full: false,
@@ -228,6 +247,12 @@ impl SinkCore {
             StreamKind::Video => self.video_full = full,
             StreamKind::Audio => self.audio_full = full,
         }
+    }
+
+    fn has_queued_stream_au(&self, epoch: SinkEpoch, seek_gen: u64, stream: StreamKind) -> bool {
+        self.au_queue
+            .iter()
+            .any(|au| au.epoch == epoch && au.seek_gen == seek_gen && au.stream == stream)
     }
 
     fn push_emitted(&mut self, epoch: SinkEpoch, kind: EmittedSinkEvent) {
@@ -270,7 +295,7 @@ impl SinkShared {
             }
         }
         if reset_clock {
-            self.clock.store_unknown();
+            self.clock.invalidate();
         }
         self.wake.notify_all();
     }
@@ -321,14 +346,12 @@ struct WorkerPlayer {
 struct WorkerState {
     api_first_frame: Option<bool>,
     player: Option<WorkerPlayer>,
+    sticky_leak: bool,
     next_clock_poll: Instant,
     backpressure_until: Option<Instant>,
 }
 
-fn teardown_player(
-    ops: &dyn EsPlusOps,
-    player_opt: &mut Option<WorkerPlayer>,
-) -> TeardownOutcome {
+fn teardown_player(ops: &dyn EsPlusOps, player_opt: &mut Option<WorkerPlayer>) -> TeardownOutcome {
     let Some(mut player) = player_opt.take() else {
         return TeardownOutcome::Clean;
     };
@@ -439,7 +462,12 @@ fn run_worker_cmd(
                 {
                     let mut core = shared.core.lock().unwrap_or_else(|e| e.into_inner());
                     core.machine.step_into(
-                        EsPlusEvent::OpenCompleted { epoch, bound: false, rc: -12 },
+                        EsPlusEvent::OpenCompleted {
+                            epoch,
+                            bound: false,
+                            rc: -12,
+                            leaked: false,
+                        },
                         &mut fx,
                     );
                 }
@@ -454,12 +482,20 @@ fn run_worker_cmd(
 
             if let Err((step, rc)) = ops.register_callbacks(handle, user_ptr, first_frame) {
                 log(&format!("esplus: {step} failed: {rc} ({})", espp::error_name(rc)));
-                let _ = teardown_player(ops, &mut w.player);
+                let leaked = teardown_player(ops, &mut w.player) == TeardownOutcome::Leaked;
+                if leaked {
+                    w.sticky_leak = true;
+                }
                 let mut fx = Vec::new();
                 {
                     let mut core = shared.core.lock().unwrap_or_else(|e| e.into_inner());
                     core.machine.step_into(
-                        EsPlusEvent::OpenCompleted { epoch, bound: false, rc },
+                        EsPlusEvent::OpenCompleted {
+                            epoch,
+                            bound: false,
+                            rc,
+                            leaked,
+                        },
                         &mut fx,
                     );
                 }
@@ -470,12 +506,20 @@ fn run_worker_cmd(
             let rc = ops.open(handle);
             if rc != 0 {
                 log(&format!("esplus: open failed: {rc} ({})", espp::error_name(rc)));
-                let _ = teardown_player(ops, &mut w.player);
+                let leaked = teardown_player(ops, &mut w.player) == TeardownOutcome::Leaked;
+                if leaked {
+                    w.sticky_leak = true;
+                }
                 let mut fx = Vec::new();
                 {
                     let mut core = shared.core.lock().unwrap_or_else(|e| e.into_inner());
                     core.machine.step_into(
-                        EsPlusEvent::OpenCompleted { epoch, bound: false, rc },
+                        EsPlusEvent::OpenCompleted {
+                            epoch,
+                            bound: false,
+                            rc,
+                            leaked,
+                        },
                         &mut fx,
                     );
                 }
@@ -483,35 +527,44 @@ fn run_worker_cmd(
                 return;
             }
 
-            let (bound, open_rc) = match ops.bind_display(handle, area, espp::DISPLAY_WAIT) {
+            let (bound, open_rc, leaked) = match ops.bind_display(handle, area, espp::DISPLAY_WAIT) {
                 DisplayBindResult::Bound { rc, .. } => {
                     if rc == 0 {
-                        (true, 0)
+                        (true, 0, false)
                     } else {
                         log(&format!("esplus: set_ecore_display failed: {rc} ({})", espp::error_name(rc)));
-                        let _ = teardown_player(ops, &mut w.player);
-                        (false, rc)
+                        let leaked = teardown_player(ops, &mut w.player) == TeardownOutcome::Leaked;
+                        (false, rc, leaked)
                     }
                 }
                 DisplayBindResult::Failed(why) => {
                     log(&format!("esplus: bind_display failed: {why}"));
-                    let _ = teardown_player(ops, &mut w.player);
-                    (false, -1)
+                    let leaked = teardown_player(ops, &mut w.player) == TeardownOutcome::Leaked;
+                    (false, -1, leaked)
                 }
                 DisplayBindResult::TimedOut => {
                     if let Some(p) = w.player.as_mut() {
                         p.display_pending = true;
                     }
+                    let leaked = teardown_player(ops, &mut w.player) == TeardownOutcome::Leaked;
                     log("esplus: bind_display timed out on host thread");
-                    (false, -1)
+                    (false, -110, leaked)
                 }
             };
+            if leaked {
+                w.sticky_leak = true;
+            }
 
             let mut fx = Vec::new();
             {
                 let mut core = shared.core.lock().unwrap_or_else(|e| e.into_inner());
                 core.machine.step_into(
-                    EsPlusEvent::OpenCompleted { epoch, bound, rc: open_rc },
+                    EsPlusEvent::OpenCompleted {
+                        epoch,
+                        bound,
+                        rc: open_rc,
+                        leaked,
+                    },
                     &mut fx,
                 );
             }
@@ -593,6 +646,7 @@ fn run_worker_cmd(
         }
         WorkerCmd::Start { epoch } => {
             let Some(handle) = w.player.as_ref().map(|p| p.handle) else { return };
+            let cgen = shared.clock.current_gen();
             let rc = ops.start(handle);
             if rc != 0 {
                 let mut core = shared.core.lock().unwrap_or_else(|e| e.into_inner());
@@ -605,11 +659,12 @@ fn run_worker_cmd(
                 );
                 shared.wake.notify_all();
             } else {
-                sample_clock(ops, handle, &shared.clock);
+                sample_clock(ops, handle, &shared.clock, cgen);
             }
         }
         WorkerCmd::Pause { epoch } => {
             let Some(handle) = w.player.as_ref().map(|p| p.handle) else { return };
+            let cgen = shared.clock.current_gen();
             let rc = ops.pause(handle);
             if rc != 0 {
                 let mut core = shared.core.lock().unwrap_or_else(|e| e.into_inner());
@@ -622,11 +677,12 @@ fn run_worker_cmd(
                 );
                 shared.wake.notify_all();
             } else {
-                sample_clock(ops, handle, &shared.clock);
+                sample_clock(ops, handle, &shared.clock, cgen);
             }
         }
         WorkerCmd::Resume { epoch } => {
             let Some(handle) = w.player.as_ref().map(|p| p.handle) else { return };
+            let cgen = shared.clock.current_gen();
             let rc = ops.resume(handle);
             if rc != 0 {
                 let mut core = shared.core.lock().unwrap_or_else(|e| e.into_inner());
@@ -639,32 +695,13 @@ fn run_worker_cmd(
                 );
                 shared.wake.notify_all();
             } else {
-                sample_clock(ops, handle, &shared.clock);
+                sample_clock(ops, handle, &shared.clock, cgen);
             }
         }
         WorkerCmd::Seek { epoch, target_ms } => {
             let Some(handle) = w.player.as_ref().map(|p| p.handle) else { return };
             let rc = ops.seek(handle, target_ms);
             if rc != 0 {
-                let mut core = shared.core.lock().unwrap_or_else(|e| e.into_inner());
-                core.push_emitted(
-                    epoch,
-                    EmittedSinkEvent::Error {
-                        class: SinkErrorClass::Pipeline,
-                        code: i64::from(rc),
-                    },
-                );
-                shared.wake.notify_all();
-            }
-        }
-        WorkerCmd::Eos { epoch, stream } => {
-            let Some(handle) = w.player.as_ref().map(|p| p.handle) else { return };
-            let stream_type = match stream {
-                StreamKind::Video => espp::STREAM_VIDEO,
-                StreamKind::Audio => espp::STREAM_AUDIO,
-            };
-            let rc = ops.submit_eos_packet(handle, stream_type);
-            if rc != 0 && rc != espp::SUBMIT_SUCCESS {
                 let mut core = shared.core.lock().unwrap_or_else(|e| e.into_inner());
                 core.push_emitted(
                     epoch,
@@ -700,12 +737,39 @@ fn run_worker_cmd(
                     if let Some(p) = w.player.as_mut() {
                         p.display_pending = true;
                     }
+                    let _ = teardown_player(ops, &mut w.player);
+                    w.sticky_leak = true;
+                    shared.clock.invalidate();
+                    let mut fx = Vec::new();
+                    {
+                        let mut core = shared.core.lock().unwrap_or_else(|e| e.into_inner());
+                        core.cmds.clear();
+                        core.au_queue.clear();
+                        core.pending_video_eos = None;
+                        core.pending_audio_eos = None;
+                        core.video_full = false;
+                        core.audio_full = false;
+                        core.machine.step_into(EsPlusEvent::PlaceTimedOut { epoch }, &mut fx);
+                        core.events.push_back((
+                            epoch,
+                            SinkEvent::Diagnostic(
+                                "esplus",
+                                "place bind timed out; quarantined handle and stopped playback".to_owned(),
+                            ),
+                        ));
+                    }
+                    shared.apply_machine_effects(fx);
                 }
             }
         }
         WorkerCmd::Teardown { epoch } => {
-            let outcome = teardown_player(ops, &mut w.player);
-            shared.clock.store_unknown();
+            let outcome = if w.sticky_leak && w.player.is_none() {
+                TeardownOutcome::Leaked
+            } else {
+                teardown_player(ops, &mut w.player)
+            };
+            w.sticky_leak = false;
+            shared.clock.invalidate();
             let mut fx = Vec::new();
             {
                 let mut core = shared.core.lock().unwrap_or_else(|e| e.into_inner());
@@ -716,14 +780,14 @@ fn run_worker_cmd(
     }
 }
 
-fn sample_clock(ops: &dyn EsPlusOps, handle: EsHandle, clock: &AtomicClockSample) {
+fn sample_clock(ops: &dyn EsPlusOps, handle: EsHandle, clock: &AtomicClockSample, gen: u64) {
     let mut ms: u64 = 0;
     if ops.get_playing_time(handle, &mut ms) == 0 {
         let ns = i64::try_from(ms)
             .ok()
             .and_then(|v| v.checked_mul(1_000_000))
             .unwrap_or(i64::MAX);
-        clock.store_known(Timestamp(ns), Instant::now());
+        clock.store_known(gen, Timestamp(ns), Instant::now());
     }
 }
 
@@ -734,11 +798,13 @@ fn run_next_au(
     mut au: QueuedAu,
 ) {
     let Some(handle) = w.player.as_ref().map(|p| p.handle) else { return };
-    let active = {
+    let still_valid = {
         let core = shared.core.lock().unwrap_or_else(|e| e.into_inner());
-        core.machine.current_epoch()
+        core.machine.current_epoch() == Some(au.epoch)
+            && core.seek_gen == au.seek_gen
+            && !core.machine.is_quarantined()
     };
-    if active != Some(au.epoch) {
+    if !still_valid {
         return;
     }
 
@@ -779,7 +845,10 @@ fn run_next_au(
     if rc == espp::SUBMIT_FULL {
         let stream = au.stream;
         let mut core = shared.core.lock().unwrap_or_else(|e| e.into_inner());
-        if core.machine.current_epoch() == Some(au.epoch) {
+        if core.machine.current_epoch() == Some(au.epoch)
+            && core.seek_gen == au.seek_gen
+            && !core.machine.is_quarantined()
+        {
             core.set_stream_backpressure(stream, true);
             core.au_queue.push_front(au);
             w.backpressure_until = Some(Instant::now() + BACKPRESSURE_RETRY_WAIT);
@@ -796,9 +865,61 @@ fn run_next_au(
 
     let mut core = shared.core.lock().unwrap_or_else(|e| e.into_inner());
     core.set_stream_backpressure(au.stream, false);
-    if core.machine.current_epoch() == Some(au.epoch) {
+    if core.machine.current_epoch() == Some(au.epoch) && core.seek_gen == au.seek_gen {
         core.push_emitted(
             au.epoch,
+            EmittedSinkEvent::Error {
+                class: SinkErrorClass::Pipeline,
+                code: i64::from(rc),
+            },
+        );
+        shared.wake.notify_all();
+    }
+}
+
+fn pop_ready_eos(core: &mut SinkCore) -> Option<(SinkEpoch, StreamKind)> {
+    if !core.video_full {
+        if let Some((ep, sgen)) = core.pending_video_eos {
+            if core.machine.current_epoch() == Some(ep)
+                && core.seek_gen == sgen
+                && !core.has_queued_stream_au(ep, sgen, StreamKind::Video)
+            {
+                core.pending_video_eos = None;
+                return Some((ep, StreamKind::Video));
+            }
+        }
+    }
+    if !core.audio_full {
+        if let Some((ep, sgen)) = core.pending_audio_eos {
+            if core.machine.current_epoch() == Some(ep)
+                && core.seek_gen == sgen
+                && !core.has_queued_stream_au(ep, sgen, StreamKind::Audio)
+            {
+                core.pending_audio_eos = None;
+                return Some((ep, StreamKind::Audio));
+            }
+        }
+    }
+    None
+}
+
+fn run_pending_eos(
+    ops: &dyn EsPlusOps,
+    shared: &Arc<SinkShared>,
+    w: &WorkerState,
+    epoch: SinkEpoch,
+    stream: StreamKind,
+) {
+    let Some(handle) = w.player.as_ref().map(|p| p.handle) else { return };
+    let stream_type = match stream {
+        StreamKind::Video => espp::STREAM_VIDEO,
+        StreamKind::Audio => espp::STREAM_AUDIO,
+    };
+    let rc = ops.submit_eos_packet(handle, stream_type);
+    if rc != 0 && rc != espp::SUBMIT_SUCCESS {
+        let mut core = shared.core.lock().unwrap_or_else(|e| e.into_inner());
+        core.push_emitted(
+            epoch,
             EmittedSinkEvent::Error {
                 class: SinkErrorClass::Pipeline,
                 code: i64::from(rc),
@@ -812,6 +933,7 @@ fn worker_loop(ops: Arc<dyn EsPlusOps>, shared: Arc<SinkShared>) {
     let mut w = WorkerState {
         api_first_frame: None,
         player: None,
+        sticky_leak: false,
         next_clock_poll: Instant::now() + CLOCK_POLL_INTERVAL,
         backpressure_until: None,
     };
@@ -838,6 +960,20 @@ fn worker_loop(ops: Arc<dyn EsPlusOps>, shared: Arc<SinkShared>) {
             continue;
         }
 
+        // Poll playing clock on cadence BEFORE checking `au_queue` so continuous AU feeds never
+        // starve clock progression.
+        let now = Instant::now();
+        if let Some(handle) = w.player.as_ref().map(|p| p.handle) {
+            let (is_presenting, cgen) = {
+                let core = shared.core.lock().unwrap_or_else(|e| e.into_inner());
+                (core.machine.phase() == SinkPhase::Presenting, shared.clock.current_gen())
+            };
+            if is_presenting && now >= w.next_clock_poll {
+                sample_clock(&*ops, handle, &shared.clock, cgen);
+                w.next_clock_poll = now + CLOCK_POLL_INTERVAL;
+            }
+        }
+
         let backoff_active = match w.backpressure_until {
             Some(until) if Instant::now() < until => true,
             Some(_) => {
@@ -862,17 +998,21 @@ fn worker_loop(ops: Arc<dyn EsPlusOps>, shared: Arc<SinkShared>) {
                 shared.wake.notify_all();
                 continue;
             }
-        }
 
-        let now = Instant::now();
-        if let Some(handle) = w.player.as_ref().map(|p| p.handle) {
-            let is_presenting = {
-                let core = shared.core.lock().unwrap_or_else(|e| e.into_inner());
-                core.machine.phase() == SinkPhase::Presenting
+            let next_eos = {
+                let mut core = shared.core.lock().unwrap_or_else(|e| e.into_inner());
+                let eos = pop_ready_eos(&mut core);
+                if eos.is_some() {
+                    core.worker_busy = true;
+                }
+                eos
             };
-            if is_presenting && now >= w.next_clock_poll {
-                sample_clock(&*ops, handle, &shared.clock);
-                w.next_clock_poll = now + CLOCK_POLL_INTERVAL;
+            if let Some((epoch, stream)) = next_eos {
+                run_pending_eos(&*ops, &shared, &w, epoch, stream);
+                let mut core = shared.core.lock().unwrap_or_else(|e| e.into_inner());
+                core.worker_busy = false;
+                shared.wake.notify_all();
+                continue;
             }
         }
 
@@ -891,16 +1031,16 @@ fn worker_loop(ops: Arc<dyn EsPlusOps>, shared: Arc<SinkShared>) {
         if core.stop_worker {
             break;
         }
+        let has_ready_eos = (!core.video_full && core.pending_video_eos.is_some())
+            || (!core.audio_full && core.pending_audio_eos.is_some());
         if core.cmds.is_empty()
             && core.callbacks.is_empty()
-            && (backoff_active || core.au_queue.is_empty())
+            && (backoff_active || (core.au_queue.is_empty() && !has_ready_eos))
         {
             let _ = shared.wake.wait_timeout(core, wait);
         }
     }));
 
-    // On drop/shutdown: clean up any leftover handle only via `teardown_player` (keeping `UserData`
-    // leaked unless `destroy == 0`).
     if w.player.is_some() {
         let outcome = teardown_player(&*ops, &mut w.player);
         let mut core = shared.core.lock().unwrap_or_else(|e| e.into_inner());
@@ -987,14 +1127,18 @@ impl EsPlusSink {
         }
     }
 
-    /// Wait until all queued worker commands, callbacks, and AUs have settled, or `timeout` elapses.
+    /// Wait until all queued worker commands, callbacks, AUs, and EOS have settled, or `timeout` elapses.
     pub fn wait_idle(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         let mut core = self.shared.core.lock().unwrap_or_else(|e| e.into_inner());
         while !core.cmds.is_empty()
             || !core.callbacks.is_empty()
             || (!core.test_backpressure
-                && (!core.au_queue.is_empty() || core.video_full || core.audio_full))
+                && (!core.au_queue.is_empty()
+                    || core.video_full
+                    || core.audio_full
+                    || core.pending_video_eos.is_some()
+                    || core.pending_audio_eos.is_some()))
             || core.worker_busy
         {
             let rem = deadline.saturating_duration_since(Instant::now());
@@ -1034,13 +1178,27 @@ impl Default for EsPlusSink {
 
 impl Drop for EsPlusSink {
     fn drop(&mut self) {
-        {
+        let handle = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let Some(handle) = handle else { return };
+        let deadline = Instant::now() + DROP_JOIN_WAIT;
+        let exited = {
             let mut core = self.shared.core.lock().unwrap_or_else(|e| e.into_inner());
             core.stop_worker = true;
             self.shared.wake.notify_all();
-        }
-        if let Some(handle) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            while core.worker_alive {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                let (next, _) = self.shared.wake.wait_timeout(core, rem).unwrap_or_else(|e| e.into_inner());
+                core = next;
+            }
+            !core.worker_alive
+        };
+        if exited || handle.is_finished() {
             let _ = handle.join();
+        } else {
+            log("esplus: drop timed out waiting for esplus-worker; detaching thread");
         }
     }
 }
@@ -1065,25 +1223,32 @@ fn prepare_configure(streams: &StreamConfig) -> Result<(PreparedConfigure, Optio
                 height: v.coded_size.h,
                 fps_num: v.fps_num,
                 fps_den: v.fps_den.max(1),
-                bit_depth: v.bit_depth,
-                color: v.color,
             })
         }
         None => None,
     };
     let audio = match streams.audio.as_ref() {
         Some(a) => {
-            let mime_type = match &a.kind {
-                RouteAudioKind::Codec(c) => espp::audio_mime(c).ok_or(-22)?,
-                RouteAudioKind::Pcm(_) => espp::AUDIO_MIME_PCM_S16LE,
-                RouteAudioKind::Iec61937(_) => return Err(-22),
+            let (mime_type, channels, sample_rate) = match &a.kind {
+                RouteAudioKind::Codec(c) => {
+                    (espp::audio_mime(c).ok_or(-22)?, a.channels, a.sample_rate)
+                }
+                RouteAudioKind::Pcm(Ok(fmt)) => {
+                    if fmt.bits != 16 || fmt.channels == 0 || fmt.sample_rate == 0 {
+                        return Err(-22);
+                    }
+                    (espp::AUDIO_MIME_PCM_S16LE, fmt.channels, fmt.sample_rate)
+                }
+                RouteAudioKind::Pcm(Err(_)) | RouteAudioKind::Iec61937(_) => {
+                    return Err(-22);
+                }
             };
             Some(PreparedAudio {
                 mime_type,
                 codec_data: a.codec_data.clone().unwrap_or_default(),
                 bitrate: a.bitrate,
-                channels: a.channels,
-                sample_rate: a.sample_rate,
+                channels,
+                sample_rate,
             })
         }
         None => None,
@@ -1135,8 +1300,11 @@ impl PacketSink for EsPlusSink {
             if core.machine.phase() != SinkPhase::Idle {
                 return OpenAnswer::Busy;
             }
+            core.seek_gen = core.seek_gen.wrapping_add(1);
             core.au_queue.clear();
             core.callbacks.clear();
+            core.pending_video_eos = None;
+            core.pending_audio_eos = None;
             core.video_full = false;
             core.audio_full = false;
             core.live_drain_epoch = Some(epoch);
@@ -1151,7 +1319,7 @@ impl PacketSink for EsPlusSink {
             );
             core.cmds.push_back(WorkerCmd::Open { epoch, area });
         }
-        self.shared.clock.store_unknown();
+        self.shared.clock.invalidate();
         self.shared.apply_machine_effects(fx);
         OpenAnswer::Started
     }
@@ -1227,8 +1395,10 @@ impl PacketSink for EsPlusSink {
         let duration_ms = au
             .duration
             .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        let seek_gen = core.seek_gen;
         core.au_queue.push_back(QueuedAu {
             epoch,
+            seek_gen,
             stream: au.stream,
             data: au.data.to_vec(),
             pts_ms: ns_to_ms(au.pts),
@@ -1315,13 +1485,16 @@ impl PacketSink for EsPlusSink {
             let Some(epoch) = core.machine.current_epoch() else {
                 return SeekAnswer::Refused;
             };
+            core.seek_gen = core.seek_gen.wrapping_add(1);
             core.au_queue.clear();
+            core.pending_video_eos = None;
+            core.pending_audio_eos = None;
             core.video_full = false;
             core.audio_full = false;
             core.machine.step_into(EsPlusEvent::SeekRequested { epoch, target_ms }, &mut fx);
             core.cmds.push_back(WorkerCmd::Seek { epoch, target_ms });
         }
-        self.shared.clock.store_unknown();
+        self.shared.clock.invalidate();
         self.shared.apply_machine_effects(fx);
         SeekAnswer::Accepted
     }
@@ -1337,8 +1510,12 @@ impl PacketSink for EsPlusSink {
             let Some(epoch) = core.machine.current_epoch() else {
                 return Verb::Refused(-38);
             };
+            let sgen = core.seek_gen;
+            match stream {
+                StreamKind::Video => core.pending_video_eos = Some((epoch, sgen)),
+                StreamKind::Audio => core.pending_audio_eos = Some((epoch, sgen)),
+            }
             core.machine.step_into(EsPlusEvent::EosRequested { epoch, stream }, &mut fx);
-            core.cmds.push_back(WorkerCmd::Eos { epoch, stream });
         }
         self.shared.apply_machine_effects(fx);
         Verb::Ok
@@ -1348,8 +1525,11 @@ impl PacketSink for EsPlusSink {
         let area = [dst.x, dst.y, dst.w as c_int, dst.h as c_int];
         {
             let mut core = self.shared.core.lock().unwrap_or_else(|e| e.into_inner());
-            core.pending_area = area;
             let phase = core.machine.phase();
+            if matches!(phase, SinkPhase::Releasing | SinkPhase::Quarantined) {
+                return Verb::Refused(-38);
+            }
+            core.pending_area = area;
             if matches!(
                 phase,
                 SinkPhase::Opening
@@ -1390,7 +1570,10 @@ impl PacketSink for EsPlusSink {
             }
             if core.machine.phase() == SinkPhase::Idle {
                 core.live_drain_epoch = None;
+                core.seek_gen = core.seek_gen.wrapping_add(1);
                 core.au_queue.clear();
+                core.pending_video_eos = None;
+                core.pending_audio_eos = None;
                 core.callbacks.clear();
                 core.events.clear();
                 return ReleaseOutcome::Released;
@@ -1403,7 +1586,10 @@ impl PacketSink for EsPlusSink {
             };
             let worker_dead = !core.worker_alive;
             core.live_drain_epoch = None;
+            core.seek_gen = core.seek_gen.wrapping_add(1);
             core.au_queue.clear();
+            core.pending_video_eos = None;
+            core.pending_audio_eos = None;
             core.callbacks.clear();
             core.events.clear();
             core.video_full = false;
@@ -1418,7 +1604,7 @@ impl PacketSink for EsPlusSink {
             }
             core.cmds.push_back(WorkerCmd::Teardown { epoch });
         }
-        self.shared.clock.store_unknown();
+        self.shared.clock.invalidate();
         self.shared.apply_machine_effects(fx);
         ReleaseOutcome::Released
     }
@@ -1428,8 +1614,8 @@ impl PacketSink for EsPlusSink {
         match core.machine.phase() {
             SinkPhase::Idle => Poll::Ready(ReleaseTail::Done),
             SinkPhase::Quarantined => Poll::Ready(ReleaseTail::Quarantined),
-            SinkPhase::Releasing => Poll::Pending,
-            SinkPhase::Opening
+            SinkPhase::Releasing
+            | SinkPhase::Opening
             | SinkPhase::Configuring
             | SinkPhase::Priming
             | SinkPhase::Prepared

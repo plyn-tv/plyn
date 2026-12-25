@@ -132,6 +132,10 @@ pub enum EsPlusEvent {
         epoch: SinkEpoch,
         bound: bool,
         rc: i32,
+        leaked: bool,
+    },
+    PlaceTimedOut {
+        epoch: SinkEpoch,
     },
     ConfigureApplied {
         epoch: SinkEpoch,
@@ -377,10 +381,10 @@ impl EsPlusMachine {
                     }
                 }
             }
-            EsPlusEvent::OpenCompleted { epoch, bound, rc } => {
-                if let EsPlusPhase::Opening { epoch: active, has_video, has_audio } = self.state.phase {
+            EsPlusEvent::OpenCompleted { epoch, bound, rc, leaked } => match self.state.phase {
+                EsPlusPhase::Opening { epoch: active, has_video, has_audio } => {
                     if active == epoch {
-                        if rc == 0 {
+                        if rc == 0 && !leaked {
                             let streams = StreamReady {
                                 has_video,
                                 has_audio,
@@ -393,16 +397,54 @@ impl EsPlusMachine {
                                 kind: EmittedSinkEvent::OpenedOk,
                             });
                         } else {
-                            self.state.phase = EsPlusPhase::Idle;
+                            self.state.phase =
+                                if leaked { EsPlusPhase::Quarantined } else { EsPlusPhase::Idle };
                             self.state.display_bound = false;
                             self.state.send_color_next_video = false;
                             fx.push(EsPlusEffect::EmitSink {
                                 epoch,
-                                kind: EmittedSinkEvent::OpenedErr { code: i64::from(rc) },
+                                kind: EmittedSinkEvent::OpenedErr {
+                                    code: i64::from(if rc == 0 { -1 } else { rc }),
+                                },
                             });
                         }
                     }
                 }
+                EsPlusPhase::Releasing { epoch: active } => {
+                    if active == epoch && leaked {
+                        self.state.phase = EsPlusPhase::Quarantined;
+                        self.state.display_bound = false;
+                        self.state.send_color_next_video = false;
+                    }
+                }
+                EsPlusPhase::Idle
+                | EsPlusPhase::Configuring { .. }
+                | EsPlusPhase::Priming { .. }
+                | EsPlusPhase::Prepared { .. }
+                | EsPlusPhase::Presenting { .. }
+                | EsPlusPhase::Quarantined => {}
+            }
+            EsPlusEvent::PlaceTimedOut { epoch } => match self.state.phase {
+                EsPlusPhase::Opening { epoch: active, .. }
+                | EsPlusPhase::Configuring { epoch: active, .. }
+                | EsPlusPhase::Priming { epoch: active, .. }
+                | EsPlusPhase::Prepared { epoch: active, .. }
+                | EsPlusPhase::Presenting { epoch: active, .. }
+                | EsPlusPhase::Releasing { epoch: active } => {
+                    if active == epoch {
+                        self.state.phase = EsPlusPhase::Quarantined;
+                        self.state.display_bound = false;
+                        self.state.send_color_next_video = false;
+                        fx.push(EsPlusEffect::EmitSink {
+                            epoch,
+                            kind: EmittedSinkEvent::Error {
+                                class: SinkErrorClass::Pipeline,
+                                code: -110,
+                            },
+                        });
+                    }
+                }
+                EsPlusPhase::Idle | EsPlusPhase::Quarantined => {}
             }
             EsPlusEvent::ConfigureApplied { epoch, has_video, has_audio, has_hdr_color } => {
                 match self.state.phase {

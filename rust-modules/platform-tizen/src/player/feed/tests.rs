@@ -44,7 +44,6 @@ fn sample_video_au(pts: Timestamp, _format: BitstreamFormat) -> AccessUnit<'stat
 #[derive(Clone, Debug)]
 struct RecordedPacket {
     stream_type: c_int,
-    data: Vec<u8>,
     pts_ms: u64,
     has_color: bool,
 }
@@ -86,6 +85,8 @@ struct FakeEsPlusOps {
     create_calls: AtomicUsize,
     destroy_calls: AtomicUsize,
     submit_full_hint: AtomicBool,
+    ffmpeg_boot_ok: AtomicBool,
+    ffmpeg_boot_calls: AtomicUsize,
     user_ptrs: Mutex<Vec<(usize, usize)>>, // (handle, user_ptr)
     submitted: Mutex<Vec<RecordedPacket>>,
 }
@@ -100,6 +101,8 @@ impl FakeEsPlusOps {
             create_calls: AtomicUsize::new(0),
             destroy_calls: AtomicUsize::new(0),
             submit_full_hint: AtomicBool::new(false),
+            ffmpeg_boot_ok: AtomicBool::new(true),
+            ffmpeg_boot_calls: AtomicUsize::new(0),
             user_ptrs: Mutex::new(Vec::new()),
             submitted: Mutex::new(Vec::new()),
         }
@@ -228,15 +231,8 @@ impl EsPlusOps for FakeEsPlusOps {
         }
         s.ops_log.push(format!("pkt:{}:{}", pkt.stream_type, pkt.pts));
         drop(s);
-        let data = if pkt.buffer.is_null() || pkt.buffer_size == 0 {
-            Vec::new()
-        } else {
-            // SAFETY: worker guarantees `pkt.buffer` lives across `submit_packet`.
-            unsafe { std::slice::from_raw_parts(pkt.buffer as *const u8, pkt.buffer_size as usize).to_vec() }
-        };
         self.submitted.lock().unwrap().push(RecordedPacket {
             stream_type: pkt.stream_type,
-            data,
             pts_ms: pkt.pts,
             has_color: !pkt.matroska_color_info.is_null(),
         });
@@ -302,6 +298,11 @@ impl EsPlusOps for FakeEsPlusOps {
             s = self.cond.wait(s).unwrap();
         }
         s.destroy_rc
+    }
+
+    fn boot_ffmpeg(&self) -> bool {
+        self.ffmpeg_boot_calls.fetch_add(1, Ordering::AcqRel);
+        self.ffmpeg_boot_ok.load(Ordering::Acquire)
     }
 
     fn submit_hint_full(&self) -> bool {
@@ -1714,4 +1715,18 @@ fn overlapping_seeks_serialize_and_coalesce_to_latest_target() {
     assert_eq!(sink.release(ReleaseTicket::issue(&m)), ReleaseOutcome::Released);
     assert!(sink.wait_idle(Duration::from_secs(2)));
     assert_eq!(sink.finish_release(&m), Poll::Ready(ReleaseTail::Done));
+}
+
+#[test]
+fn open_refuses_cleanly_when_lazy_ffmpeg_boot_fails_without_loading_esplus() {
+    let m = mt();
+    let ops = Arc::new(FakeEsPlusOps::new());
+    ops.ffmpeg_boot_ok.store(false, Ordering::Release);
+    let sink = EsPlusSink::with_ops(ops.clone());
+    assert_eq!(ops.ffmpeg_boot_calls.load(Ordering::Acquire), 0, "no FFmpeg boot at sink creation");
+
+    let session = sample_session_open();
+    assert_eq!(sink.open(&m, &session, SinkEpoch(1)), OpenAnswer::Refused);
+    assert_eq!(ops.ffmpeg_boot_calls.load(Ordering::Acquire), 1, "FFmpeg boot runs lazily on first open");
+    assert_eq!(ops.load_calls.load(Ordering::Acquire), 0, "no libesplusplayer load after FFmpeg boot failure");
 }

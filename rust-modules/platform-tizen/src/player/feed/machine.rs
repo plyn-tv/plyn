@@ -269,18 +269,8 @@ impl EsPlusMachine {
         Self { state: EsPlusPhase::Idle }
     }
 
-    pub fn step(&mut self, event: EsPlusEvent) -> Vec<EsPlusEffect> {
-        let mut fx = Vec::new();
-        self.transition(event, &mut fx);
-        fx
-    }
-
     pub fn step_into(&mut self, event: EsPlusEvent, fx: &mut Vec<EsPlusEffect>) {
         self.transition(event, fx);
-    }
-
-    pub fn state(&self) -> EsPlusPhase {
-        self.state
     }
 
     pub fn phase(&self) -> SinkPhase {

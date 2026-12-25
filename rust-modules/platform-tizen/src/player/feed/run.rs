@@ -1406,6 +1406,7 @@ impl EsPlusSink {
         }
     }
 
+    #[cfg(test)]
     pub fn feed_unavailable(&self) -> Option<FeedUnavailableReason> {
         self.shared
             .core
@@ -1415,6 +1416,7 @@ impl EsPlusSink {
             .unavailable()
     }
 
+    #[cfg(test)]
     pub fn live_user_data_count(&self) -> usize {
         self.shared.live_user_data.load(Ordering::Acquire)
     }
@@ -1451,6 +1453,7 @@ impl EsPlusSink {
     }
 
     /// Wait until all queued worker commands, callbacks, AUs, and EOS have settled, or `timeout` elapses.
+    #[cfg(test)]
     pub fn wait_idle(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         let mut core = self.shared.core.lock().unwrap_or_else(|e| e.into_inner());
@@ -1629,6 +1632,9 @@ impl PacketSink for EsPlusSink {
             if core.machine.phase() != SinkPhase::Idle {
                 return OpenAnswer::Busy;
             }
+        }
+        if !self.ops.boot_ffmpeg() {
+            return OpenAnswer::Refused;
         }
         if !self.ensure_worker() {
             return OpenAnswer::Refused;

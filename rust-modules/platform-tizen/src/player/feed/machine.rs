@@ -1,9 +1,8 @@
 //! Pure Sans-IO state machine for the Tizen ES+ `PacketSink` lifecycle (`W12b-1`).
 //!
-//! Owns epoch-scoped lifecycle phases (`Idle` -> `Opening` -> `Configuring` -> `Priming` ->
-//! `Prepared` -> `Presenting` -> `Releasing` -> `Quarantined`), sticky `FeedUnavailable` facts on
-//! lazy `dlopen`/layout failure, per-stream `ReadyToPrepare` submit gating, HDR10 color re-arm on
-//! configure/seek, and `ReleaseOutcome`/`Quarantined` retention when `esplusplayer_destroy != 0`.
+//! Lifecycle data lives directly in [`EsPlusPhase`] variants: inactive phases (`Idle`,
+//! `Unavailable`, `Releasing`, `Quarantined`) carry no live-session flags, and only live handle
+//! phases (`Configuring`, `Priming`, `Prepared`, `Presenting`) carry [`ActiveSession`].
 #![deny(clippy::wildcard_enum_match_arm)]
 
 use crate::espp::{self, EsCallback, EsStream};
@@ -62,60 +61,52 @@ impl StreamReady {
     }
 }
 
+/// Facts belonging exclusively to a live native player handle (`Configuring`..`Presenting`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ActiveSession {
+    pub epoch: SinkEpoch,
+    pub display_bound: bool,
+    pub send_color_next_video: bool,
+    pub streams: StreamReady,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum EsPlusPhase {
+    #[default]
     Idle,
+    /// Lazy `dlopen` or `layout_matches` failed once; sticky across subsequent `open()` attempts.
+    Unavailable(FeedUnavailableReason),
+    /// Native library load/layout + create + callbacks + open + ecore display bind in flight.
     Opening {
         epoch: SinkEpoch,
         has_video: bool,
         has_audio: bool,
     },
+    /// Opened cleanly; waiting for `configure(&StreamConfig)` (`ConfigureTiming::AfterProbe`).
     Configuring {
-        epoch: SinkEpoch,
-        streams: StreamReady,
+        session: ActiveSession,
     },
+    /// `set_*_stream_info` + `prepare_async` issued; gating per stream until `Prepared(true)`.
     Priming {
-        epoch: SinkEpoch,
-        streams: StreamReady,
+        session: ActiveSession,
     },
+    /// `prepare_async_done(true)` received; waiting for `start()`.
     Prepared {
-        epoch: SinkEpoch,
-        streams: StreamReady,
+        session: ActiveSession,
     },
+    /// `start()` succeeded; playing / paused / seeking.
     Presenting {
-        epoch: SinkEpoch,
-        streams: StreamReady,
+        session: ActiveSession,
         paused: bool,
         seeking: bool,
         eos_emitted: bool,
     },
+    /// `release(ticket)` started async teardown (`stop` / `close` / `destroy`).
     Releasing {
         epoch: SinkEpoch,
     },
+    /// `esplusplayer_destroy` returned non-zero or display bind hung: handle and `UserData` remain intentionally retained (leaked).
     Quarantined,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct EsPlusState {
-    pub unavailable: Option<FeedUnavailableReason>,
-    pub phase: EsPlusPhase,
-    pub display_bound: bool,
-    pub send_color_next_video: bool,
-}
-
-impl EsPlusState {
-    pub const INITIAL: Self = Self {
-        unavailable: None,
-        phase: EsPlusPhase::Idle,
-        display_bound: false,
-        send_color_next_video: false,
-    };
-}
-
-impl Default for EsPlusState {
-    fn default() -> Self {
-        Self::INITIAL
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,9 +125,6 @@ pub enum EsPlusEvent {
         bound: bool,
         rc: i32,
         leaked: bool,
-    },
-    PlaceTimedOut {
-        epoch: SinkEpoch,
     },
     ConfigureApplied {
         epoch: SinkEpoch,
@@ -176,6 +164,9 @@ pub enum EsPlusEvent {
     TeardownCompleted {
         epoch: SinkEpoch,
         outcome: TeardownOutcome,
+    },
+    PlaceTimedOut {
+        epoch: SinkEpoch,
     },
 }
 
@@ -255,12 +246,12 @@ pub fn classify_esplus_error(code: i32) -> SinkErrorClass {
 /// Pure single-writer Sans-IO machine for the Tizen `EsPlusSink` lifecycle.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EsPlusMachine {
-    state: EsPlusState,
+    state: EsPlusPhase,
 }
 
 impl EsPlusMachine {
     pub fn new() -> Self {
-        Self { state: EsPlusState::INITIAL }
+        Self { state: EsPlusPhase::Idle }
     }
 
     pub fn step(&mut self, event: EsPlusEvent) -> Vec<EsPlusEffect> {
@@ -273,13 +264,13 @@ impl EsPlusMachine {
         self.transition(event, fx);
     }
 
-    pub fn state(&self) -> EsPlusState {
+    pub fn state(&self) -> EsPlusPhase {
         self.state
     }
 
     pub fn phase(&self) -> SinkPhase {
-        match self.state.phase {
-            EsPlusPhase::Idle => SinkPhase::Idle,
+        match self.state {
+            EsPlusPhase::Idle | EsPlusPhase::Unavailable(_) => SinkPhase::Idle,
             EsPlusPhase::Opening { .. } => SinkPhase::Opening,
             EsPlusPhase::Configuring { .. } => SinkPhase::Configuring,
             EsPlusPhase::Priming { .. } => SinkPhase::Priming,
@@ -291,39 +282,55 @@ impl EsPlusMachine {
     }
 
     pub fn current_epoch(&self) -> Option<SinkEpoch> {
-        match self.state.phase {
-            EsPlusPhase::Idle | EsPlusPhase::Quarantined => None,
-            EsPlusPhase::Opening { epoch, .. }
-            | EsPlusPhase::Configuring { epoch, .. }
-            | EsPlusPhase::Priming { epoch, .. }
-            | EsPlusPhase::Prepared { epoch, .. }
-            | EsPlusPhase::Presenting { epoch, .. }
-            | EsPlusPhase::Releasing { epoch } => Some(epoch),
+        match self.state {
+            EsPlusPhase::Idle | EsPlusPhase::Unavailable(_) | EsPlusPhase::Quarantined => None,
+            EsPlusPhase::Opening { epoch, .. } | EsPlusPhase::Releasing { epoch } => Some(epoch),
+            EsPlusPhase::Configuring { session }
+            | EsPlusPhase::Priming { session }
+            | EsPlusPhase::Prepared { session }
+            | EsPlusPhase::Presenting { session, .. } => Some(session.epoch),
         }
     }
 
     pub fn unavailable(&self) -> Option<FeedUnavailableReason> {
-        self.state.unavailable
+        match self.state {
+            EsPlusPhase::Unavailable(reason) => Some(reason),
+            EsPlusPhase::Idle
+            | EsPlusPhase::Opening { .. }
+            | EsPlusPhase::Configuring { .. }
+            | EsPlusPhase::Priming { .. }
+            | EsPlusPhase::Prepared { .. }
+            | EsPlusPhase::Presenting { .. }
+            | EsPlusPhase::Releasing { .. }
+            | EsPlusPhase::Quarantined => None,
+        }
     }
 
     pub fn display_bound(&self) -> bool {
-        self.state.display_bound
+        match self.state {
+            EsPlusPhase::Configuring { session }
+            | EsPlusPhase::Priming { session }
+            | EsPlusPhase::Prepared { session }
+            | EsPlusPhase::Presenting { session, .. } => session.display_bound,
+            EsPlusPhase::Idle
+            | EsPlusPhase::Unavailable(_)
+            | EsPlusPhase::Opening { .. }
+            | EsPlusPhase::Releasing { .. }
+            | EsPlusPhase::Quarantined => false,
+        }
     }
 
     pub fn is_quarantined(&self) -> bool {
-        matches!(self.state.phase, EsPlusPhase::Quarantined)
+        matches!(self.state, EsPlusPhase::Quarantined)
     }
 
     pub fn should_send_color_on_video(&self) -> bool {
-        self.state.send_color_next_video
-    }
-
-    pub fn is_ready_for(&self, stream: StreamKind) -> bool {
-        match self.state.phase {
-            EsPlusPhase::Priming { streams, .. }
-            | EsPlusPhase::Prepared { streams, .. }
-            | EsPlusPhase::Presenting { streams, .. } => streams.is_ready(stream),
+        match self.state {
+            EsPlusPhase::Priming { session }
+            | EsPlusPhase::Prepared { session }
+            | EsPlusPhase::Presenting { session, .. } => session.send_color_next_video,
             EsPlusPhase::Idle
+            | EsPlusPhase::Unavailable(_)
             | EsPlusPhase::Opening { .. }
             | EsPlusPhase::Configuring { .. }
             | EsPlusPhase::Releasing { .. }
@@ -332,16 +339,16 @@ impl EsPlusMachine {
     }
 
     pub fn can_accept_submit(&self, stream: StreamKind) -> SubmitGate {
-        match self.state.phase {
-            EsPlusPhase::Priming { streams, .. } | EsPlusPhase::Prepared { streams, .. } => {
-                if streams.is_ready(stream) {
+        match self.state {
+            EsPlusPhase::Priming { session } | EsPlusPhase::Prepared { session } => {
+                if session.streams.is_ready(stream) {
                     SubmitGate::Allow
                 } else {
                     SubmitGate::NotReady
                 }
             }
-            EsPlusPhase::Presenting { streams, seeking, .. } => {
-                if streams.is_ready(stream) {
+            EsPlusPhase::Presenting { session, seeking, .. } => {
+                if session.streams.is_ready(stream) {
                     SubmitGate::Allow
                 } else if seeking {
                     SubmitGate::WaitSeekReady
@@ -350,6 +357,7 @@ impl EsPlusMachine {
                 }
             }
             EsPlusPhase::Idle
+            | EsPlusPhase::Unavailable(_)
             | EsPlusPhase::Opening { .. }
             | EsPlusPhase::Configuring { .. }
             | EsPlusPhase::Releasing { .. }
@@ -359,33 +367,24 @@ impl EsPlusMachine {
 
     fn transition(&mut self, event: EsPlusEvent, fx: &mut Vec<EsPlusEffect>) {
         match event {
-            EsPlusEvent::OpenRequested { epoch, has_video, has_audio } => {
-                if self.state.unavailable.is_some() {
-                    return;
+            EsPlusEvent::OpenRequested { epoch, has_video, has_audio } => match self.state {
+                EsPlusPhase::Idle => {
+                    self.state = EsPlusPhase::Opening { epoch, has_video, has_audio };
+                    fx.push(EsPlusEffect::RunWorkerOpen { epoch });
                 }
-                match self.state.phase {
-                    EsPlusPhase::Idle => {
-                        self.state.phase = EsPlusPhase::Opening { epoch, has_video, has_audio };
-                        self.state.display_bound = false;
-                        self.state.send_color_next_video = false;
-                        fx.push(EsPlusEffect::RunWorkerOpen { epoch });
-                    }
-                    EsPlusPhase::Opening { .. }
-                    | EsPlusPhase::Configuring { .. }
-                    | EsPlusPhase::Priming { .. }
-                    | EsPlusPhase::Prepared { .. }
-                    | EsPlusPhase::Presenting { .. }
-                    | EsPlusPhase::Releasing { .. }
-                    | EsPlusPhase::Quarantined => {}
-                }
-            }
+                EsPlusPhase::Unavailable(_)
+                | EsPlusPhase::Opening { .. }
+                | EsPlusPhase::Configuring { .. }
+                | EsPlusPhase::Priming { .. }
+                | EsPlusPhase::Prepared { .. }
+                | EsPlusPhase::Presenting { .. }
+                | EsPlusPhase::Releasing { .. }
+                | EsPlusPhase::Quarantined => {}
+            },
             EsPlusEvent::ApiLoadFailed { epoch, reason } => {
-                if let EsPlusPhase::Opening { epoch: active, .. } = self.state.phase {
+                if let EsPlusPhase::Opening { epoch: active, .. } = self.state {
                     if active == epoch {
-                        self.state.unavailable = Some(reason);
-                        self.state.phase = EsPlusPhase::Idle;
-                        self.state.display_bound = false;
-                        self.state.send_color_next_video = false;
+                        self.state = EsPlusPhase::Unavailable(reason);
                         fx.push(EsPlusEffect::EmitSink {
                             epoch,
                             kind: EmittedSinkEvent::OpenedErr { code: -1 },
@@ -393,26 +392,29 @@ impl EsPlusMachine {
                     }
                 }
             }
-            EsPlusEvent::OpenCompleted { epoch, bound, rc, leaked } => match self.state.phase {
+            EsPlusEvent::OpenCompleted { epoch, bound, rc, leaked } => match self.state {
                 EsPlusPhase::Opening { epoch: active, has_video, has_audio } => {
                     if active == epoch {
                         if rc == 0 && !leaked {
-                            let streams = StreamReady {
-                                has_video,
-                                has_audio,
-                                ..StreamReady::NONE
+                            self.state = EsPlusPhase::Configuring {
+                                session: ActiveSession {
+                                    epoch,
+                                    display_bound: bound,
+                                    send_color_next_video: false,
+                                    streams: StreamReady {
+                                        has_video,
+                                        has_audio,
+                                        ..StreamReady::NONE
+                                    },
+                                },
                             };
-                            self.state.display_bound = bound;
-                            self.state.phase = EsPlusPhase::Configuring { epoch, streams };
                             fx.push(EsPlusEffect::EmitSink {
                                 epoch,
                                 kind: EmittedSinkEvent::OpenedOk,
                             });
                         } else {
-                            self.state.phase =
+                            self.state =
                                 if leaked { EsPlusPhase::Quarantined } else { EsPlusPhase::Idle };
-                            self.state.display_bound = false;
-                            self.state.send_color_next_video = false;
                             fx.push(EsPlusEffect::EmitSink {
                                 epoch,
                                 kind: EmittedSinkEvent::OpenedErr {
@@ -424,29 +426,21 @@ impl EsPlusMachine {
                 }
                 EsPlusPhase::Releasing { epoch: active } => {
                     if active == epoch && leaked {
-                        self.state.phase = EsPlusPhase::Quarantined;
-                        self.state.display_bound = false;
-                        self.state.send_color_next_video = false;
+                        self.state = EsPlusPhase::Quarantined;
                     }
                 }
                 EsPlusPhase::Idle
+                | EsPlusPhase::Unavailable(_)
                 | EsPlusPhase::Configuring { .. }
                 | EsPlusPhase::Priming { .. }
                 | EsPlusPhase::Prepared { .. }
                 | EsPlusPhase::Presenting { .. }
                 | EsPlusPhase::Quarantined => {}
-            }
-            EsPlusEvent::PlaceTimedOut { epoch } => match self.state.phase {
-                EsPlusPhase::Opening { epoch: active, .. }
-                | EsPlusPhase::Configuring { epoch: active, .. }
-                | EsPlusPhase::Priming { epoch: active, .. }
-                | EsPlusPhase::Prepared { epoch: active, .. }
-                | EsPlusPhase::Presenting { epoch: active, .. }
-                | EsPlusPhase::Releasing { epoch: active } => {
+            },
+            EsPlusEvent::PlaceTimedOut { epoch } => match self.state {
+                EsPlusPhase::Opening { epoch: active, .. } | EsPlusPhase::Releasing { epoch: active } => {
                     if active == epoch {
-                        self.state.phase = EsPlusPhase::Quarantined;
-                        self.state.display_bound = false;
-                        self.state.send_color_next_video = false;
+                        self.state = EsPlusPhase::Quarantined;
                         fx.push(EsPlusEffect::EmitSink {
                             epoch,
                             kind: EmittedSinkEvent::Error {
@@ -456,22 +450,56 @@ impl EsPlusMachine {
                         });
                     }
                 }
-                EsPlusPhase::Idle | EsPlusPhase::Quarantined => {}
-            }
+                EsPlusPhase::Configuring { session }
+                | EsPlusPhase::Priming { session }
+                | EsPlusPhase::Prepared { session }
+                | EsPlusPhase::Presenting { session, .. } => {
+                    if session.epoch == epoch {
+                        self.state = EsPlusPhase::Quarantined;
+                        fx.push(EsPlusEffect::EmitSink {
+                            epoch,
+                            kind: EmittedSinkEvent::Error {
+                                class: SinkErrorClass::Pipeline,
+                                code: -110,
+                            },
+                        });
+                    }
+                }
+                EsPlusPhase::Idle | EsPlusPhase::Unavailable(_) | EsPlusPhase::Quarantined => {}
+            },
             EsPlusEvent::ConfigureApplied { epoch, has_video, has_audio, has_hdr_color } => {
-                match self.state.phase {
-                    EsPlusPhase::Opening { epoch: active, .. }
-                    | EsPlusPhase::Configuring { epoch: active, .. } => {
+                match self.state {
+                    EsPlusPhase::Opening { epoch: active, .. } => {
                         if active == epoch {
-                            self.state.phase = EsPlusPhase::Priming {
-                                epoch,
-                                streams: StreamReady { has_video, has_audio, ..StreamReady::NONE },
+                            self.state = EsPlusPhase::Priming {
+                                session: ActiveSession {
+                                    epoch,
+                                    display_bound: false,
+                                    send_color_next_video: has_hdr_color,
+                                    streams: StreamReady {
+                                        has_video,
+                                        has_audio,
+                                        ..StreamReady::NONE
+                                    },
+                                },
                             };
-                            self.state.send_color_next_video = has_hdr_color;
+                            fx.push(EsPlusEffect::RunWorkerConfigure { epoch });
+                        }
+                    }
+                    EsPlusPhase::Configuring { mut session } => {
+                        if session.epoch == epoch {
+                            session.send_color_next_video = has_hdr_color;
+                            session.streams = StreamReady {
+                                has_video,
+                                has_audio,
+                                ..StreamReady::NONE
+                            };
+                            self.state = EsPlusPhase::Priming { session };
                             fx.push(EsPlusEffect::RunWorkerConfigure { epoch });
                         }
                     }
                     EsPlusPhase::Idle
+                    | EsPlusPhase::Unavailable(_)
                     | EsPlusPhase::Priming { .. }
                     | EsPlusPhase::Prepared { .. }
                     | EsPlusPhase::Presenting { .. }
@@ -480,13 +508,16 @@ impl EsPlusMachine {
                 }
             }
             EsPlusEvent::NativeCallback { epoch, cb } => {
-                let active_matches = match self.state.phase {
-                    EsPlusPhase::Opening { epoch: active, .. }
-                    | EsPlusPhase::Configuring { epoch: active, .. }
-                    | EsPlusPhase::Priming { epoch: active, .. }
-                    | EsPlusPhase::Prepared { epoch: active, .. }
-                    | EsPlusPhase::Presenting { epoch: active, .. } => active == epoch,
-                    EsPlusPhase::Idle | EsPlusPhase::Releasing { .. } | EsPlusPhase::Quarantined => false,
+                let active_matches = match self.state {
+                    EsPlusPhase::Opening { epoch: active, .. } => active == epoch,
+                    EsPlusPhase::Configuring { session }
+                    | EsPlusPhase::Priming { session }
+                    | EsPlusPhase::Prepared { session }
+                    | EsPlusPhase::Presenting { session, .. } => session.epoch == epoch,
+                    EsPlusPhase::Idle
+                    | EsPlusPhase::Unavailable(_)
+                    | EsPlusPhase::Releasing { .. }
+                    | EsPlusPhase::Quarantined => false,
                 };
                 if !active_matches {
                     return;
@@ -494,37 +525,36 @@ impl EsPlusMachine {
                 match cb {
                     EsCallback::ReadyToPrepare(s) => {
                         let stream = stream_kind(s);
-                        match self.state.phase {
-                            EsPlusPhase::Priming { epoch: ep, mut streams } => {
+                        match self.state {
+                            EsPlusPhase::Priming { mut session } => {
                                 match stream {
-                                    StreamKind::Video => streams.video_ready = true,
-                                    StreamKind::Audio => streams.audio_ready = true,
+                                    StreamKind::Video => session.streams.video_ready = true,
+                                    StreamKind::Audio => session.streams.audio_ready = true,
                                 }
-                                self.state.phase = EsPlusPhase::Priming { epoch: ep, streams };
+                                self.state = EsPlusPhase::Priming { session };
                                 fx.push(EsPlusEffect::EmitSink {
                                     epoch,
                                     kind: EmittedSinkEvent::ReadyForData { stream },
                                 });
                             }
-                            EsPlusPhase::Prepared { epoch: ep, mut streams } => {
+                            EsPlusPhase::Prepared { mut session } => {
                                 match stream {
-                                    StreamKind::Video => streams.video_ready = true,
-                                    StreamKind::Audio => streams.audio_ready = true,
+                                    StreamKind::Video => session.streams.video_ready = true,
+                                    StreamKind::Audio => session.streams.audio_ready = true,
                                 }
-                                self.state.phase = EsPlusPhase::Prepared { epoch: ep, streams };
+                                self.state = EsPlusPhase::Prepared { session };
                                 fx.push(EsPlusEffect::EmitSink {
                                     epoch,
                                     kind: EmittedSinkEvent::ReadyForData { stream },
                                 });
                             }
-                            EsPlusPhase::Presenting { epoch: ep, mut streams, paused, seeking, eos_emitted } => {
+                            EsPlusPhase::Presenting { mut session, paused, seeking, eos_emitted } => {
                                 match stream {
-                                    StreamKind::Video => streams.video_ready = true,
-                                    StreamKind::Audio => streams.audio_ready = true,
+                                    StreamKind::Video => session.streams.video_ready = true,
+                                    StreamKind::Audio => session.streams.audio_ready = true,
                                 }
-                                self.state.phase = EsPlusPhase::Presenting {
-                                    epoch: ep,
-                                    streams,
+                                self.state = EsPlusPhase::Presenting {
+                                    session,
                                     paused,
                                     seeking,
                                     eos_emitted,
@@ -537,14 +567,15 @@ impl EsPlusMachine {
                             EsPlusPhase::Opening { .. }
                             | EsPlusPhase::Configuring { .. }
                             | EsPlusPhase::Idle
+                            | EsPlusPhase::Unavailable(_)
                             | EsPlusPhase::Releasing { .. }
                             | EsPlusPhase::Quarantined => {}
                         }
                     }
                     EsCallback::PrepareDone(ok) => {
-                        if let EsPlusPhase::Priming { epoch: ep, streams } = self.state.phase {
+                        if let EsPlusPhase::Priming { session } = self.state {
                             if ok {
-                                self.state.phase = EsPlusPhase::Prepared { epoch: ep, streams };
+                                self.state = EsPlusPhase::Prepared { session };
                             }
                             fx.push(EsPlusEffect::EmitSink {
                                 epoch,
@@ -560,12 +591,11 @@ impl EsPlusMachine {
                             });
                         }
                     }
-                    EsCallback::Eos => match self.state.phase {
-                        EsPlusPhase::Presenting { epoch: ep, streams, paused, seeking, eos_emitted } => {
+                    EsCallback::Eos => match self.state {
+                        EsPlusPhase::Presenting { session, paused, seeking, eos_emitted } => {
                             if !eos_emitted {
-                                self.state.phase = EsPlusPhase::Presenting {
-                                    epoch: ep,
-                                    streams,
+                                self.state = EsPlusPhase::Presenting {
+                                    session,
                                     paused,
                                     seeking,
                                     eos_emitted: true,
@@ -577,6 +607,7 @@ impl EsPlusMachine {
                             fx.push(EsPlusEffect::EmitSink { epoch, kind: EmittedSinkEvent::Eos });
                         }
                         EsPlusPhase::Idle
+                        | EsPlusPhase::Unavailable(_)
                         | EsPlusPhase::Opening { .. }
                         | EsPlusPhase::Configuring { .. }
                         | EsPlusPhase::Releasing { .. }
@@ -584,22 +615,20 @@ impl EsPlusMachine {
                     },
                     EsCallback::SeekDone => {
                         if let EsPlusPhase::Presenting {
-                            epoch: ep,
-                            mut streams,
+                            mut session,
                             paused,
                             seeking: _,
                             eos_emitted,
-                        } = self.state.phase
+                        } = self.state
                         {
-                            if streams.has_video {
-                                streams.video_ready = true;
+                            if session.streams.has_video {
+                                session.streams.video_ready = true;
                             }
-                            if streams.has_audio {
-                                streams.audio_ready = true;
+                            if session.streams.has_audio {
+                                session.streams.audio_ready = true;
                             }
-                            self.state.phase = EsPlusPhase::Presenting {
-                                epoch: ep,
-                                streams,
+                            self.state = EsPlusPhase::Presenting {
+                                session,
                                 paused,
                                 seeking: false,
                                 eos_emitted,
@@ -610,20 +639,18 @@ impl EsPlusMachine {
                     EsCallback::ReadyToSeek(s, resume_from_ms) => {
                         let stream = stream_kind(s);
                         if let EsPlusPhase::Presenting {
-                            epoch: ep,
-                            mut streams,
+                            mut session,
                             paused,
                             seeking,
                             eos_emitted,
-                        } = self.state.phase
+                        } = self.state
                         {
                             match stream {
-                                StreamKind::Video => streams.video_ready = true,
-                                StreamKind::Audio => streams.audio_ready = true,
+                                StreamKind::Video => session.streams.video_ready = true,
+                                StreamKind::Audio => session.streams.audio_ready = true,
                             }
-                            self.state.phase = EsPlusPhase::Presenting {
-                                epoch: ep,
-                                streams,
+                            self.state = EsPlusPhase::Presenting {
+                                session,
                                 paused,
                                 seeking,
                                 eos_emitted,
@@ -652,13 +679,11 @@ impl EsPlusMachine {
                     EsCallback::FirstFrame => {}
                 }
             }
-            EsPlusEvent::StartRequested { epoch } => match self.state.phase {
-                EsPlusPhase::Priming { epoch: active, streams }
-                | EsPlusPhase::Prepared { epoch: active, streams } => {
-                    if active == epoch {
-                        self.state.phase = EsPlusPhase::Presenting {
-                            epoch,
-                            streams,
+            EsPlusEvent::StartRequested { epoch } => match self.state {
+                EsPlusPhase::Priming { session } | EsPlusPhase::Prepared { session } => {
+                    if session.epoch == epoch {
+                        self.state = EsPlusPhase::Presenting {
+                            session,
                             paused: false,
                             seeking: false,
                             eos_emitted: false,
@@ -666,25 +691,25 @@ impl EsPlusMachine {
                         fx.push(EsPlusEffect::RunWorkerStart { epoch });
                     }
                 }
-                EsPlusPhase::Presenting { epoch: active, .. } => {
-                    if active == epoch {
+                EsPlusPhase::Presenting { session, .. } => {
+                    if session.epoch == epoch {
                         fx.push(EsPlusEffect::RunWorkerStart { epoch });
                     }
                 }
                 EsPlusPhase::Idle
+                | EsPlusPhase::Unavailable(_)
                 | EsPlusPhase::Opening { .. }
                 | EsPlusPhase::Configuring { .. }
                 | EsPlusPhase::Releasing { .. }
                 | EsPlusPhase::Quarantined => {}
             },
             EsPlusEvent::PauseRequested { epoch } => {
-                if let EsPlusPhase::Presenting { epoch: active, streams, paused: _, seeking, eos_emitted } =
-                    self.state.phase
+                if let EsPlusPhase::Presenting { session, paused: _, seeking, eos_emitted } =
+                    self.state
                 {
-                    if active == epoch {
-                        self.state.phase = EsPlusPhase::Presenting {
-                            epoch,
-                            streams,
+                    if session.epoch == epoch {
+                        self.state = EsPlusPhase::Presenting {
+                            session,
                             paused: true,
                             seeking,
                             eos_emitted,
@@ -694,13 +719,12 @@ impl EsPlusMachine {
                 }
             }
             EsPlusEvent::ResumeRequested { epoch } => {
-                if let EsPlusPhase::Presenting { epoch: active, streams, paused: _, seeking, eos_emitted } =
-                    self.state.phase
+                if let EsPlusPhase::Presenting { session, paused: _, seeking, eos_emitted } =
+                    self.state
                 {
-                    if active == epoch {
-                        self.state.phase = EsPlusPhase::Presenting {
-                            epoch,
-                            streams,
+                    if session.epoch == epoch {
+                        self.state = EsPlusPhase::Presenting {
+                            session,
                             paused: false,
                             seeking,
                             eos_emitted,
@@ -709,104 +733,83 @@ impl EsPlusMachine {
                     }
                 }
             }
-            EsPlusEvent::SeekRequested { epoch, target_ms } => match self.state.phase {
-                EsPlusPhase::Priming { epoch: active, mut streams } => {
-                    if active == epoch {
-                        streams.video_ready = false;
-                        streams.audio_ready = false;
-                        streams.video_eos = false;
-                        streams.audio_eos = false;
-                        self.state.phase = EsPlusPhase::Presenting {
-                            epoch,
-                            streams,
+            EsPlusEvent::SeekRequested { epoch, target_ms } => match self.state {
+                EsPlusPhase::Priming { mut session } | EsPlusPhase::Prepared { mut session } => {
+                    if session.epoch == epoch {
+                        session.streams.video_ready = false;
+                        session.streams.audio_ready = false;
+                        session.streams.video_eos = false;
+                        session.streams.audio_eos = false;
+                        session.send_color_next_video = true;
+                        self.state = EsPlusPhase::Presenting {
+                            session,
                             paused: false,
                             seeking: true,
                             eos_emitted: false,
                         };
-                        self.state.send_color_next_video = true;
-                        fx.push(EsPlusEffect::RunWorkerSeek { epoch, target_ms });
-                    }
-                }
-                EsPlusPhase::Prepared { epoch: active, mut streams } => {
-                    if active == epoch {
-                        streams.video_ready = false;
-                        streams.audio_ready = false;
-                        streams.video_eos = false;
-                        streams.audio_eos = false;
-                        self.state.phase = EsPlusPhase::Presenting {
-                            epoch,
-                            streams,
-                            paused: false,
-                            seeking: true,
-                            eos_emitted: false,
-                        };
-                        self.state.send_color_next_video = true;
                         fx.push(EsPlusEffect::RunWorkerSeek { epoch, target_ms });
                     }
                 }
                 EsPlusPhase::Presenting {
-                    epoch: active,
-                    mut streams,
+                    mut session,
                     paused,
                     seeking: _,
                     eos_emitted: _,
                 } => {
-                    if active == epoch {
-                        streams.video_ready = false;
-                        streams.audio_ready = false;
-                        streams.video_eos = false;
-                        streams.audio_eos = false;
-                        self.state.phase = EsPlusPhase::Presenting {
-                            epoch,
-                            streams,
+                    if session.epoch == epoch {
+                        session.streams.video_ready = false;
+                        session.streams.audio_ready = false;
+                        session.streams.video_eos = false;
+                        session.streams.audio_eos = false;
+                        session.send_color_next_video = true;
+                        self.state = EsPlusPhase::Presenting {
+                            session,
                             paused,
                             seeking: true,
                             eos_emitted: false,
                         };
-                        self.state.send_color_next_video = true;
                         fx.push(EsPlusEffect::RunWorkerSeek { epoch, target_ms });
                     }
                 }
                 EsPlusPhase::Idle
+                | EsPlusPhase::Unavailable(_)
                 | EsPlusPhase::Opening { .. }
                 | EsPlusPhase::Configuring { .. }
                 | EsPlusPhase::Releasing { .. }
                 | EsPlusPhase::Quarantined => {}
             },
-            EsPlusEvent::StreamNotPrepared { epoch, stream } => match self.state.phase {
-                EsPlusPhase::Priming { epoch: active, mut streams } => {
-                    if active == epoch {
+            EsPlusEvent::StreamNotPrepared { epoch, stream } => match self.state {
+                EsPlusPhase::Priming { mut session } => {
+                    if session.epoch == epoch {
                         match stream {
-                            StreamKind::Video => streams.video_ready = false,
-                            StreamKind::Audio => streams.audio_ready = false,
+                            StreamKind::Video => session.streams.video_ready = false,
+                            StreamKind::Audio => session.streams.audio_ready = false,
                         }
-                        self.state.phase = EsPlusPhase::Priming { epoch, streams };
+                        self.state = EsPlusPhase::Priming { session };
                     }
                 }
-                EsPlusPhase::Prepared { epoch: active, mut streams } => {
-                    if active == epoch {
+                EsPlusPhase::Prepared { mut session } => {
+                    if session.epoch == epoch {
                         match stream {
-                            StreamKind::Video => streams.video_ready = false,
-                            StreamKind::Audio => streams.audio_ready = false,
+                            StreamKind::Video => session.streams.video_ready = false,
+                            StreamKind::Audio => session.streams.audio_ready = false,
                         }
-                        self.state.phase = EsPlusPhase::Prepared { epoch, streams };
+                        self.state = EsPlusPhase::Prepared { session };
                     }
                 }
                 EsPlusPhase::Presenting {
-                    epoch: active,
-                    mut streams,
+                    mut session,
                     paused,
                     seeking: _,
                     eos_emitted,
                 } => {
-                    if active == epoch {
+                    if session.epoch == epoch {
                         match stream {
-                            StreamKind::Video => streams.video_ready = false,
-                            StreamKind::Audio => streams.audio_ready = false,
+                            StreamKind::Video => session.streams.video_ready = false,
+                            StreamKind::Audio => session.streams.audio_ready = false,
                         }
-                        self.state.phase = EsPlusPhase::Presenting {
-                            epoch,
-                            streams,
+                        self.state = EsPlusPhase::Presenting {
+                            session,
                             paused,
                             seeking: true,
                             eos_emitted,
@@ -814,41 +817,41 @@ impl EsPlusMachine {
                     }
                 }
                 EsPlusPhase::Idle
+                | EsPlusPhase::Unavailable(_)
                 | EsPlusPhase::Opening { .. }
                 | EsPlusPhase::Configuring { .. }
                 | EsPlusPhase::Releasing { .. }
                 | EsPlusPhase::Quarantined => {}
             },
-            EsPlusEvent::EosRequested { epoch, stream } => match self.state.phase {
-                EsPlusPhase::Priming { epoch: active, mut streams } => {
-                    if active == epoch {
+            EsPlusEvent::EosRequested { epoch, stream } => match self.state {
+                EsPlusPhase::Priming { mut session } => {
+                    if session.epoch == epoch {
                         match stream {
-                            StreamKind::Video => streams.video_eos = true,
-                            StreamKind::Audio => streams.audio_eos = true,
+                            StreamKind::Video => session.streams.video_eos = true,
+                            StreamKind::Audio => session.streams.audio_eos = true,
                         }
-                        self.state.phase = EsPlusPhase::Priming { epoch, streams };
+                        self.state = EsPlusPhase::Priming { session };
                         fx.push(EsPlusEffect::RunWorkerEos { epoch, stream });
                     }
                 }
-                EsPlusPhase::Prepared { epoch: active, mut streams } => {
-                    if active == epoch {
+                EsPlusPhase::Prepared { mut session } => {
+                    if session.epoch == epoch {
                         match stream {
-                            StreamKind::Video => streams.video_eos = true,
-                            StreamKind::Audio => streams.audio_eos = true,
+                            StreamKind::Video => session.streams.video_eos = true,
+                            StreamKind::Audio => session.streams.audio_eos = true,
                         }
-                        self.state.phase = EsPlusPhase::Prepared { epoch, streams };
+                        self.state = EsPlusPhase::Prepared { session };
                         fx.push(EsPlusEffect::RunWorkerEos { epoch, stream });
                     }
                 }
-                EsPlusPhase::Presenting { epoch: active, mut streams, paused, seeking, eos_emitted } => {
-                    if active == epoch {
+                EsPlusPhase::Presenting { mut session, paused, seeking, eos_emitted } => {
+                    if session.epoch == epoch {
                         match stream {
-                            StreamKind::Video => streams.video_eos = true,
-                            StreamKind::Audio => streams.audio_eos = true,
+                            StreamKind::Video => session.streams.video_eos = true,
+                            StreamKind::Audio => session.streams.audio_eos = true,
                         }
-                        self.state.phase = EsPlusPhase::Presenting {
-                            epoch,
-                            streams,
+                        self.state = EsPlusPhase::Presenting {
+                            session,
                             paused,
                             seeking,
                             eos_emitted,
@@ -857,35 +860,65 @@ impl EsPlusMachine {
                     }
                 }
                 EsPlusPhase::Idle
+                | EsPlusPhase::Unavailable(_)
                 | EsPlusPhase::Opening { .. }
                 | EsPlusPhase::Configuring { .. }
                 | EsPlusPhase::Releasing { .. }
                 | EsPlusPhase::Quarantined => {}
             },
-            EsPlusEvent::ColorSent { epoch } => {
-                if self.current_epoch() == Some(epoch) {
-                    self.state.send_color_next_video = false;
+            EsPlusEvent::ColorSent { epoch } => match self.state {
+                EsPlusPhase::Priming { mut session } => {
+                    if session.epoch == epoch {
+                        session.send_color_next_video = false;
+                        self.state = EsPlusPhase::Priming { session };
+                    }
                 }
-            }
-            EsPlusEvent::ReleaseRequested => match self.state.phase {
-                EsPlusPhase::Opening { epoch, .. }
-                | EsPlusPhase::Configuring { epoch, .. }
-                | EsPlusPhase::Priming { epoch, .. }
-                | EsPlusPhase::Prepared { epoch, .. }
-                | EsPlusPhase::Presenting { epoch, .. } => {
-                    self.state.phase = EsPlusPhase::Releasing { epoch };
-                    self.state.display_bound = false;
-                    self.state.send_color_next_video = false;
+                EsPlusPhase::Prepared { mut session } => {
+                    if session.epoch == epoch {
+                        session.send_color_next_video = false;
+                        self.state = EsPlusPhase::Prepared { session };
+                    }
+                }
+                EsPlusPhase::Presenting { mut session, paused, seeking, eos_emitted } => {
+                    if session.epoch == epoch {
+                        session.send_color_next_video = false;
+                        self.state = EsPlusPhase::Presenting {
+                            session,
+                            paused,
+                            seeking,
+                            eos_emitted,
+                        };
+                    }
+                }
+                EsPlusPhase::Idle
+                | EsPlusPhase::Unavailable(_)
+                | EsPlusPhase::Opening { .. }
+                | EsPlusPhase::Configuring { .. }
+                | EsPlusPhase::Releasing { .. }
+                | EsPlusPhase::Quarantined => {}
+            },
+            EsPlusEvent::ReleaseRequested => match self.state {
+                EsPlusPhase::Opening { epoch, .. } => {
+                    self.state = EsPlusPhase::Releasing { epoch };
                     fx.push(EsPlusEffect::RunWorkerTeardown { epoch });
                 }
-                EsPlusPhase::Idle | EsPlusPhase::Releasing { .. } | EsPlusPhase::Quarantined => {}
+                EsPlusPhase::Configuring { session }
+                | EsPlusPhase::Priming { session }
+                | EsPlusPhase::Prepared { session }
+                | EsPlusPhase::Presenting { session, .. } => {
+                    let epoch = session.epoch;
+                    self.state = EsPlusPhase::Releasing { epoch };
+                    fx.push(EsPlusEffect::RunWorkerTeardown { epoch });
+                }
+                EsPlusPhase::Idle
+                | EsPlusPhase::Unavailable(_)
+                | EsPlusPhase::Releasing { .. }
+                | EsPlusPhase::Quarantined => {}
             },
             EsPlusEvent::TeardownCompleted { epoch, outcome } => {
-                if let EsPlusPhase::Releasing { epoch: active } = self.state.phase {
+                if let EsPlusPhase::Releasing { epoch: active } = self.state {
                     if active == epoch {
-                        self.state.display_bound = false;
-                        self.state.send_color_next_video = false;
-                        self.state.phase = match outcome {
+                        self.state = match outcome {
                             TeardownOutcome::Clean => EsPlusPhase::Idle,
                             TeardownOutcome::Leaked => EsPlusPhase::Quarantined,
                         };

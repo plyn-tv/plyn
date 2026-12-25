@@ -59,6 +59,7 @@ struct FakeScript {
     hold_submit: bool,
     hold_submit_entered: bool,
     submit_full_count: usize,
+    video_always_full: bool,
     submit_not_prepared_count: usize,
     submit_calls: usize,
     playing_time_ms: u64,
@@ -211,6 +212,9 @@ impl EsPlusOps for FakeEsPlusOps {
         if s.submit_not_prepared_count > 0 {
             s.submit_not_prepared_count -= 1;
             return espp::SUBMIT_NOT_PREPARED;
+        }
+        if s.video_always_full && pkt.stream_type == espp::STREAM_VIDEO {
+            return espp::SUBMIT_FULL;
         }
         if s.submit_full_count > 0 {
             s.submit_full_count -= 1;
@@ -1100,6 +1104,91 @@ fn seek_closes_streams_until_ready_to_seek_and_holds_not_prepared_without_drop()
     assert!(events.iter().any(|e| matches!(e, SinkEvent::SeekReady { stream: StreamKind::Video, .. })));
     assert!(events.iter().any(|e| matches!(e, SinkEvent::SeekReady { stream: StreamKind::Audio, .. })));
     assert!(events.iter().any(|e| matches!(e, SinkEvent::SeekDone)));
+
+    assert_eq!(sink.release(ReleaseTicket::issue(&m)), ReleaseOutcome::Released);
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+    assert_eq!(sink.finish_release(&m), Poll::Ready(ReleaseTail::Done));
+}
+
+
+#[test]
+fn full_video_stream_does_not_block_audio_submission() {
+    let m = mt();
+    let (sink, ops, probe) = new_fake_sink();
+    let session = sample_session_open();
+    assert_eq!(sink.open(&m, &session, SinkEpoch(1)), OpenAnswer::Started);
+    probe.native_opened(&sink, SinkEpoch(1));
+    assert_eq!(sink.configure(&m, &sample_stream_config(sink.traits())), Verb::Ok);
+    probe.native_ready_for_data(&sink, SinkEpoch(1), StreamKind::Video);
+    probe.native_ready_for_data(&sink, SinkEpoch(1), StreamKind::Audio);
+
+    // Arm persistent SUBMIT_FULL for video only.
+    ops.script.lock().unwrap().video_always_full = true;
+    let vau = sample_video_au(Timestamp(10_000_000), sink.traits().bitstream.h264);
+    assert_eq!(sink.submit(&m, &vau), Submit::Accepted);
+
+    // Wait until worker hits SUBMIT_FULL on video at least once.
+    let wait_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while ops.script.lock().unwrap().submit_calls == 0 {
+        assert!(std::time::Instant::now() < wait_deadline, "worker never attempted video submit");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    // Even with video blocked at front of video_queue, subsequent video submits return Full
+    // while audio submits accept AND drain immediately!
+    assert_eq!(sink.submit(&m, &vau), Submit::Full);
+    for i in 0..3i64 {
+        let aau = AccessUnit {
+            stream: StreamKind::Audio,
+            data: &[0xFF, 0xF1, 0x4C, 0x80, 0x01, 0x1F, 0xFC, 0xDE],
+            pts: Timestamp((i + 1) * 21_000_000),
+            duration: Some(Duration::from_millis(21)),
+            key: KeyKind::Key,
+            side: AuSide::None,
+        };
+        assert_eq!(sink.submit(&m, &aau), Submit::Accepted);
+    }
+
+    let audio_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let audio_count = ops
+            .submitted_packets()
+            .iter()
+            .filter(|p| p.stream_type == espp::STREAM_AUDIO)
+            .count();
+        if audio_count == 3 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < audio_deadline,
+            "full video must not starve audio packets (audio_count={audio_count})"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(
+        ops.submitted_packets()
+            .iter()
+            .filter(|p| p.stream_type == espp::STREAM_VIDEO)
+            .count(),
+        0
+    );
+
+    // Clear video backpressure -> queued video AU drains cleanly without dropping.
+    ops.script.lock().unwrap().video_always_full = false;
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+    let pkts = ops.submitted_packets();
+    assert_eq!(
+        pkts.iter()
+            .filter(|p| p.stream_type == espp::STREAM_VIDEO)
+            .count(),
+        1
+    );
+    assert_eq!(
+        pkts.iter()
+            .filter(|p| p.stream_type == espp::STREAM_AUDIO)
+            .count(),
+        3
+    );
 
     assert_eq!(sink.release(ReleaseTicket::issue(&m)), ReleaseOutcome::Released);
     assert!(sink.wait_idle(Duration::from_secs(2)));

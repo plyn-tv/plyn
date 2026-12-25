@@ -197,7 +197,8 @@ struct SinkCore {
     seek_gen: u64,
     cmds: VecDeque<WorkerCmd>,
     callbacks: VecDeque<(SinkEpoch, EsCallback)>,
-    au_queue: VecDeque<QueuedAu>,
+    video_queue: VecDeque<QueuedAu>,
+    audio_queue: VecDeque<QueuedAu>,
     pending_video_eos: Option<(SinkEpoch, u64)>,
     pending_audio_eos: Option<(SinkEpoch, u64)>,
     events: VecDeque<(SinkEpoch, SinkEvent)>,
@@ -219,7 +220,8 @@ impl SinkCore {
             seek_gen: 0,
             cmds: VecDeque::new(),
             callbacks: VecDeque::new(),
-            au_queue: VecDeque::new(),
+            video_queue: VecDeque::new(),
+            audio_queue: VecDeque::new(),
             pending_video_eos: None,
             pending_audio_eos: None,
             events: VecDeque::new(),
@@ -249,10 +251,33 @@ impl SinkCore {
         }
     }
 
+    fn stream_queue(&self, stream: StreamKind) -> &VecDeque<QueuedAu> {
+        match stream {
+            StreamKind::Video => &self.video_queue,
+            StreamKind::Audio => &self.audio_queue,
+        }
+    }
+
+    fn stream_queue_mut(&mut self, stream: StreamKind) -> &mut VecDeque<QueuedAu> {
+        match stream {
+            StreamKind::Video => &mut self.video_queue,
+            StreamKind::Audio => &mut self.audio_queue,
+        }
+    }
+
+    fn clear_stream_queues(&mut self) {
+        self.video_queue.clear();
+        self.audio_queue.clear();
+        self.pending_video_eos = None;
+        self.pending_audio_eos = None;
+        self.video_full = false;
+        self.audio_full = false;
+    }
+
     fn has_queued_stream_au(&self, epoch: SinkEpoch, seek_gen: u64, stream: StreamKind) -> bool {
-        self.au_queue
+        self.stream_queue(stream)
             .iter()
-            .any(|au| au.epoch == epoch && au.seek_gen == seek_gen && au.stream == stream)
+            .any(|au| au.epoch == epoch && au.seek_gen == seek_gen)
     }
 
     fn push_emitted(&mut self, epoch: SinkEpoch, kind: EmittedSinkEvent) {
@@ -348,7 +373,9 @@ struct WorkerState {
     player: Option<WorkerPlayer>,
     sticky_leak: bool,
     next_clock_poll: Instant,
-    backpressure_until: Option<Instant>,
+    video_retry_at: Option<Instant>,
+    audio_retry_at: Option<Instant>,
+    prefer_audio: bool,
 }
 
 fn teardown_player(ops: &dyn EsPlusOps, player_opt: &mut Option<WorkerPlayer>) -> TeardownOutcome {
@@ -744,11 +771,7 @@ fn run_worker_cmd(
                     {
                         let mut core = shared.core.lock().unwrap_or_else(|e| e.into_inner());
                         core.cmds.clear();
-                        core.au_queue.clear();
-                        core.pending_video_eos = None;
-                        core.pending_audio_eos = None;
-                        core.video_full = false;
-                        core.audio_full = false;
+                        core.clear_stream_queues();
                         core.machine.step_into(EsPlusEvent::PlaceTimedOut { epoch }, &mut fx);
                         core.events.push_back((
                             epoch,
@@ -813,7 +836,8 @@ fn run_next_au(
                 && core.seek_gen == au.seek_gen
                 && !core.machine.is_quarantined()
             {
-                core.au_queue.push_front(au);
+                let stream = au.stream;
+                core.stream_queue_mut(stream).push_front(au);
             }
             return;
         }
@@ -861,8 +885,12 @@ fn run_next_au(
             && !core.machine.is_quarantined()
         {
             core.set_stream_backpressure(stream, true);
-            core.au_queue.push_front(au);
-            w.backpressure_until = Some(Instant::now() + BACKPRESSURE_RETRY_WAIT);
+            core.stream_queue_mut(stream).push_front(au);
+            let retry_at = Instant::now() + BACKPRESSURE_RETRY_WAIT;
+            match stream {
+                StreamKind::Video => w.video_retry_at = Some(retry_at),
+                StreamKind::Audio => w.audio_retry_at = Some(retry_at),
+            }
         }
         return;
     }
@@ -877,7 +905,7 @@ fn run_next_au(
             {
                 let epoch = au.epoch;
                 let stream = au.stream;
-                core.au_queue.push_front(au);
+                core.stream_queue_mut(stream).push_front(au);
                 core.machine
                     .step_into(EsPlusEvent::StreamNotPrepared { epoch, stream }, &mut fx);
             }
@@ -889,12 +917,19 @@ fn run_next_au(
     if rc == espp::SUBMIT_SUCCESS {
         let mut core = shared.core.lock().unwrap_or_else(|e| e.into_inner());
         core.set_stream_backpressure(au.stream, false);
-        w.backpressure_until = None;
+        match au.stream {
+            StreamKind::Video => w.video_retry_at = None,
+            StreamKind::Audio => w.audio_retry_at = None,
+        }
         return;
     }
 
     let mut core = shared.core.lock().unwrap_or_else(|e| e.into_inner());
     core.set_stream_backpressure(au.stream, false);
+    match au.stream {
+        StreamKind::Video => w.video_retry_at = None,
+        StreamKind::Audio => w.audio_retry_at = None,
+    }
     if core.machine.current_epoch() == Some(au.epoch) && core.seek_gen == au.seek_gen {
         core.push_emitted(
             au.epoch,
@@ -907,14 +942,66 @@ fn run_next_au(
     }
 }
 
-fn pop_ready_au(core: &mut SinkCore) -> Option<QueuedAu> {
-    let idx = core.au_queue.iter().position(|au| {
+fn stream_ready_for_worker(
+    core: &SinkCore,
+    stream: StreamKind,
+    retry_at: Option<Instant>,
+    now: Instant,
+) -> bool {
+    if core.test_backpressure || retry_at.is_some_and(|t| now < t) {
+        return false;
+    }
+    core.stream_queue(stream).front().is_some_and(|au| {
         core.machine.current_epoch() == Some(au.epoch)
             && core.seek_gen == au.seek_gen
-            && core.machine.can_accept_submit(au.stream) == SubmitGate::Allow
-    });
-    match idx {
-        Some(i) => core.au_queue.remove(i),
+            && core.machine.can_accept_submit(stream) == SubmitGate::Allow
+    })
+}
+
+fn prune_stale_front(core: &mut SinkCore, stream: StreamKind) {
+    let active_ep = core.machine.current_epoch();
+    let sgen = core.seek_gen;
+    let q = core.stream_queue_mut(stream);
+    while q
+        .front()
+        .is_some_and(|au| active_ep != Some(au.epoch) || sgen != au.seek_gen)
+    {
+        q.pop_front();
+    }
+}
+
+fn pop_ready_au(core: &mut SinkCore, w: &mut WorkerState, now: Instant) -> Option<QueuedAu> {
+    prune_stale_front(core, StreamKind::Video);
+    prune_stale_front(core, StreamKind::Audio);
+    if !core.video_full {
+        w.video_retry_at = None;
+    }
+    if !core.audio_full {
+        w.audio_retry_at = None;
+    }
+    if w.video_retry_at.is_some_and(|t| now >= t) {
+        w.video_retry_at = None;
+    }
+    if w.audio_retry_at.is_some_and(|t| now >= t) {
+        w.audio_retry_at = None;
+    }
+    let video_ok = stream_ready_for_worker(core, StreamKind::Video, w.video_retry_at, now);
+    let audio_ok = stream_ready_for_worker(core, StreamKind::Audio, w.audio_retry_at, now);
+    let pick = match (video_ok, audio_ok) {
+        (true, true) => {
+            w.prefer_audio = !w.prefer_audio;
+            if w.prefer_audio {
+                Some(StreamKind::Audio)
+            } else {
+                Some(StreamKind::Video)
+            }
+        }
+        (true, false) => Some(StreamKind::Video),
+        (false, true) => Some(StreamKind::Audio),
+        (false, false) => None,
+    };
+    match pick {
+        Some(stream) => core.stream_queue_mut(stream).pop_front(),
         None => None,
     }
 }
@@ -979,7 +1066,9 @@ fn worker_loop(ops: Arc<dyn EsPlusOps>, shared: Arc<SinkShared>) {
         player: None,
         sticky_leak: false,
         next_clock_poll: Instant::now() + CLOCK_POLL_INTERVAL,
-        backpressure_until: None,
+        video_retry_at: None,
+        audio_retry_at: None,
+        prefer_audio: false,
     };
 
     let _res = catch_unwind(AssertUnwindSafe(|| loop {
@@ -1004,7 +1093,7 @@ fn worker_loop(ops: Arc<dyn EsPlusOps>, shared: Arc<SinkShared>) {
             continue;
         }
 
-        // Poll playing clock on cadence BEFORE checking `au_queue` so continuous AU feeds never
+        // Poll playing clock on cadence BEFORE checking AU queues so continuous AU feeds never
         // starve clock progression.
         let now = Instant::now();
         if let Some(handle) = w.player.as_ref().map(|p| p.handle) {
@@ -1018,68 +1107,70 @@ fn worker_loop(ops: Arc<dyn EsPlusOps>, shared: Arc<SinkShared>) {
             }
         }
 
-        let backoff_active = match w.backpressure_until {
-            Some(until) if Instant::now() < until => true,
-            Some(_) => {
-                w.backpressure_until = None;
-                false
+        let next_au = {
+            let mut core = shared.core.lock().unwrap_or_else(|e| e.into_inner());
+            let au = pop_ready_au(&mut core, &mut w, now);
+            if au.is_some() {
+                core.worker_busy = true;
             }
-            None => false,
+            au
         };
-        if !backoff_active {
-            let next_au = {
-                let mut core = shared.core.lock().unwrap_or_else(|e| e.into_inner());
-                let au = pop_ready_au(&mut core);
-                if au.is_some() {
-                    core.worker_busy = true;
-                }
-                au
-            };
-            if let Some(au) = next_au {
-                run_next_au(&*ops, &shared, &mut w, au);
-                let mut core = shared.core.lock().unwrap_or_else(|e| e.into_inner());
-                core.worker_busy = false;
-                shared.wake.notify_all();
-                continue;
-            }
-
-            let next_eos = {
-                let mut core = shared.core.lock().unwrap_or_else(|e| e.into_inner());
-                let eos = pop_ready_eos(&mut core);
-                if eos.is_some() {
-                    core.worker_busy = true;
-                }
-                eos
-            };
-            if let Some((epoch, stream)) = next_eos {
-                run_pending_eos(&*ops, &shared, &w, epoch, stream);
-                let mut core = shared.core.lock().unwrap_or_else(|e| e.into_inner());
-                core.worker_busy = false;
-                shared.wake.notify_all();
-                continue;
-            }
+        if let Some(au) = next_au {
+            run_next_au(&*ops, &shared, &mut w, au);
+            let mut core = shared.core.lock().unwrap_or_else(|e| e.into_inner());
+            core.worker_busy = false;
+            shared.wake.notify_all();
+            continue;
         }
 
-        let wait = if let Some(until) = w.backpressure_until {
-            until.saturating_duration_since(Instant::now()).max(Duration::from_millis(1))
-        } else {
-            let core = shared.core.lock().unwrap_or_else(|e| e.into_inner());
-            if core.machine.phase() == SinkPhase::Presenting {
-                w.next_clock_poll.saturating_duration_since(Instant::now()).max(Duration::from_millis(1))
-            } else {
-                IDLE_WORKER_WAIT
+        let next_eos = {
+            let mut core = shared.core.lock().unwrap_or_else(|e| e.into_inner());
+            let eos = pop_ready_eos(&mut core);
+            if eos.is_some() {
+                core.worker_busy = true;
             }
+            eos
         };
+        if let Some((epoch, stream)) = next_eos {
+            run_pending_eos(&*ops, &shared, &w, epoch, stream);
+            let mut core = shared.core.lock().unwrap_or_else(|e| e.into_inner());
+            core.worker_busy = false;
+            shared.wake.notify_all();
+            continue;
+        }
 
         let core = shared.core.lock().unwrap_or_else(|e| e.into_inner());
         if core.stop_worker {
             break;
         }
-        let has_ready_au = core.au_queue.iter().any(|au| {
-            core.machine.current_epoch() == Some(au.epoch)
-                && core.seek_gen == au.seek_gen
-                && core.machine.can_accept_submit(au.stream) == SubmitGate::Allow
-        });
+        let sleep_now = Instant::now();
+        let earliest_retry = match (w.video_retry_at, w.audio_retry_at) {
+            (Some(v), Some(a)) => Some(v.min(a)),
+            (Some(v), None) => Some(v),
+            (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
+        let wait = if let Some(until) = earliest_retry {
+            let d = until.saturating_duration_since(sleep_now).max(Duration::from_millis(1));
+            if core.machine.phase() == SinkPhase::Presenting {
+                d.min(
+                    w.next_clock_poll
+                        .saturating_duration_since(sleep_now)
+                        .max(Duration::from_millis(1)),
+                )
+            } else {
+                d
+            }
+        } else if core.machine.phase() == SinkPhase::Presenting {
+            w.next_clock_poll
+                .saturating_duration_since(sleep_now)
+                .max(Duration::from_millis(1))
+        } else {
+            IDLE_WORKER_WAIT
+        };
+
+        let has_ready_au = stream_ready_for_worker(&core, StreamKind::Video, w.video_retry_at, sleep_now)
+            || stream_ready_for_worker(&core, StreamKind::Audio, w.audio_retry_at, sleep_now);
         let has_ready_eos = (!core.video_full
             && core.pending_video_eos.is_some_and(|(ep, sgen)| {
                 core.machine.current_epoch() == Some(ep)
@@ -1094,10 +1185,7 @@ fn worker_loop(ops: Arc<dyn EsPlusOps>, shared: Arc<SinkShared>) {
                         && core.machine.can_accept_submit(StreamKind::Audio) == SubmitGate::Allow
                         && !core.has_queued_stream_au(ep, sgen, StreamKind::Audio)
                 }));
-        if core.cmds.is_empty()
-            && core.callbacks.is_empty()
-            && (backoff_active || (!has_ready_au && !has_ready_eos))
-        {
+        if core.cmds.is_empty() && core.callbacks.is_empty() && !has_ready_au && !has_ready_eos {
             let _ = shared.wake.wait_timeout(core, wait);
         }
     }));
@@ -1197,10 +1285,15 @@ impl EsPlusSink {
             || (!core.test_backpressure
                 && (core.video_full
                     || core.audio_full
-                    || core.au_queue.iter().any(|au| {
+                    || core.video_queue.iter().any(|au| {
                         core.machine.current_epoch() == Some(au.epoch)
                             && core.seek_gen == au.seek_gen
-                            && core.machine.can_accept_submit(au.stream) == SubmitGate::Allow
+                            && core.machine.can_accept_submit(StreamKind::Video) == SubmitGate::Allow
+                    })
+                    || core.audio_queue.iter().any(|au| {
+                        core.machine.current_epoch() == Some(au.epoch)
+                            && core.seek_gen == au.seek_gen
+                            && core.machine.can_accept_submit(StreamKind::Audio) == SubmitGate::Allow
                     })
                     || core.pending_video_eos.is_some_and(|(ep, sgen)| {
                         core.machine.current_epoch() == Some(ep)
@@ -1376,12 +1469,8 @@ impl PacketSink for EsPlusSink {
                 return OpenAnswer::Busy;
             }
             core.seek_gen = core.seek_gen.wrapping_add(1);
-            core.au_queue.clear();
+            core.clear_stream_queues();
             core.callbacks.clear();
-            core.pending_video_eos = None;
-            core.pending_audio_eos = None;
-            core.video_full = false;
-            core.audio_full = false;
             core.live_drain_epoch = Some(epoch);
             let area = core.pending_area;
             core.machine.step_into(
@@ -1445,7 +1534,7 @@ impl PacketSink for EsPlusSink {
         let Some(epoch) = core.machine.current_epoch() else {
             return Submit::Rejected(-38);
         };
-        if hint_full || core.stream_backpressure(au.stream) || core.au_queue.len() >= MAX_QUEUED_AUS {
+        if hint_full || core.stream_backpressure(au.stream) || core.stream_queue(au.stream).len() >= MAX_QUEUED_AUS {
             return Submit::Full;
         }
         let side = match au.side {
@@ -1472,10 +1561,11 @@ impl PacketSink for EsPlusSink {
             .duration
             .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
         let seek_gen = core.seek_gen;
-        core.au_queue.push_back(QueuedAu {
+        let stream = au.stream;
+        core.stream_queue_mut(stream).push_back(QueuedAu {
             epoch,
             seek_gen,
-            stream: au.stream,
+            stream,
             data: au.data.to_vec(),
             pts_ms: ns_to_ms(au.pts),
             duration_ms,
@@ -1562,11 +1652,7 @@ impl PacketSink for EsPlusSink {
                 return SeekAnswer::Refused;
             };
             core.seek_gen = core.seek_gen.wrapping_add(1);
-            core.au_queue.clear();
-            core.pending_video_eos = None;
-            core.pending_audio_eos = None;
-            core.video_full = false;
-            core.audio_full = false;
+            core.clear_stream_queues();
             core.machine.step_into(EsPlusEvent::SeekRequested { epoch, target_ms }, &mut fx);
             core.cmds.push_back(WorkerCmd::Seek { epoch, target_ms });
         }
@@ -1647,9 +1733,7 @@ impl PacketSink for EsPlusSink {
             if core.machine.phase() == SinkPhase::Idle {
                 core.live_drain_epoch = None;
                 core.seek_gen = core.seek_gen.wrapping_add(1);
-                core.au_queue.clear();
-                core.pending_video_eos = None;
-                core.pending_audio_eos = None;
+                core.clear_stream_queues();
                 core.callbacks.clear();
                 core.events.clear();
                 return ReleaseOutcome::Released;
@@ -1663,13 +1747,9 @@ impl PacketSink for EsPlusSink {
             let worker_dead = !core.worker_alive;
             core.live_drain_epoch = None;
             core.seek_gen = core.seek_gen.wrapping_add(1);
-            core.au_queue.clear();
-            core.pending_video_eos = None;
-            core.pending_audio_eos = None;
+            core.clear_stream_queues();
             core.callbacks.clear();
             core.events.clear();
-            core.video_full = false;
-            core.audio_full = false;
             core.machine.step_into(EsPlusEvent::ReleaseRequested, &mut fx);
             if worker_dead {
                 core.machine.step_into(

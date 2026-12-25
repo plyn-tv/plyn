@@ -260,10 +260,14 @@ impl FeedLoad for FeedBackend {
         if let Some(cfg) = cfg {
             self.resources.probe_join_mut().on_stream_facts(cfg);
         }
-        if matches!(
-            self.resources.probe_join_mut().maybe_configure(&*sink, mt),
-            Some(plx_playback_contract::packet_sink::Verb::Refused(_))
-        ) {
+        if let Some(plx_playback_contract::packet_sink::Verb::Refused(code)) =
+            self.resources.probe_join_mut().maybe_configure(&*sink, mt)
+        {
+            let err_events = [plx_playback_contract::packet_sink::SinkEvent::Error {
+                class: plx_playback_contract::packet_sink::SinkErrorClass::Codec,
+                code: i64::from(code),
+            }];
+            apply_events_to_shared(shared, &err_events);
             shared
                 .load_failed
                 .store(true, std::sync::atomic::Ordering::Release);
@@ -625,6 +629,7 @@ pub(crate) mod tests {
     /// constructor gate is still awaiting, with no Load budget epoch to check.
     #[test]
     fn a_forwarded_verb_answers_like_the_function_it_wraps() {
+        let _serial = plx_base::testlock::serial();
         // SAFETY: a host test; nothing here touches the thread-affine state the token guards.
         let mt = unsafe { MainThread::assume() };
         let mut backend = backend();
@@ -639,6 +644,7 @@ pub(crate) mod tests {
     #[test]
     fn a_feed_with_no_session_has_no_sample_and_nothing_to_defer() {
         use plx_playback_contract::feed::LoadRaw;
+        let _serial = plx_base::testlock::serial();
         let mut backend = backend();
         assert_eq!(backend.resources().load_raw(), LoadRaw::IDLE);
         let control: &mut dyn FeedControl = &mut backend;
@@ -1150,6 +1156,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_backend_is_a_feed_only_driver_set_that_is_idle_without_a_session() {
+        let _serial = plx_base::testlock::serial();
         // SAFETY: a host test; nothing here touches the thread-affine state the token guards.
         let mt = unsafe { MainThread::assume() };
         let mut backend = backend();
@@ -1659,6 +1666,16 @@ pub(crate) mod tests {
         assert!(
             FEED_SHARED.load_failed.load(AOrd::Acquire),
             "configure Verb::Refused must mark load_failed"
+        );
+        assert_eq!(
+            FEED_SHARED.dg_cb_err_num.load(AOrd::Relaxed),
+            -22,
+            "configure Verb::Refused must preserve error code in dg_cb_err_num"
+        );
+        assert_eq!(
+            FEED_SHARED.dg_cb_err.load(AOrd::Relaxed),
+            18,
+            "configure Verb::Refused must latch dg_cb_err"
         );
         assert!(
             b1.poll(&mt).into_iter().any(|ev| matches!(

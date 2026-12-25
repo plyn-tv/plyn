@@ -1306,11 +1306,6 @@ pub fn try_prime(
         }
         _ => None,
     };
-    let ready = match prime_kind {
-        HlsPrimeKind::ProgressiveRebuffer { .. } => progressive_release.is_some(),
-        HlsPrimeKind::Rebuffer if producer_done => true,
-        _ => decoder_ready && boundary_ready,
-    };
     let feed_until_prepared = matches!(
         eng.packet_sink.traits().preroll,
         PrerollStyle::FeedUntilPrepared { .. }
@@ -1319,6 +1314,21 @@ pub fn try_prime(
     if feed_until_prepared && sink_phase < SinkPhase::Prepared {
         return;
     }
+    let producer_eof = producer_done
+        && eng.pending_video.is_none()
+        && aq::aq_bytes(vq) == 0
+        && (!audio_expected || (eng.pending_audio.is_none() && aq::aq_bytes(aq_audio) == 0));
+    let ready = match prime_kind {
+        HlsPrimeKind::ProgressiveRebuffer { .. } => progressive_release.is_some(),
+        HlsPrimeKind::Rebuffer if producer_done => true,
+        HlsPrimeKind::Fresh
+            if feed_until_prepared
+                && (producer_eof || (!eng.rebase_pending && observed_runway_ns == 0)) =>
+        {
+            true
+        }
+        _ => (decoder_ready && boundary_ready) || (feed_until_prepared && producer_eof),
+    };
     if ready && transport.feed_allowed() {
         let Some((play_token, recovery)) = shared.reserve_hls_prime_play_with_drawdown(
             prime_kind,

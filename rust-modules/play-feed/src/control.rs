@@ -151,6 +151,10 @@ impl FeedLoad for FeedBackend {
         if !events.is_empty() {
             apply_events_to_shared(shared, &events);
             self.resources.probe_join_mut().on_sink_events(&events);
+            let speed_bad = shared.applied_rate_permille.load(std::sync::atomic::Ordering::Relaxed)
+                != crate::shared::RATE_NORMAL
+                && shared.speed_audio_verdict.load(std::sync::atomic::Ordering::Relaxed)
+                    == crate::shared::SPEED_AUDIO_BAD;
             if let Some(epoch) = self.resources.engine_epoch() {
                 if let Some(opened_ok) = events.iter().find_map(|ev| match ev {
                     plx_playback_contract::packet_sink::SinkEvent::Opened(res) => Some(res.is_ok()),
@@ -164,14 +168,16 @@ impl FeedLoad for FeedBackend {
                         } else {
                             None
                         };
-                        receipt.deliver(epoch, opened_ok, elapsed_ms);
+                        if !opened_ok && speed_bad {
+                            // Speed fallback handles this open via `fall_back_from_speed`; do not
+                            // fail the attempt via `LoadReceipt` -> `Failure::Backend`.
+                            self.resources.cancel_load_receipt(receipt.token());
+                        } else {
+                            receipt.deliver(epoch, opened_ok, elapsed_ms);
+                        }
                     }
                 }
             }
-            let speed_bad = shared.applied_rate_permille.load(std::sync::atomic::Ordering::Relaxed)
-                != crate::shared::RATE_NORMAL
-                && shared.speed_audio_verdict.load(std::sync::atomic::Ordering::Relaxed)
-                    == crate::shared::SPEED_AUDIO_BAD;
             if !speed_bad
                 && events.iter().any(|ev| {
                     matches!(
@@ -267,7 +273,15 @@ impl FeedLoad for FeedBackend {
     /// The driver learns each verdict as the player takes it, so a Load that failed for the active
     /// attempt becomes that attempt's `Failed` observation on the runner's next poll.
     fn take_load_outcomes(&mut self) -> Vec<AcceptedLoadOutcome> {
-        let outcomes = self.resources.take_load_outcomes();
+        let mut outcomes = self.resources.take_load_outcomes();
+        let shared = self.resources.shared();
+        let speed_bad = shared.applied_rate_permille.load(std::sync::atomic::Ordering::Relaxed)
+            != crate::shared::RATE_NORMAL
+            && shared.speed_audio_verdict.load(std::sync::atomic::Ordering::Relaxed)
+                == crate::shared::SPEED_AUDIO_BAD;
+        if speed_bad {
+            outcomes.retain(|outcome| outcome.ok);
+        }
         for outcome in &outcomes {
             self.driver.note_load_outcome(outcome.attempt, outcome.ok);
         }
@@ -2115,6 +2129,7 @@ pub(crate) mod tests {
         let key2 = SourceKey::new(32);
         assert!(b2.open_begin(&mt));
         let mut req2 = sample_request();
+        req2.no_audio = false;
         req2.session_rate = 1500;
         req2.requested_rate = 1500;
         let epoch2 = b2.open_prepare(&mt, req2).expect("open prepares");
@@ -2150,6 +2165,20 @@ pub(crate) mod tests {
             "Opened(Err) with speed_bad must not set load_failed"
         );
         assert!(
+            FEED_SHARED.native_load_returned(epoch2),
+            "Opened(Err) with speed_bad must still mark native_load_returned"
+        );
+        assert!(
+            b2.take_load_outcomes().is_empty(),
+            "Opened(Err) with speed_bad must not emit a failed LoadOutcome"
+        );
+        assert!(
+            b2.tick_load(&mt, 10, false, 0, false)
+                .speed_fallback
+                .is_some(),
+            "Opened(Err) with speed_bad must trigger 1x speed_fallback"
+        );
+        assert!(
             !b2.poll(&mt).into_iter().any(|ev| matches!(
                 ev.event,
                 DriverEvent::Observation {
@@ -2167,6 +2196,254 @@ pub(crate) mod tests {
             Operation::Stop(StopReason::Stop),
         );
         FEED_SHARED.retire_native_session(epoch2);
+        FEED_SHARED.reset_session();
+        FEED_TX.reset();
+    }
+
+    #[test]
+    fn short_clip_under_700ms_starts_after_prepared_on_feed_until_prepared() {
+        use crate::aq;
+        use crate::demux_clock::{DemuxMediaHooks, FeedDemuxSession};
+        use crate::feed_state::Source;
+        use plx_playback_contract::demux::DemuxSubtitle;
+        use plx_playback_contract::packet_sink::{
+            OpenFacts, PacketSink, SinkEpoch, SinkEvent, StreamKind,
+        };
+        use plx_playback_contract::packet_sink_fake::{
+            sample_stream_config, FakePacketSink, FakeSinkCall,
+        };
+        use plx_playback_contract::subtitle::{DecodeKind, Manifest, RawCue, TrackInfo};
+        use plx_playback_contract::{
+            Fidelity, Requirements, SourceKind, StopReason, TrackChoice,
+        };
+        use std::os::raw::c_int;
+
+        struct NoSub;
+        impl DemuxSubtitle for NoSub {
+            fn plan(&mut self, _: &[TrackInfo]) -> Vec<DecodeKind> { Vec::new() }
+            fn max_header_bytes(&self) -> usize { 0 }
+            fn begin_sources(&mut self, _: &str, _: Manifest) -> Option<u64> { None }
+            fn record_tracks(&self) {}
+            fn selected_track(&self) -> i32 { -1 }
+            fn bitmap_budget(&self) -> usize { 0 }
+            fn emit(&mut self, _: u64, _: RawCue) {}
+            fn seek(&mut self, _: u64) {}
+        }
+
+        let _serial = plx_base::testlock::serial();
+        let mt = unsafe { MainThread::assume() };
+        let requirements = Requirements {
+            source: SourceKind::PacketFeed,
+            video: Fidelity::Exact,
+            audio: Fidelity::Exact,
+            audio_track: TrackChoice::Unspecified,
+            subtitle_track: TrackChoice::Off,
+        };
+
+        for rebase_pending in [false, true] {
+            FEED_SHARED.reset_session();
+            FEED_TX.reset();
+            let (sink_raw, handle) = FakePacketSink::new(FakePacketSink::esplus_like_traits());
+            handle.script(|s| s.open_in_flight = true);
+            let sink: std::sync::Arc<dyn PacketSink> = std::sync::Arc::new(sink_raw);
+            let mut backend = FeedBackend::new(FeedResources::new(&FEED_SHARED, &HOOKS, sink.clone()));
+            let attempt = AttemptId::new(if rebase_pending { 42 } else { 41 }, 1);
+            let key = SourceKey::new(if rebase_pending { 42 } else { 41 });
+
+            if rebase_pending {
+                backend.command(FeedCommand::ArmOpen {
+                    target_ns: 1_000_000_000,
+                    disp_base: 0,
+                    playpos_ns: 1_000_000_000,
+                });
+            }
+            assert!(backend.open_begin(&mt));
+            let epoch = backend.open_prepare(&mt, sample_request()).expect("open prepares");
+            let session = FeedDemuxSession::capture(
+                attempt,
+                epoch,
+                DemuxMediaHooks { exit_latch: |_| 0, replace_track_names: |n| n },
+                |_| NoSub,
+            );
+            backend.open_stage(attempt, key, session).expect("open stages");
+            assert_eq!(
+                backend.dispatch(
+                    BackendKind::Feed,
+                    &mt,
+                    attempt,
+                    CommandId::for_test(1),
+                    Operation::Start { source: key, requirements },
+                ),
+                DispatchResult::Queued
+            );
+
+            // Short ~200 ms clip (far below 700 ms PRIME_NS) with completed producer + EOS.
+            let mut qv = aq::aq_new(64 * 1024);
+            let mut qa = aq::aq_new(64 * 1024);
+            let base = if rebase_pending { 1_000_000_000i64 } else { 0 };
+            for i in 0..5i64 {
+                assert_eq!(
+                    aq::aq_push(&mut *qv, [0x00, 0x00, 0x00, 0x01, 0x65].as_ptr(), 5, base + i * 40_000_000, c_int::from(i == 0), 1),
+                    0
+                );
+                assert_eq!(
+                    aq::aq_push(&mut *qa, [0xFF, 0xF1, 0x4C, 0x80].as_ptr(), 4, base + i * 40_000_000, 1, 2),
+                    0
+                );
+            }
+            aq::aq_set_eof(&mut *qv);
+            aq::aq_set_eof(&mut *qa);
+            {
+                let eng = backend.resources_mut().engine().unwrap();
+                eng.source = Source::Stream;
+                eng.aq_video = Some(qv);
+                eng.aq_audio = Some(qa);
+                eng.rebase_pending = rebase_pending;
+            }
+
+            handle.post_event(
+                SinkEpoch(epoch),
+                SinkEvent::Opened(Ok(OpenFacts {
+                    audio_pts_offset_ns: 0,
+                    applied_rate_permille: 1000,
+                })),
+            );
+            {
+                let mut slot = FEED_SHARED.probed_stream_config.lock().unwrap();
+                *slot = Some(sample_stream_config(sink.traits()));
+            }
+            let _ = backend.poll(&mt);
+            let _ = backend.dispatch(
+                BackendKind::Feed,
+                &mt,
+                attempt,
+                CommandId::for_test(2),
+                Operation::Play,
+            );
+            let _ = backend.tick_load(&mt, 10, false, 0, false);
+
+            handle.post_event(SinkEpoch(epoch), SinkEvent::ReadyForData { stream: StreamKind::Video });
+            handle.post_event(SinkEpoch(epoch), SinkEvent::ReadyForData { stream: StreamKind::Audio });
+            let _ = backend.tick_presentation(&mt, HoldRoute::Unheld, false);
+            assert!(
+                !handle.calls().iter().any(|c| matches!(c, FakeSinkCall::Start | FakeSinkCall::Resume)),
+                "must wait for Prepared(true) before starting short clip"
+            );
+
+            handle.post_event(SinkEpoch(epoch), SinkEvent::Prepared { ok: true });
+            let tick = backend.tick_presentation(&mt, HoldRoute::Unheld, false);
+            assert_eq!(tick.stage, SinkPhase::Presenting);
+            assert_eq!(handle.phase(), SinkPhase::Presenting);
+            assert!(
+                handle.calls().iter().any(|c| matches!(c, FakeSinkCall::Start)),
+                "short clip (<700ms) must call start() once Prepared(true) arrives (rebase_pending={rebase_pending})"
+            );
+
+            let _ = backend.dispatch(
+                BackendKind::Feed,
+                &mt,
+                attempt,
+                CommandId::for_test(3),
+                Operation::Stop(StopReason::Stop),
+            );
+            FEED_SHARED.retire_native_session(epoch);
+        }
+        FEED_SHARED.reset_session();
+        FEED_TX.reset();
+    }
+
+    #[test]
+    fn duplicate_load_outcome_from_shared_and_opened_event_deduplicates_per_epoch() {
+        use crate::demux_clock::{DemuxMediaHooks, FeedDemuxSession};
+        use plx_playback_contract::demux::DemuxSubtitle;
+        use plx_playback_contract::packet_sink::{OpenFacts, PacketSink, SinkEpoch, SinkEvent};
+        use plx_playback_contract::packet_sink_fake::FakePacketSink;
+        use plx_playback_contract::subtitle::{DecodeKind, Manifest, RawCue, TrackInfo};
+        use plx_playback_contract::{
+            Fidelity, Requirements, SourceKind, StopReason, TrackChoice,
+        };
+
+        struct NoSub;
+        impl DemuxSubtitle for NoSub {
+            fn plan(&mut self, _: &[TrackInfo]) -> Vec<DecodeKind> { Vec::new() }
+            fn max_header_bytes(&self) -> usize { 0 }
+            fn begin_sources(&mut self, _: &str, _: Manifest) -> Option<u64> { None }
+            fn record_tracks(&self) {}
+            fn selected_track(&self) -> i32 { -1 }
+            fn bitmap_budget(&self) -> usize { 0 }
+            fn emit(&mut self, _: u64, _: RawCue) {}
+            fn seek(&mut self, _: u64) {}
+        }
+
+        let _serial = plx_base::testlock::serial();
+        FEED_SHARED.reset_session();
+        FEED_TX.reset();
+        let mt = unsafe { MainThread::assume() };
+        let (sink_raw, handle) = FakePacketSink::new(FakePacketSink::starfish_like_traits());
+        handle.script(|s| s.open_in_flight = true);
+        let sink: std::sync::Arc<dyn PacketSink> = std::sync::Arc::new(sink_raw);
+        let mut backend = FeedBackend::new(FeedResources::new(&FEED_SHARED, &HOOKS, sink));
+
+        let attempt = AttemptId::new(43, 1);
+        let key = SourceKey::new(43);
+        let requirements = Requirements {
+            source: SourceKind::PacketFeed,
+            video: Fidelity::Exact,
+            audio: Fidelity::Exact,
+            audio_track: TrackChoice::Unspecified,
+            subtitle_track: TrackChoice::Off,
+        };
+
+        assert!(backend.open_begin(&mt));
+        let epoch = backend.open_prepare(&mt, sample_request()).expect("open prepares");
+        let session = FeedDemuxSession::capture(
+            attempt,
+            epoch,
+            DemuxMediaHooks { exit_latch: |_| 0, replace_track_names: |n| n },
+            |_| NoSub,
+        );
+        backend.open_stage(attempt, key, session).expect("open stages");
+        assert_eq!(
+            backend.dispatch(
+                BackendKind::Feed,
+                &mt,
+                attempt,
+                CommandId::for_test(1),
+                Operation::Start { source: key, requirements },
+            ),
+            DispatchResult::Queued
+        );
+
+        // Simulate Starfish completing via BOTH shared record_native_load_result AND SinkEvent::Opened(Ok)
+        // before events/outcomes are drained.
+        FEED_SHARED.mark_native_load_returned(epoch, None);
+        FEED_SHARED.record_native_load_result(epoch, true, Some(17));
+        handle.post_event(
+            SinkEpoch(epoch),
+            SinkEvent::Opened(Ok(OpenFacts {
+                audio_pts_offset_ns: 0,
+                applied_rate_permille: 1000,
+            })),
+        );
+
+        backend.drain_events(&mt);
+        let outcomes = backend.take_load_outcomes();
+        assert_eq!(
+            outcomes.len(),
+            1,
+            "duplicate outcomes from shared + Opened event must deduplicate to 1: {outcomes:?}"
+        );
+        assert!(outcomes[0].ok);
+        assert!(backend.take_load_outcomes().is_empty());
+
+        let _ = backend.dispatch(
+            BackendKind::Feed,
+            &mt,
+            attempt,
+            CommandId::for_test(2),
+            Operation::Stop(StopReason::Stop),
+        );
+        FEED_SHARED.retire_native_session(epoch);
         FEED_SHARED.reset_session();
         FEED_TX.reset();
     }

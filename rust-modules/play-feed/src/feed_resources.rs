@@ -49,6 +49,7 @@ pub struct FeedResources {
     load_rx: mpsc::Receiver<LoadOutcome>,
     load_tickets: BTreeMap<u64, LoadTicket>,
     pending_load_receipts: BTreeMap<u32, LoadReceipt>,
+    delivered_load_epoch: Option<u32>,
     next_load_token: u64,
     probe_join: ConfigureJoin,
     abandoned_attempt: Option<AttemptId>,
@@ -79,6 +80,7 @@ impl FeedResources {
             load_rx,
             load_tickets: BTreeMap::new(),
             pending_load_receipts: BTreeMap::new(),
+            delivered_load_epoch: None,
             next_load_token: 0,
             probe_join: ConfigureJoin::new(),
             abandoned_attempt: None,
@@ -180,10 +182,12 @@ impl FeedResources {
     }
 
     pub fn install(&mut self, value: feed_state::Engine) {
+        self.delivered_load_epoch = None;
         self.engine = Some(value);
     }
 
     pub fn take(&mut self) -> Option<feed_state::Engine> {
+        self.delivered_load_epoch = None;
         self.engine.take()
     }
 
@@ -244,6 +248,10 @@ impl FeedResources {
             {
                 continue;
             }
+            if self.delivered_load_epoch == Some(ticket.native_epoch) {
+                continue;
+            }
+            self.delivered_load_epoch = Some(ticket.native_epoch);
             accepted.push(AcceptedLoadOutcome {
                 attempt: ticket.attempt,
                 ok: outcome.ok,
@@ -255,11 +263,14 @@ impl FeedResources {
         {
             if let Some((ok, elapsed_ms)) = self.shared.take_native_load_result(native_epoch) {
                 self.discard_pending_load_receipt(native_epoch);
-                accepted.push(AcceptedLoadOutcome {
-                    attempt,
-                    ok,
-                    elapsed_ms,
-                });
+                if self.delivered_load_epoch != Some(native_epoch) {
+                    self.delivered_load_epoch = Some(native_epoch);
+                    accepted.push(AcceptedLoadOutcome {
+                        attempt,
+                        ok,
+                        elapsed_ms,
+                    });
+                }
             }
         }
         accepted

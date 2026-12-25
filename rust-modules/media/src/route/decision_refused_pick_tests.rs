@@ -801,6 +801,53 @@ fn a_track_the_server_did_not_take_is_not_asked_for_inside_the_remux() {
         }
         assert!(transcode_seek(&mut lane.ps, 120).is_some(), "the seek is accepted");
         assert_eq!(asked(lane.rig.decision_requests().last().expect("the seek's decision")), want, "seek, PUT failed: {fail}");
+        assert_eq!(lane.ps.asked_carried_ordinal, (!fail).then_some(OTHER.0), "what the open is told, PUT failed: {fail}");
+        crate::player::request_subtitle(-1);
+        lane.finish();
+    }
+}
+
+/// **Two quick picks.** The stream built for the first one lands while the second is the selection: the
+/// open names the first track as the one asked for and the second as the one to read, so the demuxer
+/// never takes the first track's text for the second's.
+#[test]
+fn a_stream_built_for_an_earlier_pick_is_not_opened_as_the_newer_one() {
+    const NEWER: (i32, i64) = (6, 79);
+    let mut lane = drawing_lane();
+    lane.rig.hold_answers();
+    commit_subtitle_and_sidecar(&mut lane.ps, OTHER.0, OTHER.1, None, String::new(), None);
+    let action = claim_route_action().expect("claim");
+    assert!(matches!(
+        execute_retranscode_claim(&mut lane.ps, &action, OFFSET_SECS, -1, 0),
+        RetranscodeClaimDispatch::Pending
+    ));
+    commit_subtitle_and_sidecar(&mut lane.ps, NEWER.0, NEWER.1, None, String::new(), None);
+    lane.rig.release_answers();
+    let (_, tail) = lane.await_landing();
+    assert!(!is_rejected(&tail), "{tail:?}");
+    assert_eq!(param(&lane.ps.url, "subtitleStreamID"), Some("78"), "fixture: the first pick's stream");
+    assert_eq!((lane.ps.cur_sub_ordinal, lane.ps.cur_sub_sid), NEWER, "fixture: under the second pick");
+    assert_eq!(asked_carried_ordinal(&lane.ps), Some(OTHER.0));
+    assert_eq!(side_reader_target(&lane.ps).map(|t| t.ordinal), Some(NEWER.0));
+    crate::player::request_subtitle(-1);
+    lane.finish();
+}
+
+/// A pick made in place is recorded as the server's when its PUT is QUEUED. A seek asks for the carried
+/// track only once that PUT was answered with success.
+#[test]
+fn a_seek_after_a_failed_queued_put_asks_for_no_carried_track() {
+    for fail in [true, false] {
+        let mut lane = Lane::start(FlightRig::start);
+        lane.rig.fail_selection_puts(fail);
+        FlightRig::draw_embedded_subtitle(&mut lane.ps);
+        plx_base::task::drain_workers_for_test();
+        assert_eq!(lane.ps.server_selection.and_then(|s| s.subtitle), Some(DRAWN.1), "fixture: recorded either way");
+        assert!(transcode_seek(&mut lane.ps, 120).is_some(), "the seek is accepted");
+        let wire = if fail { ("none", "0") } else { ("embedded", "77") };
+        assert_eq!(param(&lane.ps.url, "subtitles"), Some(wire.0), "PUT failed: {fail}");
+        assert_eq!(param(&lane.ps.url, "subtitleStreamID"), Some(wire.1), "PUT failed: {fail}");
+        assert_eq!(asked_carried_ordinal(&lane.ps), (!fail).then_some(DRAWN.0), "PUT failed: {fail}");
         crate::player::request_subtitle(-1);
         lane.finish();
     }

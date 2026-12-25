@@ -530,6 +530,7 @@ fn cold_start_keeps_intended_audio_and_draws_the_subtitle() {
         assert!(!d.contains("subtitles=burn"), "{d}");
     }
     assert_eq!(selection_subtitles(&r.requests), vec!["9"], "an admitted embedded track stays the selection: {:?}", r.requests);
+    assert_eq!(r.plan.asked_carried_ordinal, Some(0));
     plx_plex::plex::reset_servers_for_test();
 }
 
@@ -545,6 +546,7 @@ fn cold_start_whose_selection_put_failed_asks_for_no_carried_track() {
         |_, _| {});
     assert!(r.plan.contract.remux, "{}", r.plan.url);
     assert_eq!(r.plan.sub_render_ordinal, Some(0), "the app still draws the track");
+    assert_eq!(r.plan.asked_carried_ordinal, None, "and the open is told of no carried one");
     assert_eq!(query_param(&r.plan.url, "subtitles"), Some("none"), "{}", r.plan.url);
     assert_eq!(query_param(&r.plan.url, "subtitleStreamID"), Some("0"), "{}", r.plan.url);
     assert_eq!(selection_subtitles(&r.requests), vec!["9"], "fixture: the PUT was sent: {:?}", r.requests);

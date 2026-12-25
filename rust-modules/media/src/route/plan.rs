@@ -1907,6 +1907,9 @@ pub struct Plan {
     pub sub_sid: i64,
     /// client-renderer ordinal for that subtitle (`metadata::sub_render_ordinal`). None = subs off.
     pub sub_render_ordinal: Option<i32>,
+    /// The film's subtitle track `url` was asked to carry
+    /// ([`PlaybackSession::asked_carried_ordinal`](super::PlaybackSession)).
+    pub(super) asked_carried_ordinal: Option<i32>,
     /// The subtitle-language preference this play resolved under — the SHOW's own pref if it set
     /// one, else the ACCOUNT's — as a BCP-47 code, for the Subtitles menu's "yours" grouping
     /// (`metadata::sub_layout::sub_sections`). `ui/` sees only this code, never a Plex account type.
@@ -3670,6 +3673,7 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
             // declaration the direct play would have made rides it ([`copied_video_dv`] is the rule).
             (plan.dovi, plan.dv_decision) = copied_video_dv(decision.as_ref(), &plan.contract, dovi, dv_decision);
             plan.url = client.transcode_start_url(&sp).to_url();
+            plan.asked_carried_ordinal = plan.sub_render_ordinal.filter(|_| sp.embed_subtitle_id > 0);
             plan.tsession = session.clone();
             if !forced && !env.preview {
                 if let (Some(port), Some(selection), Some(recipe), Some((video_codec, audio_output, output_dovi))) = (

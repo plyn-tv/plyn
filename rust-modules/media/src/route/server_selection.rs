@@ -21,7 +21,8 @@
 //!     converts nothing plays the pick), cleared by the stop of a visit;
 //!   * a queued selection ([`ServerSelection::after`] at the queue site; the serial worker has no way
 //!     back to its owner, so a PUT it fails stays recorded: the value then claims a pair the server
-//!     does not hold, and a restore to it is one more write of the pair on screen).
+//!     does not hold, and a restore to it is one more write of the pair on screen; a rebuild that would
+//!     ask for a carried subtitle on its word asks the queue first, `decision::subtitle_put_unproven`).
 //!
 //! A restore ([`ServerSelection::restore_of`]) names only the fields the refused PUT changed and only
 //! those this value knows: where the server's earlier value is unknown, nothing is sent for it. A

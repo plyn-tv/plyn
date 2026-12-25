@@ -245,9 +245,6 @@ impl DemuxClock for FeedDemuxClock {
     fn side_subtitle_owner(&self) -> bool {
         FEED_SHARED.side_subs_owner.load(Ordering::Acquire)
     }
-    fn side_subtitle_ordinal(&self) -> i32 {
-        FEED_SHARED.side_subs_ordinal.load(Ordering::Acquire)
-    }
     fn playpos_sampler(&self) -> AddressedSampler<i64> {
         let observer = self.observer.clone();
         Arc::new(move || observer.playpos_ns().map(|ns| ns.max(0)))

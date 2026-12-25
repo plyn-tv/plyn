@@ -2654,6 +2654,7 @@ fn the_stale_arms_of_the_drain_stop_their_encoder_off_the_frame_thread() {
         user_target: 0,
         selection: None,
         result: RetranscodeClaimResult::Retranscode(AppliedRetranscode {
+            asked_carried_ordinal: None,
             recovery_offer: None,
             qsess: qsess.to_owned(),
             url: String::new(),
@@ -2779,6 +2780,7 @@ fn a_stale_landing_at_drain_time_stops_the_leaked_encoder_instead_of_installing_
         user_target: 0,
         selection: None,
         result: RetranscodeClaimResult::Retranscode(AppliedRetranscode {
+            asked_carried_ordinal: None,
             recovery_offer: None,
             qsess: "leaked-worker-session".to_string(),
             url: format!(

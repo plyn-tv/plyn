@@ -119,8 +119,6 @@ pub trait DemuxClock {
     fn desired_audio_idx(&self) -> i32;
     fn applied_rate_permille(&self) -> i32;
     fn side_subtitle_owner(&self) -> bool;
-    /// Which of the film's subtitle tracks (0-based) the side reader draws; negative = none.
-    fn side_subtitle_ordinal(&self) -> i32;
     fn playpos_sampler(&self) -> AddressedSampler<i64>;
     fn hls_buffer_sampler(&self) -> AddressedSampler<Option<i64>>;
     fn remaining_playback_sampler(&self) -> AddressedSampler<i64>;

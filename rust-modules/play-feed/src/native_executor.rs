@@ -391,13 +391,15 @@ pub fn launch_native_open(
             let acodec = open.audio_codec().to_string();
             let demux_transport = (hooks.demux_transport)()
                 .with_bitstream(packet_sink.traits().bitstream)
-                .with_pcm_s16le_only(packet_sink.traits().pcm_s16le_only);
+                .with_pcm_s16le_only(packet_sink.traits().pcm_s16le_only)
+                .with_carried_subtitle(open.asked_carried_ordinal.map(|asked| crate::ff::CarriedAsk {
+                    asked, wanted: side_reader.embedded_ordinal(),
+                }));
             let mut session = open.session.take().expect("one demux session per captured feed open");
             let abr = open.hls_abr.take();
             let auto_original = open.auto_original.take();
             // A clock-only reader (a sidecar) reads no subtitle: the demuxer keeps what it enumerates.
             shared.carried_sub_ordinal.store(-1, Ordering::Release);
-            shared.side_subs_ordinal.store(side_reader.embedded_ordinal(), Ordering::Release);
             shared.side_subs_owner.store(side_reader.embedded_owner(), Ordering::Release);
             let sink_for_demux = Arc::clone(&packet_sink);
             stream_th = plx_base::task::spawn_off_frame_keeping("demux", move |off| {
@@ -2385,6 +2387,7 @@ mod neutral_open_tests {
     fn dts_core_open() -> PhysicalOpen {
         let plan = plx_playback_contract::feed::ReceiverAudioPlan::DtsCore { output: "external_arc".into() };
         PhysicalOpen {
+            asked_carried_ordinal: None,
             origin: plx_net::net::origin::Origin::new(
                 plx_net::net::origin::Scheme::Http,
                 "127.0.0.1",
@@ -3356,6 +3359,7 @@ mod neutral_open_tests {
             |_| NoSubs,
         );
         let mut open = PhysicalOpen {
+            asked_carried_ordinal: None,
             origin: plx_net::net::origin::Origin::parse("http://127.0.0.1:1/").expect("origin"),
             path: "/library/parts/1/file.mkv".into(),
             sink_open: SessionOpen {

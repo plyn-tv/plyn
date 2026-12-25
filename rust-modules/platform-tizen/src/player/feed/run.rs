@@ -691,7 +691,7 @@ fn run_worker_cmd(
                 shared.wake.notify_all();
             } else {
                 w.start_baseline_ms = Some(if has_pre { pre_ms } else { 0 });
-                if let Some(ms) = sample_clock(ops, handle, &shared.clock, cgen) {
+                if let Some(ms) = sample_clock(ops, shared, handle, epoch, cgen) {
                     maybe_emit_clock_first_picture(
                         shared,
                         epoch,
@@ -717,7 +717,7 @@ fn run_worker_cmd(
                 );
                 shared.wake.notify_all();
             } else {
-                sample_clock(ops, handle, &shared.clock, cgen);
+                let _ = sample_clock(ops, shared, handle, epoch, cgen);
             }
         }
         WorkerCmd::Resume { epoch } => {
@@ -735,7 +735,7 @@ fn run_worker_cmd(
                 );
                 shared.wake.notify_all();
             } else {
-                sample_clock(ops, handle, &shared.clock, cgen);
+                let _ = sample_clock(ops, shared, handle, epoch, cgen);
             }
         }
         WorkerCmd::Seek { epoch, target_ms } => {
@@ -820,21 +820,39 @@ fn run_worker_cmd(
 
 fn sample_clock(
     ops: &dyn EsPlusOps,
+    shared: &Arc<SinkShared>,
     handle: EsHandle,
-    clock: &AtomicClockSample,
+    epoch: SinkEpoch,
     gen: u64,
 ) -> Option<u64> {
+    {
+        let core = shared.core.lock().unwrap_or_else(|e| e.into_inner());
+        if core.machine.current_epoch() != Some(epoch)
+            || !core.machine.can_publish_clock()
+            || shared.clock.current_gen() != gen
+        {
+            return None;
+        }
+    }
     let mut ms: u64 = 0;
-    if ops.get_playing_time(handle, &mut ms) == 0 {
+    if ops.get_playing_time(handle, &mut ms) != 0 {
+        return None;
+    }
+    {
+        let core = shared.core.lock().unwrap_or_else(|e| e.into_inner());
+        if core.machine.current_epoch() != Some(epoch)
+            || !core.machine.can_publish_clock()
+            || shared.clock.current_gen() != gen
+        {
+            return None;
+        }
         let ns = i64::try_from(ms)
             .ok()
             .and_then(|v| v.checked_mul(1_000_000))
             .unwrap_or(i64::MAX);
-        clock.store_known(gen, Timestamp(ns), Instant::now());
-        Some(ms)
-    } else {
-        None
+        shared.clock.store_known(gen, Timestamp(ns), Instant::now());
     }
+    Some(ms)
 }
 
 fn maybe_emit_clock_first_picture(
@@ -1146,7 +1164,7 @@ fn worker_loop(ops: Arc<dyn EsPlusOps>, shared: Arc<SinkShared>) {
         if let Some(handle) = w.player.as_ref().map(|p| p.handle) {
             let (presenting_epoch, cgen) = {
                 let core = shared.core.lock().unwrap_or_else(|e| e.into_inner());
-                let ep = if core.machine.phase() == SinkPhase::Presenting {
+                let ep = if core.machine.can_publish_clock() {
                     core.machine.current_epoch()
                 } else {
                     None
@@ -1155,7 +1173,7 @@ fn worker_loop(ops: Arc<dyn EsPlusOps>, shared: Arc<SinkShared>) {
             };
             if let Some(epoch) = presenting_epoch {
                 if now >= w.next_clock_poll {
-                    if let Some(ms) = sample_clock(&*ops, handle, &shared.clock, cgen) {
+                    if let Some(ms) = sample_clock(&*ops, &shared, handle, epoch, cgen) {
                         maybe_emit_clock_first_picture(
                             &shared,
                             epoch,
@@ -1214,7 +1232,7 @@ fn worker_loop(ops: Arc<dyn EsPlusOps>, shared: Arc<SinkShared>) {
         };
         let wait = if let Some(until) = earliest_retry {
             let d = until.saturating_duration_since(sleep_now).max(Duration::from_millis(1));
-            if core.machine.phase() == SinkPhase::Presenting {
+            if core.machine.can_publish_clock() {
                 d.min(
                     w.next_clock_poll
                         .saturating_duration_since(sleep_now)
@@ -1223,7 +1241,7 @@ fn worker_loop(ops: Arc<dyn EsPlusOps>, shared: Arc<SinkShared>) {
             } else {
                 d
             }
-        } else if core.machine.phase() == SinkPhase::Presenting {
+        } else if core.machine.can_publish_clock() {
             w.next_clock_poll
                 .saturating_duration_since(sleep_now)
                 .max(Duration::from_millis(1))

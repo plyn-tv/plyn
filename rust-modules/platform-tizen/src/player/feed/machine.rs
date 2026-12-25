@@ -333,6 +333,21 @@ impl EsPlusMachine {
         matches!(self.state, EsPlusPhase::Quarantined)
     }
 
+    pub fn can_publish_clock(&self) -> bool {
+        match self.state {
+            EsPlusPhase::Presenting { seeking: false, .. } => true,
+            EsPlusPhase::Presenting { seeking: true, .. }
+            | EsPlusPhase::Idle
+            | EsPlusPhase::Unavailable(_)
+            | EsPlusPhase::Opening { .. }
+            | EsPlusPhase::Configuring { .. }
+            | EsPlusPhase::Priming { .. }
+            | EsPlusPhase::Prepared { .. }
+            | EsPlusPhase::Releasing { .. }
+            | EsPlusPhase::Quarantined => false,
+        }
+    }
+
     pub fn should_send_color_on_video(&self) -> bool {
         match self.state {
             EsPlusPhase::Priming { session }

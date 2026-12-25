@@ -1349,3 +1349,81 @@ fn first_picture_fallback_emits_when_first_frame_export_absent_and_clock_advance
     assert!(sink.wait_idle(Duration::from_secs(2)));
     assert_eq!(sink.finish_release(&m), Poll::Ready(ReleaseTail::Done));
 }
+
+#[test]
+fn clock_stays_unknown_and_first_picture_suppressed_while_seeking() {
+    let m = mt();
+    let ops = Arc::new(FakeEsPlusOps::new());
+    ops.script.lock().unwrap().has_first_frame = false;
+    ops.set_playing_time_ms(42_000);
+    let sink = EsPlusSink::with_ops(Arc::clone(&ops) as Arc<dyn EsPlusOps>);
+
+    assert_eq!(sink.open(&m, &sample_session_open(), SinkEpoch(1)), OpenAnswer::Started);
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+    assert_eq!(sink.configure(&m, &sample_stream_config(sink.traits())), Verb::Ok);
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+
+    let user = ops.current_user_ptr().expect("user_data registered");
+    // SAFETY: `user` stays valid until `release()`.
+    unsafe {
+        espp::on_ready_to_prepare(espp::STREAM_VIDEO, user as *mut c_void);
+        espp::on_ready_to_prepare(espp::STREAM_AUDIO, user as *mut c_void);
+        espp::on_prepare_done(true, user as *mut c_void);
+    }
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+    assert_eq!(sink.start(&m), Verb::Ok);
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+
+    match sink.clock() {
+        ClockSample::Known { media, .. } => assert_eq!(media, Timestamp(42_000_000_000)),
+        other => panic!("expected Known pre-seek clock at 42s, got {other:?}"),
+    }
+    let mut pre_seek_events = Vec::new();
+    sink.drain_events(&m, &mut pre_seek_events);
+
+    // Seek to 10s while native `get_playing_time` still reports pre-seek 42s.
+    assert_eq!(sink.seek(&m, Timestamp(10_000_000_000)), SeekAnswer::Accepted);
+    assert_eq!(sink.clock(), ClockSample::Unknown);
+
+    // Pause + resume + wait past CLOCK_POLL_INTERVAL while SeekDone has NOT fired yet.
+    assert_eq!(sink.pause(&m), Verb::Ok);
+    assert_eq!(sink.resume(&m), Verb::Ok);
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+    std::thread::sleep(Duration::from_millis(75));
+
+    assert_eq!(
+        sink.clock(),
+        ClockSample::Unknown,
+        "stale pre-seek clock must never publish during pending seek"
+    );
+    let mut during_seek = Vec::new();
+    sink.drain_events(&m, &mut during_seek);
+    assert!(
+        !during_seek.iter().any(|ev| matches!(ev, SinkEvent::FirstPicture)),
+        "FirstPicture must not re-emit during pending seek: {during_seek:?}"
+    );
+
+    // Complete seek and expose the post-seek 10s position -> clock publishes 10s cleanly.
+    ops.set_playing_time_ms(10_000);
+    // SAFETY: `user` stays valid until `release()`.
+    unsafe {
+        espp::on_ready_to_seek(espp::STREAM_VIDEO, 10_000, user as *mut c_void);
+        espp::on_ready_to_seek(espp::STREAM_AUDIO, 10_000, user as *mut c_void);
+        espp::on_seek_done(user as *mut c_void);
+    }
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if let ClockSample::Known { media, .. } = sink.clock() {
+            assert_eq!(media, Timestamp(10_000_000_000));
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "clock never resumed after SeekDone");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    assert_eq!(sink.release(ReleaseTicket::issue(&m)), ReleaseOutcome::Released);
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+    assert_eq!(sink.finish_release(&m), Poll::Ready(ReleaseTail::Done));
+}

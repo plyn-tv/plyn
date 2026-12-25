@@ -7029,6 +7029,7 @@ mod native_seek_pump_tests {
         /// Neutral fixture backed by [`plx_play_feed::host_sink::HostPacketSink`] (no `ffi_host`).
         pub(super) fn new_neutral() -> Rig {
             crate::player::reset_session_for_test();
+            super::super::engine::clear_failed_engine_release_arm();
             FEED_TX.reset();
             super::super::claim_hold::clear();
             super::super::engine::RELOAD_AT_LOG.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -7101,6 +7102,7 @@ mod native_seek_pump_tests {
 
     impl Drop for Rig {
         fn drop(&mut self) {
+            super::super::engine::clear_failed_engine_release_arm();
             FEED_SHARED.test_force_native_idle();
             crate::player::reset_session_for_test();
             FEED_TX.reset();
@@ -8068,6 +8070,7 @@ mod end_of_film_tests {
 
     impl Drop for Rig {
         fn drop(&mut self) {
+            super::super::engine::clear_failed_engine_release_arm();
             FEED_SHARED.test_force_native_idle();
             crate::player::reset_session_for_test();
             FEED_TX.reset();

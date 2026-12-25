@@ -1302,6 +1302,14 @@ pub fn finish_release_for_test(pa: &mut super::adapter::PlayerAdapter) {
     }
 }
 
+/// Has this Engine's session put a picture up? `frames` is zeroed by an in-place seek (it counts
+/// only post-seek frames, `feed_pump::apply_inplace_seek_post`), so a source that fails between a
+/// seek and its landing reads `frames == 0` although the pipeline was playing; the session's
+/// `seen_frame` survives the seek and is cleared only with the session (`Shared::reset_session`).
+fn engine_pictured(ps: &crate::route::PlaybackSession) -> bool {
+    ps.readout().raw().frames > 0 || super::seen_frame(ps) == Some(true)
+}
+
 /// **A terminal playback error lets go of the pipeline.** The failure read-out stands on the
 /// session, but an Engine left loaded behind it keeps the native pipeline and the video plane,
 /// which the television reads as playback still going: its screensaver never starts.
@@ -1314,14 +1322,6 @@ pub fn finish_release_for_test(pa: &mut super::adapter::PlayerAdapter) {
 /// Try again, Play automatically and a quality pick start a new playback from scratch, and Back
 /// ends the session with a real stop, so none of them needs the loaded pipeline.
 /// Returns whether an Engine was released.
-/// Has this Engine's session put a picture up? `frames` is zeroed by an in-place seek (it counts
-/// only post-seek frames, `feed_pump::apply_inplace_seek_post`), so a source that fails between a
-/// seek and its landing reads `frames == 0` although the pipeline was playing; the session's
-/// `seen_frame` survives the seek and is cleared only with the session (`Shared::reset_session`).
-fn engine_pictured(ps: &crate::route::PlaybackSession) -> bool {
-    ps.readout().raw().frames > 0 || super::seen_frame(ps) == Some(true)
-}
-
 pub fn release_failed_engine(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapter::PlayerAdapter) -> bool {
     if !engine::failed_engine_release_armed() {
         return false;

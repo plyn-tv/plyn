@@ -18,13 +18,13 @@ use std::sync::{Arc, MutexGuard};
 // every attached font is kept whole (the same, bounded by the file's own attachments). No byte
 // budget decides which font a track can use (issue #1328): the renderer hands libass the fonts the
 // track names (`ass::font_names`). What is bounded is per-track EVENT memory and the work it makes:
-// a forward window of `MAX_EVENTS` events and `MAX_EVENT_BYTES` bytes, of which the selected track
+// a forward window of `MAX_EVENTS` events (`EVICT_SLACK` more on an authored track, between cuts) and `MAX_EVENT_BYTES` bytes, of which the selected track
 // may use a whole script's worth and the others share one pool of the same size.
 pub const MAX_HEADER_BYTES: usize = 1024 * 1024;
 pub(crate) const MAX_PACKET_BYTES: usize = 256 * 1024;
 const MAX_EVENTS: usize = 8192;
-/// An authored track's window grows this far past `MAX_EVENTS` before it is cut back to it, so a dense
-/// script pays for ranking its window once in this many packets.
+/// An authored track's window grows this far past `MAX_EVENTS` before it is cut back. A cut frees at least
+/// half of it, so a dense script pays for ranking its window once in hundreds of packets.
 const EVICT_SLACK: usize = 512;
 pub(crate) const MAX_EVENT_BYTES: usize = 8 * 1024 * 1024;
 /// Byte pool the unselected tracks' events share between them (the selected track has its own).
@@ -207,27 +207,34 @@ enum Eviction {
 /// the order they were read, `read_ms` is where the demuxer is and `pruned_before_ms` the deadline the
 /// log is at.
 ///
-/// Leftovers of a backward seek go first, all of them: events read before one that starts more than
-/// `STALE_AHEAD_MS` earlier, and which the demuxer has not come to again. Then the earliest-ending go,
-/// down to `MAX_EVENTS` and fifteen sixteenths of `budget`. Lines that end together (typesetting ends
-/// hundreds on one timestamp) stay together while that frees at least half of what is asked for.
+/// Leftovers of a backward seek go first, farthest ahead first: events read before one that starts more
+/// than `STALE_AHEAD_MS` earlier, and which the demuxer has not come to again. Then the earliest-ending
+/// go. Both stop at `MAX_EVENTS` and fifteen sixteenths of `budget`. Lines that end together (typesetting
+/// ends hundreds on one timestamp) stay together while that frees at least half of what is asked for.
 fn evict(items: &[(i64, i64, usize)], read_ms: i64, pruned_before_ms: i64, budget: usize) -> Eviction {
     let mut retire = vec![false; items.len()];
     let (mut left, mut bytes) = (items.len(), items.iter().map(|i| i.2).sum::<usize>());
+    let over = |left: usize, bytes: usize| left > MAX_EVENTS || bytes > budget - budget / 16;
+    let mut leftovers: Vec<(i64, usize)> = Vec::new();
     let mut read_since_ms = i64::MAX;
-    for (i, &(start, _, size)) in items.iter().enumerate().rev() {
+    for (i, &(start, _, _)) in items.iter().enumerate().rev() {
         if start > read_since_ms.saturating_add(STALE_AHEAD_MS) && start > read_ms {
-            retire[i] = true;
-            left -= 1;
-            bytes -= size;
+            leftovers.push((start, i));
         }
         read_since_ms = read_since_ms.min(start);
+    }
+    leftovers.sort_unstable();
+    while over(left, bytes) {
+        let Some((_, i)) = leftovers.pop() else { break };
+        retire[i] = true;
+        left -= 1;
+        bytes -= items[i].2;
     }
     let whole = left == items.len();
     let mut order: Vec<(i64, usize)> = (0..items.len()).filter(|&i| !retire[i]).map(|i| (items[i].1, i)).collect();
     order.sort_unstable();
     let mut wanted = 0;
-    while left > MAX_EVENTS || bytes > budget - budget / 16 {
+    while over(left, bytes) {
         let (_, i) = order[wanted];
         wanted += 1;
         left -= 1;
@@ -249,7 +256,8 @@ fn evict(items: &[(i64, i64, usize)], read_ms: i64, pruned_before_ms: i64, budge
 #[derive(Clone, Default)]
 pub struct Store {
     generation: u64,
-    /// Changes on every producer or presentation mutation. An off-lock source
+    /// Changes on every producer or presentation mutation (building an authored track's `Source` from its
+    /// log is neither, and a reopen builds its own). An off-lock source
     /// preparation may publish only against the snapshot it read.
     revision: u64,
     // Exact delivery identity, never logged: it may include an authentication token.
@@ -495,8 +503,8 @@ impl Store {
         self.generation
     }
 
-    /// One packet of an authored track. It joins the track's log, which copies one chunk at most, and the
-    /// selected track's `Source` follows at once, so the frame thread only ever takes what is there.
+    /// One packet of an authored track. It joins the track's log, and the selected track's `Source` follows
+    /// at once: the frame thread builds one (chunk pointers only) no oftener than a track is picked or reopened.
     fn push(&mut self, generation: u64, track: i32, event: Event, floor_ms: i64) {
         if generation != self.generation
             || event.payload.len() > MAX_PACKET_BYTES
@@ -1483,6 +1491,22 @@ mod tests {
             assert!(window[1000..].iter().all(|e| held.contains(e)), "from {first_ms} ms: the window was read again");
             assert_eq!(s.seen[&0], held);
         }
+    }
+
+    /// Matroska does not resend a sign that started before a seek's target. A rewind that has to cut the window
+    /// lets go of what lies farthest ahead and no more, so a skip forward again still finds the sign.
+    #[test]
+    fn a_rewind_gives_up_only_the_far_end_of_what_was_read_ahead() {
+        let (mut s, g) = authored_store(1);
+        let at = |start_ms, n| Event { start_ms, duration_ms: 400, ..timed(n) };
+        let sign = Event { duration_ms: 200_000, ..at(120_000, 3_000_000) };
+        s.push(g, 0, sign.clone(), 0);
+        (0..MAX_EVENTS as i64).for_each(|n| s.push(g, 0, at(120_000 + n * 30, n), 0));
+        s.seek(g);
+        (0..EVICT_SLACK as i64).for_each(|n| s.push(g, 0, at(50_000 + n * 30, 1_000_000 + n), 0));
+        let held = embedded(&mut s, 0);
+        assert_eq!(held.len(), MAX_EVENTS, "the window was cut by what it had to lose");
+        assert!(held.contains(&sign), "the demuxer will not send it again after a skip to 300 s");
     }
 
     /// A rewind rereads packets the window still holds, which join no log. What it keeps must still be

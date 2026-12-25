@@ -1,8 +1,8 @@
 //! The events of an embedded track, as the store keeps them ([`EventLog`]) and as a renderer reads
 //! them ([`Events`], an immutable snapshot).
 //!
-//! Both hold the same shared chunks, so a new packet copies at most one of them (`CHUNK_EVENTS`) and
-//! a snapshot copies none. An event keeps the sequence number it arrived under, and retirement is a
+//! Both hold the same shared chunks: appending a packet copies at most one of them (`CHUNK_EVENTS`),
+//! retiring rewrites the ones the deadline reaches, and a snapshot copies none. An event keeps the sequence number it arrived under, and retirement is a
 //! deadline: everything that ends before it goes, which is exactly what libass's own prune drops. What
 //! turns one snapshot into a later one is therefore two numbers ([`Events::appended_to`]), and a
 //! renderer that applies them holds the same events as the snapshot, whichever snapshots it skipped.
@@ -10,7 +10,7 @@
 use super::Event;
 use std::sync::Arc;
 
-/// Events in one chunk: the most a packet copies when the last chunk is shared with a snapshot.
+/// Events in one chunk: the most an append copies when the last chunk is shared with a snapshot.
 const CHUNK_EVENTS: usize = 128;
 
 #[derive(Clone, Debug)]

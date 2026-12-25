@@ -74,6 +74,7 @@ struct FakeScript {
     audio_codec_data_lens: Vec<u32>,
     audio_infos: Vec<(c_int, u32, u32)>,
     prepare_async_calls: usize,
+    seek_targets: Vec<u64>,
     ops_log: Vec<String>,
 }
 
@@ -269,7 +270,10 @@ impl EsPlusOps for FakeEsPlusOps {
         0
     }
 
-    fn seek(&self, _h: EsHandle, _ms: u64) -> c_int {
+    fn seek(&self, _h: EsHandle, ms: u64) -> c_int {
+        let mut s = self.script.lock().unwrap();
+        s.seek_targets.push(ms);
+        s.ops_log.push(format!("seek:{ms}"));
         0
     }
 
@@ -1563,6 +1567,149 @@ fn first_picture_not_emitted_on_unchanged_positive_clock_without_first_frame_cb(
         0,
         "FirstPicture must emit only once"
     );
+
+    assert_eq!(sink.release(ReleaseTicket::issue(&m)), ReleaseOutcome::Released);
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+    assert_eq!(sink.finish_release(&m), Poll::Ready(ReleaseTail::Done));
+}
+
+#[test]
+fn stream_not_prepared_during_playback_does_not_freeze_clock() {
+    let m = mt();
+    let (sink, ops, probe) = new_fake_sink();
+    ops.set_playing_time_ms(1_000);
+    assert_eq!(sink.open(&m, &sample_session_open(), SinkEpoch(1)), OpenAnswer::Started);
+    probe.native_opened(&sink, SinkEpoch(1));
+    assert_eq!(sink.configure(&m, &sample_stream_config(sink.traits())), Verb::Ok);
+    probe.native_ready_for_data(&sink, SinkEpoch(1), StreamKind::Video);
+    probe.native_ready_for_data(&sink, SinkEpoch(1), StreamKind::Audio);
+    probe.native_prepared(&sink, SinkEpoch(1));
+    assert_eq!(sink.start(&m), Verb::Ok);
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+
+    // Trigger SUBMIT_NOT_PREPARED during normal playback (`SeekPhase::Idle`).
+    ops.script.lock().unwrap().submit_not_prepared_count = 1;
+    let vau = sample_video_au(Timestamp(50_000_000), sink.traits().bitstream.h264);
+    assert_eq!(sink.submit(&m, &vau), Submit::Accepted);
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+    assert_eq!(sink.submit(&m, &vau), Submit::Rejected(espp::SUBMIT_NOT_PREPARED));
+
+    // Clock MUST keep publishing even while Video is temporarily waiting on ReadyToPrepare.
+    ops.set_playing_time_ms(1_500);
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if let ClockSample::Known { media, .. } = sink.clock() {
+            if media == Timestamp(1_500_000_000) {
+                break;
+            }
+        }
+        assert!(std::time::Instant::now() < deadline, "clock froze after StreamNotPrepared");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Recover stream readiness via ReadyToPrepare -> queued AU drains and clock stays live.
+    probe.native_ready_for_data(&sink, SinkEpoch(1), StreamKind::Video);
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+    assert_eq!(ops.submitted_packets().len(), 1);
+
+    ops.set_playing_time_ms(2_000);
+    let deadline2 = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if let ClockSample::Known { media, .. } = sink.clock() {
+            if media == Timestamp(2_000_000_000) {
+                break;
+            }
+        }
+        assert!(std::time::Instant::now() < deadline2, "clock failed to advance after recovery");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    assert_eq!(sink.release(ReleaseTicket::issue(&m)), ReleaseOutcome::Released);
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+    assert_eq!(sink.finish_release(&m), Poll::Ready(ReleaseTail::Done));
+}
+
+#[test]
+fn overlapping_seeks_serialize_and_coalesce_to_latest_target() {
+    let m = mt();
+    let (sink, ops, probe) = new_fake_sink();
+    ops.set_playing_time_ms(5_000);
+    assert_eq!(sink.open(&m, &sample_session_open(), SinkEpoch(1)), OpenAnswer::Started);
+    probe.native_opened(&sink, SinkEpoch(1));
+    assert_eq!(sink.configure(&m, &sample_stream_config(sink.traits())), Verb::Ok);
+    probe.native_ready_for_data(&sink, SinkEpoch(1), StreamKind::Video);
+    probe.native_ready_for_data(&sink, SinkEpoch(1), StreamKind::Audio);
+    probe.native_prepared(&sink, SinkEpoch(1));
+    assert_eq!(sink.start(&m), Verb::Ok);
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+
+    // First seek runs esplusplayer_seek(10_000).
+    assert_eq!(sink.seek(&m, Timestamp(10_000_000_000)), SeekAnswer::Accepted);
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+    assert_eq!(ops.script.lock().unwrap().seek_targets, vec![10_000]);
+
+    // Second seek while 10_000 is still in flight coalesces WITHOUT launching a second seek yet.
+    assert_eq!(sink.seek(&m, Timestamp(20_000_000_000)), SeekAnswer::Accepted);
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+    assert_eq!(ops.script.lock().unwrap().seek_targets, vec![10_000]);
+    let vau = sample_video_au(Timestamp(20_000_000_000), sink.traits().bitstream.h264);
+    assert_eq!(sink.submit(&m, &vau), Submit::Full);
+
+    let mut clear_pre = Vec::new();
+    sink.drain_events(&m, &mut clear_pre);
+
+    // Late ReadyToSeek + SeekDone for superseded 10_000 triggers seek(20_000), keeps streams closed,
+    // emits NO SeekReady/SeekDone, and keeps clock Unknown!
+    let user = ops.current_user_ptr().expect("user_data registered");
+    // SAFETY: `user` stays valid until `release()`.
+    unsafe {
+        espp::on_ready_to_seek(espp::STREAM_VIDEO, 10_000, user as *mut c_void);
+        espp::on_seek_done(user as *mut c_void);
+    }
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+    assert_eq!(ops.script.lock().unwrap().seek_targets, vec![10_000, 20_000]);
+    assert_eq!(sink.submit(&m, &vau), Submit::Full);
+
+    let mut mid_events = Vec::new();
+    sink.drain_events(&m, &mut mid_events);
+    assert!(
+        !mid_events
+            .iter()
+            .any(|ev| matches!(ev, SinkEvent::SeekReady { .. } | SinkEvent::SeekDone)),
+        "superseded seek must not emit SeekReady or SeekDone: {mid_events:?}"
+    );
+    std::thread::sleep(Duration::from_millis(75));
+    assert_eq!(sink.clock(), ClockSample::Unknown);
+
+    // Now complete seek(20_000) -> emits SeekReady(20_000), SeekDone, reopens submit, resumes clock.
+    ops.set_playing_time_ms(20_000);
+    // SAFETY: `user` stays valid until `release()`.
+    unsafe {
+        espp::on_ready_to_seek(espp::STREAM_VIDEO, 20_000, user as *mut c_void);
+        espp::on_ready_to_seek(espp::STREAM_AUDIO, 20_000, user as *mut c_void);
+        espp::on_seek_done(user as *mut c_void);
+    }
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+
+    let mut final_events = Vec::new();
+    sink.drain_events(&m, &mut final_events);
+    assert!(final_events.iter().any(|ev| matches!(
+        ev,
+        SinkEvent::SeekReady { stream: StreamKind::Video, resume_from: Timestamp(20_000_000_000) }
+    )));
+    assert!(final_events.iter().any(|ev| matches!(ev, SinkEvent::SeekDone)));
+    assert_eq!(sink.submit(&m, &vau), Submit::Accepted);
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if let ClockSample::Known { media, .. } = sink.clock() {
+            assert_eq!(media, Timestamp(20_000_000_000));
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "clock never resumed after final SeekDone");
+        std::thread::sleep(Duration::from_millis(10));
+    }
 
     assert_eq!(sink.release(ReleaseTicket::issue(&m)), ReleaseOutcome::Released);
     assert!(sink.wait_idle(Duration::from_secs(2)));

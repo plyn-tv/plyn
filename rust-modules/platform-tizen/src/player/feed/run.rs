@@ -205,6 +205,7 @@ struct SinkCore {
     video_full: bool,
     audio_full: bool,
     pending_area: [c_int; 4],
+    pending_configure: Option<PreparedConfigure>,
     configured_video_color: Option<(ContainerHdr, u8)>,
     stop_worker: bool,
     worker_alive: bool,
@@ -228,6 +229,7 @@ impl SinkCore {
             video_full: false,
             audio_full: false,
             pending_area: espp::DEFAULT_DISPLAY_AREA,
+            pending_configure: None,
             configured_video_color: None,
             stop_worker: false,
             worker_alive: false,
@@ -290,6 +292,55 @@ impl SinkCore {
     fn push_emitted(&mut self, epoch: SinkEpoch, kind: EmittedSinkEvent) {
         self.events.push_back((epoch, kind.into_sink_event()));
     }
+
+    fn apply_effects(&mut self, fx: Vec<EsPlusEffect>) -> bool {
+        let mut reset_clock = false;
+        for effect in fx {
+            match effect {
+                EsPlusEffect::EmitSink { epoch, kind } => {
+                    if matches!(kind, EmittedSinkEvent::OpenedErr { .. }) {
+                        reset_clock = true;
+                    }
+                    self.push_emitted(epoch, kind);
+                }
+                EsPlusEffect::RunWorkerOpen { epoch } => {
+                    self.cmds.push_back(WorkerCmd::Open {
+                        epoch,
+                        area: self.pending_area,
+                    });
+                }
+                EsPlusEffect::RunWorkerConfigure { epoch } => {
+                    if let Some(payload) = self.pending_configure.take() {
+                        self.cmds.push_back(WorkerCmd::Configure { epoch, payload });
+                    }
+                }
+                EsPlusEffect::RunWorkerStart { epoch } => {
+                    self.cmds.push_back(WorkerCmd::Start { epoch });
+                }
+                EsPlusEffect::RunWorkerPause { epoch } => {
+                    self.cmds.push_back(WorkerCmd::Pause { epoch });
+                }
+                EsPlusEffect::RunWorkerResume { epoch } => {
+                    self.cmds.push_back(WorkerCmd::Resume { epoch });
+                }
+                EsPlusEffect::RunWorkerSeek { epoch, target_ms } => {
+                    self.cmds.push_back(WorkerCmd::Seek { epoch, target_ms });
+                }
+                EsPlusEffect::RunWorkerEos { epoch, stream } => {
+                    let sgen = self.seek_gen;
+                    if self.machine.current_epoch() == Some(epoch) {
+                        self.set_pending_eos(stream, Some((epoch, sgen)));
+                    }
+                }
+                EsPlusEffect::RunWorkerTeardown { epoch } => {
+                    if self.worker_alive {
+                        self.cmds.push_back(WorkerCmd::Teardown { epoch });
+                    }
+                }
+            }
+        }
+        reset_clock
+    }
 }
 
 struct SinkShared {
@@ -304,28 +355,10 @@ impl SinkShared {
         if fx.is_empty() {
             return;
         }
-        let mut reset_clock = false;
-        {
+        let reset_clock = {
             let mut core = self.core.lock().unwrap_or_else(|e| e.into_inner());
-            for effect in fx {
-                match effect {
-                    EsPlusEffect::EmitSink { epoch, kind } => {
-                        if matches!(kind, EmittedSinkEvent::OpenedErr { .. }) {
-                            reset_clock = true;
-                        }
-                        core.push_emitted(epoch, kind);
-                    }
-                    EsPlusEffect::RunWorkerOpen { .. }
-                    | EsPlusEffect::RunWorkerConfigure { .. }
-                    | EsPlusEffect::RunWorkerStart { .. }
-                    | EsPlusEffect::RunWorkerPause { .. }
-                    | EsPlusEffect::RunWorkerResume { .. }
-                    | EsPlusEffect::RunWorkerSeek { .. }
-                    | EsPlusEffect::RunWorkerEos { .. }
-                    | EsPlusEffect::RunWorkerTeardown { .. } => {}
-                }
-            }
-        }
+            core.apply_effects(fx)
+        };
         if reset_clock {
             self.clock.invalidate();
         }
@@ -1612,8 +1645,8 @@ impl PacketSink for EsPlusSink {
             core.seek_gen = core.seek_gen.wrapping_add(1);
             core.clear_stream_queues();
             core.callbacks.clear();
+            core.pending_configure = None;
             core.live_drain_epoch = Some(epoch);
-            let area = core.pending_area;
             core.machine.step_into(
                 EsPlusEvent::OpenRequested {
                     epoch,
@@ -1622,10 +1655,10 @@ impl PacketSink for EsPlusSink {
                 },
                 &mut fx,
             );
-            core.cmds.push_back(WorkerCmd::Open { epoch, area });
+            let _ = core.apply_effects(fx);
         }
         self.shared.clock.invalidate();
-        self.shared.apply_machine_effects(fx);
+        self.shared.wake.notify_all();
         OpenAnswer::Started
     }
 
@@ -1648,6 +1681,7 @@ impl PacketSink for EsPlusSink {
                 return Verb::Refused(-38);
             };
             core.configured_video_color = hdr_color;
+            core.pending_configure = Some(payload);
             core.machine.step_into(
                 EsPlusEvent::ConfigureApplied {
                     epoch,
@@ -1657,9 +1691,9 @@ impl PacketSink for EsPlusSink {
                 },
                 &mut fx,
             );
-            core.cmds.push_back(WorkerCmd::Configure { epoch, payload });
+            let _ = core.apply_effects(fx);
         }
-        self.shared.apply_machine_effects(fx);
+        self.shared.wake.notify_all();
         Verb::Ok
     }
 
@@ -1728,9 +1762,9 @@ impl PacketSink for EsPlusSink {
                 return Verb::Refused(-38);
             };
             core.machine.step_into(EsPlusEvent::StartRequested { epoch }, &mut fx);
-            core.cmds.push_back(WorkerCmd::Start { epoch });
+            let _ = core.apply_effects(fx);
         }
-        self.shared.apply_machine_effects(fx);
+        self.shared.wake.notify_all();
         Verb::Ok
     }
 
@@ -1745,9 +1779,9 @@ impl PacketSink for EsPlusSink {
                 return Verb::Refused(-38);
             };
             core.machine.step_into(EsPlusEvent::PauseRequested { epoch }, &mut fx);
-            core.cmds.push_back(WorkerCmd::Pause { epoch });
+            let _ = core.apply_effects(fx);
         }
-        self.shared.apply_machine_effects(fx);
+        self.shared.wake.notify_all();
         Verb::Ok
     }
 
@@ -1762,9 +1796,9 @@ impl PacketSink for EsPlusSink {
                 return Verb::Refused(-38);
             };
             core.machine.step_into(EsPlusEvent::ResumeRequested { epoch }, &mut fx);
-            core.cmds.push_back(WorkerCmd::Resume { epoch });
+            let _ = core.apply_effects(fx);
         }
-        self.shared.apply_machine_effects(fx);
+        self.shared.wake.notify_all();
         Verb::Ok
     }
 
@@ -1795,10 +1829,10 @@ impl PacketSink for EsPlusSink {
             core.seek_gen = core.seek_gen.wrapping_add(1);
             core.clear_stream_queues();
             core.machine.step_into(EsPlusEvent::SeekRequested { epoch, target_ms }, &mut fx);
-            core.cmds.push_back(WorkerCmd::Seek { epoch, target_ms });
+            let _ = core.apply_effects(fx);
         }
         self.shared.clock.invalidate();
-        self.shared.apply_machine_effects(fx);
+        self.shared.wake.notify_all();
         SeekAnswer::Accepted
     }
 
@@ -1813,14 +1847,10 @@ impl PacketSink for EsPlusSink {
             let Some(epoch) = core.machine.current_epoch() else {
                 return Verb::Refused(-38);
             };
-            let sgen = core.seek_gen;
-            match stream {
-                StreamKind::Video => core.pending_video_eos = Some((epoch, sgen)),
-                StreamKind::Audio => core.pending_audio_eos = Some((epoch, sgen)),
-            }
             core.machine.step_into(EsPlusEvent::EosRequested { epoch, stream }, &mut fx);
+            let _ = core.apply_effects(fx);
         }
-        self.shared.apply_machine_effects(fx);
+        self.shared.wake.notify_all();
         Verb::Ok
     }
 
@@ -1890,6 +1920,7 @@ impl PacketSink for EsPlusSink {
             core.seek_gen = core.seek_gen.wrapping_add(1);
             core.clear_stream_queues();
             core.callbacks.clear();
+            core.pending_configure = None;
             core.events.clear();
             core.machine.step_into(EsPlusEvent::ReleaseRequested, &mut fx);
             if worker_dead {
@@ -1897,12 +1928,15 @@ impl PacketSink for EsPlusSink {
                     EsPlusEvent::TeardownCompleted { epoch, outcome: TeardownOutcome::Leaked },
                     &mut fx,
                 );
+                let _ = core.apply_effects(fx);
+                self.shared.clock.invalidate();
+                self.shared.wake.notify_all();
                 return ReleaseOutcome::Leaked("esplus-worker exited with live player handle");
             }
-            core.cmds.push_back(WorkerCmd::Teardown { epoch });
+            let _ = core.apply_effects(fx);
         }
         self.shared.clock.invalidate();
-        self.shared.apply_machine_effects(fx);
+        self.shared.wake.notify_all();
         ReleaseOutcome::Released
     }
 

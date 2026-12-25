@@ -71,6 +71,13 @@ pub struct ActiveSession {
     pub streams: StreamReady,
 }
 
+/// In-flight seek state inside [`EsPlusPhase::Presenting`], serializing native seeks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeekPhase {
+    Idle,
+    InFlight { pending_next: Option<u64> },
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum EsPlusPhase {
     #[default]
@@ -99,7 +106,7 @@ pub enum EsPlusPhase {
     Presenting {
         session: ActiveSession,
         paused: bool,
-        seeking: bool,
+        seek: SeekPhase,
         eos_emitted: bool,
     },
     /// `release(ticket)` started async teardown (`stop` / `close` / `destroy`).
@@ -334,8 +341,8 @@ impl EsPlusMachine {
 
     pub fn can_publish_clock(&self) -> bool {
         match self.state {
-            EsPlusPhase::Presenting { seeking: false, .. } => true,
-            EsPlusPhase::Presenting { seeking: true, .. }
+            EsPlusPhase::Presenting { seek: SeekPhase::Idle, .. } => true,
+            EsPlusPhase::Presenting { seek: SeekPhase::InFlight { .. }, .. }
             | EsPlusPhase::Idle
             | EsPlusPhase::Unavailable(_)
             | EsPlusPhase::Opening { .. }
@@ -370,13 +377,14 @@ impl EsPlusMachine {
                     SubmitGate::NotReady
                 }
             }
-            EsPlusPhase::Presenting { session, seeking, .. } => {
+            EsPlusPhase::Presenting { session, seek, .. } => {
                 if session.streams.is_ready(stream) {
                     SubmitGate::Allow
-                } else if seeking {
-                    SubmitGate::WaitSeekReady
                 } else {
-                    SubmitGate::NotReady
+                    match seek {
+                        SeekPhase::InFlight { .. } => SubmitGate::WaitSeekReady,
+                        SeekPhase::Idle => SubmitGate::NotReady,
+                    }
                 }
             }
             EsPlusPhase::Idle
@@ -573,21 +581,26 @@ impl EsPlusMachine {
                                     kind: EmittedSinkEvent::ReadyForData { stream },
                                 });
                             }
-                            EsPlusPhase::Presenting { mut session, paused, seeking, eos_emitted } => {
-                                match stream {
-                                    StreamKind::Video => session.streams.video_ready = true,
-                                    StreamKind::Audio => session.streams.audio_ready = true,
+                            EsPlusPhase::Presenting { mut session, paused, seek, eos_emitted } => {
+                                match seek {
+                                    SeekPhase::InFlight { pending_next: Some(_) } => {}
+                                    SeekPhase::Idle | SeekPhase::InFlight { pending_next: None } => {
+                                        match stream {
+                                            StreamKind::Video => session.streams.video_ready = true,
+                                            StreamKind::Audio => session.streams.audio_ready = true,
+                                        }
+                                        self.state = EsPlusPhase::Presenting {
+                                            session,
+                                            paused,
+                                            seek,
+                                            eos_emitted,
+                                        };
+                                        fx.push(EsPlusEffect::EmitSink {
+                                            epoch,
+                                            kind: EmittedSinkEvent::ReadyForData { stream },
+                                        });
+                                    }
                                 }
-                                self.state = EsPlusPhase::Presenting {
-                                    session,
-                                    paused,
-                                    seeking,
-                                    eos_emitted,
-                                };
-                                fx.push(EsPlusEffect::EmitSink {
-                                    epoch,
-                                    kind: EmittedSinkEvent::ReadyForData { stream },
-                                });
                             }
                             EsPlusPhase::Opening { .. }
                             | EsPlusPhase::Configuring { .. }
@@ -617,12 +630,12 @@ impl EsPlusMachine {
                         }
                     }
                     EsCallback::Eos => match self.state {
-                        EsPlusPhase::Presenting { session, paused, seeking, eos_emitted } => {
+                        EsPlusPhase::Presenting { session, paused, seek, eos_emitted } => {
                             if !eos_emitted {
                                 self.state = EsPlusPhase::Presenting {
                                     session,
                                     paused,
-                                    seeking,
+                                    seek,
                                     eos_emitted: true,
                                 };
                                 fx.push(EsPlusEffect::EmitSink { epoch, kind: EmittedSinkEvent::Eos });
@@ -642,49 +655,87 @@ impl EsPlusMachine {
                         if let EsPlusPhase::Presenting {
                             mut session,
                             paused,
-                            seeking: _,
+                            seek,
                             eos_emitted,
                         } = self.state
                         {
-                            if session.streams.has_video {
-                                session.streams.video_ready = true;
+                            match seek {
+                                SeekPhase::InFlight { pending_next: Some(next_target_ms) } => {
+                                    session.streams.video_ready = false;
+                                    session.streams.audio_ready = false;
+                                    self.state = EsPlusPhase::Presenting {
+                                        session,
+                                        paused,
+                                        seek: SeekPhase::InFlight { pending_next: None },
+                                        eos_emitted,
+                                    };
+                                    fx.push(EsPlusEffect::RunWorkerSeek {
+                                        epoch,
+                                        target_ms: next_target_ms,
+                                    });
+                                }
+                                SeekPhase::InFlight { pending_next: None } | SeekPhase::Idle => {
+                                    if session.streams.has_video {
+                                        session.streams.video_ready = true;
+                                    }
+                                    if session.streams.has_audio {
+                                        session.streams.audio_ready = true;
+                                    }
+                                    self.state = EsPlusPhase::Presenting {
+                                        session,
+                                        paused,
+                                        seek: SeekPhase::Idle,
+                                        eos_emitted,
+                                    };
+                                    fx.push(EsPlusEffect::EmitSink {
+                                        epoch,
+                                        kind: EmittedSinkEvent::SeekDone,
+                                    });
+                                }
                             }
-                            if session.streams.has_audio {
-                                session.streams.audio_ready = true;
-                            }
-                            self.state = EsPlusPhase::Presenting {
-                                session,
-                                paused,
-                                seeking: false,
-                                eos_emitted,
-                            };
                         }
-                        fx.push(EsPlusEffect::EmitSink { epoch, kind: EmittedSinkEvent::SeekDone });
                     }
                     EsCallback::ReadyToSeek(s, resume_from_ms) => {
                         let stream = stream_kind(s);
-                        if let EsPlusPhase::Presenting {
-                            mut session,
-                            paused,
-                            seeking,
-                            eos_emitted,
-                        } = self.state
-                        {
-                            match stream {
-                                StreamKind::Video => session.streams.video_ready = true,
-                                StreamKind::Audio => session.streams.audio_ready = true,
-                            }
-                            self.state = EsPlusPhase::Presenting {
-                                session,
+                        match self.state {
+                            EsPlusPhase::Presenting {
+                                mut session,
                                 paused,
-                                seeking,
+                                seek,
                                 eos_emitted,
-                            };
+                            } => match seek {
+                                SeekPhase::InFlight { pending_next: Some(_) } => {}
+                                SeekPhase::Idle | SeekPhase::InFlight { pending_next: None } => {
+                                    match stream {
+                                        StreamKind::Video => session.streams.video_ready = true,
+                                        StreamKind::Audio => session.streams.audio_ready = true,
+                                    }
+                                    self.state = EsPlusPhase::Presenting {
+                                        session,
+                                        paused,
+                                        seek,
+                                        eos_emitted,
+                                    };
+                                    fx.push(EsPlusEffect::EmitSink {
+                                        epoch,
+                                        kind: EmittedSinkEvent::SeekReady { stream, resume_from_ms },
+                                    });
+                                }
+                            },
+                            EsPlusPhase::Idle
+                            | EsPlusPhase::Unavailable(_)
+                            | EsPlusPhase::Opening { .. }
+                            | EsPlusPhase::Configuring { .. }
+                            | EsPlusPhase::Priming { .. }
+                            | EsPlusPhase::Prepared { .. }
+                            | EsPlusPhase::Releasing { .. }
+                            | EsPlusPhase::Quarantined => {
+                                fx.push(EsPlusEffect::EmitSink {
+                                    epoch,
+                                    kind: EmittedSinkEvent::SeekReady { stream, resume_from_ms },
+                                });
+                            }
                         }
-                        fx.push(EsPlusEffect::EmitSink {
-                            epoch,
-                            kind: EmittedSinkEvent::SeekReady { stream, resume_from_ms },
-                        });
                     }
                     EsCallback::ResourceConflicted => {
                         fx.push(EsPlusEffect::EmitSink {
@@ -725,7 +776,7 @@ impl EsPlusMachine {
                         EsPlusPhase::Presenting {
                             mut session,
                             paused,
-                            seeking,
+                            seek,
                             eos_emitted,
                         } => {
                             if !session.first_picture_emitted {
@@ -733,7 +784,7 @@ impl EsPlusMachine {
                                 self.state = EsPlusPhase::Presenting {
                                     session,
                                     paused,
-                                    seeking,
+                                    seek,
                                     eos_emitted,
                                 };
                                 fx.push(EsPlusEffect::EmitSink {
@@ -757,7 +808,7 @@ impl EsPlusMachine {
                         self.state = EsPlusPhase::Presenting {
                             session,
                             paused: false,
-                            seeking: false,
+                            seek: SeekPhase::Idle,
                             eos_emitted: false,
                         };
                         fx.push(EsPlusEffect::RunWorkerStart { epoch });
@@ -776,14 +827,14 @@ impl EsPlusMachine {
                 | EsPlusPhase::Quarantined => {}
             },
             EsPlusEvent::PauseRequested { epoch } => {
-                if let EsPlusPhase::Presenting { session, paused: _, seeking, eos_emitted } =
+                if let EsPlusPhase::Presenting { session, paused: _, seek, eos_emitted } =
                     self.state
                 {
                     if session.epoch == epoch {
                         self.state = EsPlusPhase::Presenting {
                             session,
                             paused: true,
-                            seeking,
+                            seek,
                             eos_emitted,
                         };
                         fx.push(EsPlusEffect::RunWorkerPause { epoch });
@@ -791,14 +842,14 @@ impl EsPlusMachine {
                 }
             }
             EsPlusEvent::ResumeRequested { epoch } => {
-                if let EsPlusPhase::Presenting { session, paused: _, seeking, eos_emitted } =
+                if let EsPlusPhase::Presenting { session, paused: _, seek, eos_emitted } =
                     self.state
                 {
                     if session.epoch == epoch {
                         self.state = EsPlusPhase::Presenting {
                             session,
                             paused: false,
-                            seeking,
+                            seek,
                             eos_emitted,
                         };
                         fx.push(EsPlusEffect::RunWorkerResume { epoch });
@@ -816,7 +867,7 @@ impl EsPlusMachine {
                         self.state = EsPlusPhase::Presenting {
                             session,
                             paused: false,
-                            seeking: true,
+                            seek: SeekPhase::InFlight { pending_next: None },
                             eos_emitted: false,
                         };
                         fx.push(EsPlusEffect::RunWorkerSeek { epoch, target_ms });
@@ -825,7 +876,7 @@ impl EsPlusMachine {
                 EsPlusPhase::Presenting {
                     mut session,
                     paused,
-                    seeking: _,
+                    seek,
                     eos_emitted: _,
                 } => {
                     if session.epoch == epoch {
@@ -834,13 +885,25 @@ impl EsPlusMachine {
                         session.streams.video_eos = false;
                         session.streams.audio_eos = false;
                         session.send_color_next_video = true;
-                        self.state = EsPlusPhase::Presenting {
-                            session,
-                            paused,
-                            seeking: true,
-                            eos_emitted: false,
-                        };
-                        fx.push(EsPlusEffect::RunWorkerSeek { epoch, target_ms });
+                        match seek {
+                            SeekPhase::Idle => {
+                                self.state = EsPlusPhase::Presenting {
+                                    session,
+                                    paused,
+                                    seek: SeekPhase::InFlight { pending_next: None },
+                                    eos_emitted: false,
+                                };
+                                fx.push(EsPlusEffect::RunWorkerSeek { epoch, target_ms });
+                            }
+                            SeekPhase::InFlight { pending_next: _ } => {
+                                self.state = EsPlusPhase::Presenting {
+                                    session,
+                                    paused,
+                                    seek: SeekPhase::InFlight { pending_next: Some(target_ms) },
+                                    eos_emitted: false,
+                                };
+                            }
+                        }
                     }
                 }
                 EsPlusPhase::Idle
@@ -872,7 +935,7 @@ impl EsPlusMachine {
                 EsPlusPhase::Presenting {
                     mut session,
                     paused,
-                    seeking: _,
+                    seek,
                     eos_emitted,
                 } => {
                     if session.epoch == epoch {
@@ -883,7 +946,7 @@ impl EsPlusMachine {
                         self.state = EsPlusPhase::Presenting {
                             session,
                             paused,
-                            seeking: true,
+                            seek,
                             eos_emitted,
                         };
                     }
@@ -916,7 +979,7 @@ impl EsPlusMachine {
                         fx.push(EsPlusEffect::RunWorkerEos { epoch, stream });
                     }
                 }
-                EsPlusPhase::Presenting { mut session, paused, seeking, eos_emitted } => {
+                EsPlusPhase::Presenting { mut session, paused, seek, eos_emitted } => {
                     if session.epoch == epoch {
                         match stream {
                             StreamKind::Video => session.streams.video_eos = true,
@@ -925,7 +988,7 @@ impl EsPlusMachine {
                         self.state = EsPlusPhase::Presenting {
                             session,
                             paused,
-                            seeking,
+                            seek,
                             eos_emitted,
                         };
                         fx.push(EsPlusEffect::RunWorkerEos { epoch, stream });
@@ -951,13 +1014,13 @@ impl EsPlusMachine {
                         self.state = EsPlusPhase::Prepared { session };
                     }
                 }
-                EsPlusPhase::Presenting { mut session, paused, seeking, eos_emitted } => {
+                EsPlusPhase::Presenting { mut session, paused, seek, eos_emitted } => {
                     if session.epoch == epoch {
                         session.send_color_next_video = false;
                         self.state = EsPlusPhase::Presenting {
                             session,
                             paused,
-                            seeking,
+                            seek,
                             eos_emitted,
                         };
                     }
@@ -977,12 +1040,12 @@ impl EsPlusMachine {
                 EsPlusPhase::Presenting {
                     mut session,
                     paused,
-                    seeking,
+                    seek,
                     eos_emitted,
                 } => {
                     if session.epoch == epoch
                         && !paused
-                        && !seeking
+                        && seek == SeekPhase::Idle
                         && !session.first_picture_emitted
                     {
                         let advanced_from_start = baseline_ms.is_some_and(|b| media_ms > b);
@@ -991,7 +1054,7 @@ impl EsPlusMachine {
                             self.state = EsPlusPhase::Presenting {
                                 session,
                                 paused,
-                                seeking,
+                                seek,
                                 eos_emitted,
                             };
                             fx.push(EsPlusEffect::EmitSink {

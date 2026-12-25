@@ -475,6 +475,7 @@ pub fn launch_native_open(
         seek_retries: 0,
         flushed: false,
         presentation_rearm_pending: false,
+        seek_clock_gated: false,
         progressive_hold: crate::feed_state::ProgressiveHoldWatch::default(),
         hls_debt: crate::feed_state::ProgressiveHoldWatch::default(),
         hls_video_headroom_granted: false,
@@ -1594,6 +1595,7 @@ fn feed_stream(
                             shared.pts_shift.store(0, Ordering::Relaxed);
                             segment_installed = true;
                             eng.flushed = false;
+                            eng.seek_clock_gated = false;
                         }
                         SeekAnswer::Refused => {
                             // `Segment` mode `sendSegment=0`: future seeks of this session
@@ -1601,6 +1603,7 @@ fn feed_stream(
                             // presentation probes.
                             segment_installed = false;
                             eng.flushed = false;
+                            eng.seek_clock_gated = false;
                         }
                         SeekAnswer::NeedsReopen => {
                             if !was_reload {
@@ -2487,6 +2490,7 @@ mod neutral_open_tests {
             seek_retries: 0,
             flushed: false,
             presentation_rearm_pending: false,
+            seek_clock_gated: false,
             progressive_hold: crate::feed_state::ProgressiveHoldWatch::default(),
             hls_debt: crate::feed_state::ProgressiveHoldWatch::default(),
             hls_video_headroom_granted: false,
@@ -2620,6 +2624,7 @@ mod neutral_open_tests {
             seek_retries: 0,
             flushed: false,
             presentation_rearm_pending: false,
+            seek_clock_gated: false,
             progressive_hold: crate::feed_state::ProgressiveHoldWatch::default(),
             hls_debt: crate::feed_state::ProgressiveHoldWatch::default(),
             hls_video_headroom_granted: false,
@@ -2733,6 +2738,7 @@ mod neutral_open_tests {
             seek_retries: 0,
             flushed: true,
             presentation_rearm_pending: false,
+            seek_clock_gated: false,
             progressive_hold: crate::feed_state::ProgressiveHoldWatch::default(),
             hls_debt: crate::feed_state::ProgressiveHoldWatch::default(),
             hls_video_headroom_granted: false,

@@ -706,6 +706,7 @@ pub fn apply_inplace_seek_post(feed: &mut FeedResources, t: i64, now: u32) {
     let eng = feed.engine().expect("in-place seek belongs to live feed");
         eng.seek_armed_at = now; // stuck-watchdog start (see the coalesce/escape above)
         eng.seek_retries = 0;
+        eng.seek_clock_gated = true;
         eng.max_fed_video_pts = 0;
         eng.max_fed_audio_pts = 0;
         eng.audio_start_fp = None;

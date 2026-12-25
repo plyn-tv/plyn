@@ -49,6 +49,9 @@ pub struct FeedBackend {
     prepared: Option<NativePrepared>,
     /// Last polled media position + timestamp for `ClockKind::Polled` sinks.
     last_polled_clock: Option<(std::time::Instant, i64)>,
+    /// Pre-seek sample timestamp captured at `apply_inplace_seek_post`; cleared once a truly
+    /// post-seek clock sample (or `Unknown` invalidation) arrives after `packet_sink.seek`.
+    pre_seek_clock_at: Option<std::time::Instant>,
 }
 
 impl FeedBackend {
@@ -60,6 +63,7 @@ impl FeedBackend {
             returned_release: None,
             prepared: None,
             last_polled_clock: None,
+            pre_seek_clock_at: None,
         }
     }
 
@@ -137,7 +141,7 @@ impl FeedSeek for FeedBackend {
     }
 
     fn apply_inplace_seek_post(&mut self, target_ns: i64, now: u32) {
-        self.last_polled_clock = None;
+        self.pre_seek_clock_at = self.last_polled_clock.map(|(at, _)| at);
         feed_pump::apply_inplace_seek_post(&mut self.resources, target_ns, now);
     }
 }
@@ -192,34 +196,60 @@ impl FeedLoad for FeedBackend {
                 self.driver.note_sink_open_failed();
             }
         }
-        if sink.traits().clock == plx_playback_contract::packet_sink::ClockKind::Polled
-            && self
-                .resources
-                .engine_stage()
-                .is_some_and(|st| st >= SinkPhase::Presenting)
+        let (presenting, seek_gated) = self.resources.engine().map_or((false, false), |eng| {
+            (
+                eng.stage >= SinkPhase::Presenting,
+                eng.seek_clock_gated || eng.flushed || eng.presentation_rearm_pending,
+            )
+        });
+        if sink.traits().clock == plx_playback_contract::packet_sink::ClockKind::Polled && presenting
         {
-            if let plx_playback_contract::packet_sink::ClockSample::Known { media, at } =
-                sink.clock()
-            {
-                let should_tick = match self.last_polled_clock {
-                    None => shared.seen_frame.load(std::sync::atomic::Ordering::Relaxed),
-                    Some((prev_at, prev_media)) => {
-                        media.0 != prev_media
-                            && at.saturating_duration_since(prev_at)
-                                >= std::time::Duration::from_millis(50)
-                    }
-                };
-                if should_tick {
-                    self.last_polled_clock = Some((at, media.0));
-                    let pos_events = [
-                        plx_playback_contract::packet_sink::SinkEvent::Diagnostic(
-                            "vpres_ms",
-                            crate::shared::vclock_ms().to_string(),
-                        ),
-                        plx_playback_contract::packet_sink::SinkEvent::Position { media },
-                    ];
-                    apply_events_to_shared(shared, &pos_events);
+            if seek_gated {
+                if let plx_playback_contract::packet_sink::ClockSample::Known { at, .. } =
+                    sink.clock()
+                {
+                    self.pre_seek_clock_at = Some(
+                        self.pre_seek_clock_at
+                            .map_or(at, |prev| prev.max(at)),
+                    );
                 }
+            } else {
+                match sink.clock() {
+                plx_playback_contract::packet_sink::ClockSample::Unknown => {
+                    if self.pre_seek_clock_at.take().is_some() {
+                        self.last_polled_clock = None;
+                    }
+                }
+                plx_playback_contract::packet_sink::ClockSample::Known { media, at } => {
+                    let stale_pre_seek = self
+                        .pre_seek_clock_at
+                        .is_some_and(|prev_at| at <= prev_at);
+                    if !stale_pre_seek {
+                        if self.pre_seek_clock_at.take().is_some() {
+                            self.last_polled_clock = None;
+                        }
+                        let should_tick = match self.last_polled_clock {
+                            None => shared.seen_frame.load(std::sync::atomic::Ordering::Relaxed),
+                            Some((prev_at, prev_media)) => {
+                                media.0 != prev_media
+                                    && at.saturating_duration_since(prev_at)
+                                        >= std::time::Duration::from_millis(50)
+                            }
+                        };
+                        if should_tick {
+                            self.last_polled_clock = Some((at, media.0));
+                            let pos_events = [
+                                plx_playback_contract::packet_sink::SinkEvent::Diagnostic(
+                                    "vpres_ms",
+                                    crate::shared::vclock_ms().to_string(),
+                                ),
+                                plx_playback_contract::packet_sink::SinkEvent::Position { media },
+                            ];
+                            apply_events_to_shared(shared, &pos_events);
+                        }
+                    }
+                }
+            }
             }
         }
         let cfg = shared
@@ -344,6 +374,7 @@ impl FeedOpen for FeedBackend {
     fn open_prepare(&mut self, mt: &MainThread, request: OpenRequest) -> Result<u32, Failure> {
         debug_assert!(self.prepared.is_none(), "an open is staged or aborted before the next one");
         self.last_polled_clock = None;
+        self.pre_seek_clock_at = None;
         let hooks = self.resources.hooks();
         let sink = self.resources.packet_sink();
         let side_reader = Box::new(SideReaderOpen::new(request.side_reader, hooks.side_reader_job));
@@ -2055,8 +2086,9 @@ pub(crate) mod tests {
             subtitle_track: TrackChoice::Off,
         };
 
-        // Part 1: apply_inplace_seek_post resets last_polled_clock so the first post-seek poll
-        // ticks immediately even within <50 ms or at the same media timestamp.
+        // Part 1: apply_inplace_seek_post gates polled clock reads until sink.seek() runs so a
+        // cached pre-seek clock cannot restore the old position or increment frames prematurely,
+        // and then accepts a fresh post-seek sample even within <50 ms or at the same timestamp.
         let (sink1_raw, h1) = FakePacketSink::new(FakePacketSink::esplus_like_traits());
         let fixed_now = std::time::Instant::now();
         h1.script(|s| {
@@ -2088,6 +2120,12 @@ pub(crate) mod tests {
             ),
             DispatchResult::Queued
         );
+        let qv1 = crate::aq::aq_new(64 * 1024);
+        {
+            let eng = b1.resources_mut().engine().unwrap();
+            eng.source = crate::feed_state::Source::Stream;
+            eng.aq_video = Some(qv1);
+        }
         h1.post_event(
             SinkEpoch(epoch1),
             SinkEvent::Opened(Ok(OpenFacts {
@@ -2100,6 +2138,12 @@ pub(crate) mod tests {
             *slot = Some(sample_stream_config(sink1.traits()));
         }
         b1.drain_events(&mt);
+        h1.post_event(
+            SinkEpoch(epoch1),
+            SinkEvent::ReadyForData {
+                stream: plx_playback_contract::packet_sink::StreamKind::Video,
+            },
+        );
         h1.post_event(SinkEpoch(epoch1), SinkEvent::Prepared { ok: true });
         b1.drain_events(&mt);
         assert_eq!(sink1.start(&mt), plx_playback_contract::packet_sink::Verb::Ok);
@@ -2108,13 +2152,69 @@ pub(crate) mod tests {
         b1.drain_events(&mt);
         assert_eq!(FEED_SHARED.dg_pos_ticks.load(AOrd::Relaxed), 1);
 
-        b1.apply_inplace_seek_post(10_000_000_000, 100);
+        // Arm an in-place seek to 5s while cached pre-seek clock still reports 10s (even with an
+        // updated wall timestamp before sink.seek runs): must NOT restore 10s or bump frames.
+        b1.apply_inplace_seek_pre(&mt, 5_000_000_000, 0);
+        b1.apply_inplace_seek_post(5_000_000_000, 100);
+        FEED_TX.seek_to_ns.store(-1, AOrd::Release);
+        h1.script(|s| {
+            s.clock = ClockSample::Known {
+                media: Timestamp(10_000_000_000),
+                at: fixed_now + std::time::Duration::from_millis(60),
+            };
+        });
+        b1.drain_events(&mt);
+        assert_eq!(
+            FEED_SHARED.dg_pos_ticks.load(AOrd::Relaxed),
+            1,
+            "drain_events before sink.seek must ignore cached pre-seek clock"
+        );
+        assert_eq!(FEED_SHARED.frames.load(AOrd::Acquire), 0);
+        assert_eq!(FEED_SHARED.playpos_ns.load(AOrd::Relaxed), 5_000_000_000);
+
+        // Now push post-seek keyframe so tick_presentation invokes sink.seek(), then feed a fresh
+        // post-seek clock sample: frames/position must update immediately.
+        {
+            let eng = b1.resources_mut().engine().unwrap();
+            let qv_ptr = crate::aq::queue_ptr(&mut eng.aq_video);
+            assert_eq!(
+                crate::aq::aq_push(
+                    qv_ptr,
+                    [0x00, 0x00, 0x00, 0x01, 0x65].as_ptr(),
+                    5,
+                    5_000_000_000,
+                    1,
+                    1
+                ),
+                0
+            );
+        }
+        let _ = b1.tick_presentation(&mt, HoldRoute::Unheld, false);
+        assert!(h1.calls().iter().any(|c| matches!(
+            c,
+            plx_playback_contract::packet_sink_fake::FakeSinkCall::Seek { .. }
+        )));
+        // Even if the stale pre-seek sample lingers briefly after sink.seek, ignore until fresh.
+        b1.drain_events(&mt);
+        assert_eq!(FEED_SHARED.dg_pos_ticks.load(AOrd::Relaxed), 1);
+        assert_eq!(FEED_SHARED.frames.load(AOrd::Acquire), 0);
+
+        // Clock invalidates on seek or delivers a fresh post-seek sample -> ticks immediately!
+        h1.script(|s| s.clock = ClockSample::Unknown);
+        b1.drain_events(&mt);
+        h1.script(|s| {
+            s.clock = ClockSample::Known {
+                media: Timestamp(10_000_000_000),
+                at: fixed_now + std::time::Duration::from_millis(70),
+            };
+        });
         b1.drain_events(&mt);
         assert_eq!(
             FEED_SHARED.dg_pos_ticks.load(AOrd::Relaxed),
             2,
-            "apply_inplace_seek_post must reset last_polled_clock so post-seek poll ticks immediately"
+            "fresh post-seek sample after sink.seek must publish immediately"
         );
+        assert_eq!(FEED_SHARED.frames.load(AOrd::Acquire), 1);
         let _ = b1.dispatch(
             BackendKind::Feed,
             &mt,

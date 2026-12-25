@@ -1248,45 +1248,39 @@ Ecore names to `remote_token_key` pairs".
   then calls `deliver` once. The SDL shells deliver nothing through the sink, so every SDL event still comes through
   `poll` (a unit test pins both). `poll` is RETIRED once the SDL shells deliver through the sink. W9 landed without that: `poll` remains, and
   the retirement is not scheduled.
-- What `host` carries beyond the types (W7b). The application keeps the playback composition (`app/adapters/backends.rs`:
-  `acb_init`, `compose_native`, `compose_feed`) until W11a moves it into the webOS platform, and the simulator's video
-  sink (`HOST_SINK`, `adapters/hostsim.rs`) draws the decoded picture, which only the application may. So `host` hands a
-  platform READY values, and neither platform crate names `PlayerAdapter` in its production code:
-  - `boot_ffmpeg`, `boot_ffmpeg_at` (lazy explicit-directory FFmpeg boot for hosted platforms such as Tizen), `compose_feed`, `compose_feed_with` (accepting a platform-supplied
-    `Arc<dyn PacketSink>` from `plx_platform_webos`), and `native_slot_available()` stay in
-    `host` (`compose_feed_with` passes the Starfish sink on webOS while keeping desktop/tests on
-    the neutral `HostPacketSink`).
-  - `FEED_MEDIA` (`hostsim` builds only), the desktop's `MediaBoot`: a no-op `early_init` and `compose` over
-    `backends::compose_feed` alone, so no URI driver and no resolver;
-  - `NO_MEDIA` (W9; no `cfg`, like `WEBOS_MEDIA`), the `MediaBoot` of a platform with no playback (a Tizen build without its `uri` feature): a no-op
-    `early_init` and a `compose` that installs nothing, so `BackendSet::NONE` and no resolver, which the one
-    `publish_composition` path logs as `compose: backends=none resolver=no`;
+- What `host` carries beyond the types (W7b; updated through W11/W12). Playback composition moved into each
+  platform crate (`plx_platform_webos::media`, `plx_platform_desktop`, `plx_platform_tizen::player::compose`), retiring
+  `host::WEBOS_MEDIA`, `host::FEED_MEDIA`, `host::NO_MEDIA`, and any `host::HOST_SINK` re-export; the simulator's
+  neutral `HostPacketSink` lives at `app::adapters::hostsim::HOST_SINK` (`rust-modules/src/app/adapters/hostsim.rs`,
+  wrapped behind `host::compose_feed`) because `sim_video` draws the decoded picture with `plx_gfx`. So `host`
+  hands platforms these functions and types, and neither platform crate names `PlayerAdapter` in its production code
+  except `compose`:
+  - `boot_ffmpeg`, `boot_ffmpeg_at` (lazy explicit-directory FFmpeg boot for hosted platforms such as Tizen),
+    `compose_feed`, `compose_feed_with` (accepting a platform-supplied `Arc<dyn PacketSink>` from
+    `plx_platform_webos` or `plx_platform_tizen`), and `native_slot_available()` stay in `host`
+    (`compose_feed` wraps `app::adapters::hostsim::HOST_SINK` under `sim` and `play-feed`, while `compose_feed_with`
+    installs `StarfishPacketSink` on webOS or `EsPlusSink` on Tizen);
   - `HostGate`, `InFlight`, `Completion` and `Stopped` (W9; no `cfg`), the exit half of the hosted contract (Target shape 7):
     `HostGate::enter` admits each host-bound callback until the stop, `stop` closes it, `report` answers the loop thread's
     `on_stopped` only once nothing is in flight (`clean` needs `Release::Complete` too) and `expire` is the deadline
     thread's never-clean report; `Completion::deliver` makes `on_stopped` fire exactly once. They are the application's
-    own types beside `Exit` and `Release` and do NOT retire at W11a; a platform that is not hosted never names them;
-  - `HOST_SINK` (`hostsim` and `play-feed`, the cfg of the module it lives in), the simulator's video sink the desktop's
-    `Services` hold, re-exported under exactly that cfg so a television build never has it;
-  - `SIM_PRESENT` (W8c-3; `hostsim` builds only), the simulator's `Present` hooks, the compositor stand-in under a bound frame and the
+    own types beside `Exit` and `Release`; a platform that is not hosted never names them;
+  - `SIM_PRESENT` (W8c-3; `sim` builds only), the simulator's `Present` hooks, the compositor stand-in under a bound frame and the
     supersampled copy to the window. They draw (`plx_gfx`, the decoded picture), so they stay in the application and the desktop's
-    `FrameSeam` states them beside the pacer it owns. It retires with the simulator's picture (`adapters::hostsim`) at W11a;
-    `FrameSeam`, `Pacer` and `Present` themselves do not retire;
+    `FrameSeam` states them beside the pacer it owns (`FrameSeam`, `Pacer` and `Present` themselves stay in `host`);
   - `WindowPlan`, `InitSteps`, `SdlFlavor`, `GlProfile` and `SdlQuit` (W8c-2 / `SdlQuit` added for LG `callback_forceQuit` teardown safety, no `cfg`): the platform's window ask and the SDL values `InitHooks`
-    carries. They stay with the SDL helpers (no retirement at W11a);
+    carries. They stay with the SDL helpers;
   - `sdl_init`, `sdl_open` and `InitHooks`, which the webOS crate's `port.rs` and the desktop crate's `src/lib.rs` call. `sdl_open` stays in the
     application crate: `impl Surface for plx_shell_sdl::Window` can live only there (the orphan rule);
   - `ProductExtension`, `NoProductExtension`, `ExtensionScreen`, `ExtensionMenuRow`, `ExtensionAction`, `ExtensionGateOutcome`,
-    `ExtensionInput`, `ExtensionDrawArgs`, `run_with_extension` and `set_store_privacy_provider` (no `cfg`, permanent extension seam — no retirement at W11a):
+    `ExtensionInput`, `ExtensionDrawArgs`, `run_with_extension` and `set_store_privacy_provider` (no `cfg`, permanent extension seam):
     the neutral extension boundary allowing a distribution host crate to mount custom pages (`AppArg::Extension(u32)`), gate playback
     and ambient previews, inject a Settings/Account row, attach Official Store privacy disclosure text, and react to local data erasure without exposing `AppHost`.
 
-  Each media value (`WEBOS_MEDIA`, `FEED_MEDIA`, `NO_MEDIA`), the `HOST_SINK` re-export and `SIM_PRESENT` RETIRE AT W11a, when the composition moves into the webOS platform (and
-  the Feed over the host sink into the desktop); the SDL helpers are not part of that. `publish_composition` is not
-  exported: the desktop's test of the published composition (`platform_desktop.rs`'s, before the move) named it, and the move reworked that test onto
-  `PlayerAdapter::composed_backends()`, which is why the desktop crate needs `plx_media` in that test only and the webOS crate
-  not at all. A third pin in `host.rs`'s tests holds the list (see Gate): a name added to `host` fails it until the addition
-  and its retirement point are recorded here.
+  `publish_composition` is not exported: the desktop's test of the published composition (`plx_platform_desktop`'s)
+  uses `PlayerAdapter::composed_backends()`, which is why the desktop crate needs `plx_media` in that test only and
+  the webOS crate not at all. A third pin in `host.rs`'s tests holds the exported list (see Gate): a name added to
+  `host` fails it until the addition and its retirement point are recorded there.
 - Gate. Before extraction, a platform is compiled against the application crate through `host` alone (and against
   `plx_os` and `plx_media` for the hook tables and `PlayerAdapter` it names): an integration test
   (`rust-modules/tests/host_interface.rs`, a separate crate that can name only `pub` items) builds a
@@ -1344,7 +1338,7 @@ Ecore names to `remote_token_key` pairs".
   value, the 5 host arms of the fence that only the simulator uses (W4: two stubs in `system.rs`, the two `SINK` arms
   and the table's test in `port.rs`; the other 97 lines are television gates, the simulator's stand-ins kept for
   tests and `test-support`, or TV-side lines and stay) and the sim bin (`src/bin/sim.rs`, the crate's `[[bin]]`
-  `plxnative-sim`). `HostPacketSink` (`plx_play_feed::host_sink`) replaces `ffi_host::HostSink` in `play_feed`, and `host::HOST_SINK` (`app/adapters/hostsim.rs`) wraps it.
+  `plxnative-sim`). `HostPacketSink` (`plx_play_feed::host_sink`) replaces `ffi_host::HostSink` in `play_feed`, and `app::adapters::hostsim::HOST_SINK` (wrapped behind `host::compose_feed`) uses it.
 - `[platform tizen]`: crate `plx_platform_tizen` plus top-level `tizen/` (C# host, manifest, sysroot scripts).
 - The bottom layer is `[os]`, crate `plx_os` in `rust-modules/os`: Wave R (Decision 1, B; owner 2026-11-20: first
   and alone) renames it with its directory, its 12 manifests and its references (F36), keeping the inner `tv`
@@ -2044,8 +2038,8 @@ W3d. Neutral types (L15b item 2 prerequisites; part of item 3).
   (`plx_host_post_cue`, `docs/tizen.md`, "Selected text subtitles"), a picture or unmeasured one is declined `SubtitleNotCarried` by `TizenQualifier`, a sidecar is `requires_client_subtitle`, and Boost Dialog, Auto on a
   non-local link and a relay are refused before the qualifier is asked; with no Feed and `qualify_pms` Unknown each ends as
   `NoQualifiedBackend` (the resolver tests pin them); a track pick
-  the driver cannot carry is refused by the shared reconfigure door instead of replacing the playing title (and a Quality rung, which only a Feed or a converting provider can carry, is neither offered nor applied: `PlaybackSession::quality_pick_carriable`); a stall or failure of the original is not re-resolved on a composition with no Feed and no converting provider (`can_retry_uri_after_release`), so the viewer reads the stall and not a refusal; the parked attempt's `stopped` timeline goes out at the restore's retire and at an exit, at its own position; the codec table stays `Caps::assumed()` (D8). `player::MEDIA` replaces `NO_MEDIA`
-  behind `uri`; `mk/platform-tizen.mk` builds with it (`TIZEN_URI=0` builds without), and the identity line says which build it is.
+  the driver cannot carry is refused by the shared reconfigure door instead of replacing the playing title (and a Quality rung, which only a Feed or a converting provider can carry, is neither offered nor applied: `PlaybackSession::quality_pick_carriable`); a stall or failure of the original is not re-resolved on a composition with no Feed and no converting provider (`can_retry_uri_after_release`), so the viewer reads the stall and not a refusal; the parked attempt's `stopped` timeline goes out at the restore's retire and at an exit, at its own position; the codec table is now `TIZEN_CAPS` via `CapsSource::Computed { build: identity::tizen_caps, measured: true }`. `player::MEDIA` replaces `host::NO_MEDIA`
+  behind `uri`/`play-feed`; `mk/platform-tizen.mk` builds with both (`TIZEN_URI=0` / `TIZEN_FEED=0` toggle them), and the identity line says which build it is.
   The shared conformance suite (`plx_playback_contract::uri_conformance`, D7) runs over `FakeUriDriver` and this driver, and
   the mock's `--extra-media-video-only` serves a local video-only file for the audio-less emulator. Still open: an emulator run of it with the video-only mock; H6 on a
   retail set (decode, sound, armv7, the TV-menu round trip); a picture through this driver (the window's alpha and the straighten pass are PR B2's; this driver emits no `Presented`); the retail player's native audio order, language codes and `player_select_track` in READY (`docs/tizen.md`, "The audio track is selected", "Not measured"); and how a real PMS answers `X-Plex-Platform: Tizen`.
@@ -2087,7 +2081,7 @@ Note on `HEAD` vs the earlier draft: `uri-transport` and `feed-sink` already liv
 (verified by `ci/test_platform_features.py`), not on `os/Cargo.toml`.
 
 - **W11a-1 (N, T-light) — Platform composition & `Services.sound` split (landed):** retired `host::WEBOS_MEDIA`,
-  `host::FEED_MEDIA`, and `host::NO_MEDIA` (`host::HOST_SINK` stays in `app/adapters/hostsim.rs`, now backed by `HostPacketSink`). `app/adapters/backends.rs`
+  `host::FEED_MEDIA`, and `host::NO_MEDIA` (`app::adapters::hostsim::HOST_SINK` stays in `rust-modules/src/app/adapters/hostsim.rs`, backed by `HostPacketSink` and wrapped behind `host::compose_feed`). `app/adapters/backends.rs`
   split its platform-specific composition into `plx_platform_webos::media` (`acb_init`, `compose_native`,
   `install_uri_product`, `uri_product_binding`, `ProductQualifier`, `UriProduct`), `plx_platform_desktop`, and
   `plx_platform_tizen`, while shared `compose_feed`, `compose_feed_with`, `boot_ffmpeg`, `boot_ffmpeg_at`,
@@ -2121,9 +2115,9 @@ Note on `HEAD` vs the earlier draft: `uri-transport` and `feed-sink` already liv
   - **W11b-2c (seek, pause/rate/volume, EOS, release):** `SeekMode` left `playback-contract` into the Starfish
     adapter; `UnloadTicket` became `ReleaseTicket`; `sink_fence` and `native_release` moved behind `release` / `finish_release`.
 - **W11b-3a (N) — Neutral `HostPacketSink` on desktop (landed):** `plx_play_feed::host_sink::HostPacketSink` (`sim` /
-  `test-support`: `AppComposited`, `Polled` clock, `Event` first picture); `host::HOST_SINK` (`app/adapters/hostsim.rs`) and
+  `test-support`: `AppComposited`, `Polled` clock, `Event` first picture); `app::adapters::hostsim::HOST_SINK` (wrapped behind `host::compose_feed`) and
   `plx_platform_desktop` compose it directly without Starfish types or new crate dependencies, decoupling
-  `platform_webos`'s `VP_EXPORTED` window-contention tests off `host::HOST_SINK`.
+  `platform_webos`'s `VP_EXPORTED` window-contention tests off `app::adapters::hostsim::HOST_SINK`.
 - **W11b-3b (N) — Migrate `media` and `app` tests onto neutral sink (landed):** removed `ffi_host` and `plx_os::tv::{sink, plane}`
   references from `media` and `app` tests.
 - **W11a-3 (N, T) — Extract `plx_acb` (`[acb]`, `uses = base machine os`, landed):** moved `os/src/tv/{sink, plane, uri}.rs` to `rust-modules/acb/` (`plx_acb` has

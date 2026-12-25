@@ -784,7 +784,7 @@ Status at HEAD (`W12b-3`): `platform-tizen/src/esprobe/` (`api.rs`, `machine.rs`
   - `seek: SeekStyle::FlushAndRefeed` (worker flushes/seeks via `esplusplayer_seek(ms)` -> `ready_to_seek(stream, offset)` -> `seek_done` and refeeds from the keyframe at or before the target);
   - `preroll: PrerollStyle::FeedUntilPrepared { per_stream: true }` (`ready_to_prepare` -> submit AUs -> `prepare_async_done(true)` -> `start`);
   - `configure: ConfigureTiming::AfterProbe`;
-  - `release: ReleaseStyle::Async` (worker-owned `stop`/`close`/`destroy`, reported via `finish_release`; `UserData(*const Mailbox)` freed only when `destroy == 0`, else `ReleaseOutcome::Leaked`);
+  - `release: ReleaseStyle::Async` (worker-owned `stop`/`close`/`destroy`, reported via `finish_release`; `UserData(*const CallbackBox)` wrapping `WorkerCallbackTarget` (`impl CallbackTarget`) freed only when `destroy == 0`, else `ReleaseOutcome::Leaked`);
   - `display: DisplayKind::HardwarePlane { hole: true, straight_alpha: true }`;
   - `rate: RateSupport::AtOpen { min_permille: 500, max_permille: 2000 }` (`W12b-3`: `SpeedDecoder` PCM S16LE + app-scaled timestamps via `esplus_media_ms_to_content_ns` and `framerate_num`/`framerate_den` scaling, emitting `SinkEvent::SpeedAudioOk(true/false)` for clean 1x fallback if audio setup/prepare refuses); `pcm_s16le_only: true` (`ff_pcm` narrows 24-bit/hi-res lossless PCM to S16LE);
   - `audio_pts_offset: false`, `track_switch: TrackSwitch::Reopen`.

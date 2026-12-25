@@ -2101,6 +2101,19 @@ impl PacketSink for EsPlusSink {
         !matches!(core.machine.phase(), SinkPhase::Opening)
     }
 
+    fn open_completes_by_event(&self) -> bool {
+        true
+    }
+
+    fn effective_seek_style(&self) -> SeekStyle {
+        let core = self.shared.core.lock().unwrap_or_else(|e| e.into_inner());
+        if core.machine.phase() == SinkPhase::Presenting {
+            SeekStyle::FlushAndRefeed
+        } else {
+            SeekStyle::ReopenOnly
+        }
+    }
+
     fn ensure_demux_ready(&self) -> bool {
         let mut core = self.shared.core.lock().unwrap_or_else(|e| e.into_inner());
         loop {

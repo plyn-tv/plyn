@@ -76,6 +76,7 @@ pub struct FakeSinkScript {
     /// `Poll::Pending` until [`FakeSinkHandle::complete_release`] is called.
     pub async_release_pending: bool,
     pub open_in_flight: bool,
+    pub open_completes_by_event: bool,
     pub display_facts: DisplayFacts,
 }
 
@@ -99,6 +100,7 @@ impl Default for FakeSinkScript {
             release_tail: ReleaseTail::Done,
             async_release_pending: false,
             open_in_flight: false,
+            open_completes_by_event: false,
             display_facts: DisplayFacts::NONE,
         }
     }
@@ -493,6 +495,10 @@ impl PacketSink for FakePacketSink {
 
     fn open_worker_finished(&self) -> bool {
         self.state.lock().unwrap().phase != SinkPhase::Opening
+    }
+
+    fn open_completes_by_event(&self) -> bool {
+        self.state.lock().unwrap().script.open_completes_by_event
     }
 }
 

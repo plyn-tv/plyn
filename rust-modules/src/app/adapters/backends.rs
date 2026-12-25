@@ -217,6 +217,9 @@ impl plx_playback_contract::packet_sink::PacketSink for StaticPacketSink {
     fn open_worker_finished(&self) -> bool {
         self.0.open_worker_finished()
     }
+    fn open_completes_by_event(&self) -> bool {
+        self.0.open_completes_by_event()
+    }
     fn ensure_demux_ready(&self) -> bool {
         self.0.ensure_demux_ready()
     }

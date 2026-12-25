@@ -440,8 +440,13 @@ pub fn launch_native_open(
         if packet_sink.open_worker_finished() {
             shared.mark_native_load_returned(native_epoch, None);
             receipt.deliver(native_epoch, true, Some(0));
-        } else {
+        } else if packet_sink.open_completes_by_event() {
             feed.park_load_receipt(native_epoch, receipt);
+        } else {
+            // Worker-owned async sinks (StarfishPacketSink) signal Load completion directly
+            // from their open thread via `mark_native_load_returned` + `record_native_load_result`;
+            // never park an event-driven receipt that could settle from a pre-return callback.
+            feed.cancel_load_receipt(receipt.token());
         }
     } else {
         feed.cancel_load_receipt(receipt.token());

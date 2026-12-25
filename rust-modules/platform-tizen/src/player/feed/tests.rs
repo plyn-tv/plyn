@@ -2127,10 +2127,15 @@ fn machine_rejects_start_and_seek_in_priming_and_honors_start_paused() {
 
     let m = mt();
     let (sink, _ops, probe) = new_fake_sink();
+    assert!(sink.open_completes_by_event());
+    assert_eq!(sink.effective_seek_style(), plx_playback_contract::packet_sink::SeekStyle::ReopenOnly);
     assert_eq!(sink.open(&m, &sample_session_open(), SinkEpoch(1)), OpenAnswer::Started);
+    assert_eq!(sink.effective_seek_style(), plx_playback_contract::packet_sink::SeekStyle::ReopenOnly);
     probe.native_opened(&sink, SinkEpoch(1));
+    assert_eq!(sink.effective_seek_style(), plx_playback_contract::packet_sink::SeekStyle::ReopenOnly);
     assert_eq!(sink.configure(&m, &sample_stream_config(sink.traits())), Verb::Ok);
     assert_eq!(sink.phase(), SinkPhase::Priming);
+    assert_eq!(sink.effective_seek_style(), plx_playback_contract::packet_sink::SeekStyle::ReopenOnly);
 
     // Priming refuses start() and resume(), accepts pause(), and returns NeedsReopen for seek().
     assert_eq!(sink.start(&m), Verb::Refused(-38));
@@ -2143,10 +2148,15 @@ fn machine_rejects_start_and_seek_in_priming_and_honors_start_paused() {
     // Prepared still refuses resume() and returns NeedsReopen for seek(), while start() succeeds.
     probe.native_prepared(&sink, SinkEpoch(1));
     assert_eq!(sink.phase(), SinkPhase::Prepared);
+    assert_eq!(sink.effective_seek_style(), plx_playback_contract::packet_sink::SeekStyle::ReopenOnly);
     assert_eq!(sink.resume(&m), Verb::Refused(-38));
     assert_eq!(sink.seek(&m, Timestamp(5_000_000_000)), SeekAnswer::NeedsReopen);
     assert_eq!(sink.start(&m), Verb::Ok);
     assert_eq!(sink.phase(), SinkPhase::Presenting);
+    assert_eq!(
+        sink.effective_seek_style(),
+        plx_playback_contract::packet_sink::SeekStyle::FlushAndRefeed
+    );
     assert_eq!(sink.release(ReleaseTicket::issue(&m)), ReleaseOutcome::Released);
     assert!(sink.wait_idle(Duration::from_secs(2)));
     assert_eq!(sink.finish_release(&m), Poll::Ready(ReleaseTail::Done));

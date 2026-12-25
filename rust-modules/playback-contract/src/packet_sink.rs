@@ -431,6 +431,11 @@ pub trait PacketSink: Send + Sync {
     fn open_worker_finished(&self) -> bool {
         true
     }
+    /// True when an asynchronous [`open`](Self::open) settles via [`SinkEvent::Opened`] rather
+    /// than via the sink's open thread calling `mark_native_load_returned` directly.
+    fn open_completes_by_event(&self) -> bool {
+        false
+    }
     /// Wait off the frame thread for any sink-side demux/FFmpeg initialization started by
     /// [`open`](Self::open) to complete before entering the demuxer.
     fn ensure_demux_ready(&self) -> bool {

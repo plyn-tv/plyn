@@ -524,6 +524,7 @@ mod tests {
             fn phase(&self) -> SinkPhase { self.inner.phase() }
             fn ctor_ready(&self, mt: &MainThread) -> bool { self.inner.ctor_ready(mt) }
             fn open_worker_finished(&self) -> bool { self.inner.open_worker_finished() }
+            fn open_completes_by_event(&self) -> bool { self.inner.open_completes_by_event() }
             fn ensure_demux_ready(&self) -> bool { self.inner.ensure_demux_ready() }
             fn join_open_worker(&self, may_abandon: bool) -> bool {
                 self.inner.join_open_worker(may_abandon)

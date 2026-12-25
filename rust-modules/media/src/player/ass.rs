@@ -29,10 +29,12 @@ const MAX_PIXELS: usize = 3840 * 2160;
 const MAX_REGIONS: usize = 64;
 
 mod aligns;
+mod events;
 mod font_names;
 mod pool;
 mod scale;
 pub use aligns::AlignSet;
+pub use events::{Append, EventLog, Events};
 pub use scale::RenderScale;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -41,6 +43,12 @@ pub struct Event {
     pub duration_ms: i64,
     /// The complete Matroska ASS packet, including ReadOrder and Layer.
     pub payload: Arc<[u8]>,
+}
+
+impl Event {
+    pub fn end_ms(&self) -> i64 {
+        self.start_ms.saturating_add(self.duration_ms)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,7 +61,7 @@ pub struct Font {
 pub enum Content {
     Embedded {
         header: Arc<[u8]>,
-        events: Arc<[Event]>,
+        events: Events,
         fonts: Arc<[Font]>,
     },
     Script {
@@ -680,7 +688,14 @@ fn worker(slot: usize) {
     }
 }
 
+#[cfg(test)]
 pub(super) fn validate(source: &Source) -> Result<(), Fault> {
+    validate_from(source, 0)
+}
+
+/// Whether the renderer can take `source`, reading only the events from sequence number `seq` on: the
+/// ones before it were read when the renderer took them. 0 reads them all.
+fn validate_from(source: &Source, seq: u64) -> Result<(), Fault> {
     match &source.content {
         Content::Script { bytes, .. } => {
             // The whole-script bound is for a script loaded whole; one past it is fed in windows
@@ -704,8 +719,10 @@ pub(super) fn validate(source: &Source) -> Result<(), Fault> {
             {
                 return Err(Fault::InvalidTrack);
             }
-            let mut bytes = header.len();
-            for event in events.iter() {
+            if header.len() + events.bytes() > MAX_SCRIPT_BYTES {
+                return Err(Fault::TrackTooLarge);
+            }
+            for event in events.from_seq(seq) {
                 if event.payload.is_empty()
                     || event.payload.len() > MAX_EVENT_BYTES
                     || event.payload.contains(&0)
@@ -714,10 +731,6 @@ pub(super) fn validate(source: &Source) -> Result<(), Fault> {
                 {
                     return Err(Fault::InvalidEvents);
                 }
-                bytes += event.payload.len();
-                if bytes > MAX_SCRIPT_BYTES {
-                    return Err(Fault::TrackTooLarge);
-                }
             }
         }
     }
@@ -725,73 +738,31 @@ pub(super) fn validate(source: &Source) -> Result<(), Fault> {
     Ok(())
 }
 
-/// The earliest playhead whose picture the move from `old` to `new` can change, asked at the playhead
-/// `now_ms`: the first start among the events `new` adds, `i64::MAX` when it adds none (expiry alone
-/// changes no picture ahead of the playhead), and `i64::MIN` for a move the renderer cannot take as
-/// an append, which can change any picture. An appended event is drawn from its own start on, so every frame for an
+/// The earliest playhead whose picture the move from `old` to `new` can change: the first start
+/// among the events `new` adds, `i64::MAX` when it adds none (expiry alone changes no picture
+/// ahead of the playhead), and `i64::MIN` for a move the renderer cannot take as an append, which
+/// can change any picture. An appended event is drawn from its own start on, so every frame for an
 /// earlier playhead stays right.
-fn earliest_change_ms(old: &Source, new: &Source, now_ms: i64) -> i64 {
-    match (append_from(old, new, now_ms), &new.content) {
-        (Some(first), Content::Embedded { events, .. }) => {
-            events.get(first..).and_then(|added| added.iter().map(|e| e.start_ms).min()).unwrap_or(i64::MAX)
+fn earliest_change_ms(old: &Source, new: &Source) -> i64 {
+    match (append_from(old, new), &new.content) {
+        (Some(append), Content::Embedded { events, .. }) => {
+            events.from_seq(append.from_seq).map(|e| e.start_ms).min().unwrap_or(i64::MAX)
         }
         _ => i64::MIN,
     }
 }
 
-/// Pruning expired events and appending preserves libass's parsed events, font
-/// caches and ReadOrder set, including a long event spanning many short ones.
-///
-/// The renderer prunes strictly before the deadline. When the window was cut inside a group of
-/// authored events that end together, it still holds the retired ones until the next prune. That
-/// shows nowhere once `now_ms`, the playhead drawn, is at that end; before it, a renderer opened
-/// later would lack them, so the cut is no append. A text track's event is a view that a newer cue
-/// can replace at the same end, so there it is a real removal.
-fn append_from(old: &Source, new: &Source, now_ms: i64) -> Option<usize> {
-    if old.id != new.id {
-        return None;
-    }
+/// How a renderer that holds `old` takes `new` in without loading it whole, which keeps libass's parsed
+/// events, font caches and ReadOrder set. The store's log answers it from two numbers, whatever the
+/// window's size ([`Events::appended_to`]); equal headers and fonts are the same allocations.
+fn append_from(old: &Source, new: &Source) -> Option<Append> {
     match (&old.content, &new.content) {
         (
-            Content::Embedded {
-                header: oh,
-                events: oe,
-                fonts: of,
-            },
-            Content::Embedded {
-                header: nh,
-                events: ne,
-                fonts: nf,
-            },
-        ) if oh == nh && of == nf => {
-            if ne.starts_with(oe) {
-                return Some(oe.len());
-            }
-            let deadline = prune_deadline(ne);
-            let (mut retained, mut cut, mut survivor) = (0, false, false);
-            for event in oe.iter() {
-                let end = event.start_ms.saturating_add(event.duration_ms);
-                if ne.get(retained) == Some(event) {
-                    retained += 1;
-                    survivor |= end == deadline;
-                } else if end > deadline {
-                    return None;
-                } else {
-                    cut |= end == deadline;
-                }
-            }
-            (!cut || (survivor && deadline <= now_ms && !old.origin.is_text())).then_some(retained)
-        }
+            Content::Embedded { header: oh, events: oe, fonts: of },
+            Content::Embedded { header: nh, events: ne, fonts: nf },
+        ) if old.id == new.id && oh == nh && of == nf => ne.appended_to(oe),
         _ => None,
     }
-}
-
-fn prune_deadline(events: &[Event]) -> i64 {
-    events
-        .iter()
-        .map(|e| e.start_ms.saturating_add(e.duration_ms))
-        .min()
-        .unwrap_or(i64::MAX)
 }
 
 /// Two embedded sources the same renderer can show one after the other: equal header bytes and
@@ -1006,7 +977,7 @@ impl Engine {
             (Content::Embedded { events, .. }, _) => ass_timing::validity(
                 events.iter().map(|e| Span {
                     start_ms: e.start_ms,
-                    end_ms: e.start_ms.saturating_add(e.duration_ms),
+                    end_ms: e.end_ms(),
                     motion: Motion::Packet(&e.payload),
                 }),
                 now_ms,
@@ -1031,27 +1002,28 @@ impl Engine {
             old.id != request.source.id || old.revision != request.source.revision
         });
         if source_changed {
-            self.error = validate(&request.source).err();
+            // With no renderer open there is nothing to append to, and `old` may be what was refused.
+            let append = self
+                .source
+                .as_ref()
+                .filter(|_| self.native.is_some())
+                .and_then(|old| append_from(old, &request.source));
+            self.error = validate_from(&request.source, append.map_or(0, |a| a.from_seq)).err();
             if self.error.is_none() {
-                let append = self
-                    .source
-                    .as_ref()
-                    .and_then(|old| append_from(old, &request.source, request.now_ms));
-                let result = if let (Some(from), Some(native)) = (append, self.native.as_mut()) {
-                    let Content::Embedded { events, .. } = &request.source.content else {
-                        unreachable!()
-                    };
-                    unsafe { plx_ass_prune_before(native.ptr, prune_deadline(events)) };
-                    native.append(&request.source, from)
+                let result = if let (Some(append), Some(native)) = (append, self.native.as_mut()) {
+                    if let Some(deadline_ms) = append.prune_before_ms {
+                        unsafe { plx_ass_prune_before(native.ptr, deadline_ms) };
+                    }
+                    native.append(&request.source, append.from_seq)
                 } else if self
                     .source
                     .as_ref()
                     .is_some_and(|old| same_embedded_resources(old, &request.source))
                     && self.native.is_some()
                 {
-                    // An out-of-order or size-capped window may not be expressible
-                    // as expiry + append, and a seek or a track switch brings a different
-                    // timeline. Reset events only, retaining parsed header, fonts and caches.
+                    // A window cut where no deadline falls (the leftovers of a rewind, part of a
+                    // group that ends together) is a new layout, and a seek or a track switch
+                    // brings a different timeline. Reset events only, retaining parsed header, fonts and caches.
                     let native = self.native.as_mut().unwrap();
                     unsafe { plx_ass_flush_events(native.ptr) };
                     self.resynced = true;
@@ -1561,13 +1533,13 @@ impl Native {
         Ok(())
     }
 
-    /// Append `events[from..]`. An event that overrides the font (`\fn`) with a face the renderer
+    /// Append the events from sequence number `from_seq` on. An event that overrides the font (`\fn`) with a face the renderer
     /// does not hold yet gets it first, so libass never meets the name before the face and caches
     /// the fallback for it.
-    fn append(&mut self, source: &Source, from: usize) -> Result<(), Fault> {
+    fn append(&mut self, source: &Source, from_seq: u64) -> Result<(), Fault> {
         if let Content::Embedded { events, .. } = &source.content {
             let fonts = source_fonts(source);
-            for event in &events[from..] {
+            for event in events.from_seq(from_seq) {
                 let wanted = self.selection.wanted(&event.payload);
                 if !wanted.is_empty() {
                     self.admit(fonts, &wanted);

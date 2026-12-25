@@ -151,17 +151,19 @@ retain their existing validation rules.
 `Shared` owns the ASS source store and renderer mailbox alongside the other playback transport
 state. `player::ass_source` retains immutable snapshots and a bounded event window, including the
 history needed for subtitle delay. It keeps all embedded ASS tracks so selecting another language
-can use the already-read portion of the file. The demuxer's packets join an authored track in
-batches: publishing copies the track's whole window, and a typeset opening delivers hundreds of
-packets a second on every track. The copy is made on the demux thread, which also reads the video,
-when a queue fills, and on the frame thread when a queued event of the selected track comes due. A
-packet waits in the track's queue until the queue is full (`QUEUED_EVENTS`, or its share of the
-byte budget) or the playhead is within `DUE_AHEAD_MS` of a queued event, and a seek or a reopen
-counts it as received. A full window retires its earliest-ending events, often some of a group
-that ends together; once the playhead is at that end `append_from` takes the cut as an append, so
-the renderer keeps its parsed track and the mailbox its planned frames. A seek changes source
-identities while retaining known events, headers and fonts: Matroska does not resend earlier signs
-spanning the seek target.
+can use the already-read portion of the file. Each track's events are an `ass::EventLog`: chunks of
+up to 128 events that its snapshots (`ass::Events`) share, so a packet copies one chunk at most, on
+the demux thread. Only the selected track is snapshot as its packets arrive; another track's `Source`
+is built when it is selected. An event keeps its sequence number, and events are retired by a
+deadline that libass prunes at too, so a renderer reaches a later snapshot by pruning and appending
+(`append_from`, which compares two numbers and no events) and then holds exactly the events of the
+snapshot, whichever ones it skipped. An authored window is cut back to `MAX_EVENTS` once it is
+`EVICT_SLACK` past it, or to fifteen sixteenths of its byte budget once it is over that: the
+earliest-ending go, in whole groups that end together. Two removals no deadline describes start a new
+layout, which every renderer loads whole: what a backward seek left ahead of the demuxer when the
+window has to be cut, and a part of one group that ends together and is too large to go or stay whole.
+A seek changes source identities while retaining known events, headers and fonts: Matroska does not
+resend earlier signs spanning the seek target.
 Reread packets are deduplicated, and pruning follows a backward seek before the native clock
 rebases; a new playback discards the previous media's sources.
 Reload-based seeks and demux reopens also retain known events, after revalidating the exact

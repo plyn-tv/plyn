@@ -2652,7 +2652,7 @@ pub fn subtitle_draw(ps: &crate::route::PlaybackSession) -> Option<(std::sync::A
     if let Some(source) = sidecar::ass_source(false) {
         return Some((source, sidecar_clock_ns(ps, playhead)));
     }
-    ass_source::selected_at(desired_sub_idx(), playhead / 1_000_000).map(|source| (source, playhead))
+    ass_source::selected(desired_sub_idx()).map(|source| (source, playhead))
 }
 
 /// **How the subtitle playhead is moving**, for the renderer's pacing of a moving cue's frames

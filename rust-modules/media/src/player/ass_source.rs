@@ -6,39 +6,29 @@
 //! An authored track keeps the file's own bytes as its identity and is handed to the renderer with
 //! the viewer's colour pick applied to its pure-white-primary styles (`ass_ink`); a track with no
 //! such style is never restyled by the pick.
-use super::ass::{self, Content, Event, Font, Origin, Source};
+use super::ass::{self, Content, Event, EventLog, Events, Font, Origin, Source};
 use super::text_ass::{self, Align, AlignClass, ClipCue, TextDialect};
 use super::text_style::TextStyle;
 use plx_plex::plex::session::SubtitleTone;
-use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap};
-use std::ops::Range;
+use std::collections::BTreeMap;
 use std::sync::{Arc, MutexGuard};
 
 // What can be shown is never cut by a count. Every ASS track of the file keeps its header (a
 // copy of bytes FFmpeg already holds, so memory is bounded by the file's own stream headers) and
 // every attached font is kept whole (the same, bounded by the file's own attachments). No byte
 // budget decides which font a track can use (issue #1328): the renderer hands libass the fonts the
-// track names (`ass::font_names`). What is bounded is per-track EVENT memory and the work of publishing it:
+// track names (`ass::font_names`). What is bounded is per-track EVENT memory and the work it makes:
 // a forward window of `MAX_EVENTS` events and `MAX_EVENT_BYTES` bytes, of which the selected track
 // may use a whole script's worth and the others share one pool of the same size.
 pub const MAX_HEADER_BYTES: usize = 1024 * 1024;
 pub(crate) const MAX_PACKET_BYTES: usize = 256 * 1024;
 const MAX_EVENTS: usize = 8192;
+/// An authored track's window grows this far past `MAX_EVENTS` before it is cut back to it, so a dense
+/// script pays for ranking its window once in this many packets.
+const EVICT_SLACK: usize = 512;
 pub(crate) const MAX_EVENT_BYTES: usize = 8 * 1024 * 1024;
 /// Byte pool the unselected tracks' events share between them (the selected track has its own).
 const OTHER_TRACKS_EVENT_BYTES: usize = 8 * 1024 * 1024;
-/// Packets an authored track holds back before they join its published `Source`. Publishing copies the
-/// track's whole window on the demux thread, which also reads the video, and a typeset opening
-/// delivers hundreds of packets a second on every track, so the copy is paid once for a batch.
-const QUEUED_EVENTS: usize = 256;
-/// The part of a track's event budget its queue may hold beside the published window.
-const QUEUED_BYTES_SHARE: usize = 16;
-/// A queued event is published when the playhead is this close to its start: past what the renderer
-/// usually plans ahead of a moving cue, so a batch reaches it before a frame that shows it is drawn.
-/// A still cue's next picture can be drawn from further away; the publication is a new revision,
-/// which draws it again.
-const DUE_AHEAD_MS: i64 = 2_000;
 /// An event this far ahead of the newest packet read can only be one a backward seek left
 /// behind; the demuxer reads it again on its way forward, so it is retired first.
 const STALE_AHEAD_MS: i64 = 5_000;
@@ -83,26 +73,13 @@ struct AuthoredTrack {
     /// is pure white ([`super::ass_ink::takes_colour`]). Read once here, from the file's bytes (the held
     /// header reads false under a colour that already took them), so a per-frame poll never parses.
     takes_colour: bool,
-    queued: Queue,
-}
-
-/// The packets of an authored track that its published `Source` does not hold yet, in arrival order.
-/// They are in `Store::seen` already, and count as received everywhere a source changes hands
-/// (a seek, a reopen).
-#[derive(Clone, Default)]
-struct Queue {
-    events: Vec<Event>,
-    bytes: usize,
-    /// The lowest prune floor any of them arrived with.
-    floor_ms: i64,
-}
-
-impl Queue {
-    fn push(&mut self, event: Event, floor_ms: i64) {
-        self.floor_ms = if self.events.is_empty() { floor_ms } else { self.floor_ms.min(floor_ms) };
-        self.bytes += event.payload.len();
-        self.events.push(event);
-    }
+    /// Every packet received and not retired. The track's `Source` is a snapshot of it, taken as each
+    /// packet arrives for the selected track and when it is asked for otherwise.
+    log: EventLog,
+    /// The log has moved past the `Source`, which then holds no events.
+    unread: bool,
+    /// The start of the packet read last, one the log already held included: where the demuxer is.
+    read_ms: i64,
 }
 
 /// A cue as the text track received it, converted: the ASS packet it became and the ReadOrder in it.
@@ -144,15 +121,18 @@ struct TextTrack {
     next_readorder: u32,
     /// `TextStyle::generation()` of the picks the track's header was synthesized for.
     style_generation: u32,
+    /// The view as the renderer was given it, so a cue that only adds to it reaches the renderer as
+    /// an append.
+    log: EventLog,
 }
 
 impl TextTrack {
     fn new(dialect: TextDialect, style_generation: u32) -> Self {
-        Self { dialect, raw: BTreeMap::new(), next_readorder: 0, style_generation }
+        Self { dialect, raw: BTreeMap::new(), next_readorder: 0, style_generation, log: EventLog::default() }
     }
 
     /// The newest-wins view of the raw cues, in start order. A cue clipped to nothing is not in it.
-    fn view(&self) -> Arc<[Event]> {
+    fn view(&self) -> Vec<Event> {
         let cues: Vec<ClipCue> = self
             .raw
             .iter()
@@ -176,49 +156,94 @@ impl TextTrack {
             })
             .collect()
     }
+
+    fn snapshot(&mut self) -> Events {
+        self.log.replace(self.view());
+        self.log.snapshot()
+    }
 }
 
 /// Which of `items` (start_ms, end_ms, bytes) to retire so that at most `MAX_EVENTS` and `budget`
-/// bytes remain. Those at `read` are packets just read, in the order they came; the others were held
-/// before them. Each packet makes room for itself from where the demuxer was when it read it: first
-/// items far AHEAD of it go (left by a backward seek; the demuxer reads them again, farthest first),
-/// then the earliest-ending, which keeps the useful forward window. `true` = retire.
-fn retire_to_fit(items: &[(i64, i64, usize)], read: Range<usize>, budget: usize) -> Vec<bool> {
-    let bytes_of = |items: &[(i64, i64, usize)]| items.iter().map(|i| i.2).sum::<usize>();
+/// bytes remain. In order: items far AHEAD of `frontier`, the packet just read (left by a backward
+/// seek; the demuxer reads them again, farthest first), then the earliest-ending, which keeps the
+/// useful forward window. `true` = retire.
+fn retire_to_fit(items: &[(i64, i64, usize)], frontier: i64, budget: usize) -> Vec<bool> {
+    let mut bytes: usize = items.iter().map(|i| i.2).sum();
+    let mut left = items.len();
     let mut retire = vec![false; items.len()];
-    let (mut left, mut bytes) = (items.len(), bytes_of(items));
     if left <= MAX_EVENTS && bytes <= budget {
         return retire;
     }
-    left -= read.len();
-    bytes -= bytes_of(&items[read.clone()]);
-    let held = || (0..items.len()).filter(|i| !read.contains(i));
-    let mut farthest: BinaryHeap<(i64, Reverse<usize>)> = held().map(|i| (items[i].0, Reverse(i))).collect();
-    let mut earliest: BinaryHeap<Reverse<(i64, usize)>> = held().map(|i| Reverse((items[i].1, i))).collect();
-    for new in read {
-        let (frontier, end, size) = items[new];
-        farthest.push((frontier, Reverse(new)));
-        earliest.push(Reverse((end, new)));
-        left += 1;
-        bytes += size;
-        while left > MAX_EVENTS || bytes > budget {
-            // Each heap still holds what the other one retired.
-            while farthest.peek().is_some_and(|&(_, Reverse(i))| retire[i]) {
-                farthest.pop();
-            }
-            while earliest.peek().is_some_and(|&Reverse((_, i))| retire[i]) {
-                earliest.pop();
-            }
-            let (Some(&(start, Reverse(far))), Some(&Reverse((_, early)))) = (farthest.peek(), earliest.peek()) else {
-                break;
-            };
-            let i = if start > frontier.saturating_add(STALE_AHEAD_MS) { far } else { early };
-            retire[i] = true;
-            left -= 1;
-            bytes -= items[i].2;
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_by_key(|&i| {
+        let (start, end, _) = items[i];
+        if start > frontier.saturating_add(STALE_AHEAD_MS) {
+            (0u8, -start)
+        } else {
+            (1u8, end)
         }
+    });
+    for &i in &order {
+        if left <= MAX_EVENTS && bytes <= budget {
+            break;
+        }
+        retire[i] = true;
+        bytes -= items[i].2;
+        left -= 1;
     }
     retire
+}
+
+/// How an authored track over its bounds gets back under them.
+#[derive(Debug, PartialEq, Eq)]
+enum Eviction {
+    /// Retire whole groups that end together. The renderer keeps its track.
+    Before(i64),
+    /// Retire these. The renderer has to load the track again.
+    Cut(Vec<bool>),
+}
+
+/// What an authored track over its bounds retires. `items` (start_ms, end_ms, bytes) are its events in
+/// the order they were read, `read_ms` is where the demuxer is and `pruned_before_ms` the deadline the
+/// log is at.
+///
+/// Leftovers of a backward seek go first, all of them: events read before one that starts more than
+/// `STALE_AHEAD_MS` earlier, and which the demuxer has not come to again. Then the earliest-ending go,
+/// down to `MAX_EVENTS` and fifteen sixteenths of `budget`. Lines that end together (typesetting ends
+/// hundreds on one timestamp) stay together while that frees at least half of what is asked for.
+fn evict(items: &[(i64, i64, usize)], read_ms: i64, pruned_before_ms: i64, budget: usize) -> Eviction {
+    let mut retire = vec![false; items.len()];
+    let (mut left, mut bytes) = (items.len(), items.iter().map(|i| i.2).sum::<usize>());
+    let mut read_since_ms = i64::MAX;
+    for (i, &(start, _, size)) in items.iter().enumerate().rev() {
+        if start > read_since_ms.saturating_add(STALE_AHEAD_MS) && start > read_ms {
+            retire[i] = true;
+            left -= 1;
+            bytes -= size;
+        }
+        read_since_ms = read_since_ms.min(start);
+    }
+    let whole = left == items.len();
+    let mut order: Vec<(i64, usize)> = (0..items.len()).filter(|&i| !retire[i]).map(|i| (items[i].1, i)).collect();
+    order.sort_unstable();
+    let mut wanted = 0;
+    while left > MAX_EVENTS || bytes > budget - budget / 16 {
+        let (_, i) = order[wanted];
+        wanted += 1;
+        left -= 1;
+        bytes -= items[i].2;
+    }
+    if let Some(&(deadline, _)) = order.get(wanted).filter(|_| whole) {
+        let split = &order[order.partition_point(|&(end, _)| end < deadline)..wanted];
+        let fits = bytes + split.iter().map(|&(_, i)| items[i].2).sum::<usize>() <= budget;
+        if deadline > pruned_before_ms && split.len() * 2 <= wanted && fits {
+            return Eviction::Before(deadline);
+        }
+    }
+    for &(_, i) in &order[..wanted] {
+        retire[i] = true;
+    }
+    Eviction::Cut(retire)
 }
 
 #[derive(Clone, Default)]
@@ -291,10 +316,11 @@ impl Store {
     /// for other picks is restyled here, lazily and once: the header is re-synthesized and the
     /// revision bumped (the id stays, so the screen's clock and the held frame are not reset); the
     /// engine swaps the track in place (plan §2.5). A track nobody selects is never restyled.
-    fn restyled(&mut self, track: i32, style: TextStyle) -> Option<Arc<Source>> {
+    fn selected_styled(&mut self, track: i32, style: TextStyle) -> Option<Arc<Source>> {
         if self.awaiting_reopen {
             return None;
         }
+        self.publish(track);
         if let (Some(text), Some(source)) = (self.text.get_mut(&track), self.tracks.get_mut(&track)) {
             if text.style_generation != style.generation() {
                 self.revision = self.revision.wrapping_add(1);
@@ -404,11 +430,10 @@ impl Store {
         // A same-file reopen keeps what the demuxer will not resend: an authored track its events,
         // a text track its raw cues (the view is derived from them, so the view alone cannot
         // rebuild the dedup index and its ReadOrders).
-        let (previous, mut previous_text) = if same_file {
-            self.publish_all();
-            (std::mem::take(&mut self.tracks), std::mem::take(&mut self.text))
+        let (previous, mut previous_authored, mut previous_text) = if same_file {
+            (std::mem::take(&mut self.tracks), std::mem::take(&mut self.authored), std::mem::take(&mut self.text))
         } else {
-            (BTreeMap::new(), BTreeMap::new())
+            (BTreeMap::new(), BTreeMap::new(), BTreeMap::new())
         };
         self.reset();
         if !media_key.is_empty() && media_key.len() <= MAX_MEDIA_KEY_BYTES {
@@ -431,17 +456,14 @@ impl Store {
                 TrackHeader::Authored(header) => {
                     // An unchanged inventory also preserves the per-track/global byte budgets.
                     // A demux reopen seeks to a video cue and may never resend a long sign.
-                    let events = previous.get(&track).and_then(|source| match &source.content {
-                        Content::Embedded { events, .. } => Some(events.clone()),
-                        _ => None,
-                    }).unwrap_or_else(|| Arc::from([]));
-                    self.seen.insert(track, events.iter().cloned().collect());
+                    let (log, read_ms) = previous_authored.remove(&track).map_or((EventLog::default(), i64::MIN), |t| (t.log, t.read_ms));
+                    self.seen.insert(track, log.iter().cloned().collect());
                     // the renderer's header is the file's with the viewer's colour taken into its white styles
                     let file: Arc<[u8]> = header.into();
                     let held = super::ass_ink::recolour(&file, style.tone).map_or_else(|| file.clone(), Arc::from);
                     let takes_colour = super::ass_ink::takes_colour(&file);
-                    self.authored.insert(track, AuthoredTrack { file, tone: style.tone, takes_colour, queued: Queue::default() });
-                    (Origin::Authored, held, events)
+                    self.authored.insert(track, AuthoredTrack { file, tone: style.tone, takes_colour, log, unread: true, read_ms });
+                    (Origin::Authored, held, Events::default())
                 }
                 TrackHeader::Text(dialect) => {
                     // The header is built for the picks of now, so the generation is the current one
@@ -451,7 +473,7 @@ impl Store {
                         _ => TextTrack::new(dialect, style.generation()),
                     };
                     text.style_generation = style.generation();
-                    let events = text.view();
+                    let events = text.snapshot();
                     self.text.insert(track, text);
                     (Origin::Text(style), text_ass::header(&style).into_bytes().into(), events)
                 }
@@ -473,9 +495,8 @@ impl Store {
         self.generation
     }
 
-    /// One packet of an authored track. It joins the track's queue; the queue is published when it is
-    /// full, when the playhead nears one of its events ([`Store::selected_at`]) and before the source
-    /// changes hands.
+    /// One packet of an authored track. It joins the track's log, which copies one chunk at most, and the
+    /// selected track's `Source` follows at once, so the frame thread only ever takes what is there.
     fn push(&mut self, generation: u64, track: i32, event: Event, floor_ms: i64) {
         if generation != self.generation
             || event.payload.len() > MAX_PACKET_BYTES
@@ -484,112 +505,61 @@ impl Store {
             return;
         }
         // A text track's events are the view of its raw cues; only `push_text` writes them.
-        if !self.authored.contains_key(&track) {
-            return;
-        }
-        // The queue may retire this very event to make room, and it is not read a third time.
-        if self.seen.get(&track).is_some_and(|seen| seen.contains(&event)) {
-            self.publish(track);
-        }
-        if !self.seen.entry(track).or_default().insert(event.clone()) {
+        let Some(authored) = self.authored.get_mut(&track) else { return };
+        authored.read_ms = event.start_ms;
+        let seen = self.seen.entry(track).or_default();
+        if !seen.insert(event.clone()) {
             return; // reread after a backward seek: preserve one source event and its budget
         }
-        let Some(authored) = self.authored.get_mut(&track) else { return };
         self.revision = self.revision.wrapping_add(1);
-        authored.queued.push(event, floor_ms);
-        let (count, bytes) = (authored.queued.events.len(), authored.queued.bytes);
-        if count >= QUEUED_EVENTS || bytes >= self.event_budget(track) / QUEUED_BYTES_SHARE {
+        for event in authored.log.retire_before(floor_ms) {
+            seen.remove(&event);
+        }
+        authored.log.push(event);
+        authored.unread = true;
+        self.make_room(track);
+        if self.selected_track == Some(track) {
             self.publish(track);
-        }
-    }
-
-    /// Move an authored track's queued packets into its `Source`, and retire what no longer fits.
-    /// `revision` stays: the packets changed it when they were queued.
-    fn publish(&mut self, track: i32) {
-        let Some(authored) = self.authored.get_mut(&track) else { return };
-        let queued = std::mem::take(&mut authored.queued);
-        if queued.events.is_empty() {
-            return;
-        }
-        let budget = self.event_budget(track);
-        let (Some(old), Some(seen)) = (self.tracks.get(&track), self.seen.get_mut(&track)) else {
-            return;
-        };
-        let Content::Embedded { header, events, fonts } = &old.content else { return };
-        // Copies only small event descriptors and Arc handles. Font/script/payload bytes stay
-        // shared, and the render worker never holds this store lock during native work.
-        // The copy is bounded by the window (`MAX_EVENTS`) and the queue.
-        let mut kept: Vec<Event> = Vec::with_capacity(events.len() + queued.events.len());
-        for e in events.iter() {
-            if e.start_ms.saturating_add(e.duration_ms) >= queued.floor_ms {
-                kept.push(e.clone());
-            } else {
-                seen.remove(e);
+        } else if let Some(source) = self.tracks.get_mut(&track) {
+            // Nobody draws it: what it last showed must not outlive the log.
+            if matches!(&source.content, Content::Embedded { events, .. } if !events.is_empty()) {
+                *source = holding(source, source.revision, Events::default());
             }
         }
-        let held = kept.len();
-        kept.extend(queued.events);
-        // Dense karaoke can carry many events at one timestamp. Bound BYTES as well as count.
-        // Each individual native source also fits the renderer's 8 MiB script bound.
-        let items: Vec<(i64, i64, usize)> = kept
-            .iter()
-            .map(|e| (e.start_ms, e.start_ms.saturating_add(e.duration_ms), e.payload.len()))
-            .collect();
-        let retire = retire_to_fit(&items, held..items.len(), budget);
-        if retire.contains(&true) {
-            // Surviving events keep their arrival order.
-            let mut i = 0;
-            kept.retain(|e| {
-                let drop = retire[i];
-                i += 1;
-                if drop {
-                    seen.remove(e);
-                }
-                !drop
-            });
+    }
+
+    /// Retire events of `track` once its window is past its bounds. Dense karaoke can carry many events
+    /// at one timestamp, so bytes are bounded as well as the count, and each native source also fits the
+    /// renderer's 8 MiB script bound.
+    fn make_room(&mut self, track: i32) {
+        let Some(Content::Embedded { header, .. }) = self.tracks.get(&track).map(|source| &source.content) else { return };
+        let budget = self.event_budget(track, header.len());
+        let (Some(authored), Some(seen)) = (self.authored.get_mut(&track), self.seen.get_mut(&track)) else { return };
+        let log = &mut authored.log;
+        if log.len() <= MAX_EVENTS + EVICT_SLACK && log.bytes() <= budget {
+            return;
         }
-        let source = Source {
-            id: old.id,
-            revision: old.revision.wrapping_add(1),
-            origin: old.origin,
-            content: Content::Embedded {
-                header: header.clone(),
-                events: kept.into(),
-                fonts: fonts.clone(),
-            },
+        let items: Vec<(i64, i64, usize)> = log.iter().map(|e| (e.start_ms, e.end_ms(), e.payload.len())).collect();
+        let retired = match evict(&items, authored.read_ms, log.pruned_before_ms(), budget) {
+            Eviction::Before(deadline_ms) => log.retire_before(deadline_ms),
+            Eviction::Cut(retire) => log.cut(&retire),
         };
-        self.tracks.insert(track, Arc::new(source));
-    }
-
-    fn publish_all(&mut self) {
-        let tracks: Vec<i32> = self.authored.keys().copied().collect();
-        for track in tracks {
-            self.publish(track);
+        for event in retired {
+            seen.remove(&event);
         }
     }
 
-    /// [`Store::selected_styled`] for a playhead: a queue with nothing due near `playhead_ms` waits.
-    fn selected_at(&mut self, track: i32, style: TextStyle, playhead_ms: i64) -> Option<Arc<Source>> {
-        let due = playhead_ms.saturating_add(DUE_AHEAD_MS);
-        if self.authored.get(&track).is_some_and(|a| a.queued.events.iter().any(|e| e.start_ms <= due)) {
-            self.publish(track);
+    /// Bring an authored track's `Source` up to its log.
+    fn publish(&mut self, track: i32) {
+        let (Some(authored), Some(source)) = (self.authored.get_mut(&track), self.tracks.get_mut(&track)) else { return };
+        if std::mem::take(&mut authored.unread) {
+            *source = holding(source, source.revision.wrapping_add(1), authored.log.snapshot());
         }
-        self.restyled(track, style)
-    }
-
-    /// The source of `track` with every packet received, for the viewer's picks `style`.
-    fn selected_styled(&mut self, track: i32, style: TextStyle) -> Option<Arc<Source>> {
-        self.publish(track);
-        self.restyled(track, style)
     }
 
     /// The bytes of events a track may hold: the selected track gets the whole script's worth, the
     /// others share one pool.
-    fn event_budget(&self, track: i32) -> usize {
-        let header_len = self.tracks.get(&track).map_or(0, |source| match &source.content {
-            Content::Embedded { header, .. } => header.len(),
-            Content::Script { .. } => 0,
-        });
+    fn event_budget(&self, track: i32, header_len: usize) -> usize {
         let cap = MAX_EVENT_BYTES.saturating_sub(header_len);
         if self.selected_track == Some(track) {
             cap
@@ -667,12 +637,11 @@ impl Store {
         let pruned = held.raw.len() != before_prune;
         let held_before = held.raw.len();
         held.raw.insert(key, RawCue { readorder, align: converted.align, payload });
-        let budget = self.event_budget(track);
+        let budget = self.event_budget(track, header.len());
         let held = self.text.get_mut(&track)?;
         let items: Vec<(i64, i64, usize)> =
             held.raw.iter().map(|((start, end, _), cue)| (*start, *end, cue.payload.len())).collect();
-        let new = held.raw.range(..&key).count();
-        let retire = retire_to_fit(&items, new..new + 1, budget);
+        let retire = retire_to_fit(&items, start_ms, budget);
         if retire.contains(&true) {
             let mut i = 0;
             held.raw.retain(|_, _| {
@@ -689,7 +658,7 @@ impl Store {
             id: old.id,
             revision: old.revision.wrapping_add(1),
             origin: old.origin,
-            content: Content::Embedded { header: header.clone(), events: held.view(), fonts: fonts.clone() },
+            content: Content::Embedded { header: header.clone(), events: held.snapshot(), fonts: fonts.clone() },
         };
         self.tracks.insert(track, Arc::new(source));
         Some(shown)
@@ -699,7 +668,6 @@ impl Store {
         if generation != self.generation {
             return;
         }
-        self.publish_all();
         self.revision = self.revision.wrapping_add(1);
         for source in self.tracks.values_mut() {
             let Content::Embedded {
@@ -724,6 +692,15 @@ impl Store {
             });
         }
     }
+}
+
+/// `source` with other events, on the same timeline.
+fn holding(source: &Source, revision: u64, events: Events) -> Arc<Source> {
+    let mut next = Source { revision, ..source.clone() };
+    if let Content::Embedded { events: held, .. } = &mut next.content {
+        *held = events;
+    }
+    Arc::new(next)
 }
 
 pub fn begin(media_key: &str, headers: Vec<(i32, TrackHeader)>, fonts: Vec<Font>) -> u64 {
@@ -839,12 +816,6 @@ pub fn font_snapshot() -> (u64, Arc<[Font]>) {
 pub fn selected(track: i32) -> Option<Arc<Source>> {
     let style = TextStyle::current();
     store().selected_styled(track, style)
-}
-
-/// What the frame at `playhead_ms` is drawn from. Packets still far ahead of it may be held back.
-pub fn selected_at(track: i32, playhead_ms: i64) -> Option<Arc<Source>> {
-    let style = TextStyle::current();
-    store().selected_at(track, style, playhead_ms)
 }
 
 /// Can the viewer's colour pick reach embedded track `track` ([`Store::takes_colour`])? `None` while the
@@ -1013,7 +984,7 @@ mod tests {
             origin: Origin::Authored,
             content: Content::Embedded {
                 header: Arc::from(&b"[Script Info]\n"[..]),
-                events: Arc::from([Event {
+                events: Events::from(vec![Event {
                     start_ms: 0,
                     duration_ms: 1000,
                     payload: hidden_zero.as_slice().into(),
@@ -1037,7 +1008,7 @@ mod tests {
             panic!()
         };
         assert_eq!(header.as_ref(), b"header");
-        assert_eq!(events.as_ref(), &[event("caption", 1000)]);
+        assert_eq!(events.iter().cloned().collect::<Vec<_>>(), [event("caption", 1000)]);
     }
 
     #[test]
@@ -1071,20 +1042,24 @@ mod tests {
         s.push(generation, 0, sign.clone(), 0);
         let old_id = s.tracks[&0].id;
         s.seek(generation);
-        let after = &s.tracks[&0];
+        let after = s.selected(0).unwrap();
         assert_ne!(after.id, old_id, "the old raster must be fenced");
         let Content::Embedded { events, .. } = &after.content else {
             panic!()
         };
         assert_eq!(
-            events.as_ref(),
+            events.iter().cloned().collect::<Vec<_>>(),
             &[sign.clone()],
             "av_seek_frame resumes at a video cue and does not resend an earlier long sign"
         );
         // A backward seek can reread a packet we already retained. It is one event, not
         // another cache entry consuming the source budget on every rewind.
         s.push(generation, 0, sign, 0);
-        assert_eq!(embedded(&mut s, 0).len(), 1);
+        s.publish(0);
+        let Content::Embedded { events, .. } = &s.tracks[&0].content else {
+            panic!()
+        };
+        assert_eq!(events.len(), 1);
     }
 
     #[test]
@@ -1097,8 +1072,12 @@ mod tests {
             super::super::subtitle_floor_for(90_000_000_000, true, 10_000_000_000) / 1_000_000;
         s.push(generation, 0, event("first new cue", 10_000), floor_ms);
         s.push(generation, 0, event("next new cue", 12_000), floor_ms);
+        s.publish(0);
+        let Content::Embedded { events, .. } = &s.tracks[&0].content else {
+            panic!()
+        };
         assert_eq!(
-            embedded(&mut s, 0).len(),
+            events.len(),
             2,
             "the old clock must not evict freshly read seek cues"
         );
@@ -1120,10 +1099,10 @@ mod tests {
         shared.reset_session_for_reload();
         let mut s = shared.ass_sources.lock().unwrap();
         s.begin("fixture", vec![(0, TrackHeader::Authored(b"header".to_vec()))], vec![]);
-        let source = &s.tracks[&0];
+        let source = s.selected(0).unwrap();
         assert_ne!(source.id, before, "retire the old raster across a fresh native Load");
         let Content::Embedded { events, .. } = &source.content else { panic!() };
-        assert_eq!(events.as_ref(), &[sign], "a reload-based seek must preserve already-read media facts");
+        assert_eq!(events.iter().cloned().collect::<Vec<_>>(), [sign], "a reload-based seek must preserve already-read media facts");
     }
     #[test]
     fn demux_reopen_keeps_known_events_and_rejects_the_old_producer() {
@@ -1137,7 +1116,9 @@ mod tests {
         assert_ne!(old_id, s.tracks[&0].id);
         s.push(old_generation, 0, event("stale producer", 1000), 0);
         s.push(generation, 0, cue.clone(), 0); // a reread still deduplicates
-        assert_eq!(embedded(&mut s, 0), [cue]);
+        s.publish(0);
+        let Content::Embedded { events, .. } = &s.tracks[&0].content else { panic!() };
+        assert_eq!(events.iter().cloned().collect::<Vec<_>>(), [cue]);
     }
 
     #[test]
@@ -1154,7 +1135,7 @@ mod tests {
         let source = s.selected(0).unwrap();
         let Content::Embedded { events, .. } = &source.content else { panic!() };
         assert_eq!(events.len(), 1);
-        assert_eq!(events[0].payload.as_ref(), b"known");
+        assert_eq!(events.first().unwrap().payload.as_ref(), b"known");
     }
 
     #[test]
@@ -1174,6 +1155,7 @@ mod tests {
             if fresh { shared.reset_session(); } else { shared.reset_session_for_reload(); }
             let mut s = shared.ass_sources.lock().unwrap();
             s.begin(key, headers, vec![]);
+            s.publish(0);
             let Content::Embedded { events, .. } = &s.tracks[&0].content else { panic!() };
             assert!(events.is_empty(), "only the same active playback and file inventory may reuse events");
         }
@@ -1192,8 +1174,8 @@ mod tests {
         };
         assert_eq!(header.as_ref(), b"[V4+ Styles]\nStyle: Sign");
         assert_eq!(events.len(), 2);
-        assert_eq!(events[0].payload.as_ref(), sign.as_bytes());
-        assert_eq!(events[1].payload.as_ref(), dialogue.as_bytes());
+        assert_eq!(events.first().unwrap().payload.as_ref(), sign.as_bytes());
+        assert_eq!(events.iter().nth(1).unwrap().payload.as_ref(), dialogue.as_bytes());
     }
     #[test]
     fn seek_retires_old_frames_but_keeps_headers_and_fonts() {
@@ -1209,7 +1191,7 @@ mod tests {
         s.push(g, 0, event("a", 1000), 0);
         let before = s.tracks[&0].clone();
         s.seek(g);
-        let after = &s.tracks[&0];
+        let after = s.selected(0).unwrap();
         assert_ne!(before.id, after.id);
         let Content::Embedded {
             header,
@@ -1230,11 +1212,11 @@ mod tests {
         s.push(g, 0, event("stale", 2000), 0);
         assert!(s.tracks.is_empty());
     }
-    /// The events of `track` with every packet received.
+    /// The events of `track` as the renderer would be given them.
     fn embedded(s: &mut Store, track: i32) -> Vec<Event> {
         s.publish(track);
         let Content::Embedded { events, .. } = &s.tracks[&track].content else { panic!() };
-        events.to_vec()
+        events.iter().cloned().collect()
     }
 
     #[test]
@@ -1251,7 +1233,7 @@ mod tests {
         };
         assert_eq!(header.as_ref(), b"header 69");
         assert_eq!(events.len(), 1);
-        assert_eq!(events[0].payload.as_ref(), b"track 69");
+        assert_eq!(events.first().unwrap().payload.as_ref(), b"track 69");
         assert_eq!(s.tracks.len(), 70, "headers of every track are kept");
     }
 
@@ -1347,14 +1329,13 @@ mod tests {
     fn a_backward_seek_after_a_deep_read_keeps_the_events_at_the_target() {
         let mut s = Store::new();
         let g = s.begin("fixture", vec![(0, TrackHeader::Authored(b"header".to_vec()))], vec![]);
-        // A typeset-heavy file read past the window: the window holds the latest 8 192, and every
-        // event the file has to give is behind its first one. (Reading further than this only
-        // repeats the same eviction: the window holds the identical 8 192 latest at the seek.)
-        let read = MAX_EVENTS as i64 + 300;
+        // A typeset-heavy file read past the window: the window holds the latest, and every event the file
+        // has to give is behind its first one.
+        let read = (MAX_EVENTS + EVICT_SLACK) as i64 + 300;
         for n in 0..read {
             s.push(g, 0, timed(n), 0);
         }
-        assert_eq!(embedded(&mut s, 0).len(), MAX_EVENTS, "the window is full");
+        assert_eq!(embedded(&mut s, 0).len(), MAX_EVENTS + 299, "the window was cut back once");
         // The viewer rewinds to event 100, more than `STALE_AHEAD_MS` behind everything the window
         // holds (the floor follows the rebased clock).
         s.seek(g);
@@ -1366,7 +1347,7 @@ mod tests {
         for n in 100..200 {
             assert!(held.contains(&timed(n)), "event {n} at the seek target was lost");
         }
-        assert!(held.len() <= 8192);
+        assert!(held.len() <= MAX_EVENTS + EVICT_SLACK);
     }
 
     #[test]
@@ -1411,141 +1392,147 @@ mod tests {
         assert!(others <= 8 * 1024 * 1024, "unselected tracks share one pool");
     }
 
-    /// A typeset opening delivers hundreds of packets a second on every track, on the demux thread,
-    /// which also reads the video. Publishing copies the track's whole window, so a burst must cost a few
-    /// publications and not one per packet.
-    #[test]
-    fn a_burst_of_packets_is_published_in_batches() {
+    /// A store with one authored track per id in `0..tracks`, the first of them selected.
+    fn authored_store(tracks: i32) -> (Store, u64) {
         let mut s = Store::new();
-        let headers = (0..2).map(|t| (t, TrackHeader::Authored(b"header".to_vec()))).collect();
-        let g = s.begin("fixture", headers, vec![]);
+        let g = s.begin("fixture", (0..tracks).map(|t| (t, TrackHeader::Authored(b"header".to_vec()))).collect(), vec![]);
         s.selected_track = Some(0);
-        for n in 0..2048 {
-            for track in 0..2 {
-                s.push(g, track, timed(n), 0);
-            }
-        }
-        for track in 0..2 {
-            let published = s.tracks[&track].revision;
-            assert!(published <= 16, "track {track}: 2048 packets copied its window {published} times");
-        }
+        (s, g)
     }
 
-    /// Batching may only move the cost: the same packets leave the same events, in the same order,
-    /// whether they are published one at a time or as they fall into batches. What a batch prunes
-    /// later is only what already ended before the floor.
+    fn held_by(source: &Source) -> &Events {
+        let Content::Embedded { events, .. } = &source.content else { panic!() };
+        events
+    }
+
+    /// The frame thread takes the selected track's `Source` as it is; the others cost no snapshot until
+    /// they are chosen, and what a track showed before it was left is let go of.
     #[test]
-    fn batches_hold_the_same_events_as_publishing_every_packet() {
-        // the history the floor keeps is longer than the window's count (the count binds), then shorter
-        for history_ms in [62_000, 30_000] {
-            let headers = || vec![(0, TrackHeader::Authored(b"header".to_vec()))];
-            let (mut batched, mut single) = (Store::new(), Store::new());
-            let g = batched.begin("fixture", headers(), vec![]);
-            assert_eq!(single.begin("fixture", headers(), vec![]), g);
-            let mut floor_ms = 0;
-            for n in 0..MAX_EVENTS as i64 + 1000 {
-                // signs that outlive the lines around them
-                let duration_ms = if n % 50 == 0 { 20_000 } else { 400 + n % 7 };
-                let packet = Event { start_ms: n * 5, duration_ms, ..timed(n) };
-                floor_ms = n * 5 - history_ms;
-                batched.push(g, 0, packet.clone(), floor_ms);
-                single.push(g, 0, packet, floor_ms);
-                single.publish(0);
-            }
-            let held = embedded(&mut batched, 0);
-            assert_eq!(batched.seen[&0], held.iter().cloned().collect(), "the dedup index mirrors the held events");
-            assert_eq!(held.len() == MAX_EVENTS, history_ms == 62_000);
-            let kept = |events: Vec<Event>| -> Vec<Event> {
-                events.into_iter().filter(|e| e.start_ms + e.duration_ms >= floor_ms).collect()
-            };
-            assert!(kept(held) == kept(embedded(&mut single, 0)), "history of {history_ms} ms");
+    fn only_the_selected_track_is_kept_as_a_source() {
+        let (mut s, g) = authored_store(2);
+        for n in 0..300 {
+            s.push(g, 0, timed(n), 0);
+            s.push(g, 1, timed(n), 0);
+        }
+        assert_eq!(held_by(&s.tracks[&0]).len(), 300);
+        let ready = s.tracks[&0].clone();
+        assert!(Arc::ptr_eq(&ready, &s.selected(0).unwrap()), "taking it builds nothing");
+        assert_eq!((s.tracks[&1].revision, held_by(&s.tracks[&1]).len()), (0, 0));
+        assert_eq!(held_by(&s.selected(1).unwrap()).len(), 300, "choosing it brings all it has read");
+        s.selected_track = Some(1);
+        s.push(g, 0, timed(300), 0);
+        assert!(held_by(&s.tracks[&0]).is_empty());
+        let again = s.selected(0).unwrap();
+        assert!(again.revision > ready.revision && again.id == ready.id);
+        assert_eq!(held_by(&again).len(), 301);
+        assert!(held_by(&again).appended_to(held_by(&ready)).is_some(), "a renderer that kept it goes on from there");
+    }
+
+    /// A dense script ends hundreds of lines on one timestamp. The window is cut back between such groups,
+    /// so a renderer never has to load the track again, and it is ranked once in hundreds of packets.
+    #[test]
+    fn a_full_window_of_lines_that_end_together_is_only_ever_appended_to() {
+        let (mut s, g) = authored_store(1);
+        let mut old = s.selected(0).unwrap();
+        let mut cuts = 0;
+        for n in 0..3 * MAX_EVENTS as i64 {
+            // groups of 200 lines, a few signs that outlive them
+            let end_ms = if n % 50 == 0 { n * 5 + 20_000 } else { (n / 200 + 1) * 1000 };
+            s.push(g, 0, Event { start_ms: n * 5, duration_ms: end_ms - n * 5, ..timed(n) }, 0);
+            let new = s.tracks[&0].clone();
+            let append = held_by(&new).appended_to(held_by(&old)).unwrap_or_else(|| panic!("packet {n} makes a renderer load the track"));
+            cuts += usize::from(append.prune_before_ms.is_some());
+            assert!(held_by(&new).len() <= MAX_EVENTS + EVICT_SLACK);
+            old = new;
+        }
+        assert!((1..=2 * MAX_EVENTS / (EVICT_SLACK / 2)).contains(&cuts), "{cuts} cuts");
+        let held: std::collections::HashSet<Event> = embedded(&mut s, 0).into_iter().collect();
+        assert_eq!(s.seen[&0], held, "the dedup index mirrors the held events");
+    }
+
+    /// One group larger than the window has nowhere to be cut: part of it goes and the track is loaded again.
+    #[test]
+    fn a_group_larger_than_the_window_is_cut_in_the_middle() {
+        let (mut s, g) = authored_store(1);
+        let first = s.selected(0).unwrap();
+        for n in 0..(MAX_EVENTS + EVICT_SLACK) as i64 + 1 {
+            s.push(g, 0, Event { start_ms: n, duration_ms: 100_000 - n, ..timed(n) }, 0);
+        }
+        let cut = s.selected(0).unwrap();
+        assert_eq!(held_by(&cut).len(), MAX_EVENTS);
+        assert!(held_by(&cut).appended_to(held_by(&first)).is_none());
+    }
+
+    /// A rewind can start well behind a full window and read up to it before the window has to be cut. The
+    /// demuxer comes to the old window again but not to the lines it has just read.
+    #[test]
+    fn a_rewind_that_nears_the_old_window_keeps_the_lines_it_read() {
+        for (first_ms, last_ms) in [(90_000, 97_000), (94_000, 99_500)] {
+            let (mut s, g) = authored_store(1);
+            let at = |start_ms, n| Event { start_ms, duration_ms: 400, ..timed(n) };
+            let window: Vec<Event> = (0..MAX_EVENTS as i64).map(|n| at(100_000 + n / 8, n)).collect();
+            window.iter().for_each(|e| s.push(g, 0, e.clone(), 0));
+            s.seek(g);
+            let count = EVICT_SLACK as i64 + 200;
+            let read: Vec<Event> = (0..count).map(|n| at(first_ms + (last_ms - first_ms) * n / (count - 1), 1_000_000 + n)).collect();
+            read.iter().for_each(|e| s.push(g, 0, e.clone(), 0));
+            let held = embedded(&mut s, 0);
+            assert!(read.iter().all(|e| held.contains(e)), "from {first_ms} ms: a line read after the seek is gone");
+            window.iter().for_each(|e| s.push(g, 0, e.clone(), 0));
+            let held: std::collections::HashSet<Event> = embedded(&mut s, 0).into_iter().collect();
+            assert!(window[1000..].iter().all(|e| held.contains(e)), "from {first_ms} ms: the window was read again");
+            assert_eq!(s.seen[&0], held);
         }
     }
 
-    /// A held-back packet reaches the renderer before the playhead reaches it, and costs nothing until then.
-    #[test]
-    fn a_queued_event_is_published_when_the_playhead_nears_it() {
-        let mut s = Store::new();
-        let g = s.begin("fixture", vec![(0, TrackHeader::Authored(b"header".to_vec()))], vec![]);
-        s.push(g, 0, timed(10), 0);
-        s.push(g, 0, timed(11), 0);
-        let style = TextStyle::current();
-        let mut at = |playhead_ms| {
-            let source = s.selected_at(0, style, playhead_ms).unwrap();
-            let Content::Embedded { events, .. } = &source.content else { panic!() };
-            (source.revision, events.len())
-        };
-        assert_eq!(at(10_000 - DUE_AHEAD_MS - 1), (0, 0), "nothing is due yet");
-        assert_eq!(at(10_000 - DUE_AHEAD_MS), (1, 2), "one publication brings the whole queue");
-        assert_eq!(at(10_000), (1, 2), "and nothing is left to publish");
-    }
-
-    /// A rewind rereads packets the window still holds, which join no queue. What it keeps must still be
+    /// A rewind rereads packets the window still holds, which join no log. What it keeps must still be
     /// judged from how far the demuxer has read: the events behind it are not coming again.
     #[test]
     fn rereading_the_window_keeps_the_events_the_demuxer_has_passed_again() {
-        let mut s = Store::new();
-        let g = s.begin("fixture", vec![(0, TrackHeader::Authored(b"header".to_vec()))], vec![]);
-        let window: Vec<Event> = (0..MAX_EVENTS as i64)
-            .map(|n| Event { start_ms: 100_000 + n * 12, duration_ms: 400, ..timed(n) })
-            .collect();
+        let (mut s, g) = authored_store(1);
+        let at = |start_ms, n| Event { start_ms, duration_ms: 400, ..timed(n) };
+        let window: Vec<Event> = (0..MAX_EVENTS as i64).map(|n| at(100_000 + n * 12, n)).collect();
         window.iter().for_each(|e| s.push(g, 0, e.clone(), 0));
-        s.publish_all();
         s.seek(g);
-        let earlier = (0..QUEUED_EVENTS as i64 - 56).map(|n| Event { start_ms: 90_000 + n * 10, duration_ms: 400, ..timed(1_000_000 + n) });
-        earlier.for_each(|e| s.push(g, 0, e, 0));
+        (0..200).for_each(|n| s.push(g, 0, at(90_000 + n * 10, 1_000_000 + n), 0));
         window.iter().for_each(|e| s.push(g, 0, e.clone(), 0));
+        let next = window.last().unwrap().start_ms;
+        (0..EVICT_SLACK as i64).for_each(|n| s.push(g, 0, at(next + n, 2_000_000 + n), 0));
         let held = embedded(&mut s, 0);
-        assert_eq!(held.len(), MAX_EVENTS);
-        assert!(held.contains(window.last().unwrap()), "the last event was read twice and is not read again");
+        assert_eq!(held.len(), MAX_EVENTS + 199, "the window was cut back once");
+        assert!(window[1000..].iter().all(|e| held.contains(e)), "these were read twice and are not read again");
     }
 
-    /// A batch can start well behind a full window and end near it. Each packet must be ranked from where
-    /// the demuxer was when it read that packet: the window is read again, the lines of the batch are not.
+    /// Matroska does not resend a line that started before a seek's target, and a reopen of the same file
+    /// resumes at a video cue, so it may not resend one either.
     #[test]
-    fn a_rewind_batch_that_nears_the_old_window_keeps_the_lines_it_read() {
-        for (first_ms, last_ms) in [(90_000, 97_000), (94_000, 96_000)] {
-            let headers = || vec![(0, TrackHeader::Authored(b"header".to_vec()))];
-            let (mut batched, mut single) = (Store::new(), Store::new());
-            let g = batched.begin("fixture", headers(), vec![]);
-            assert_eq!(single.begin("fixture", headers(), vec![]), g);
-            let at = |start_ms, n| Event { start_ms, duration_ms: 400, ..timed(n) };
-            let window: Vec<Event> = (0..MAX_EVENTS as i64).map(|n| at(100_000 + n / 8, n)).collect();
-            let mut read: Vec<Event> = (0..QUEUED_EVENTS as i64 - 1).map(|n| at(first_ms, 1_000_000 + n)).collect();
-            read.push(at(last_ms, 2_000_000));
-            let mut push = |events: &[Event]| {
-                for e in events {
-                    batched.push(g, 0, e.clone(), 0);
-                    single.push(g, 0, e.clone(), 0);
-                    single.publish(0);
-                }
-                (embedded(&mut batched, 0), embedded(&mut single, 0))
-            };
-            push(&window);
-            let (held, one_by_one) = push(&read);
-            let kept = read.iter().filter(|e| held.contains(e)).count();
-            assert!(kept >= read.len() - 1, "from {first_ms} ms: {kept} of {} lines read after the seek are left", read.len());
-            assert!(held == one_by_one, "from {first_ms} ms: a batch retires what single packets do");
-            let (held, one_by_one) = push(&window);
-            assert!(held == one_by_one, "from {first_ms} ms: and so does reading the window again");
-        }
-    }
-
-    /// Matroska does not resend a line that started before a seek's target, and a reopen of the same
-    /// file resumes at a video cue, so it may not resend one either: a queued packet is a received one.
-    #[test]
-    fn queued_packets_survive_a_seek_and_a_reopen_of_the_same_file() {
-        let headers = || vec![(0, TrackHeader::Authored(b"header".to_vec()))];
-        let mut s = Store::new();
-        let g = s.begin("fixture", headers(), vec![]);
-        s.push(g, 0, timed(50), 0);
+    fn the_events_of_every_track_survive_a_seek_and_a_reopen_of_the_same_file() {
+        let (mut s, g) = authored_store(2);
+        (0..2).for_each(|t| s.push(g, t, timed(50), 0));
         s.seek(g);
-        s.push(g, 0, timed(51), 0);
-        s.begin("fixture", headers(), vec![]);
-        assert_eq!(embedded(&mut s, 0), [timed(50), timed(51)]);
-        s.push(s.generation, 0, timed(52), 0);
+        (0..2).for_each(|t| s.push(g, t, timed(51), 0));
+        let headers = || (0..2).map(|t| (t, TrackHeader::Authored(b"header".to_vec()))).collect();
+        let g = s.begin("fixture", headers(), vec![]);
+        for t in 0..2 {
+            s.push(g, t, timed(50), 0);
+            assert_eq!(embedded(&mut s, t), [timed(50), timed(51)], "track {t}");
+        }
         s.begin("another file", headers(), vec![]);
         assert!(embedded(&mut s, 0).is_empty(), "another file inherits nothing");
+    }
+
+    #[test]
+    fn eviction_drops_the_leftovers_of_a_rewind_then_the_earliest_ending() {
+        let over = MAX_EVENTS as i64 + 3;
+        let forward: Vec<(i64, i64, usize)> = (0..over).map(|i| (i * 3000, i * 3000 + 2000, 10)).collect();
+        assert_eq!(evict(&forward, over * 3000, i64::MIN, usize::MAX), Eviction::Before(3 * 3000 + 2000), "the first three");
+        let Eviction::Cut(retire) = evict(&forward, over * 3000, 3 * 3000 + 2000, usize::MAX) else { panic!("a deadline only rises") };
+        assert_eq!(retire.iter().filter(|r| **r).count(), 3);
+        assert!(retire[..3].iter().all(|r| *r));
+        // 100 000 was read before 1000 and is not reached yet; at 100 000 the demuxer has come to it again.
+        let rewound = [(0, 1000, 10), (100_000, 101_000, 10), (1000, 2000, 10)];
+        assert_eq!(evict(&rewound, 1000, i64::MIN, 20), Eviction::Cut(vec![true, true, false]), "down to 19 bytes");
+        assert_eq!(evict(&rewound, 100_000, i64::MIN, 20), Eviction::Before(101_000));
     }
 
     #[test]
@@ -1650,7 +1637,7 @@ mod tests {
                 origin: Origin::Text(TextStyle::current()),
                 content: Content::Embedded {
                     header: Arc::from(&b"an older header"[..]),
-                    events: Arc::from([event("cue", 1000)]),
+                    events: Events::from(vec![event("cue", 1000)]),
                     fonts: Arc::from([]),
                 },
             }),
@@ -1944,12 +1931,12 @@ mod tests {
     #[test]
     fn the_event_count_bound_retires_the_earliest_ending_then_the_far_ahead() {
         let items: Vec<(i64, i64, usize)> = (0..MAX_EVENTS as i64 + 3).map(|i| (i * 3000, i * 3000 + 2000, 10)).collect();
-        let retire = retire_to_fit(&items, MAX_EVENTS..items.len(), usize::MAX);
+        let retire = retire_to_fit(&items, items.len() as i64 * 3000, usize::MAX);
         assert_eq!(retire.iter().filter(|r| **r).count(), 3);
         assert!(retire[..3].iter().all(|r| *r), "the earliest-ending went");
         // A cue far ahead of the packet just read is what a backward seek left behind: it goes first.
         let ahead = [(0, 1000, 10), (100_000, 101_000, 10), (1000, 2000, 10)];
-        let retire = retire_to_fit(&ahead, 2..3, 20);
+        let retire = retire_to_fit(&ahead, 2000, 20);
         assert_eq!(retire, [false, true, false]);
     }
 
@@ -2130,7 +2117,7 @@ mod tests {
         };
         assert_eq!(h1.as_ref(), text_ass::header(&large).as_bytes());
         assert_ne!(h0, h1, "the header follows the picks");
-        assert_eq!(e0, e1, "the held events are not touched");
+        assert!(e0.iter().eq(e1.iter()), "the held events are not touched");
         let twice = s.selected_styled(0, large).unwrap();
         assert_eq!(twice.revision, after.revision, "and once only");
     }

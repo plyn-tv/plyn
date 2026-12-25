@@ -188,12 +188,18 @@ pub enum DemuxEffect {
     /// started for it, or `None`. Published BEFORE [`Self::SideAnchor`], which that reader waits for.
     CarriedSubtitle(Option<i32>),
     ContainerHdr(Option<crate::video::ContainerHdr>),
+    /// Probed stream configuration emitted once after `avformat_find_stream_info` for
+    /// [`ConfigureTiming::AfterProbe`](crate::packet_sink::ConfigureTiming::AfterProbe) sinks.
+    StreamFacts(crate::packet_sink::StreamConfig),
     FirstAudioPts(i64),
     FileSize(i64),
     TransportRc(i32),
     NetworkBytes(i64),
     DurationNs(i64),
     VideoRaster { width: i32, height: i32 },
+    /// Sample rate (Hz) of compressed audio handed to the TV's own decoder (never app-decoded PCM,
+    /// speed, DTS core, or receiver passthrough).
+    NativeAudioRate { hz: i32 },
     VideoTailNs(i64),
     AudioTailNs(i64),
     AudioExpected(bool),

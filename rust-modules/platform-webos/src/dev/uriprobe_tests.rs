@@ -4,14 +4,14 @@
 
 /// The display sink the probe opens its window on, as media's `start` hands it: the simulator's
 /// host sink under `sim`, the port's installed sink otherwise.
-fn display() -> &'static dyn plx_os::tv::sink::DisplaySink {
-    #[cfg(feature = "sim")]
+fn display() -> &'static dyn plx_acb::sink::DisplaySink {
+    #[cfg(all(feature = "test-support", feature = "sim", feature = "play-feed"))]
     {
-        &crate::app::adapters::hostsim::HOST_SINK
+        &super::ExportedHostDisplay
     }
-    #[cfg(not(feature = "sim"))]
+    #[cfg(not(all(feature = "test-support", feature = "sim", feature = "play-feed")))]
     {
-        plx_os::tv::sink::display_installed()
+        crate::port::DISPLAY
     }
 }
 
@@ -22,18 +22,18 @@ impl UriSession {
     /// production passes the process's own, a test a scripted transport and its own owner.
     #[allow(clippy::too_many_arguments)]
     fn open_with_ports(ps: &PlaybackSession, mt: &MainThread, transport: &'static dyn UriMedia,
-        sink: &'static dyn plx_os::tv::sink::DisplaySink, plane: &'static plx_os::tv::plane::PlaneOwner,
+        sink: &'static dyn plx_acb::sink::DisplaySink, plane: &'static plx_acb::plane::PlaneOwner,
         attempt: RouteStartAttempt, variant: Variant, bps: AbrBps, firmware: Firmware, url: &str) -> UriSession {
         let input = ProbeOpen {
-            attempt, url, transport, display: sink, plane,
+            attempt, url,
             log: plx_base::eventlog::log,
             app_id: plx_base::paths::app_id().to_owned(),
             segmented_hls: plx_media::route::is_segmented_hls(ps),
             release_allowance_ms: u64::try_from(plx_media::player::release::RELEASE_DEADLINE.as_millis()).unwrap_or(u64::MAX),
         };
-        UriSession::open(input, variant, bps, firmware, mt)
+        UriSession::open_with_ports_impl(input, variant, bps, firmware, mt, transport, sink, plane)
     }
-    fn poll(&self) -> Result<plx_os::tv::uri::UriPoll, String> { self.0.poll() }
+    fn poll(&self) -> Result<plx_acb::uri::UriPoll, String> { self.0.poll() }
     fn is_done(&self) -> bool { self.0.is_done() }
     #[cfg(feature = "sim")]
     fn window_created(&self) -> bool { self.0.window_created() }
@@ -43,7 +43,7 @@ impl UriSession {
     /// One frame at the clock the test names, with media's route half around it (what `drive` does
     /// at the real one).
     fn advance_at(&mut self, ps: &mut PlaybackSession, mt: &MainThread,
-        poll: Result<plx_os::tv::uri::UriPoll, String>, now_ms: u64) {
+        poll: Result<plx_acb::uri::UriPoll, String>, now_ms: u64) {
         self.0.advance(&mut |attempt, how| settle(ps, attempt, settle_of(how)), mt, poll, now_ms);
         ingest_position(ps, self.0.attempt(), self.0.reported_position_ms());
     }
@@ -84,10 +84,10 @@ use super::*;
 use plx_media::player::attempt_view::Backend;
 use plx_media::player::uriprobe_drive::{drive, ingest_position, settle, stop_for_test as stop};
 use plx_media::route::PlaybackSession;
-use plx_os::tv::uri::UriMedia;
+use plx_acb::uri::UriMedia;
 use std::cell::RefCell;
 use std::rc::Rc;
-use plx_os::tv::uri::{CloseStatus, RequestId, SessionId, Shape, UriPoll, UriReply};
+use plx_acb::uri::{CloseStatus, RequestId, SessionId, Shape, UriPoll, UriReply};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -186,30 +186,30 @@ impl Rig {
 
     /// `refuse_open`: the text the transport answers `open` with, from the very first call.
     fn build(variant: Variant, refuse_open: Option<&str>) -> Rig {
-        Rig::build_on(variant, refuse_open, display(), plx_os::tv::plane::installed())
+        Rig::build_on(variant, refuse_open, display(), plx_acb::plane::installed())
     }
 
     /// A session whose ACB plane is the one a test hands in (a scripted sink and its own plane
     /// owner), not the process-global pair other tests boot, reset and share.
     #[cfg(feature = "sim")]
-    fn on_plane(variant: Variant, sink: &'static dyn plx_os::tv::sink::DisplaySink,
-        plane: &'static plx_os::tv::plane::PlaneOwner) -> Rig {
+    fn on_plane(variant: Variant, sink: &'static dyn plx_acb::sink::DisplaySink,
+        plane: &'static plx_acb::plane::PlaneOwner) -> Rig {
         Rig::build_on(variant, None, sink, plane)
     }
 
     fn build_on(variant: Variant, refuse_open: Option<&str>,
-        sink: &'static dyn plx_os::tv::sink::DisplaySink,
-        plane: &'static plx_os::tv::plane::PlaneOwner) -> Rig {
+        sink: &'static dyn plx_acb::sink::DisplaySink,
+        plane: &'static plx_acb::plane::PlaneOwner) -> Rig {
         Rig::build_on_firmware(variant, refuse_open, sink, plane, Firmware::default())
     }
 
     /// [`build_on`](Rig::build_on) on a set that reported this firmware.
     fn build_on_firmware(variant: Variant, refuse_open: Option<&str>,
-        sink: &'static dyn plx_os::tv::sink::DisplaySink,
-        plane: &'static plx_os::tv::plane::PlaneOwner, firmware: Firmware) -> Rig {
+        sink: &'static dyn plx_acb::sink::DisplaySink,
+        plane: &'static plx_acb::plane::PlaneOwner, firmware: Firmware) -> Rig {
         let mut ps = PlaybackSession::IDLE;
         plx_media::route::reset_player_control_for_test(&ps);
-        let pa = crate::app::adapters::backends::test_adapter();
+        let pa = plxnative_modules::host::testing::test_adapter();
         let ticket = plx_media::route::begin_route_start().expect("a start owner");
         assert!(plx_media::route::prepare_route_start(ticket));
         let attempt = plx_media::route::claim_route_start_attempt(ticket).expect("an attempt");
@@ -332,7 +332,7 @@ fn uriprobe_driver_names_the_firmware_the_set_reported_on_the_armed_line() {
     let _serial = plx_base::testlock::serial();
     let log = logged(|| {
         let firmware = Firmware { release: "11.1.0".to_owned(), build: "11.1.0-3701".to_owned() };
-        let _rig = Rig::build_on_firmware(Variant::Drive, None, display(), plx_os::tv::plane::installed(), firmware);
+        let _rig = Rig::build_on_firmware(Variant::Drive, None, display(), plx_acb::plane::installed(), firmware);
     });
     let armed = line_with(&log, " armed ");
     assert!(armed.contains("variant=drive") && armed.ends_with("fw=11.1.0 build=11.1.0-3701"), "{armed}");
@@ -582,34 +582,18 @@ fn uriprobe_driver_delayed_initial_play_reply_cannot_grade_resume() {
 
 /// The tests which need the host sink to export a window (the webOS 5+ path) or the whole
 /// engine around the driver: `make test-hostsim C=plx_media T=uriprobe`.
-#[cfg(feature = "sim")]
+#[cfg(all(feature = "sim", feature = "play-feed"))]
 mod hostsim {
     use super::*;
-    #[cfg(feature = "play-feed")]
-    use plx_play_feed::shared::FEED_SHARED;
+    use plx_feed_starfish::ffi_host::ExportedWindowSeam as ExportedHost;
+    use plxnative_modules::host::testing::{
+        reset_feed_session_for_test, AbandonedFeedSession,
+    };
     use std::time::Instant;
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
-
-    /// The host sink exports a window (`VP_EXPORTED`, id `clocksink-window`) while this lives
-    /// and is put back as it was found.
-    struct ExportedHost;
-
-    impl ExportedHost {
-        fn arm() -> ExportedHost {
-            plx_play_feed::ffi_host::reset_native_lifecycle_for_test();
-            plx_play_feed::ffi_host::force_clocksink_for_test(true);
-            ExportedHost
-        }
-    }
-
-    impl Drop for ExportedHost {
-        fn drop(&mut self) {
-            plx_play_feed::ffi_host::force_clocksink_for_test(false);
-        }
-    }
 
     #[test]
     fn uriprobe_driver_on_an_exporting_set_names_the_window_in_the_load_and_places_it_on_videoinfo() {
@@ -746,8 +730,8 @@ mod hostsim {
     /// whatever the test queues, or `complete_at_once` queues the event-1 one with the dispatch.
     /// Closed through `stop` and one `drive`, as the engine's teardown does; the transport
     /// releases the bus at once.
-    fn acb_plane_closed(complete_at_once: bool) -> (Rig, &'static plx_os::tv::sink::ScriptedPlaneSink, &'static plx_os::tv::plane::PlaneOwner) {
-        use plx_os::tv::{plane::{HandleSeat, PlaneFacts, PlaneHandle, PlaneOwner}, sink::{PlaneUnload, ScriptedPlaneSink}};
+    fn acb_plane_closed(complete_at_once: bool) -> (Rig, &'static plx_acb::sink::ScriptedPlaneSink, &'static plx_acb::plane::PlaneOwner) {
+        use plx_acb::{plane::{HandleSeat, PlaneFacts, PlaneHandle, PlaneOwner}, sink::{PlaneUnload, ScriptedPlaneSink}};
         let sink: &'static ScriptedPlaneSink = Box::leak(Box::new(ScriptedPlaneSink::new(PlaneUnload { rv: 1, task: 5 })));
         sink.complete_at_once.store(complete_at_once, Ordering::SeqCst);
         let plane: &'static PlaneOwner = Box::leak(Box::new(PlaneOwner::new()));
@@ -770,7 +754,7 @@ mod hostsim {
     /// bus is already released, so the exit leaves at once without waiting for it again.
     #[test]
     fn uri_acb_quarantined_plane_exits_without_waiting_again_for_released_bus() {
-        use plx_os::tv::plane::{Phase, Why};
+        use plx_acb::plane::{Phase, Why};
         let _serial=plx_base::testlock::serial();
         let log=logged(|| {
             let (mut rig,sink,plane)=acb_plane_closed(false);
@@ -798,7 +782,7 @@ mod hostsim {
     /// released with it, and the exit has nothing to wait for and nothing quarantined to leave.
     #[test]
     fn uri_acb_released_plane_ends_ownership_and_the_exit_is_clean() {
-        use plx_os::tv::plane::Phase;
+        use plx_acb::plane::Phase;
         let _serial=plx_base::testlock::serial();
         let log=logged(|| {
             let (mut rig,sink,plane)=acb_plane_closed(true);
@@ -818,7 +802,7 @@ mod hostsim {
     /// firmware takes: its own drive pumps the completion, ownership ends, and it leaves clean.
     #[test]
     fn uri_acb_exit_follows_a_releasing_plane_to_the_firmware_completion() {
-        use plx_os::tv::plane::Phase;
+        use plx_acb::plane::Phase;
         let _serial=plx_base::testlock::serial();
         let log=logged(|| {
             let (mut rig,sink,plane)=acb_plane_closed(false);
@@ -911,7 +895,7 @@ mod hostsim {
     impl Fork {
         fn new() -> Fork {
             let host = ExportedHost::arm();
-            plx_play_feed::ff_test_support::reset_session_for_test(&mut plx_media::player::reset_common_for_test);
+            reset_feed_session_for_test();
             plx_plex::plex::reset_servers_for_test();
             let pms = CountingPms::start();
             let mut ps = PlaybackSession::IDLE;
@@ -923,7 +907,7 @@ mod hostsim {
             assert!(ps.qualify_resolved_feed_offer(plx_media::route::backend_policy::OfferId::FEED_ORIGINAL,
                 plx_media::route::CandidatePurpose::NewCandidate),
                 "the prepared fixture source must qualify its stable Feed recipe");
-            let mut pa = crate::app::adapters::backends::test_adapter();
+            let mut pa = plxnative_modules::host::testing::test_adapter();
             // The composition installs the probe at boot (`backends::compose_with`); the fork is a boot.
             super::super::install(&mut pa);
             Fork { ps, pa, pms, _host: host }
@@ -1019,8 +1003,7 @@ mod hostsim {
         let mut fork = Fork::new();
         // A timed-out Load an earlier Engine parked: every native start is refused, and the
         // probe's window verbs would reach the same seam under it.
-        let epoch = FEED_SHARED.begin_native_session().expect("the native session is idle");
-        assert!(FEED_SHARED.abandon_native_session(epoch));
+        let abandoned = AbandonedFeedSession::begin();
         let log = logged(|| {
             plx_base::devtrig::with_private_triggers(|| {
                 plx_base::devtrig::write_test_file("uriprobe", "");
@@ -1032,7 +1015,7 @@ mod hostsim {
                 plx_media::player::stop_bufferfeed(&mut fork.ps, &mut fork.pa);
             });
         });
-        assert!(FEED_SHARED.retire_native_session(epoch), "the parked phase was left as found");
+        abandoned.retire();
         assert!(line_with(&log, "probe NOT started").contains("earlier session"), "{log}");
         assert!(!log.contains("uriprobe: t="), "the machine never ran: nothing was opened\n{log}");
         assert!(viewing_writes(&fork.requests_after_stop()).is_empty());

@@ -42,10 +42,9 @@
 //! one. The log prefix is `uri-dev:`, and every refusal contains `ignored`, the word the
 //! harness's `no_error` grade keys on.
 
-use crate::app::adapters::backends::UriProduct;
-use plx_media::route::uri_preflight::{KnownSource, OriginalQualifier, OriginalRequest,
+use crate::media::UriProduct;
+use plx_media::route::uri_preflight::{KnownSource, Origin, OriginalQualifier, OriginalRequest,
     UriDecline, Verdict};
-use plx_plex::plex::Origin;
 use plx_play_uri::backend::Binding;
 use plx_playback_contract::Capabilities;
 use std::sync::Arc;
@@ -521,6 +520,7 @@ mod tests {
             source_url: "http://pms.invalid/library/parts/9/file.mkv".to_owned(),
             duration_ms: Some(90_000),
             video_codec: "h264".to_owned(),
+            video_bit_depth: None,
             dolby_vision: plx_data::metadata::Dovi::NONE,
             dolby_vision_mode: plx_plex::plex::session::DolbyVisionMode::Auto,
             dolby_vision_base_layer_only: false, pipeline_drops_dts: false, uri_opt_in: false,

@@ -18,6 +18,8 @@ use super::SourceSelection;
 /// Whether two language tags name one language (ISO 639-1, 639-2/B and 639-2/T spellings fold together): the
 /// shared test, re-exported for a URI driver that checks a native track's language against [`OriginalRequest::audio_language`].
 pub use plx_data::metadata::lang_matches;
+/// The server origin type carried by [`OriginalRequest::server_origin`], re-exported for URI qualifiers.
+pub use plx_plex::plex::Origin;
 
 /// The exact selected subtitle's source format and placement. A native track index alone does
 /// not establish that this firmware renders its codec.
@@ -315,6 +317,26 @@ pub(crate) fn pipeline_drops_dts(
         && edid_dts == plx_os::devcaps::edid::EdidDts::Unsupported
 }
 
+/// Whether a VP9 original's `video_bit_depth` clears the device's `vp9_bit_depth` ceiling.
+///
+/// When `video_codec` is `"vp9"` (case-insensitive) and `vp9_bit_depth > 0`:
+/// - a known bit depth (`Some(bd)`) must not exceed `vp9_bit_depth`;
+/// - an unknown bit depth (`None` or `Some(0)`) is declined whenever `vp9_bit_depth == 8`,
+///   so an unmeasured 10-bit VP9 stream cannot reach an 8-bit-only URI decoder.
+pub fn vp9_bit_depth_allowed(
+    video_codec: &str,
+    video_bit_depth: Option<u8>,
+    vp9_bit_depth: u32,
+) -> bool {
+    if !video_codec.eq_ignore_ascii_case("vp9") || vp9_bit_depth == 0 {
+        return true;
+    }
+    match video_bit_depth.filter(|&bd| bd > 0) {
+        Some(bd) => u32::from(bd) <= vp9_bit_depth,
+        None => vp9_bit_depth != 8,
+    }
+}
+
 /// URI source facts gathered from the selected PMS Part before Feed picks a sibling or encoder.
 /// The Part URL and stream identifiers are intentionally absent from Debug/log output.
 pub struct OriginalRequest {
@@ -329,6 +351,8 @@ pub struct OriginalRequest {
     pub source_url: String,
     pub duration_ms: Option<u64>,
     pub video_codec: String,
+    /// Selected video stream's `bitDepth` (`Some(bd)` when `bd > 0`, `None` when unknown).
+    pub video_bit_depth: Option<u8>,
     /// Exact selected-source layering; a positive DV verdict must certify this record.
     pub dolby_vision: plx_data::metadata::Dovi,
     pub dolby_vision_mode: plx_plex::plex::session::DolbyVisionMode,
@@ -623,6 +647,14 @@ pub trait OriginalQualifier: Send + Sync + std::panic::RefUnwindSafe {
     fn carries_source_track_change(&self) -> bool {
         true
     }
+
+    /// Whether this provider's composition draws external (client-sidecar) text subtitles over a
+    /// URI original while keeping the native pipeline's subtitles off. Defaults to `false`, so a
+    /// composition whose driver supports `subtitle_off` without app-rendered sidecars (such as
+    /// webOS opt-in) still refuses external sidecars with [`UriDecline::ClientSubtitle`].
+    fn carries_client_subtitle(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Clone)]
@@ -770,7 +802,7 @@ impl ResolvePort {
         // who opted in has also certified the URL carrier for their own playback.
         let evidence = if request.uri_opt_in { self.evidence.opted_in() } else { self.evidence };
         // The first check that says no names the reason, in this order.
-        if let Some(why) = Self::refusal(&request, &evidence) {
+        if let Some(why) = Self::refusal(&request, &evidence, self.qualifier.carries_client_subtitle()) {
             return Verdict::Refused(why);
         }
         if request.duration_ms.is_none() || request.source_url.is_empty() {
@@ -800,14 +832,20 @@ impl ResolvePort {
 
     /// The first viewer or route refusal an original meets before any qualifier is asked, in the order
     /// the checks have always run. A refusal is final for this play (`Verdict::Refused`).
-    fn refusal(request: &OriginalRequest, evidence: &ProductEvidence) -> Option<UriDecline> {
+    fn refusal(request: &OriginalRequest, evidence: &ProductEvidence,
+        carries_client_subtitle: bool) -> Option<UriDecline> {
         if request.requested_rate_permille != plx_playback_contract::RATE_NORMAL { Some(UriDecline::Rate) }
         else if !request.quality_allows_original { Some(UriDecline::QualityOrDirectPlay) }
         else if !request.link_allows_original { Some(UriDecline::Relay) }
         else if !request.auto_allows_original { Some(UriDecline::AutoOnNonLocalLink) }
         else if request.selection.audio_contract.any() { Some(UriDecline::AudioEnhancement) }
         else if request.requires_subtitle_burn { Some(UriDecline::SubtitleBurn) }
-        else if request.requires_client_subtitle { Some(UriDecline::ClientSubtitle) }
+        else if request.requires_client_subtitle
+            && !(carries_client_subtitle
+                && evidence.callable.subtitle_off
+                && evidence.certified.subtitle_off) {
+            Some(UriDecline::ClientSubtitle)
+        }
         // Off is refused only where the driver or certificate cannot carry it: a driver that
         // cannot disable a default subtitle states `subtitle_off: false`.
         else if request.subtitle_choice == TrackChoice::Off
@@ -831,9 +869,11 @@ impl KnownSource {
     /// the certificate ([`UriDecline::CertificateMismatch`]): the same selection, an exact progressive
     /// source that can supply the audio track it requires, the Dolby Vision record, the audio track the
     /// play selected, and not yet expired. Then the subtitle the play selected, if any
-    /// ([`UriDecline::SubtitleNotCarried`]): the source must map its native track and the certificate
-    /// must carry the embedded subtitle's render. Both groups together are the one boolean this check
-    /// has always been; the split only names which group failed.
+    /// ([`UriDecline::SubtitleNotCarried`]): an embedded subtitle must map its native track and
+    /// certify its render; an external sidecar must keep the native track off (or unspecified when
+    /// the Part has no embedded subtitle streams) and certify the external source. Both groups
+    /// together are the one boolean this check has always been; the split only names which group
+    /// failed.
     fn certificate_gap(&self, selected: SourceSelection, dovi: plx_data::metadata::Dovi,
         subtitle: Option<&SourceSubtitle>, subtitle_choice: TrackChoice) -> Option<UriDecline> {
         let subtitle_selected = selected.subtitle_sid > 0;
@@ -852,10 +892,16 @@ impl KnownSource {
                 == TrackChoice::Selected(selected.audio_sid as u64))
             && self.expires_at > Instant::now()) {
             Some(UriDecline::CertificateMismatch)
-        } else if subtitle_selected && !(self.source.can_supply(self.requirements)
-            && self.requirements.subtitle_track == TrackChoice::Selected(selected.subtitle_sid as u64)
-            && subtitle.is_some_and(|sub| sub.embedded)
-            && self.certified_subtitle_source.as_ref() == subtitle) {
+        } else if subtitle_selected && !match subtitle {
+            Some(sub) if sub.embedded =>
+                self.source.can_supply(self.requirements)
+                    && self.requirements.subtitle_track == TrackChoice::Selected(selected.subtitle_sid as u64)
+                    && self.certified_subtitle_source.as_ref() == Some(sub),
+            Some(sub) =>
+                matches!(self.requirements.subtitle_track, TrackChoice::Off | TrackChoice::Unspecified)
+                    && self.certified_subtitle_source.as_ref() == Some(sub),
+            None => false,
+        } {
             Some(UriDecline::SubtitleNotCarried)
         } else {
             None
@@ -1274,7 +1320,7 @@ mod tests {
                 subtitle_sid: 0, audio_contract: plx_plex::plex::AudioEnhancements::NONE },
             server_origin: plx_plex::plex::Origin::http("192.0.2.5", 32499),
             source_url: "https://example.invalid/part.mkv".to_owned(), duration_ms: Some(60_000),
-            video_codec: "h264".to_owned(), dolby_vision: plx_data::metadata::Dovi::NONE,
+            video_codec: "h264".to_owned(), video_bit_depth: None, dolby_vision: plx_data::metadata::Dovi::NONE,
             dolby_vision_mode: plx_plex::plex::session::DolbyVisionMode::Auto,
             dolby_vision_base_layer_only: false, pipeline_drops_dts: false, uri_opt_in,
             standard: PLAYS, audio_codec: "aac".to_owned(), audio_ordinal: Some(1), has_multiple_audio_tracks: false, audio_language: String::new(), audio_channels: 0,
@@ -1454,7 +1500,7 @@ mod tests {
                 subtitle_sid: 0, audio_contract: plx_plex::plex::AudioEnhancements::NONE },
             server_origin: plx_plex::plex::Origin::http("192.0.2.5", 32499),
             source_url: "https://example.invalid/part.mkv".to_owned(), duration_ms: Some(60_000),
-            video_codec: "hevc".to_owned(), dolby_vision: dovi,
+            video_codec: "hevc".to_owned(), video_bit_depth: None, dolby_vision: dovi,
             dolby_vision_mode: plx_plex::plex::session::DolbyVisionMode::Auto,
             dolby_vision_base_layer_only: false, pipeline_drops_dts: false, uri_opt_in: false,
             standard: PLAYS, audio_codec: "ac3".to_owned(), audio_ordinal: Some(0), has_multiple_audio_tracks: false, audio_language: String::new(), audio_channels: 0,
@@ -1801,5 +1847,129 @@ mod tests {
         assert!(SubtitleOff.log_name().contains("subtitle streams and none is selected"));
         assert!(SubtitleNotCarried.log_name().contains("try a file without subtitle streams"));
         assert!(QualityOrDirectPlay.log_name().contains("Direct Play to Auto"));
+    }
+
+    #[test]
+    fn external_sidecar_requires_subtitle_off_and_matching_certificate() {
+        struct SidecarCert { cert: Option<SourceSubtitle>, carries: bool }
+        impl OriginalQualifier for SidecarCert {
+            fn qualify(&self, _: &OffFrame, request: OriginalRequest) -> Verdict {
+                let url = request.source_url.clone();
+                let mut known = KnownSource::url_carrier(&request, url, SOURCE_VERDICT_TTL);
+                known.certified_subtitle_source = self.cert.clone();
+                Verdict::Known(known)
+            }
+            fn carries_client_subtitle(&self) -> bool { self.carries }
+        }
+        let off = OffFrame::for_test();
+        let srt = SourceSubtitle { codec: "srt".to_owned(), embedded: false };
+        let sidecar_request = |subtitle_source: Option<SourceSubtitle>| {
+            let mut request = opt_in_request(false);
+            request.selection.subtitle_sid = 77;
+            request.requires_client_subtitle = true;
+            request.subtitle_choice = TrackChoice::Off;
+            request.subtitle_source = subtitle_source;
+            request
+        };
+        let base_caps = uri_caps(true);
+        let off_caps = Capabilities { subtitle_off: true, ..base_caps };
+        let off_evidence = ProductEvidence { display: READY, callable: off_caps, certified: off_caps };
+
+        // Without `subtitle_off`, external sidecar is refused before the qualifier.
+        let no_off_port = ResolvePort::new(
+            ProductEvidence { display: READY, callable: base_caps, certified: base_caps },
+            Arc::new(SidecarCert { cert: Some(srt.clone()), carries: true }),
+        );
+        assert_eq!(
+            answer(&no_off_port.qualify(&off, sidecar_request(Some(srt.clone())))),
+            ("refused", Some(UriDecline::ClientSubtitle)),
+            "external sidecar is refused when subtitle_off is unavailable"
+        );
+
+        // Callable alone is not enough: `subtitle_off` must also be certified.
+        let uncertified_off = ResolvePort::new(
+            ProductEvidence { display: READY, callable: off_caps, certified: base_caps },
+            Arc::new(SidecarCert { cert: Some(srt.clone()), carries: true }),
+        );
+        assert_eq!(
+            answer(&uncertified_off.qualify(&off, sidecar_request(Some(srt.clone())))),
+            ("refused", Some(UriDecline::ClientSubtitle)),
+        );
+
+        // Even with `subtitle_off` callable + certified (e.g. webOS opt-in), a qualifier that does
+        // not carry client sidecars still refuses external sidecars before qualification.
+        let non_carrying_port = ResolvePort::new(
+            off_evidence,
+            Arc::new(SidecarCert { cert: Some(srt.clone()), carries: false }),
+        );
+        assert_eq!(
+            answer(&non_carrying_port.qualify(&off, sidecar_request(Some(srt.clone())))),
+            ("refused", Some(UriDecline::ClientSubtitle)),
+            "webOS opt-in keeps refusing external sidecars when carries_client_subtitle is false"
+        );
+
+        // Tizen (`subtitle_off` callable + certified + `carries_client_subtitle`): accepted when
+        // the qualifier certifies the exact external source — both with `TrackChoice::Off`
+        // (embedded siblings present) and `TrackChoice::Unspecified` (sidecar-only Part).
+        let certified_port = ResolvePort::new(
+            off_evidence,
+            Arc::new(SidecarCert { cert: Some(srt.clone()), carries: true }),
+        );
+        for choice in [TrackChoice::Off, TrackChoice::Unspecified] {
+            let mut req = sidecar_request(Some(srt.clone()));
+            req.subtitle_choice = choice;
+            let Verdict::Known(known) = certified_port.qualify(&off, req) else {
+                panic!("external sidecar should qualify for {choice:?}");
+            };
+            assert_eq!(known.requirements.subtitle_track, choice);
+            assert_eq!(known.certified_subtitle_source.as_ref(), Some(&srt));
+        }
+
+        // Uncertified external sidecar is declined with SubtitleNotCarried.
+        let uncertified_sub = ResolvePort::new(
+            off_evidence,
+            Arc::new(SidecarCert { cert: None, carries: true }),
+        );
+        assert_eq!(
+            answer(&uncertified_sub.qualify(&off, sidecar_request(Some(srt.clone())))),
+            ("unknown", Some(UriDecline::SubtitleNotCarried)),
+        );
+
+        // Missing subtitle_source (e.g. unrenderable or empty-key sidecar) cannot be certified.
+        assert_eq!(
+            answer(&uncertified_sub.qualify(&off, sidecar_request(None))),
+            ("unknown", Some(UriDecline::SubtitleNotCarried)),
+        );
+
+        // A certificate claiming `embedded: true` does not satisfy an external sidecar.
+        let wrong_placement = ResolvePort::new(
+            off_evidence,
+            Arc::new(SidecarCert {
+                cert: Some(SourceSubtitle { codec: "srt".to_owned(), embedded: true }),
+                carries: true,
+            }),
+        );
+        assert_eq!(
+            answer(&wrong_placement.qualify(&off, sidecar_request(Some(srt)))),
+            ("unknown", Some(UriDecline::SubtitleNotCarried)),
+        );
+    }
+
+    #[test]
+    fn vp9_bit_depth_allowed_enforces_eight_bit_ceiling_and_unknown_depth() {
+        assert!(vp9_bit_depth_allowed("vp9", Some(8), 8));
+        assert!(vp9_bit_depth_allowed("VP9", Some(8), 8));
+        assert!(!vp9_bit_depth_allowed("vp9", Some(10), 8));
+        assert!(!vp9_bit_depth_allowed("vp9", None, 8));
+        assert!(!vp9_bit_depth_allowed("vp9", Some(0), 8));
+
+        assert!(vp9_bit_depth_allowed("vp9", Some(8), 10));
+        assert!(vp9_bit_depth_allowed("vp9", Some(10), 10));
+        assert!(!vp9_bit_depth_allowed("vp9", Some(12), 10));
+        assert!(vp9_bit_depth_allowed("vp9", None, 10));
+
+        assert!(vp9_bit_depth_allowed("vp9", Some(10), 0));
+        assert!(vp9_bit_depth_allowed("hevc", Some(10), 8));
+        assert!(vp9_bit_depth_allowed("h264", None, 8));
     }
 }

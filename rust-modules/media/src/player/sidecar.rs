@@ -127,8 +127,6 @@ struct TextHold {
 
 struct State {
     want: Option<Selection>,
-    /// The selection the newest [`deselect`] dropped, for [`reselect`].
-    dropped: Option<Selection>,
     generation: u64,
     pending: Option<(u64, Selection)>,
     running: bool,
@@ -139,7 +137,6 @@ struct State {
 
 static STATE: Mutex<State> = Mutex::new(State {
     want: None,
-    dropped: None,
     generation: 0,
     pending: None,
     running: false,
@@ -245,26 +242,8 @@ pub fn deselect() {
     let mut st = state();
     st.generation = st.generation.wrapping_add(1);
     st.pending = None;
-    if let Some(dropped) = st.want.take() {
-        st.dropped = Some(dropped);
-    }
+    st.want = None;
     st.failed = None;
-}
-
-/// Draw the sidecar `stream_id` of `server` again after a pick that dropped it was refused. Nothing
-/// when it is still selected, or is not the one [`deselect`] dropped last. MAIN THREAD.
-pub fn reselect(server: plx_plex::plex::ServerId, stream_id: i64) {
-    let is_it = |s: &Selection| s.server == server && s.stream_id == stream_id;
-    let dropped = {
-        let st = state();
-        if st.want.as_ref().is_some_and(is_it) {
-            return;
-        }
-        st.dropped.clone().filter(is_it)
-    };
-    if let Some(Selection { server, stream_id, key, codec }) = dropped {
-        select(server, stream_id, key, codec);
-    }
 }
 
 /// Is a sidecar the selected subtitle? True from the pick, before its file has arrived — the
@@ -335,7 +314,6 @@ pub fn reset() {
     st.generation = st.generation.wrapping_add(1);
     st.pending = None;
     st.want = None;
-    st.dropped = None;
     st.loaded = None;
     st.failed = None;
 }
@@ -347,8 +325,8 @@ pub fn reset() {
 /// remembered external subtitle uses the file THIS episode has, never the one it was picked on. The
 /// embedded twin is `route::pick_dp_subtitle`, which leaves an external selection off because nothing
 /// could render it; now something can. `remembered` must still be a sidecar the app can draw
-/// (`Stream::sidecar_renderable`) or it is ignored. Direct play, or a plain remux start (the
-/// caller's gate): a start that burns keeps subtitles off, as before.
+/// (`Stream::sidecar_renderable`) or it is ignored. Direct play, or a copy remux start, outside
+/// Forced only (the caller's gate; it restores its own match with [`restore_stream`]): a start that burns keeps subtitles off, as before.
 pub fn restore_selection(
     server: plx_plex::plex::ServerId, meta: plx_data::metadata::MetadataView<'_>, remembered: Option<i64>,
 ) -> Option<i64> {
@@ -362,6 +340,24 @@ pub fn restore_selection(
         }
     };
     super::log(&format!("{whose} sidecar subtitle: sid={}", s.id));
+    select(server, s.id, s.key.clone(), s.codec.clone());
+    Some(s.id)
+}
+
+/// **Honour the exact sidecar `stream_id` a plan already selected** (e.g. a URI original whose
+/// certificate carries an external text sidecar). Looks up `stream_id` in the playing item,
+/// verifies [`sidecar_renderable`](plx_data::metadata::Stream::sidecar_renderable), and starts its
+/// fetch via [`select`]. Returns `None` for `stream_id <= 0`, embedded streams, unrenderable
+/// sidecars, or missing ids.
+pub fn restore_stream(
+    server: plx_plex::plex::ServerId, meta: plx_data::metadata::MetadataView<'_>, stream_id: i64,
+) -> Option<i64> {
+    if stream_id <= 0 {
+        return None;
+    }
+    let item = meta.playing()?;
+    let s = item.subs.iter().find(|s| s.id == stream_id && s.sidecar_renderable())?;
+    super::log(&format!("sidecar subtitle: sid={}", s.id));
     select(server, s.id, s.key.clone(), s.codec.clone());
     Some(s.id)
 }
@@ -1145,5 +1141,35 @@ mod tests {
             finish_download();
             deselect();
         }
+    }
+
+    #[test]
+    fn restore_stream_selects_only_the_exact_renderable_external_sidecar() {
+        let _guard = plx_base::testlock::serial();
+        reset();
+        finish_download();
+        let stream = |id: i64, codec: &str, key: &str, external: bool| plx_data::metadata::Stream {
+            id,
+            codec: codec.into(),
+            key: key.into(),
+            external,
+            ..Default::default()
+        };
+        let item = plx_data::metadata::PlayingItem::with_subs(vec![
+            stream(10, "srt", "/library/streams/10", true),
+            stream(11, "srt", "", true),
+            stream(12, "pgs", "/library/streams/12", true),
+            stream(13, "srt", "", false),
+        ]);
+        let mut store = plx_data::stores::metadata::MetadataStore::default();
+        assert!(store.run(plx_data::stores::metadata::MetadataCmd::InstallPlaying(Some(item))));
+        for bad in [-1, 0, 11, 12, 13, 99] {
+            assert_eq!(restore_stream(plx_plex::plex::ServerId::UNSET, store.view(), bad), None, "sid={bad}");
+            assert!(!selected(), "sid={bad} must not select sidecar");
+        }
+        assert_eq!(restore_stream(plx_plex::plex::ServerId::UNSET, store.view(), 10), Some(10));
+        assert!(selected());
+        finish_download();
+        reset();
     }
 }

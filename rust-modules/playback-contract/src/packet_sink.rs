@@ -445,7 +445,7 @@ pub trait PacketSink: Send + Sync {
     fn reap_abandoned_open(&self, _mt: &MainThread) -> Option<crate::ReleaseStatus> {
         None
     }
-    fn prepare_release(&self, _sync_only: bool) {}
+    fn prepare_release(&self, _mt: &MainThread, _sync_only: bool) {}
     fn release_pending(&self) -> bool {
         false
     }

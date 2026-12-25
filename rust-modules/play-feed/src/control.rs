@@ -7,7 +7,6 @@
 //! [`NativeStop`] in progress between its phases; the verbs, their
 //! borrows and their answers are otherwise unchanged.
 
-use crate::configure_machine::ConfigureJoin;
 use crate::feed_driver::FeedDriver;
 use crate::feed_pump;
 use crate::feed_resources::FeedResources;
@@ -48,8 +47,6 @@ pub struct FeedBackend {
     /// The prepared open between [`FeedOpen::open_prepare`] and [`FeedOpen::open_stage`] (or
     /// [`FeedOpen::open_abort`]): it owns the clock and native-epoch guards and side reader.
     prepared: Option<NativePrepared>,
-    /// Per-epoch open/probe join state for [`ConfigureTiming::AfterProbe`] and `AtOpen` sinks.
-    probe_join: ConfigureJoin,
     /// Last polled media position + timestamp for `ClockKind::Polled` sinks.
     last_polled_clock: Option<(std::time::Instant, i64)>,
 }
@@ -62,7 +59,6 @@ impl FeedBackend {
             stop: None,
             returned_release: None,
             prepared: None,
-            probe_join: ConfigureJoin::new(),
             last_polled_clock: None,
         }
     }
@@ -100,7 +96,7 @@ impl DriverSet for FeedBackend {
     fn discard_staged(&mut self, backend: BackendKind, mt: &MainThread, attempt: AttemptId, key: SourceKey) {
         if backend == BackendKind::Feed {
             self.driver.discard_staged(&self.resources, mt, attempt, key);
-            self.probe_join.reset();
+            self.resources.probe_join_mut().reset();
         }
     }
 
@@ -141,6 +137,7 @@ impl FeedSeek for FeedBackend {
     }
 
     fn apply_inplace_seek_post(&mut self, target_ns: i64, now: u32) {
+        self.last_polled_clock = None;
         feed_pump::apply_inplace_seek_post(&mut self.resources, target_ns, now);
     }
 }
@@ -153,7 +150,24 @@ impl FeedLoad for FeedBackend {
         sink.drain_events(mt, &mut events);
         if !events.is_empty() {
             apply_events_to_shared(shared, &events);
-            self.probe_join.on_sink_events(&events);
+            self.resources.probe_join_mut().on_sink_events(&events);
+            if let Some(epoch) = self.resources.engine_epoch() {
+                if let Some(opened_ok) = events.iter().find_map(|ev| match ev {
+                    plx_playback_contract::packet_sink::SinkEvent::Opened(res) => Some(res.is_ok()),
+                    _ => None,
+                }) {
+                    if let Some(receipt) = self.resources.take_pending_load_receipt(epoch) {
+                        let elapsed_ms = if !shared.native_load_returned(epoch) {
+                            shared
+                                .mark_native_load_returned(epoch, None)
+                                .map(|d| d.as_millis() as u64)
+                        } else {
+                            None
+                        };
+                        receipt.deliver(epoch, opened_ok, elapsed_ms);
+                    }
+                }
+            }
             let speed_bad = shared.applied_rate_permille.load(std::sync::atomic::Ordering::Relaxed)
                 != crate::shared::RATE_NORMAL
                 && shared.speed_audio_verdict.load(std::sync::atomic::Ordering::Relaxed)
@@ -200,22 +214,36 @@ impl FeedLoad for FeedBackend {
                 }
             }
         }
-        if let Some(cfg) = shared
+        let cfg = shared
             .probed_stream_config
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
-            self.probe_join.on_stream_facts(cfg);
+            .take();
+        if let Some(cfg) = cfg {
+            self.resources.probe_join_mut().on_stream_facts(cfg);
         }
         if matches!(
-            self.probe_join.maybe_configure(&*sink, mt),
+            self.resources.probe_join_mut().maybe_configure(&*sink, mt),
             Some(plx_playback_contract::packet_sink::Verb::Refused(_))
         ) {
             shared
                 .load_failed
                 .store(true, std::sync::atomic::Ordering::Release);
             self.driver.note_sink_open_failed();
+        }
+        let sink_phase = sink.phase();
+        if let Some(eng) = self.resources.engine() {
+            if eng.stage >= SinkPhase::Configuring
+                && matches!(
+                    sink_phase,
+                    SinkPhase::Configuring
+                        | SinkPhase::Priming
+                        | SinkPhase::Prepared
+                        | SinkPhase::Presenting
+                )
+            {
+                eng.stage = sink_phase;
+            }
         }
     }
 
@@ -313,7 +341,7 @@ impl FeedOpen for FeedBackend {
             PrepareRefusal::Refused => Failure::Refused,
         })?;
         let epoch = prepared.native_epoch();
-        self.probe_join.arm(
+        self.resources.probe_join_mut().arm(
             SinkEpoch(epoch),
             sink.traits().configure,
         );
@@ -343,7 +371,7 @@ impl FeedOpen for FeedBackend {
             self.resources.park_release(release);
             handoff
         });
-        self.probe_join.reset();
+        self.resources.probe_join_mut().reset();
         handoff
     }
 }
@@ -393,7 +421,7 @@ impl FeedStop for FeedBackend {
     }
 
     fn reset(&mut self, scope: ResetScope, common: &mut dyn FnMut()) {
-        self.probe_join.reset();
+        self.resources.probe_join_mut().reset();
         self.resources.shared().reset_scoped(scope, common);
         // The transport's half of the same teardown, after the common stores (as the player ran it
         // when it reached for the transport itself): a real stop clears the viewer's Pause, the
@@ -1723,5 +1751,423 @@ pub(crate) mod tests {
         );
         FEED_SHARED.retire_native_session(epoch3);
         FEED_SHARED.reset_session();
+    }
+
+    #[test]
+    fn after_probe_feed_until_prepared_async_open_configures_gates_submits_and_starts() {
+        use crate::aq;
+        use crate::demux_clock::{DemuxMediaHooks, FeedDemuxSession};
+        use crate::feed_state::Source;
+        use plx_playback_contract::demux::DemuxSubtitle;
+        use plx_playback_contract::packet_sink::{
+            OpenFacts, PacketSink, SinkEpoch, SinkEvent, StreamKind,
+        };
+        use plx_playback_contract::packet_sink_fake::{
+            sample_stream_config, FakePacketSink, FakeSinkCall,
+        };
+        use plx_playback_contract::subtitle::{DecodeKind, Manifest, RawCue, TrackInfo};
+        use plx_playback_contract::{
+            DriverEvent, Fidelity, Observation, Playback, Requirements, SourceKind, StopReason,
+            TrackChoice,
+        };
+        use std::os::raw::c_int;
+
+        struct NoSub;
+        impl DemuxSubtitle for NoSub {
+            fn plan(&mut self, _: &[TrackInfo]) -> Vec<DecodeKind> { Vec::new() }
+            fn max_header_bytes(&self) -> usize { 0 }
+            fn begin_sources(&mut self, _: &str, _: Manifest) -> Option<u64> { None }
+            fn record_tracks(&self) {}
+            fn selected_track(&self) -> i32 { -1 }
+            fn bitmap_budget(&self) -> usize { 0 }
+            fn emit(&mut self, _: u64, _: RawCue) {}
+            fn seek(&mut self, _: u64) {}
+        }
+
+        let _serial = plx_base::testlock::serial();
+        FEED_SHARED.reset_session();
+        FEED_TX.reset();
+        let mt = unsafe { MainThread::assume() };
+
+        for primed in [false, true] {
+            FEED_SHARED.reset_session();
+            FEED_TX.reset();
+            let (sink_raw, handle) = FakePacketSink::new(FakePacketSink::esplus_like_traits());
+            handle.script(|s| s.open_in_flight = true);
+            let sink: std::sync::Arc<dyn PacketSink> = std::sync::Arc::new(sink_raw);
+            let mut backend = FeedBackend::new(FeedResources::new(&FEED_SHARED, &HOOKS, sink.clone()));
+            let attempt = AttemptId::new(if primed { 22 } else { 21 }, 1);
+            let key = SourceKey::new(if primed { 22 } else { 21 });
+
+            if primed {
+                backend.command(FeedCommand::ArmOpen {
+                    target_ns: 30_000_000_000,
+                    disp_base: 0,
+                    playpos_ns: 30_000_000_000,
+                });
+            }
+
+            assert!(backend.open_begin(&mt));
+            let epoch = backend.open_prepare(&mt, sample_request()).expect("open prepares");
+            let session = FeedDemuxSession::capture(
+                attempt,
+                epoch,
+                DemuxMediaHooks { exit_latch: |_| 0, replace_track_names: |n| n },
+                |_| NoSub,
+            );
+            backend.open_stage(attempt, key, session).expect("open stages");
+            let requirements = Requirements {
+                source: SourceKind::PacketFeed,
+                video: Fidelity::Exact,
+                audio: Fidelity::Exact,
+                audio_track: TrackChoice::Unspecified,
+                subtitle_track: TrackChoice::Off,
+            };
+            assert_eq!(
+                backend.dispatch(
+                    BackendKind::Feed,
+                    &mt,
+                    attempt,
+                    CommandId::for_test(1),
+                    Operation::Start { source: key, requirements },
+                ),
+                DispatchResult::Queued
+            );
+
+            // Install stream queues directly on the live Engine to exercise feed_stream + feed_audio_lane.
+            let mut qv = aq::aq_new(256 * 1024);
+            let mut qa = aq::aq_new(128 * 1024);
+            let base_pts = if primed { 30_000_000_000i64 } else { 0 };
+            let v_frame = [0x00, 0x00, 0x00, 0x01, 0x65, 0x88];
+            let a_frame = [0xFF, 0xF1, 0x4C, 0x80, 0x01, 0x1F, 0xFC, 0xDE];
+            for i in 0..25i64 {
+                assert_eq!(
+                    aq::aq_push(
+                        &mut *qv,
+                        v_frame.as_ptr(),
+                        v_frame.len() as c_int,
+                        base_pts + i * 40_000_000,
+                        c_int::from(i == 0),
+                        1
+                    ),
+                    0
+                );
+                assert_eq!(
+                    aq::aq_push(
+                        &mut *qa,
+                        a_frame.as_ptr(),
+                        a_frame.len() as c_int,
+                        base_pts + i * 21_000_000,
+                        1,
+                        2
+                    ),
+                    0
+                );
+            }
+            {
+                let eng = backend.resources_mut().engine().unwrap();
+                eng.source = Source::Stream;
+                eng.aq_video = Some(qv);
+                eng.aq_audio = Some(qa);
+                eng.rebase_pending = primed;
+            }
+
+            // 1) While async open is in flight: ctor_gate awaits, native_load_returned is false,
+            //    take_load_outcomes is empty, tick_load stays Opening, zero submits.
+            assert!(!FEED_SHARED.native_load_returned(epoch));
+            assert_eq!(backend.ctor_gate(&mt), CtorGate::Awaiting { timeout: None });
+            assert!(backend.take_load_outcomes().is_empty());
+            let _ = backend.tick_load(&mt, 0, false, 0, false);
+            assert_eq!(backend.resources().engine_stage(), Some(SinkPhase::Opening));
+            let _ = backend.tick_presentation(&mt, HoldRoute::Unheld, false);
+            assert!(handle.accepted_aus().is_empty());
+
+            // 2) Async Opened(Ok) arrives -> marks native_load_returned, delivers LoadOutcome,
+            //    tick_load preserves SinkPhase::Configuring (never Presenting), zero starts/submits.
+            handle.post_event(
+                SinkEpoch(epoch),
+                SinkEvent::Opened(Ok(OpenFacts {
+                    audio_pts_offset_ns: 0,
+                    applied_rate_permille: 1000,
+                })),
+            );
+            assert_eq!(backend.ctor_gate(&mt), CtorGate::Ready);
+            assert!(FEED_SHARED.native_load_returned(epoch));
+            let outcomes = backend.take_load_outcomes();
+            assert_eq!(outcomes.len(), 1);
+            assert_eq!(outcomes[0].attempt, attempt);
+            assert!(outcomes[0].ok);
+            assert!(outcomes[0].elapsed_ms.is_some());
+            assert!(backend.take_load_outcomes().is_empty(), "outcome delivered once");
+            let _ = backend.tick_load(&mt, 10, false, 0, false);
+            assert_eq!(backend.resources().engine_stage(), Some(SinkPhase::Configuring));
+            let _ = backend.tick_presentation(&mt, HoldRoute::Unheld, false);
+            assert!(handle.accepted_aus().is_empty(), "must not submit while Configuring");
+            assert!(!handle.calls().iter().any(|c| matches!(c, FakeSinkCall::Start | FakeSinkCall::Resume)));
+
+            // 3) StreamFacts arrives -> probe_join calls configure(), advancing to Priming and ReadyAwaitPlay.
+            {
+                let mut slot = FEED_SHARED.probed_stream_config.lock().unwrap();
+                *slot = Some(sample_stream_config(sink.traits()));
+            }
+            let poll_events = backend.poll(&mt);
+            assert!(
+                poll_events.iter().any(|ev| matches!(
+                    ev.event,
+                    DriverEvent::Observation {
+                        observation: Observation::Playback(o),
+                        ..
+                    } if o.value == Playback::ReadyAwaitPlay
+                )),
+                "Configuring -> Priming must emit ReadyAwaitPlay: {poll_events:?}"
+            );
+            assert_eq!(backend.resources().engine_stage(), Some(SinkPhase::Priming));
+            assert_eq!(
+                backend.dispatch(
+                    BackendKind::Feed,
+                    &mt,
+                    attempt,
+                    CommandId::for_test(2),
+                    Operation::Play,
+                ),
+                DispatchResult::Queued
+            );
+
+            // 4) Before ReadyForData, ConfigureJoin::can_submit keeps submit() gated off.
+            let _ = backend.tick_presentation(&mt, HoldRoute::Unheld, false);
+            assert!(handle.accepted_aus().is_empty(), "can_submit must block submits before ReadyForData");
+
+            // 5) ReadyForData(Video) allows video only; ReadyForData(Audio) allows audio too;
+            //    Prepared(true) has not arrived yet so start()/resume() must NOT fire.
+            handle.post_event(SinkEpoch(epoch), SinkEvent::ReadyForData { stream: StreamKind::Video });
+            let _ = backend.tick_presentation(&mt, HoldRoute::Unheld, false);
+            assert!(handle.accepted_aus().iter().any(|a| a.stream == StreamKind::Video));
+            assert!(!handle.accepted_aus().iter().any(|a| a.stream == StreamKind::Audio));
+            assert!(!handle.calls().iter().any(|c| matches!(c, FakeSinkCall::Start | FakeSinkCall::Resume)));
+
+            handle.post_event(SinkEpoch(epoch), SinkEvent::ReadyForData { stream: StreamKind::Audio });
+            let _ = backend.tick_presentation(&mt, HoldRoute::Unheld, false);
+            assert!(handle.accepted_aus().iter().any(|a| a.stream == StreamKind::Audio));
+            assert!(
+                !handle.calls().iter().any(|c| matches!(c, FakeSinkCall::Start | FakeSinkCall::Resume)),
+                "FeedUntilPrepared must wait for Prepared(true) before start()"
+            );
+
+            // 6) Prepared(true) arrives -> try_prime calls start() (NEVER resume()) and reaches Presenting.
+            handle.post_event(SinkEpoch(epoch), SinkEvent::Prepared { ok: true });
+            let tick = backend.tick_presentation(&mt, HoldRoute::Unheld, false);
+            assert_eq!(tick.stage, SinkPhase::Presenting);
+            assert_eq!(handle.phase(), SinkPhase::Presenting);
+            assert!(!backend.resources_mut().engine().unwrap().prime_play);
+            assert_eq!(
+                handle.calls().iter().filter(|c| matches!(c, FakeSinkCall::Start)).count(),
+                1
+            );
+            assert!(
+                !handle.calls().iter().any(|c| matches!(c, FakeSinkCall::Resume)),
+                "FeedUntilPrepared initial/primed open must call start(), never resume()"
+            );
+            let play_events = backend.poll(&mt);
+            assert!(play_events.iter().any(|ev| matches!(
+                ev.event,
+                DriverEvent::ControlAccepted {
+                    operation: Operation::Play,
+                    native_acknowledged: true,
+                    ..
+                }
+            )));
+
+            let _ = backend.dispatch(
+                BackendKind::Feed,
+                &mt,
+                attempt,
+                CommandId::for_test(3),
+                Operation::Stop(StopReason::Stop),
+            );
+            let control: &mut dyn FeedControl = &mut backend;
+            control.stop_begin(true);
+            control.stop_side_reader(false);
+            control.stop_unblock();
+            control.stop_report_dispatched();
+            control.stop_release(&mt, false);
+            assert!(control.stop_finish(false).is_none());
+            FEED_SHARED.retire_native_session(epoch);
+        }
+        FEED_SHARED.reset_session();
+        FEED_TX.reset();
+    }
+
+    #[test]
+    fn inplace_seek_post_clears_last_polled_clock_and_opened_err_with_speed_bad_preserves_fallback() {
+        use crate::demux_clock::{DemuxMediaHooks, FeedDemuxSession};
+        use plx_playback_contract::demux::DemuxSubtitle;
+        use plx_playback_contract::packet_sink::{
+            ClockSample, OpenFailure, OpenFailureKind, OpenFacts, PacketSink, SinkEpoch,
+            SinkEvent, Timestamp,
+        };
+        use plx_playback_contract::packet_sink_fake::{sample_stream_config, FakePacketSink};
+        use plx_playback_contract::subtitle::{DecodeKind, Manifest, RawCue, TrackInfo};
+        use plx_playback_contract::{
+            DriverEvent, Fidelity, Observation, Requirements, SourceKind, StopReason, TrackChoice,
+        };
+        use std::sync::atomic::Ordering as AOrd;
+
+        struct NoSub;
+        impl DemuxSubtitle for NoSub {
+            fn plan(&mut self, _: &[TrackInfo]) -> Vec<DecodeKind> { Vec::new() }
+            fn max_header_bytes(&self) -> usize { 0 }
+            fn begin_sources(&mut self, _: &str, _: Manifest) -> Option<u64> { None }
+            fn record_tracks(&self) {}
+            fn selected_track(&self) -> i32 { -1 }
+            fn bitmap_budget(&self) -> usize { 0 }
+            fn emit(&mut self, _: u64, _: RawCue) {}
+            fn seek(&mut self, _: u64) {}
+        }
+
+        let _serial = plx_base::testlock::serial();
+        FEED_SHARED.reset_session();
+        FEED_TX.reset();
+        let mt = unsafe { MainThread::assume() };
+        let requirements = Requirements {
+            source: SourceKind::PacketFeed,
+            video: Fidelity::Exact,
+            audio: Fidelity::Exact,
+            audio_track: TrackChoice::Unspecified,
+            subtitle_track: TrackChoice::Off,
+        };
+
+        // Part 1: apply_inplace_seek_post resets last_polled_clock so the first post-seek poll
+        // ticks immediately even within <50 ms or at the same media timestamp.
+        let (sink1_raw, h1) = FakePacketSink::new(FakePacketSink::esplus_like_traits());
+        let fixed_now = std::time::Instant::now();
+        h1.script(|s| {
+            s.clock = ClockSample::Known {
+                media: Timestamp(10_000_000_000),
+                at: fixed_now,
+            };
+        });
+        let sink1: std::sync::Arc<dyn PacketSink> = std::sync::Arc::new(sink1_raw);
+        let mut b1 = FeedBackend::new(FeedResources::new(&FEED_SHARED, &HOOKS, sink1.clone()));
+        let attempt1 = AttemptId::new(31, 1);
+        let key1 = SourceKey::new(31);
+        assert!(b1.open_begin(&mt));
+        let epoch1 = b1.open_prepare(&mt, sample_request()).expect("open prepares");
+        let session1 = FeedDemuxSession::capture(
+            attempt1,
+            epoch1,
+            DemuxMediaHooks { exit_latch: |_| 0, replace_track_names: |n| n },
+            |_| NoSub,
+        );
+        b1.open_stage(attempt1, key1, session1).expect("open stages");
+        assert_eq!(
+            b1.dispatch(
+                BackendKind::Feed,
+                &mt,
+                attempt1,
+                CommandId::for_test(1),
+                Operation::Start { source: key1, requirements },
+            ),
+            DispatchResult::Queued
+        );
+        h1.post_event(
+            SinkEpoch(epoch1),
+            SinkEvent::Opened(Ok(OpenFacts {
+                audio_pts_offset_ns: 0,
+                applied_rate_permille: 1000,
+            })),
+        );
+        {
+            let mut slot = FEED_SHARED.probed_stream_config.lock().unwrap();
+            *slot = Some(sample_stream_config(sink1.traits()));
+        }
+        b1.drain_events(&mt);
+        h1.post_event(SinkEpoch(epoch1), SinkEvent::Prepared { ok: true });
+        b1.drain_events(&mt);
+        assert_eq!(sink1.start(&mt), plx_playback_contract::packet_sink::Verb::Ok);
+        b1.resources_mut().engine().unwrap().stage = SinkPhase::Presenting;
+        FEED_SHARED.seen_frame.store(true, AOrd::Relaxed);
+        b1.drain_events(&mt);
+        assert_eq!(FEED_SHARED.dg_pos_ticks.load(AOrd::Relaxed), 1);
+
+        b1.apply_inplace_seek_post(10_000_000_000, 100);
+        b1.drain_events(&mt);
+        assert_eq!(
+            FEED_SHARED.dg_pos_ticks.load(AOrd::Relaxed),
+            2,
+            "apply_inplace_seek_post must reset last_polled_clock so post-seek poll ticks immediately"
+        );
+        let _ = b1.dispatch(
+            BackendKind::Feed,
+            &mt,
+            attempt1,
+            CommandId::for_test(2),
+            Operation::Stop(StopReason::Stop),
+        );
+        FEED_SHARED.retire_native_session(epoch1);
+
+        // Part 2: Opened(Err) accompanied by speed_bad preserves 1x fallback without load_failed.
+        FEED_SHARED.reset_session();
+        let (sink2_raw, h2) = FakePacketSink::new(FakePacketSink::esplus_like_traits());
+        h2.script(|s| s.open_in_flight = true);
+        let sink2: std::sync::Arc<dyn PacketSink> = std::sync::Arc::new(sink2_raw);
+        let mut b2 = FeedBackend::new(FeedResources::new(&FEED_SHARED, &HOOKS, sink2));
+        let attempt2 = AttemptId::new(32, 1);
+        let key2 = SourceKey::new(32);
+        assert!(b2.open_begin(&mt));
+        let mut req2 = sample_request();
+        req2.session_rate = 1500;
+        req2.requested_rate = 1500;
+        let epoch2 = b2.open_prepare(&mt, req2).expect("open prepares");
+        let session2 = FeedDemuxSession::capture(
+            attempt2,
+            epoch2,
+            DemuxMediaHooks { exit_latch: |_| 0, replace_track_names: |n| n },
+            |_| NoSub,
+        );
+        b2.open_stage(attempt2, key2, session2).expect("open stages");
+        assert_eq!(
+            b2.dispatch(
+                BackendKind::Feed,
+                &mt,
+                attempt2,
+                CommandId::for_test(3),
+                Operation::Start { source: key2, requirements },
+            ),
+            DispatchResult::Queued
+        );
+        FEED_SHARED.applied_rate_permille.store(1500, AOrd::Relaxed);
+        h2.post_event(SinkEpoch(epoch2), SinkEvent::SpeedAudioOk(false));
+        h2.post_event(
+            SinkEpoch(epoch2),
+            SinkEvent::Opened(Err(OpenFailure {
+                kind: OpenFailureKind::Refused,
+                code: -26476498,
+            })),
+        );
+        b2.drain_events(&mt);
+        assert!(
+            !FEED_SHARED.load_failed.load(AOrd::Acquire),
+            "Opened(Err) with speed_bad must not set load_failed"
+        );
+        assert!(
+            !b2.poll(&mt).into_iter().any(|ev| matches!(
+                ev.event,
+                DriverEvent::Observation {
+                    observation: Observation::Failed(Failure::Backend),
+                    ..
+                }
+            )),
+            "Opened(Err) with speed_bad must not emit Failure::Backend"
+        );
+        let _ = b2.dispatch(
+            BackendKind::Feed,
+            &mt,
+            attempt2,
+            CommandId::for_test(4),
+            Operation::Stop(StopReason::Stop),
+        );
+        FEED_SHARED.retire_native_session(epoch2);
+        FEED_SHARED.reset_session();
+        FEED_TX.reset();
     }
 }

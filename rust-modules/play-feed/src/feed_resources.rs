@@ -31,9 +31,10 @@ struct LoadOutcome {
     elapsed_ms: Option<u64>,
 }
 
+use crate::configure_machine::ConfigureJoin;
 use crate::feed_state;
 use plx_playback_contract::feed::{defer_media_join, LoadRaw};
-use plx_playback_contract::packet_sink::PacketSink;
+use plx_playback_contract::packet_sink::{PacketSink, StreamKind};
 use plx_playback_contract::AttemptId;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -47,7 +48,9 @@ pub struct FeedResources {
     load_tx: mpsc::Sender<LoadOutcome>,
     load_rx: mpsc::Receiver<LoadOutcome>,
     load_tickets: BTreeMap<u64, LoadTicket>,
+    pending_load_receipts: BTreeMap<u32, LoadReceipt>,
     next_load_token: u64,
+    probe_join: ConfigureJoin,
     abandoned_attempt: Option<AttemptId>,
     reaped_release: Option<(AttemptId, plx_playback_contract::ReleaseStatus)>,
     pending_release: RefCell<Option<feed_state::PendingRelease>>,
@@ -75,7 +78,9 @@ impl FeedResources {
             load_tx,
             load_rx,
             load_tickets: BTreeMap::new(),
+            pending_load_receipts: BTreeMap::new(),
             next_load_token: 0,
+            probe_join: ConfigureJoin::new(),
             abandoned_attempt: None,
             reaped_release: None,
             pending_release: RefCell::new(None),
@@ -100,6 +105,18 @@ impl FeedResources {
 
     pub fn engine_stage(&self) -> Option<crate::shared::SinkPhase> {
         self.engine.as_ref().map(|eng| eng.stage)
+    }
+
+    pub fn engine_epoch(&self) -> Option<u32> {
+        self.engine.as_ref().map(|eng| eng.native_epoch)
+    }
+
+    pub(crate) fn probe_join_mut(&mut self) -> &mut ConfigureJoin {
+        &mut self.probe_join
+    }
+
+    pub fn can_submit(&self, stream: StreamKind) -> bool {
+        self.probe_join.can_submit(&*self.sink, stream)
     }
 
     pub fn shared(&self) -> &'static crate::shared::PhysicalShared {
@@ -188,11 +205,29 @@ impl FeedResources {
 
     pub fn cancel_load_receipt(&mut self, token: u64) {
         self.load_tickets.remove(&token);
+        self.pending_load_receipts
+            .retain(|_, receipt| receipt.token() != token);
+    }
+
+    pub fn park_load_receipt(&mut self, native_epoch: u32, receipt: LoadReceipt) {
+        self.pending_load_receipts.insert(native_epoch, receipt);
+    }
+
+    pub fn take_pending_load_receipt(&mut self, native_epoch: u32) -> Option<LoadReceipt> {
+        self.pending_load_receipts.remove(&native_epoch)
+    }
+
+    pub fn discard_pending_load_receipt(&mut self, native_epoch: u32) {
+        if let Some(receipt) = self.pending_load_receipts.remove(&native_epoch) {
+            self.load_tickets.remove(&receipt.token());
+        }
     }
 
     pub fn retire_load_attempt(&mut self, attempt: AttemptId) {
         self.load_tickets
             .retain(|_, ticket| ticket.attempt != attempt);
+        self.pending_load_receipts
+            .retain(|_, receipt| self.load_tickets.contains_key(&receipt.token()));
     }
 
     pub fn take_load_outcomes(&mut self) -> Vec<AcceptedLoadOutcome> {
@@ -215,11 +250,13 @@ impl FeedResources {
                 elapsed_ms: outcome.elapsed_ms,
             });
         }
-        if let Some(engine) = self.engine.as_ref() {
-            if let Some((ok, elapsed_ms)) = self.shared.take_native_load_result(engine.native_epoch)
-            {
+        if let Some((attempt, native_epoch)) =
+            self.engine.as_ref().map(|e| (e.attempt, e.native_epoch))
+        {
+            if let Some((ok, elapsed_ms)) = self.shared.take_native_load_result(native_epoch) {
+                self.discard_pending_load_receipt(native_epoch);
                 accepted.push(AcceptedLoadOutcome {
-                    attempt: engine.attempt,
+                    attempt,
                     ok,
                     elapsed_ms,
                 });

@@ -6476,7 +6476,9 @@ pub(in crate::app) mod lifecycle_regression_tests {
             fn reap_abandoned_open(&self, mt: &plx_base::task::MainThread) -> Option<plx_playback_contract::ReleaseStatus> {
                 self.inner.reap_abandoned_open(mt)
             }
-            fn prepare_release(&self, sync_only: bool) { self.inner.prepare_release(sync_only); }
+            fn prepare_release(&self, mt: &plx_base::task::MainThread, sync_only: bool) {
+                self.inner.prepare_release(mt, sync_only);
+            }
             fn release_pending(&self) -> bool { self.inner.release_pending() }
             fn release_worker_finished(&self) -> bool { self.inner.release_worker_finished() }
             fn join_release_worker(&self) { self.inner.join_release_worker(); }

@@ -2126,7 +2126,7 @@ Note on `HEAD` vs the earlier draft: `uri-transport` and `feed-sink` already liv
 - **W11b-4 (N, T) — Extract `plx_feed_starfish` (`[feed_starfish]`, `uses = base os acb playback_contract media_codecs play_feed`, landed):**
   moved `starfish/`, `sf_event.rs` (including `sink_counter_kind`), `era_callbacks.rs`, `pcm_lead.rs`,
   `receiver_carrier.rs` (KADP `plx_kadp_*` / `plx_receiver_feed`), `native_load.rs`, `native_release.rs`,
-  `sink_fence.rs`, `seek.rs`, JSON payload builders, VP9 `sourceInfo` rewrite, `StarfishSeam`, `ffi_host` (`HostSeam` + Starfish-only tests) out of
+  `sink_fence.rs`, `seek.rs`, JSON payload builders, VP9 `sourceInfo` rewrite, `StarfishSeam`, `ffi_host` (`HostSink` implementing `StarfishSeam` + Starfish-only tests) out of
   `plx_play_feed` (`[play_feed]` dropped `acb` and all Starfish/ACB/KADP symbols; `feed-starfish/src/lib.rs` joined
   `serde_json` certificate owners; `ci/allow/forks/play-feed.txt`'s `ffi_host` fork entries retired). `plx_platform_webos` implements `StarfishSeam` (`webos::video_sink::StarfishSink`) and
   composes `StarfishPacketSink`.

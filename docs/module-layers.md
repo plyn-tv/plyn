@@ -418,7 +418,7 @@ Item 1 and item 2 are landed; item 3 is started:
    - `plx_media_codecs::iec61937` for shared IEC 61937 packers;
    - `plx_play_feed::host_sink::HostPacketSink` replacing `ffi_host::HostSink` as the desktop simulator's neutral `PacketSink` (so `[platform desktop]`, `[media]`, and `[app]` never depend on `acb` or `feed_starfish`);
    - `plx_acb` (`[acb]`, `uses = base machine os`) holding `plane`, `sink::DisplaySink`, and `uri` (after `Services.sound` split out of `LegacyWebosMedia`);
-   - `plx_feed_starfish` (`[feed_starfish]`, `uses = base os acb playback_contract media_codecs play_feed`) holding `StarfishPacketSink` (`DisplayMode::{Acb, Exported, None}`), the ACB bind machine, `sf_event`, `pcm_lead`, `receiver_carrier`, JSON payload builders, `StarfishSeam`, and the Starfish-only `ffi_host::HostSeam` test double, while `plx_platform_webos` implements `StarfishSeam` (`webos::video_sink::StarfishSink`) and `acb_on_event`;
+   - `plx_feed_starfish` (`[feed_starfish]`, `uses = base os acb playback_contract media_codecs play_feed`) holding `StarfishPacketSink` (`DisplayMode::{Acb, Exported, None}`), the ACB bind machine, `sf_event`, `pcm_lead`, `receiver_carrier`, JSON payload builders, `StarfishSeam`, and the Starfish-only `ffi_host::HostSink` test double (implementing `StarfishSeam` + `DisplaySink`), while `plx_platform_webos` implements `StarfishSeam` (`webos::video_sink::StarfishSink`) and `acb_on_event`;
    - `EsPlusSink` in `plx_platform_tizen` implementing `PacketSink` for Tizen (`W12`).
 2. **The simulator as its own platform (done, W4; its own crate since W7b).** `plx_platform_desktop` is a second implementation of the
    same interfaces: it states every hook of `tv::Services` (the shared `NONE` groups where a host has

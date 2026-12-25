@@ -216,11 +216,15 @@ and seeks by time via `av_seek_frame` (libavformat's own Cues index).
 and on Tizen by `EsPlusSink` (`plx_platform_tizen::player::feed::run`). On webOS, `platform-webos/src/webos/video_sink.rs`'s
 `extern "C"` declarations are private to that module and only `StarfishSink` there implements `StarfishSeam` and `DisplaySink`
 on the television (while `plx_feed_starfish::ffi_host::HostSink` is the Starfish-only `StarfishSeam` test double). Every
-`PacketSink`/`StarfishSeam` verb but `load` and `unload` (and constant/atomic queries such as `traits`, `phase`,
-`clock`, `display_facts`, `feed_abi_is_cow`, `lacks_video_path`, `window_mode`, `window_id`, `open_worker_finished`,
-`join_open_worker`, `has_abandoned_open`, `reap_abandoned_open`, `release_pending`, `release_worker_finished`,
-`join_release_worker`) takes a `task::MainThread` (`release` / `unload` take a `ReleaseTicket`, which only a `&MainThread`
-can issue and which is `Send`, so the main thread decides when a release/unload happens and a worker may carry it out).
+`PacketSink`/`StarfishSeam` verb takes a `task::MainThread` (including `PacketSink::open` and
+`PacketSink::reap_abandoned_open`), except:
+- `StarfishSeam::load` (off-main on the `media` load worker) and `StarfishSeam::unload(&ReleaseTicket)` /
+  `PacketSink::release(ReleaseTicket)` (which take a `ReleaseTicket` — only a `&MainThread` can issue one and it is
+  `Send`, so the main thread decides when a release/unload happens and a worker may carry it out);
+- constant/atomic queries and worker-join probes (`traits`, `phase`, `clock`, `display_facts`, `feed_abi_is_cow`,
+  `lacks_video_path`, `window_mode`, `window_id`, `open_worker_finished`, `open_completes_by_event`,
+  `ensure_demux_ready`, `join_open_worker`, `has_abandoned_open`, `release_pending`, `release_worker_finished`,
+  `join_release_worker`, `effective_seek_style`).
 `MainThread` is a `!Send` ZST the application mints once. Since phase 9 it mints exactly one
 and `boot` MOVES it into `player::adapter::PlayerAdapter` (`App.adapters.player`), which also owns
 the native session that was the `static mut ENGINE`: the seam is reached as `pa.mt()`, the session as `pa.engine()` / `pa.split()`, and a function that

@@ -672,17 +672,19 @@ pub trait EsPlusOps: Send + Sync {
 /// Real `libesplusplayer.so` implementation backed by `plx_base::dynlib!` and [`Hosted::on_host`].
 pub struct RealEsPlusOps {
     hosted: &'static Hosted,
-    #[cfg(feature = "play-feed")]
-    ffmpeg_booted: std::sync::OnceLock<bool>,
 }
 
 impl RealEsPlusOps {
     pub const fn new(hosted: &'static Hosted) -> Self {
-        Self {
-            hosted,
-            #[cfg(feature = "play-feed")]
-            ffmpeg_booted: std::sync::OnceLock::new(),
-        }
+        Self { hosted }
+    }
+
+    #[cfg(feature = "play-feed")]
+    pub(crate) fn boot_ffmpeg_shared() -> bool {
+        static FFMPEG_BOOTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *FFMPEG_BOOTED.get_or_init(|| {
+            plxnative_modules::host::boot_ffmpeg_at(&crate::layout::payload_dir())
+        })
     }
 }
 
@@ -777,8 +779,6 @@ impl EsPlusOps for RealEsPlusOps {
 
     #[cfg(feature = "play-feed")]
     fn boot_ffmpeg(&self) -> bool {
-        *self
-            .ffmpeg_booted
-            .get_or_init(|| plxnative_modules::host::boot_ffmpeg_at(&crate::layout::payload_dir()))
+        Self::boot_ffmpeg_shared()
     }
 }

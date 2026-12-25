@@ -56,6 +56,8 @@ struct FakeScript {
     bind_display_timeout: bool,
     destroy_rc: c_int,
     hold_destroy: bool,
+    hold_boot_ffmpeg: bool,
+    hold_boot_ffmpeg_entered: bool,
     hold_submit: bool,
     hold_submit_entered: bool,
     submit_full_count: usize,
@@ -119,6 +121,22 @@ impl FakeEsPlusOps {
     fn set_hold_destroy(&self, hold: bool) {
         self.script.lock().unwrap().hold_destroy = hold;
         self.cond.notify_all();
+    }
+
+    fn set_hold_boot_ffmpeg(&self, hold: bool) {
+        let mut s = self.script.lock().unwrap();
+        s.hold_boot_ffmpeg = hold;
+        if !hold {
+            s.hold_boot_ffmpeg_entered = false;
+        }
+        self.cond.notify_all();
+    }
+
+    fn wait_boot_ffmpeg_held(&self) {
+        let mut s = self.script.lock().unwrap();
+        while !s.hold_boot_ffmpeg_entered {
+            s = self.cond.wait(s).unwrap();
+        }
     }
 
     fn set_hold_submit(&self, hold: bool) {
@@ -302,6 +320,12 @@ impl EsPlusOps for FakeEsPlusOps {
 
     fn boot_ffmpeg(&self) -> bool {
         self.ffmpeg_boot_calls.fetch_add(1, Ordering::AcqRel);
+        let mut s = self.script.lock().unwrap();
+        while s.hold_boot_ffmpeg {
+            s.hold_boot_ffmpeg_entered = true;
+            self.cond.notify_all();
+            s = self.cond.wait(s).unwrap();
+        }
         self.ffmpeg_boot_ok.load(Ordering::Acquire)
     }
 
@@ -1718,15 +1742,73 @@ fn overlapping_seeks_serialize_and_coalesce_to_latest_target() {
 }
 
 #[test]
-fn open_refuses_cleanly_when_lazy_ffmpeg_boot_fails_without_loading_esplus() {
+fn open_never_blocks_frame_on_ffmpeg_boot_and_demux_readiness_awaits_result() {
     let m = mt();
     let ops = Arc::new(FakeEsPlusOps::new());
-    ops.ffmpeg_boot_ok.store(false, Ordering::Release);
-    let sink = EsPlusSink::with_ops(ops.clone());
+    ops.set_hold_boot_ffmpeg(true);
+    let sink = Arc::new(EsPlusSink::with_ops(ops.clone()));
     assert_eq!(ops.ffmpeg_boot_calls.load(Ordering::Acquire), 0, "no FFmpeg boot at sink creation");
 
+    // 1) Frame thread returns OpenAnswer::Started immediately even while esplus-worker blocks in boot_ffmpeg().
     let session = sample_session_open();
-    assert_eq!(sink.open(&m, &session, SinkEpoch(1)), OpenAnswer::Refused);
-    assert_eq!(ops.ffmpeg_boot_calls.load(Ordering::Acquire), 1, "FFmpeg boot runs lazily on first open");
-    assert_eq!(ops.load_calls.load(Ordering::Acquire), 0, "no libesplusplayer load after FFmpeg boot failure");
+    assert_eq!(sink.open(&m, &session, SinkEpoch(1)), OpenAnswer::Started);
+    ops.wait_boot_ffmpeg_held();
+    assert_eq!(sink.phase(), SinkPhase::Opening);
+    assert_eq!(ops.load_calls.load(Ordering::Acquire), 0);
+
+    // 2) Off-frame ensure_demux_ready() blocks until boot_ffmpeg() resolves and returns its exact bool.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let demux_sink = Arc::clone(&sink);
+    let waiter = std::thread::spawn(move || {
+        let ready = demux_sink.ensure_demux_ready();
+        let _ = tx.send(ready);
+    });
+    assert!(
+        matches!(rx.recv_timeout(Duration::from_millis(30)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)),
+        "ensure_demux_ready must block while boot_ffmpeg() is in flight"
+    );
+
+    ops.ffmpeg_boot_ok.store(true, Ordering::Release);
+    ops.set_hold_boot_ffmpeg(false);
+    assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), true);
+    waiter.join().unwrap();
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+    assert_eq!(ops.load_calls.load(Ordering::Acquire), 1);
+
+    assert_eq!(sink.release(ReleaseTicket::issue(&m)), ReleaseOutcome::Released);
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+    assert_eq!(sink.finish_release(&m), Poll::Ready(ReleaseTail::Done));
+
+    // 3) When boot_ffmpeg() returns false inside esplus-worker: ensure_demux_ready() returns false,
+    //    load/create are never called, SinkEvent::Error + Opened(Err) are emitted, and sink returns to Idle.
+    ops.ffmpeg_boot_ok.store(false, Ordering::Release);
+    ops.set_hold_boot_ffmpeg(true);
+    assert_eq!(sink.open(&m, &session, SinkEpoch(2)), OpenAnswer::Started);
+    ops.wait_boot_ffmpeg_held();
+
+    let (tx2, rx2) = std::sync::mpsc::channel();
+    let demux_sink2 = Arc::clone(&sink);
+    let waiter2 = std::thread::spawn(move || {
+        let ready = demux_sink2.ensure_demux_ready();
+        let _ = tx2.send(ready);
+    });
+    ops.set_hold_boot_ffmpeg(false);
+    assert_eq!(rx2.recv_timeout(Duration::from_secs(2)).unwrap(), false);
+    waiter2.join().unwrap();
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+
+    assert_eq!(ops.load_calls.load(Ordering::Acquire), 1, "no libesplusplayer load after FFmpeg boot failure");
+    assert_eq!(ops.create_calls.load(Ordering::Acquire), 1, "no esplusplayer_create after FFmpeg boot failure");
+    assert_eq!(sink.phase(), SinkPhase::Idle);
+
+    let mut events = Vec::new();
+    sink.drain_events(&m, &mut events);
+    assert!(
+        events.iter().any(|e| matches!(e, SinkEvent::Error { class: SinkErrorClass::Pipeline, code: -2 })),
+        "expected SinkEvent::Error on FFmpeg boot failure: {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| matches!(e, SinkEvent::Opened(Err(_)))),
+        "expected SinkEvent::Opened(Err) on FFmpeg boot failure: {events:?}"
+    );
 }

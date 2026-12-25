@@ -210,6 +210,7 @@ struct SinkCore {
     stop_worker: bool,
     worker_alive: bool,
     worker_busy: bool,
+    boot_ffmpeg_ready: Option<bool>,
     test_backpressure: bool,
 }
 
@@ -234,6 +235,7 @@ impl SinkCore {
             stop_worker: false,
             worker_alive: false,
             worker_busy: false,
+            boot_ffmpeg_ready: None,
             test_backpressure: false,
         }
     }
@@ -473,6 +475,44 @@ fn run_worker_cmd(
     match cmd {
         WorkerCmd::Open { epoch, area } => {
             w.start_baseline_ms = None;
+            let ffmpeg_ok = ops.boot_ffmpeg();
+            let mut aborted = false;
+            let mut reset_clock = false;
+            {
+                let mut core = shared.core.lock().unwrap_or_else(|e| e.into_inner());
+                core.boot_ffmpeg_ready = Some(ffmpeg_ok);
+                if !ffmpeg_ok {
+                    aborted = true;
+                    log("esplus: bundled FFmpeg boot failed; aborting Feed open");
+                    let mut fx = Vec::new();
+                    if core.machine.current_epoch() == Some(epoch) {
+                        core.push_emitted(
+                            epoch,
+                            EmittedSinkEvent::Error {
+                                class: SinkErrorClass::Pipeline,
+                                code: -2,
+                            },
+                        );
+                    }
+                    core.machine.step_into(
+                        EsPlusEvent::OpenCompleted {
+                            epoch,
+                            bound: false,
+                            rc: -2,
+                            leaked: false,
+                        },
+                        &mut fx,
+                    );
+                    reset_clock = core.apply_effects(fx);
+                }
+            }
+            if reset_clock {
+                shared.clock.invalidate();
+            }
+            shared.wake.notify_all();
+            if aborted {
+                return;
+            }
             let first_frame = match w.api_first_frame {
                 Some(ff) => ff,
                 None => match ops.load_api() {
@@ -1376,6 +1416,7 @@ fn worker_loop(ops: Arc<dyn EsPlusOps>, shared: Arc<SinkShared>) {
         }
     }
     let mut core = shared.core.lock().unwrap_or_else(|e| e.into_inner());
+    core.boot_ffmpeg_ready.get_or_insert(false);
     core.worker_busy = false;
     core.worker_alive = false;
     shared.wake.notify_all();
@@ -1633,9 +1674,6 @@ impl PacketSink for EsPlusSink {
                 return OpenAnswer::Busy;
             }
         }
-        if !self.ops.boot_ffmpeg() {
-            return OpenAnswer::Refused;
-        }
         if !self.ensure_worker() {
             return OpenAnswer::Refused;
         }
@@ -1652,6 +1690,7 @@ impl PacketSink for EsPlusSink {
             core.clear_stream_queues();
             core.callbacks.clear();
             core.pending_configure = None;
+            core.boot_ffmpeg_ready = None;
             core.live_drain_epoch = Some(epoch);
             core.machine.step_into(
                 EsPlusEvent::OpenRequested {
@@ -1973,6 +2012,19 @@ impl PacketSink for EsPlusSink {
     fn open_worker_finished(&self) -> bool {
         let core = self.shared.core.lock().unwrap_or_else(|e| e.into_inner());
         !matches!(core.machine.phase(), SinkPhase::Opening)
+    }
+
+    fn ensure_demux_ready(&self) -> bool {
+        let mut core = self.shared.core.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(ok) = core.boot_ffmpeg_ready {
+                return ok;
+            }
+            if !core.worker_alive {
+                return false;
+            }
+            core = self.shared.wake.wait(core).unwrap_or_else(|e| e.into_inner());
+        }
     }
 
     fn release_pending(&self) -> bool {

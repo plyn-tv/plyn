@@ -154,13 +154,19 @@ impl FeedLoad for FeedBackend {
         if !events.is_empty() {
             apply_events_to_shared(shared, &events);
             self.probe_join.on_sink_events(&events);
-            if events.iter().any(|ev| {
-                matches!(
-                    ev,
-                    plx_playback_contract::packet_sink::SinkEvent::Opened(Err(_))
-                        | plx_playback_contract::packet_sink::SinkEvent::Prepared { ok: false }
-                )
-            }) {
+            let speed_bad = shared.applied_rate_permille.load(std::sync::atomic::Ordering::Relaxed)
+                != crate::shared::RATE_NORMAL
+                && shared.speed_audio_verdict.load(std::sync::atomic::Ordering::Relaxed)
+                    == crate::shared::SPEED_AUDIO_BAD;
+            if !speed_bad
+                && events.iter().any(|ev| {
+                    matches!(
+                        ev,
+                        plx_playback_contract::packet_sink::SinkEvent::Opened(Err(_))
+                            | plx_playback_contract::packet_sink::SinkEvent::Prepared { ok: false }
+                    )
+                })
+            {
                 self.driver.note_sink_open_failed();
             }
         }
@@ -1504,7 +1510,9 @@ pub(crate) mod tests {
     fn configure_refusal_and_prepared_false_fail_the_load_immediately() {
         use crate::demux_clock::{DemuxMediaHooks, FeedDemuxSession};
         use plx_playback_contract::demux::DemuxSubtitle;
-        use plx_playback_contract::packet_sink::{OpenFacts, PacketSink, SinkEpoch, SinkEvent, Verb};
+        use plx_playback_contract::packet_sink::{
+            OpenFacts, PacketSink, SinkEpoch, SinkErrorClass, SinkEvent, Verb,
+        };
         use plx_playback_contract::packet_sink_fake::{sample_stream_config, FakePacketSink};
         use plx_playback_contract::subtitle::{DecodeKind, Manifest, RawCue, TrackInfo};
         use plx_playback_contract::{
@@ -1646,6 +1654,74 @@ pub(crate) mod tests {
             Operation::Stop(StopReason::Stop),
         );
         FEED_SHARED.retire_native_session(epoch2);
+
+        // 3) On a non-1x session, SpeedAudioOk(false) suppresses load_failed and Failure::Backend
+        //    even if Prepared(false) or Error arrives alongside it.
+        FEED_SHARED.reset_session();
+        let (sink3_raw, h3) = FakePacketSink::new(FakePacketSink::esplus_like_traits());
+        let sink3: std::sync::Arc<dyn PacketSink> = std::sync::Arc::new(sink3_raw);
+        let mut b3 = FeedBackend::new(FeedResources::new(&FEED_SHARED, &HOOKS, sink3));
+        let attempt3 = AttemptId::new(12, 1);
+        let key3 = SourceKey::new(12);
+        assert!(b3.open_begin(&mt));
+        let mut req3 = sample_request();
+        req3.session_rate = 1500;
+        req3.requested_rate = 1500;
+        let epoch3 = b3.open_prepare(&mt, req3).expect("open prepares");
+        let session3 = FeedDemuxSession::capture(
+            attempt3,
+            epoch3,
+            DemuxMediaHooks { exit_latch: |_| 0, replace_track_names: |n| n },
+            |_| NoSub,
+        );
+        b3.open_stage(attempt3, key3, session3).expect("open stages");
+        assert_eq!(
+            b3.dispatch(
+                BackendKind::Feed,
+                &mt,
+                attempt3,
+                CommandId::for_test(5),
+                Operation::Start { source: key3, requirements },
+            ),
+            DispatchResult::Queued
+        );
+        FEED_SHARED.applied_rate_permille.store(1500, AOrd::Relaxed);
+        h3.post_event(SinkEpoch(epoch3), SinkEvent::SpeedAudioOk(false));
+        h3.post_event(SinkEpoch(epoch3), SinkEvent::Prepared { ok: false });
+        h3.post_event(
+            SinkEpoch(epoch3),
+            SinkEvent::Error {
+                class: SinkErrorClass::Codec,
+                code: -26476498,
+            },
+        );
+        b3.drain_events(&mt);
+        assert_eq!(
+            FEED_SHARED.speed_audio_verdict.load(AOrd::Relaxed),
+            crate::shared::SPEED_AUDIO_BAD
+        );
+        assert!(
+            !FEED_SHARED.load_failed.load(AOrd::Acquire),
+            "SpeedAudioOk(false) on non-1x session must not set load_failed"
+        );
+        assert!(
+            !b3.poll(&mt).into_iter().any(|ev| matches!(
+                ev.event,
+                DriverEvent::Observation {
+                    observation: Observation::Failed(Failure::Backend),
+                    ..
+                }
+            )),
+            "SpeedAudioOk(false) must not emit Failure::Backend"
+        );
+        let _ = b3.dispatch(
+            BackendKind::Feed,
+            &mt,
+            attempt3,
+            CommandId::for_test(6),
+            Operation::Stop(StopReason::Stop),
+        );
+        FEED_SHARED.retire_native_session(epoch3);
         FEED_SHARED.reset_session();
     }
 }

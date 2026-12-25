@@ -630,18 +630,21 @@ impl EsPlusMachine {
                             if ok {
                                 self.state = EsPlusPhase::Prepared { session };
                             }
-                            if session.rate_permille != plx_playback_contract::RATE_NORMAL
-                                && session.streams.has_audio
-                            {
+                            let speed_with_audio = session.rate_permille
+                                != plx_playback_contract::RATE_NORMAL
+                                && session.streams.has_audio;
+                            if speed_with_audio {
                                 fx.push(EsPlusEffect::EmitSink {
                                     epoch,
                                     kind: EmittedSinkEvent::SpeedAudioOk { ok },
                                 });
                             }
-                            fx.push(EsPlusEffect::EmitSink {
-                                epoch,
-                                kind: EmittedSinkEvent::Prepared { ok },
-                            });
+                            if ok || !speed_with_audio {
+                                fx.push(EsPlusEffect::EmitSink {
+                                    epoch,
+                                    kind: EmittedSinkEvent::Prepared { ok },
+                                });
+                            }
                         }
                     }
                     EsCallback::Buffer(s, status) => {
@@ -767,6 +770,7 @@ impl EsPlusMachine {
                         });
                     }
                     EsCallback::Error(code) => {
+                        let mut suppressed_by_speed = false;
                         if code == -26476498 {
                             match self.state {
                                 EsPlusPhase::Configuring { session }
@@ -777,14 +781,20 @@ impl EsPlusMachine {
                                         && !session.first_picture_emitted
                                         && session.streams.has_audio =>
                                 {
-                                    let kind = if session.rate_permille
+                                    if session.rate_permille
                                         != plx_playback_contract::RATE_NORMAL
                                     {
-                                        EmittedSinkEvent::SpeedAudioOk { ok: false }
+                                        suppressed_by_speed = true;
+                                        fx.push(EsPlusEffect::EmitSink {
+                                            epoch,
+                                            kind: EmittedSinkEvent::SpeedAudioOk { ok: false },
+                                        });
                                     } else {
-                                        EmittedSinkEvent::AudioRefused
-                                    };
-                                    fx.push(EsPlusEffect::EmitSink { epoch, kind });
+                                        fx.push(EsPlusEffect::EmitSink {
+                                            epoch,
+                                            kind: EmittedSinkEvent::AudioRefused,
+                                        });
+                                    }
                                 }
                                 EsPlusPhase::Idle
                                 | EsPlusPhase::Unavailable(_)
@@ -797,13 +807,15 @@ impl EsPlusMachine {
                                 | EsPlusPhase::Quarantined => {}
                             }
                         }
-                        fx.push(EsPlusEffect::EmitSink {
-                            epoch,
-                            kind: EmittedSinkEvent::Error {
-                                class: classify_esplus_error(code),
-                                code: i64::from(code),
-                            },
-                        });
+                        if !suppressed_by_speed {
+                            fx.push(EsPlusEffect::EmitSink {
+                                epoch,
+                                kind: EmittedSinkEvent::Error {
+                                    class: classify_esplus_error(code),
+                                    code: i64::from(code),
+                                },
+                            });
+                        }
                     }
                     EsCallback::FirstFrame => match self.state {
                         EsPlusPhase::Priming { mut session } => {

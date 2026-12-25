@@ -1900,8 +1900,9 @@ fn supported_at_open_rates_succeed_with_speed_audio_ok_and_unsupported_rates_ref
     assert!(sink_fast.wait_idle(Duration::from_secs(2)));
     assert_eq!(sink_fast.finish_release(&m), Poll::Ready(ReleaseTail::Done));
 
-    // 4) Non-1x audio codec rejection (-26476498 or PrepareDone(false)) emits SpeedAudioOk(false);
-    //    1x -26476498 before first picture emits AudioRefused.
+    // 4) Non-1x audio codec rejection (set_audio_stream_info, PrepareDone(false), or -26476498)
+    //    emits SpeedAudioOk(false) WITHOUT Error or Prepared(false) so load_failed never shadows 1x fallback;
+    //    1x -26476498 before first picture emits AudioRefused + Error.
     let (sink_rej, ops_rej, _probe_rej) = new_fake_sink();
     assert_eq!(sink_rej.open(&m, &fast_open, SinkEpoch(4)), OpenAnswer::Started);
     assert!(sink_rej.wait_idle(Duration::from_secs(2)));
@@ -1914,12 +1915,64 @@ fn supported_at_open_rates_succeed_with_speed_audio_ok_and_unsupported_rates_ref
         events.iter().any(|e| matches!(e, SinkEvent::SpeedAudioOk(false))),
         "expected SpeedAudioOk(false) on 1.5x audio setup refusal: {events:?}"
     );
+    assert!(
+        !events.iter().any(|e| matches!(e, SinkEvent::Error { .. } | SinkEvent::Prepared { ok: false })),
+        "1.5x set_audio_stream_info refusal must not emit Error or Prepared(false): {events:?}"
+    );
     assert_eq!(sink_rej.release(ReleaseTicket::issue(&m)), ReleaseOutcome::Released);
     assert!(sink_rej.wait_idle(Duration::from_secs(2)));
     assert_eq!(sink_rej.finish_release(&m), Poll::Ready(ReleaseTail::Done));
 
+    // PrepareDone(false) during 1.5x Priming emits SpeedAudioOk(false) without Prepared(false).
+    let (sink_prep, _ops_prep, probe_prep) = new_fake_sink();
+    assert_eq!(sink_prep.open(&m, &fast_open, SinkEpoch(5)), OpenAnswer::Started);
+    assert!(sink_prep.wait_idle(Duration::from_secs(2)));
+    assert_eq!(sink_prep.configure(&m, &cfg), Verb::Ok);
+    assert!(sink_prep.wait_idle(Duration::from_secs(2)));
+    let user_prep = probe_prep.wait_user_ptr(&sink_prep);
+    // SAFETY: `user_prep` is valid until destroy == 0.
+    unsafe { espp::on_prepare_done(false, user_prep as *mut c_void) };
+    assert!(sink_prep.wait_idle(Duration::from_secs(2)));
+    events.clear();
+    sink_prep.drain_events(&m, &mut events);
+    assert!(
+        events.iter().any(|e| matches!(e, SinkEvent::SpeedAudioOk(false))),
+        "expected SpeedAudioOk(false) on 1.5x PrepareDone(false): {events:?}"
+    );
+    assert!(
+        !events.iter().any(|e| matches!(e, SinkEvent::Prepared { ok: false } | SinkEvent::Error { .. })),
+        "1.5x PrepareDone(false) must not emit Prepared(false) or Error: {events:?}"
+    );
+    assert_eq!(sink_prep.release(ReleaseTicket::issue(&m)), ReleaseOutcome::Released);
+    assert!(sink_prep.wait_idle(Duration::from_secs(2)));
+    assert_eq!(sink_prep.finish_release(&m), Poll::Ready(ReleaseTail::Done));
+
+    // Async Error(-26476498) during 1.5x Priming emits SpeedAudioOk(false) without Error.
+    let (sink_async, _ops_async, probe_async) = new_fake_sink();
+    assert_eq!(sink_async.open(&m, &fast_open, SinkEpoch(6)), OpenAnswer::Started);
+    assert!(sink_async.wait_idle(Duration::from_secs(2)));
+    assert_eq!(sink_async.configure(&m, &cfg), Verb::Ok);
+    assert!(sink_async.wait_idle(Duration::from_secs(2)));
+    let user_async = probe_async.wait_user_ptr(&sink_async);
+    // SAFETY: `user_async` is valid until destroy == 0.
+    unsafe { espp::on_error(-26476498, user_async as *mut c_void) };
+    assert!(sink_async.wait_idle(Duration::from_secs(2)));
+    events.clear();
+    sink_async.drain_events(&m, &mut events);
+    assert!(
+        events.iter().any(|e| matches!(e, SinkEvent::SpeedAudioOk(false))),
+        "expected SpeedAudioOk(false) on 1.5x -26476498: {events:?}"
+    );
+    assert!(
+        !events.iter().any(|e| matches!(e, SinkEvent::Error { .. })),
+        "1.5x -26476498 must not emit Error alongside SpeedAudioOk(false): {events:?}"
+    );
+    assert_eq!(sink_async.release(ReleaseTicket::issue(&m)), ReleaseOutcome::Released);
+    assert!(sink_async.wait_idle(Duration::from_secs(2)));
+    assert_eq!(sink_async.finish_release(&m), Poll::Ready(ReleaseTail::Done));
+
     let (sink_1x, ops_1x, _probe_1x) = new_fake_sink();
-    assert_eq!(sink_1x.open(&m, &sample_session_open(), SinkEpoch(5)), OpenAnswer::Started);
+    assert_eq!(sink_1x.open(&m, &sample_session_open(), SinkEpoch(7)), OpenAnswer::Started);
     assert!(sink_1x.wait_idle(Duration::from_secs(2)));
     ops_1x.script.lock().unwrap().set_audio_rc = -26476498;
     assert_eq!(sink_1x.configure(&m, &cfg), Verb::Ok);
@@ -1929,6 +1982,10 @@ fn supported_at_open_rates_succeed_with_speed_audio_ok_and_unsupported_rates_ref
     assert!(
         events.iter().any(|e| matches!(e, SinkEvent::AudioRefused)),
         "expected AudioRefused on 1x audio setup refusal: {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| matches!(e, SinkEvent::Error { .. })),
+        "1x audio setup refusal must still emit Error: {events:?}"
     );
     assert_eq!(sink_1x.release(ReleaseTicket::issue(&m)), ReleaseOutcome::Released);
     assert!(sink_1x.wait_idle(Duration::from_secs(2)));

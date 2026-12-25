@@ -731,21 +731,22 @@ fn run_worker_cmd(
                 let rc = ops.set_audio_stream_info(handle, &mut info);
                 if rc != 0 {
                     let mut core = shared.core.lock().unwrap_or_else(|e| e.into_inner());
-                    let audio_event =
-                        if core.machine.current_rate_permille() != plx_playback_contract::RATE_NORMAL
-                        {
-                            EmittedSinkEvent::SpeedAudioOk { ok: false }
-                        } else {
-                            EmittedSinkEvent::AudioRefused
-                        };
-                    core.push_emitted(epoch, audio_event);
-                    core.push_emitted(
-                        epoch,
-                        EmittedSinkEvent::Error {
-                            class: SinkErrorClass::Codec,
-                            code: i64::from(rc),
-                        },
-                    );
+                    if core.machine.current_rate_permille() != plx_playback_contract::RATE_NORMAL {
+                        log(&format!(
+                            "esplus: set_audio_stream_info failed at speed ({rc}: {}) -> SpeedAudioOk(false)",
+                            espp::error_name(rc)
+                        ));
+                        core.push_emitted(epoch, EmittedSinkEvent::SpeedAudioOk { ok: false });
+                    } else {
+                        core.push_emitted(epoch, EmittedSinkEvent::AudioRefused);
+                        core.push_emitted(
+                            epoch,
+                            EmittedSinkEvent::Error {
+                                class: SinkErrorClass::Codec,
+                                code: i64::from(rc),
+                            },
+                        );
+                    }
                     shared.wake.notify_all();
                     return;
                 }

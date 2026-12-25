@@ -1,0 +1,670 @@
+//! Unit and `PacketSink` conformance tests for [`EsPlusSink`] and [`EsPlusMachine`].
+
+use super::machine::{EsPlusMachine, FeedUnavailableReason};
+use super::run::{EsPlusSink, MAX_QUEUED_AUS};
+use crate::espp::{
+    self, ApiLoadError, ApiReady, AudioStreamInfo, DisplayBindResult, EsHandle, EsPacket, EsPlusOps,
+    VideoStreamInfo,
+};
+use plx_base::task::MainThread;
+use plx_playback_contract::packet_sink::{
+    AccessUnit, AuSide, BitstreamFormat, ClockSample, ConfigureTiming, KeyKind, OpenAnswer,
+    PacketSink, ReleaseOutcome, ReleaseTail, ReleaseTicket, SeekAnswer, SessionOpen, SinkEpoch,
+    SinkEvent, SinkPhase, StreamKind, Submit, Timestamp, Verb,
+};
+use plx_playback_contract::packet_sink_fake::{
+    run_packet_sink_conformance, sample_session_open, sample_stream_config, PacketSinkProbe,
+};
+use plx_playback_contract::video::{ContainerHdr, Mastering};
+use std::ffi::{c_int, c_void};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::task::Poll;
+use std::time::Duration;
+
+fn mt() -> MainThread {
+    // SAFETY: host unit test thread stands in for the main loop thread.
+    unsafe { MainThread::assume() }
+}
+
+fn sample_video_au(pts: Timestamp, _format: BitstreamFormat) -> AccessUnit<'static> {
+    static ANNEXB_AU: [u8; 8] = [0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x00];
+    AccessUnit {
+        stream: StreamKind::Video,
+        data: &ANNEXB_AU,
+        pts,
+        duration: Some(Duration::from_millis(41)),
+        key: KeyKind::Key,
+        side: AuSide::None,
+    }
+}
+
+#[derive(Clone, Debug)]
+struct RecordedPacket {
+    stream_type: c_int,
+    data: Vec<u8>,
+    pts_ms: u64,
+    has_color: bool,
+}
+
+#[derive(Default)]
+struct FakeScript {
+    load_error: Option<ApiLoadError>,
+    destroy_rc: c_int,
+    hold_destroy: bool,
+    hold_submit: bool,
+    hold_submit_entered: bool,
+    submit_full_count: usize,
+    playing_time_ms: u64,
+    video_codec_data_lens: Vec<u32>,
+    audio_codec_data_lens: Vec<u32>,
+    prepare_async_calls: usize,
+}
+
+struct FakeEsPlusOps {
+    script: Mutex<FakeScript>,
+    cond: Condvar,
+    next_handle: AtomicUsize,
+    load_calls: AtomicUsize,
+    create_calls: AtomicUsize,
+    destroy_calls: AtomicUsize,
+    submit_full_hint: AtomicBool,
+    user_ptrs: Mutex<Vec<(usize, usize)>>, // (handle, user_ptr)
+    submitted: Mutex<Vec<RecordedPacket>>,
+}
+
+impl FakeEsPlusOps {
+    fn new() -> Self {
+        Self {
+            script: Mutex::new(FakeScript::default()),
+            cond: Condvar::new(),
+            next_handle: AtomicUsize::new(100),
+            load_calls: AtomicUsize::new(0),
+            create_calls: AtomicUsize::new(0),
+            destroy_calls: AtomicUsize::new(0),
+            submit_full_hint: AtomicBool::new(false),
+            user_ptrs: Mutex::new(Vec::new()),
+            submitted: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn current_user_ptr(&self) -> Option<usize> {
+        self.user_ptrs.lock().unwrap().last().map(|&(_, u)| u)
+    }
+
+    fn submitted_packets(&self) -> Vec<RecordedPacket> {
+        self.submitted.lock().unwrap().clone()
+    }
+
+    fn set_hold_destroy(&self, hold: bool) {
+        self.script.lock().unwrap().hold_destroy = hold;
+        self.cond.notify_all();
+    }
+
+    fn set_hold_submit(&self, hold: bool) {
+        let mut s = self.script.lock().unwrap();
+        s.hold_submit = hold;
+        if !hold {
+            s.hold_submit_entered = false;
+        }
+        self.cond.notify_all();
+    }
+
+    fn wait_submit_held(&self) {
+        let mut s = self.script.lock().unwrap();
+        while !s.hold_submit_entered {
+            s = self.cond.wait(s).unwrap();
+        }
+    }
+
+    fn set_submit_full_count(&self, count: usize) {
+        self.script.lock().unwrap().submit_full_count = count;
+    }
+
+    fn set_destroy_rc(&self, rc: c_int) {
+        self.script.lock().unwrap().destroy_rc = rc;
+    }
+
+    fn set_playing_time_ms(&self, ms: u64) {
+        self.script.lock().unwrap().playing_time_ms = ms;
+    }
+}
+
+impl EsPlusOps for FakeEsPlusOps {
+    fn load_api(&self) -> Result<ApiReady, ApiLoadError> {
+        self.load_calls.fetch_add(1, Ordering::AcqRel);
+        if let Some(err) = self.script.lock().unwrap().load_error.clone() {
+            return Err(err);
+        }
+        Ok(ApiReady {
+            api_detail: "the player API bound from fake".to_owned(),
+            layout_detail: "es_packet 64 / 64 (fake)".to_owned(),
+            first_frame: false,
+        })
+    }
+
+    fn create(&self) -> EsHandle {
+        self.create_calls.fetch_add(1, Ordering::AcqRel);
+        EsHandle(self.next_handle.fetch_add(1, Ordering::AcqRel))
+    }
+
+    fn register_callbacks(
+        &self,
+        h: EsHandle,
+        user: usize,
+        _first_frame: bool,
+    ) -> Result<(), (&'static str, c_int)> {
+        self.user_ptrs.lock().unwrap().push((h.0, user));
+        Ok(())
+    }
+
+    fn open(&self, _h: EsHandle) -> c_int {
+        0
+    }
+
+    fn bind_display(&self, _h: EsHandle, _area: [c_int; 4], _wait: Duration) -> DisplayBindResult {
+        DisplayBindResult::Bound { rc: 0, mode: 0 }
+    }
+
+    fn set_video_stream_info(&self, _h: EsHandle, info: &mut VideoStreamInfo) -> c_int {
+        self.script.lock().unwrap().video_codec_data_lens.push(info.codec_data_length);
+        0
+    }
+
+    fn set_audio_stream_info(&self, _h: EsHandle, info: &mut AudioStreamInfo) -> c_int {
+        self.script.lock().unwrap().audio_codec_data_lens.push(info.codec_data_length);
+        0
+    }
+
+    fn prepare_async(&self, _h: EsHandle) -> c_int {
+        self.script.lock().unwrap().prepare_async_calls += 1;
+        0
+    }
+
+    fn submit_packet(&self, _h: EsHandle, pkt: &mut EsPacket) -> c_int {
+        let mut s = self.script.lock().unwrap();
+        while s.hold_submit {
+            s.hold_submit_entered = true;
+            self.cond.notify_all();
+            s = self.cond.wait(s).unwrap();
+        }
+        if s.submit_full_count > 0 {
+            s.submit_full_count -= 1;
+            return espp::SUBMIT_FULL;
+        }
+        drop(s);
+        let data = if pkt.buffer.is_null() || pkt.buffer_size == 0 {
+            Vec::new()
+        } else {
+            // SAFETY: worker guarantees `pkt.buffer` lives across `submit_packet`.
+            unsafe { std::slice::from_raw_parts(pkt.buffer as *const u8, pkt.buffer_size as usize).to_vec() }
+        };
+        self.submitted.lock().unwrap().push(RecordedPacket {
+            stream_type: pkt.stream_type,
+            data,
+            pts_ms: pkt.pts,
+            has_color: !pkt.matroska_color_info.is_null(),
+        });
+        espp::SUBMIT_SUCCESS
+    }
+
+    fn submit_eos_packet(&self, _h: EsHandle, _stream_type: c_int) -> c_int {
+        espp::SUBMIT_SUCCESS
+    }
+
+    fn start(&self, _h: EsHandle) -> c_int {
+        0
+    }
+
+    fn pause(&self, _h: EsHandle) -> c_int {
+        0
+    }
+
+    fn resume(&self, _h: EsHandle) -> c_int {
+        0
+    }
+
+    fn seek(&self, _h: EsHandle, _ms: u64) -> c_int {
+        0
+    }
+
+    fn get_playing_time(&self, _h: EsHandle, ms: &mut u64) -> c_int {
+        *ms = self.script.lock().unwrap().playing_time_ms;
+        0
+    }
+
+    fn stop(&self, _h: EsHandle) -> c_int {
+        0
+    }
+
+    fn close(&self, _h: EsHandle) -> c_int {
+        0
+    }
+
+    fn destroy(&self, _h: EsHandle) -> c_int {
+        self.destroy_calls.fetch_add(1, Ordering::AcqRel);
+        let mut s = self.script.lock().unwrap();
+        while s.hold_destroy {
+            s = self.cond.wait(s).unwrap();
+        }
+        s.destroy_rc
+    }
+
+    fn submit_hint_full(&self) -> bool {
+        self.submit_full_hint.load(Ordering::Acquire)
+    }
+}
+
+struct EsPlusProbe {
+    ops: Arc<FakeEsPlusOps>,
+}
+
+impl EsPlusProbe {
+    fn wait_user_ptr(&self, sink: &EsPlusSink) -> usize {
+        assert!(sink.wait_idle(Duration::from_secs(2)), "esplus-worker timed out waiting for open");
+        self.ops.current_user_ptr().expect("user_data registered")
+    }
+}
+
+impl PacketSinkProbe<EsPlusSink> for EsPlusProbe {
+    fn post_event(&self, sink: &EsPlusSink, epoch: SinkEpoch, event: SinkEvent) {
+        sink.push_test_event(epoch, event);
+    }
+
+    fn native_opened(&self, sink: &EsPlusSink, _epoch: SinkEpoch) {
+        assert!(sink.wait_idle(Duration::from_secs(2)), "open did not settle");
+    }
+
+    fn native_ready_for_data(&self, sink: &EsPlusSink, _epoch: SinkEpoch, stream: StreamKind) {
+        let user = self.wait_user_ptr(sink);
+        let st = match stream {
+            StreamKind::Video => espp::STREAM_VIDEO,
+            StreamKind::Audio => espp::STREAM_AUDIO,
+        };
+        // SAFETY: `user` is alive until `destroy == 0`.
+        unsafe { espp::on_ready_to_prepare(st, user as *mut c_void) };
+        assert!(sink.wait_idle(Duration::from_secs(2)), "ready_to_prepare did not settle");
+    }
+
+    fn native_prepared(&self, sink: &EsPlusSink, _epoch: SinkEpoch) {
+        let user = self.wait_user_ptr(sink);
+        // SAFETY: `user` is alive until `destroy == 0`.
+        unsafe { espp::on_prepare_done(true, user as *mut c_void) };
+        assert!(sink.wait_idle(Duration::from_secs(2)), "prepare_done did not settle");
+    }
+
+    fn arm_backpressure(&self, sink: &EsPlusSink) {
+        self.ops.submit_full_hint.store(true, Ordering::Release);
+        sink.set_test_backpressure(true);
+    }
+
+    fn clear_backpressure(&self, sink: &EsPlusSink) {
+        self.ops.submit_full_hint.store(false, Ordering::Release);
+        sink.set_test_backpressure(false);
+    }
+
+    fn accepted_au_count(&self, sink: &EsPlusSink) -> Option<usize> {
+        assert!(sink.wait_idle(Duration::from_secs(2)), "au drain did not settle");
+        Some(self.ops.submitted_packets().len())
+    }
+
+    fn complete_seek(&self, sink: &EsPlusSink, _epoch: SinkEpoch, target: Timestamp) {
+        let user = self.wait_user_ptr(sink);
+        let ms = if target.0 <= 0 { 0 } else { (target.0 as u64) / 1_000_000 };
+        // SAFETY: `user` is alive until `destroy == 0`.
+        unsafe {
+            espp::on_ready_to_seek(espp::STREAM_VIDEO, ms, user as *mut c_void);
+            espp::on_seek_done(user as *mut c_void);
+        }
+        assert!(sink.wait_idle(Duration::from_secs(2)), "seek callbacks did not settle");
+    }
+
+    fn complete_release(&self, sink: &EsPlusSink, _epoch: SinkEpoch) {
+        self.ops.set_hold_destroy(false);
+        assert!(sink.wait_idle(Duration::from_secs(2)), "release did not settle");
+    }
+}
+
+fn new_fake_sink() -> (EsPlusSink, Arc<FakeEsPlusOps>, EsPlusProbe) {
+    let ops = Arc::new(FakeEsPlusOps::new());
+    let sink = EsPlusSink::with_ops(Arc::clone(&ops) as Arc<dyn EsPlusOps>);
+    let probe = EsPlusProbe { ops: Arc::clone(&ops) };
+    (sink, ops, probe)
+}
+
+#[test]
+fn conformance_suite_passes_against_esplus_sink() {
+    let shared_ops: Mutex<Option<Arc<FakeEsPlusOps>>> = Mutex::new(None);
+    // Run each conformance test with its own fresh FakeEsPlusOps bound to the shared probe slot.
+    let probe = SharedProbe { slot: &shared_ops };
+    run_packet_sink_conformance(
+        || {
+            let ops = Arc::new(FakeEsPlusOps::new());
+            *shared_ops.lock().unwrap() = Some(Arc::clone(&ops));
+            EsPlusSink::with_ops(ops)
+        },
+        &probe,
+    );
+}
+
+struct SharedProbe<'a> {
+    slot: &'a Mutex<Option<Arc<FakeEsPlusOps>>>,
+}
+
+impl<'a> SharedProbe<'a> {
+    fn current(&self) -> EsPlusProbe {
+        EsPlusProbe {
+            ops: Arc::clone(self.slot.lock().unwrap().as_ref().expect("ops created")),
+        }
+    }
+}
+
+impl<'a> PacketSinkProbe<EsPlusSink> for SharedProbe<'a> {
+    fn post_event(&self, sink: &EsPlusSink, epoch: SinkEpoch, event: SinkEvent) {
+        self.current().post_event(sink, epoch, event);
+    }
+    fn native_opened(&self, sink: &EsPlusSink, epoch: SinkEpoch) {
+        self.current().native_opened(sink, epoch);
+    }
+    fn native_ready_for_data(&self, sink: &EsPlusSink, epoch: SinkEpoch, stream: StreamKind) {
+        self.current().native_ready_for_data(sink, epoch, stream);
+    }
+    fn native_prepared(&self, sink: &EsPlusSink, epoch: SinkEpoch) {
+        self.current().native_prepared(sink, epoch);
+    }
+    fn arm_backpressure(&self, sink: &EsPlusSink) {
+        self.current().arm_backpressure(sink);
+    }
+    fn clear_backpressure(&self, sink: &EsPlusSink) {
+        self.current().clear_backpressure(sink);
+    }
+    fn accepted_au_count(&self, sink: &EsPlusSink) -> Option<usize> {
+        self.current().accepted_au_count(sink)
+    }
+    fn complete_seek(&self, sink: &EsPlusSink, epoch: SinkEpoch, target: Timestamp) {
+        self.current().complete_seek(sink, epoch, target);
+    }
+    fn complete_release(&self, sink: &EsPlusSink, epoch: SinkEpoch) {
+        self.current().complete_release(sink, epoch);
+    }
+}
+
+#[test]
+fn lazy_dlopen_failure_sets_sticky_unavailable_and_skips_retries() {
+    let m = mt();
+    let (sink, ops, _probe) = new_fake_sink();
+    ops.script.lock().unwrap().load_error = Some(ApiLoadError::Api("missing libesplusplayer.so".into()));
+
+    // No dlopen at construction/boot time.
+    assert_eq!(ops.load_calls.load(Ordering::Acquire), 0);
+    assert_eq!(sink.feed_unavailable(), None);
+
+    let session = sample_session_open();
+    assert_eq!(sink.open(&m, &session, SinkEpoch(1)), OpenAnswer::Started);
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+    assert_eq!(ops.load_calls.load(Ordering::Acquire), 1);
+
+    let mut events = Vec::new();
+    sink.drain_events(&m, &mut events);
+    assert!(events.iter().any(|e| matches!(e, SinkEvent::Opened(Err(_)))));
+    assert_eq!(sink.feed_unavailable(), Some(FeedUnavailableReason::DlopenFailed));
+    assert_eq!(sink.phase(), SinkPhase::Idle);
+
+    // Sticky FeedUnavailable: second open fails fast without retrying broken dlopen.
+    assert_eq!(sink.open(&m, &session, SinkEpoch(2)), OpenAnswer::Refused);
+    assert_eq!(ops.load_calls.load(Ordering::Acquire), 1);
+    assert!(sink.display_facts().lacks_video_path);
+}
+
+#[test]
+fn lazy_layout_mismatch_sets_sticky_unavailable() {
+    let m = mt();
+    let (sink, ops, _probe) = new_fake_sink();
+    ops.script.lock().unwrap().load_error = Some(ApiLoadError::Layout {
+        api_detail: "bound".into(),
+        detail: "es_packet 72 / 64".into(),
+    });
+
+    assert_eq!(ops.load_calls.load(Ordering::Acquire), 0);
+    let session = sample_session_open();
+    assert_eq!(sink.open(&m, &session, SinkEpoch(1)), OpenAnswer::Started);
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+    assert_eq!(ops.load_calls.load(Ordering::Acquire), 1);
+
+    let mut events = Vec::new();
+    sink.drain_events(&m, &mut events);
+    assert!(events.iter().any(|e| matches!(e, SinkEvent::Opened(Err(_)))));
+    assert_eq!(sink.feed_unavailable(), Some(FeedUnavailableReason::LayoutMismatch));
+    assert_eq!(sink.open(&m, &session, SinkEpoch(2)), OpenAnswer::Refused);
+    assert_eq!(ops.load_calls.load(Ordering::Acquire), 1);
+}
+
+#[test]
+fn bounded_au_queue_returns_submit_full_and_recovers_without_au_loss() {
+    let m = mt();
+    let (sink, ops, probe) = new_fake_sink();
+    let session = sample_session_open();
+    assert_eq!(sink.open(&m, &session, SinkEpoch(1)), OpenAnswer::Started);
+    probe.native_opened(&sink, SinkEpoch(1));
+    assert_eq!(sink.configure(&m, &sample_stream_config(sink.traits())), Verb::Ok);
+    probe.native_ready_for_data(&sink, SinkEpoch(1), StreamKind::Video);
+
+    // Hold worker inside the first native `submit_packet` so the bounded queue saturates deterministically.
+    ops.set_hold_submit(true);
+    let mut au0 = sample_video_au(Timestamp(1_000_000), sink.traits().bitstream.h264);
+    assert_eq!(sink.submit(&m, &au0), Submit::Accepted);
+    ops.wait_submit_held();
+
+    let mut accepted = 1usize;
+    for i in 1..=MAX_QUEUED_AUS {
+        let au = sample_video_au(
+            Timestamp((i as i64 + 1) * 1_000_000),
+            sink.traits().bitstream.h264,
+        );
+        if i <= MAX_QUEUED_AUS {
+            assert_eq!(sink.submit(&m, &au), Submit::Accepted, "slot {i} must fit");
+            accepted += 1;
+        }
+    }
+    // Queue is at `MAX_QUEUED_AUS`: next submission returns `Submit::Full` cleanly without errors.
+    au0.pts = Timestamp(999_000_000);
+    assert_eq!(sink.submit(&m, &au0), Submit::Full);
+    let mut events = Vec::new();
+    sink.drain_events(&m, &mut events);
+    assert!(!events.iter().any(|e| matches!(e, SinkEvent::Error { .. })));
+
+    // Also inject native `SUBMIT_FULL` on retry to prove front-requeue loses zero AUs.
+    ops.set_submit_full_count(2);
+    ops.set_hold_submit(false);
+    assert!(sink.wait_idle(Duration::from_secs(3)));
+
+    // After worker recovers from native `SUBMIT_FULL` and drains queue, `submit` succeeds again.
+    assert_eq!(sink.submit(&m, &au0), Submit::Accepted);
+    accepted += 1;
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+    assert_eq!(ops.submitted_packets().len(), accepted);
+
+    assert_eq!(sink.release(ReleaseTicket::issue(&m)), ReleaseOutcome::Released);
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+    assert_eq!(sink.finish_release(&m), Poll::Ready(ReleaseTail::Done));
+}
+
+#[test]
+fn destroy_zero_releases_userdata_while_nonzero_quarantines_and_keeps_late_callbacks_safe() {
+    let m = mt();
+    let session = sample_session_open();
+
+    // Case 1: `esplusplayer_destroy == 0` releases `UserData`.
+    let (sink_ok, ops_ok, probe_ok) = new_fake_sink();
+    assert_eq!(sink_ok.open(&m, &session, SinkEpoch(1)), OpenAnswer::Started);
+    let _user_ok = probe_ok.wait_user_ptr(&sink_ok);
+    assert_eq!(sink_ok.live_user_data_count(), 1);
+    assert_eq!(sink_ok.release(ReleaseTicket::issue(&m)), ReleaseOutcome::Released);
+    assert!(sink_ok.wait_idle(Duration::from_secs(2)));
+    assert_eq!(sink_ok.finish_release(&m), Poll::Ready(ReleaseTail::Done));
+    assert_eq!(sink_ok.phase(), SinkPhase::Idle);
+    assert_eq!(sink_ok.live_user_data_count(), 0);
+    assert_eq!(ops_ok.destroy_calls.load(Ordering::Acquire), 1);
+
+    // Case 2: `esplusplayer_destroy != 0` retains `UserData`, transitions to `Quarantined`,
+    // returns `ReleaseOutcome::Leaked`, and late C callbacks remain completely safe.
+    let (sink_leak, ops_leak, probe_leak) = new_fake_sink();
+    ops_leak.set_destroy_rc(-38);
+    assert_eq!(sink_leak.open(&m, &session, SinkEpoch(2)), OpenAnswer::Started);
+    let leaked_user_ptr = probe_leak.wait_user_ptr(&sink_leak);
+    assert_eq!(sink_leak.live_user_data_count(), 1);
+    assert_eq!(sink_leak.release(ReleaseTicket::issue(&m)), ReleaseOutcome::Released);
+    assert!(sink_leak.wait_idle(Duration::from_secs(2)));
+    assert_eq!(sink_leak.finish_release(&m), Poll::Ready(ReleaseTail::Quarantined));
+    assert_eq!(sink_leak.phase(), SinkPhase::Quarantined);
+    assert_eq!(sink_leak.live_user_data_count(), 1, "UserData MUST remain alive after failed destroy");
+    assert!(matches!(
+        sink_leak.release(ReleaseTicket::issue(&m)),
+        ReleaseOutcome::Leaked(_)
+    ));
+    assert_eq!(sink_leak.open(&m, &session, SinkEpoch(3)), OpenAnswer::Refused);
+
+    // Fire late C callbacks straight at the retained `UserData` pointer after quarantine.
+    // SAFETY: `UserData` was intentionally retained because `destroy != 0`.
+    unsafe {
+        espp::on_eos(leaked_user_ptr as *mut c_void);
+        espp::on_error(-22, leaked_user_ptr as *mut c_void);
+        espp::on_ready_to_seek(espp::STREAM_VIDEO, 500, leaked_user_ptr as *mut c_void);
+    }
+    let mut events = Vec::new();
+    sink_leak.drain_events(&m, &mut events);
+    assert!(events.is_empty(), "late callbacks from quarantined epoch must not surface");
+}
+
+#[test]
+fn configure_after_probe_and_ready_for_data_ordering_enforced() {
+    let m = mt();
+    let (sink, ops, probe) = new_fake_sink();
+    assert_eq!(sink.traits().configure, ConfigureTiming::AfterProbe);
+    assert!(sink.traits().bitstream.aac_adts);
+
+    let session = sample_session_open();
+    assert_eq!(sink.open(&m, &session, SinkEpoch(1)), OpenAnswer::Started);
+    probe.native_opened(&sink, SinkEpoch(1));
+    assert_eq!(sink.phase(), SinkPhase::Configuring);
+
+    // Submitting before `configure` is rejected.
+    let vau = sample_video_au(Timestamp(10_000_000), BitstreamFormat::AnnexB { in_band_params: true });
+    assert!(matches!(sink.submit(&m, &vau), Submit::Rejected(_)));
+
+    // `configure` moves to `Priming` and configures HDR10 color delivery on first video AU.
+    let mut cfg = sample_stream_config(sink.traits());
+    cfg.video.as_mut().unwrap().bit_depth = 10;
+    cfg.video.as_mut().unwrap().color = Some(ContainerHdr {
+        trc: 16,
+        pri: 9,
+        mc: 9,
+        mastering: Some(Mastering {
+            primaries: [
+                [(34000, 50000), (16000, 50000)],
+                [(13250, 50000), (34500, 50000)],
+                [(7500, 50000), (3000, 50000)],
+            ],
+            white_point: [(15635, 50000), (16450, 50000)],
+            min_luminance: (1, 10_000),
+            max_luminance: (1000, 1),
+            has_primaries: true,
+            has_luminance: true,
+        }),
+        cll: Some((1000, 400)),
+    });
+    assert_eq!(sink.configure(&m, &cfg), Verb::Ok);
+    assert_eq!(sink.phase(), SinkPhase::Priming);
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+    assert_eq!(ops.script.lock().unwrap().prepare_async_calls, 1);
+
+    // Before `ReadyForData(Video)`, video AU is rejected with `SUBMIT_NOT_PREPARED`.
+    assert_eq!(sink.submit(&m, &vau), Submit::Rejected(espp::SUBMIT_NOT_PREPARED));
+
+    // Only video becomes ready -> video accepted, audio still rejected until `ReadyForData(Audio)`.
+    probe.native_ready_for_data(&sink, SinkEpoch(1), StreamKind::Video);
+    assert_eq!(sink.submit(&m, &vau), Submit::Accepted);
+    let aau = AccessUnit {
+        stream: StreamKind::Audio,
+        data: &[0xFF, 0xF1, 0x4C, 0x80, 0x01, 0x1F, 0xFC, 0xDE],
+        pts: Timestamp(10_000_000),
+        duration: Some(Duration::from_millis(21)),
+        key: KeyKind::Key,
+        side: AuSide::None,
+    };
+    assert_eq!(sink.submit(&m, &aau), Submit::Rejected(espp::SUBMIT_NOT_PREPARED));
+
+    probe.native_ready_for_data(&sink, SinkEpoch(1), StreamKind::Audio);
+    assert_eq!(sink.submit(&m, &aau), Submit::Accepted);
+    probe.native_prepared(&sink, SinkEpoch(1));
+    assert_eq!(sink.phase(), SinkPhase::Prepared);
+    ops.set_playing_time_ms(1234);
+    assert_eq!(sink.start(&m), Verb::Ok);
+    assert_eq!(sink.phase(), SinkPhase::Presenting);
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+    assert!(
+        matches!(sink.clock(), ClockSample::Known { media: Timestamp(1_234_000_000), .. }),
+        "lock-free AtomicClockSample must mirror esplusplayer_get_playing_time: {:?}",
+        sink.clock()
+    );
+
+    let mut c_events = Vec::new();
+    sink.drain_events(&m, &mut c_events);
+    assert!(c_events.iter().any(|e| matches!(e, SinkEvent::Prepared { ok: true })));
+
+    assert_eq!(sink.seek(&m, Timestamp(5_000_000_000)), SeekAnswer::Accepted);
+    assert_eq!(sink.clock(), ClockSample::Unknown);
+    assert_eq!(sink.submit(&m, &vau), Submit::Accepted);
+
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+    let pkts = ops.submitted_packets();
+    assert_eq!(pkts.len(), 3);
+    assert!(pkts[0].has_color, "first video AU after configure carries container HDR");
+    assert!(!pkts[1].has_color, "audio AU carries no MatroskaColor");
+    assert!(pkts[2].has_color, "first video AU after seek re-arms container HDR");
+
+    assert_eq!(sink.release(ReleaseTicket::issue(&m)), ReleaseOutcome::Released);
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+    assert_eq!(sink.finish_release(&m), Poll::Ready(ReleaseTail::Done));
+    let _unused = EsPlusMachine::new();
+    let _unused_s: SessionOpen = session;
+}
+
+#[test]
+fn epoch_scoping_drops_stale_native_callbacks_across_reopen() {
+    let m = mt();
+    let (sink, ops, probe) = new_fake_sink();
+    let session = sample_session_open();
+    assert_eq!(sink.open(&m, &session, SinkEpoch(1)), OpenAnswer::Started);
+    let user_e1 = probe.wait_user_ptr(&sink);
+    assert_eq!(sink.configure(&m, &sample_stream_config(sink.traits())), Verb::Ok);
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+
+    // Release epoch 1 cleanly, then open epoch 2.
+    assert_eq!(sink.release(ReleaseTicket::issue(&m)), ReleaseOutcome::Released);
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+    assert_eq!(sink.finish_release(&m), Poll::Ready(ReleaseTail::Done));
+    let mut stale = Vec::new();
+    sink.drain_events(&m, &mut stale);
+
+    // Reopen as epoch 2, fire epoch 2 callback + post stale epoch 1 SinkEvent.
+    assert_eq!(sink.open(&m, &session, SinkEpoch(2)), OpenAnswer::Started);
+    let user_e2 = probe.wait_user_ptr(&sink);
+    assert_ne!(user_e1, user_e2);
+    sink.push_test_event(SinkEpoch(1), SinkEvent::Eos);
+    assert_eq!(sink.configure(&m, &sample_stream_config(sink.traits())), Verb::Ok);
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+    // SAFETY: `user_e2` is live in epoch 2.
+    unsafe { espp::on_ready_to_prepare(espp::STREAM_VIDEO, user_e2 as *mut c_void) };
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+
+    let mut events = Vec::new();
+    sink.drain_events(&m, &mut events);
+    assert!(!events.iter().any(|e| matches!(e, SinkEvent::Eos)), "epoch 1 event must not leak into epoch 2: {events:?}");
+    assert!(events.iter().any(|e| matches!(e, SinkEvent::ReadyForData { stream: StreamKind::Video })));
+
+    assert_eq!(sink.release(ReleaseTicket::issue(&m)), ReleaseOutcome::Released);
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+    assert_eq!(sink.finish_release(&m), Poll::Ready(ReleaseTail::Done));
+    assert_eq!(ops.destroy_calls.load(Ordering::Acquire), 2);
+}

@@ -67,6 +67,7 @@ pub struct ActiveSession {
     pub epoch: SinkEpoch,
     pub display_bound: bool,
     pub send_color_next_video: bool,
+    pub first_picture_emitted: bool,
     pub streams: StreamReady,
 }
 
@@ -160,6 +161,12 @@ pub enum EsPlusEvent {
     ColorSent {
         epoch: SinkEpoch,
     },
+    ClockSampled {
+        epoch: SinkEpoch,
+        media_ms: u64,
+        baseline_ms: Option<u64>,
+        has_first_frame_cb: bool,
+    },
     ReleaseRequested,
     TeardownCompleted {
         epoch: SinkEpoch,
@@ -189,6 +196,7 @@ pub enum EmittedSinkEvent {
     OpenedErr { code: i64 },
     ReadyForData { stream: StreamKind },
     Prepared { ok: bool },
+    FirstPicture,
     SeekReady { stream: StreamKind, resume_from_ms: u64 },
     SeekDone,
     Underrun { stream: StreamKind },
@@ -210,6 +218,7 @@ impl EmittedSinkEvent {
             })),
             Self::ReadyForData { stream } => SinkEvent::ReadyForData { stream },
             Self::Prepared { ok } => SinkEvent::Prepared { ok },
+            Self::FirstPicture => SinkEvent::FirstPicture,
             Self::SeekReady { stream, resume_from_ms } => {
                 let ns = i64::try_from(resume_from_ms)
                     .ok()
@@ -401,6 +410,7 @@ impl EsPlusMachine {
                                     epoch,
                                     display_bound: bound,
                                     send_color_next_video: false,
+                                    first_picture_emitted: false,
                                     streams: StreamReady {
                                         has_video,
                                         has_audio,
@@ -476,6 +486,7 @@ impl EsPlusMachine {
                                     epoch,
                                     display_bound: false,
                                     send_color_next_video: has_hdr_color,
+                                    first_picture_emitted: false,
                                     streams: StreamReady {
                                         has_video,
                                         has_audio,
@@ -676,7 +687,54 @@ impl EsPlusMachine {
                             },
                         });
                     }
-                    EsCallback::FirstFrame => {}
+                    EsCallback::FirstFrame => match self.state {
+                        EsPlusPhase::Priming { mut session } => {
+                            if !session.first_picture_emitted {
+                                session.first_picture_emitted = true;
+                                self.state = EsPlusPhase::Priming { session };
+                                fx.push(EsPlusEffect::EmitSink {
+                                    epoch,
+                                    kind: EmittedSinkEvent::FirstPicture,
+                                });
+                            }
+                        }
+                        EsPlusPhase::Prepared { mut session } => {
+                            if !session.first_picture_emitted {
+                                session.first_picture_emitted = true;
+                                self.state = EsPlusPhase::Prepared { session };
+                                fx.push(EsPlusEffect::EmitSink {
+                                    epoch,
+                                    kind: EmittedSinkEvent::FirstPicture,
+                                });
+                            }
+                        }
+                        EsPlusPhase::Presenting {
+                            mut session,
+                            paused,
+                            seeking,
+                            eos_emitted,
+                        } => {
+                            if !session.first_picture_emitted {
+                                session.first_picture_emitted = true;
+                                self.state = EsPlusPhase::Presenting {
+                                    session,
+                                    paused,
+                                    seeking,
+                                    eos_emitted,
+                                };
+                                fx.push(EsPlusEffect::EmitSink {
+                                    epoch,
+                                    kind: EmittedSinkEvent::FirstPicture,
+                                });
+                            }
+                        }
+                        EsPlusPhase::Idle
+                        | EsPlusPhase::Unavailable(_)
+                        | EsPlusPhase::Opening { .. }
+                        | EsPlusPhase::Configuring { .. }
+                        | EsPlusPhase::Releasing { .. }
+                        | EsPlusPhase::Quarantined => {}
+                    },
                 }
             }
             EsPlusEvent::StartRequested { epoch } => match self.state {
@@ -894,6 +952,50 @@ impl EsPlusMachine {
                 | EsPlusPhase::Unavailable(_)
                 | EsPlusPhase::Opening { .. }
                 | EsPlusPhase::Configuring { .. }
+                | EsPlusPhase::Releasing { .. }
+                | EsPlusPhase::Quarantined => {}
+            },
+            EsPlusEvent::ClockSampled {
+                epoch,
+                media_ms,
+                baseline_ms,
+                has_first_frame_cb,
+            } => match self.state {
+                EsPlusPhase::Presenting {
+                    mut session,
+                    paused,
+                    seeking,
+                    eos_emitted,
+                } => {
+                    if session.epoch == epoch
+                        && !paused
+                        && !seeking
+                        && !session.first_picture_emitted
+                    {
+                        let advanced_from_start = baseline_ms.is_some_and(|b| media_ms > b);
+                        let ready_without_cb =
+                            !has_first_frame_cb && (media_ms > 0 || advanced_from_start);
+                        if ready_without_cb || advanced_from_start {
+                            session.first_picture_emitted = true;
+                            self.state = EsPlusPhase::Presenting {
+                                session,
+                                paused,
+                                seeking,
+                                eos_emitted,
+                            };
+                            fx.push(EsPlusEffect::EmitSink {
+                                epoch,
+                                kind: EmittedSinkEvent::FirstPicture,
+                            });
+                        }
+                    }
+                }
+                EsPlusPhase::Idle
+                | EsPlusPhase::Unavailable(_)
+                | EsPlusPhase::Opening { .. }
+                | EsPlusPhase::Configuring { .. }
+                | EsPlusPhase::Priming { .. }
+                | EsPlusPhase::Prepared { .. }
                 | EsPlusPhase::Releasing { .. }
                 | EsPlusPhase::Quarantined => {}
             },

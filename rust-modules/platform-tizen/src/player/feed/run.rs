@@ -53,7 +53,7 @@ pub const ESPLUS_TRAITS: SinkTraits = SinkTraits {
         aac_adts: true,
     },
     clock: ClockKind::Polled,
-    first_picture: PictureSignal::None,
+    first_picture: PictureSignal::Event,
     presented_counter: false,
     seek: SeekStyle::FlushAndRefeed,
     preroll: PrerollStyle::FeedUntilPrepared { per_stream: true },
@@ -372,6 +372,7 @@ struct WorkerState {
     api_first_frame: Option<bool>,
     player: Option<WorkerPlayer>,
     sticky_leak: bool,
+    start_baseline_ms: Option<u64>,
     next_clock_poll: Instant,
     video_retry_at: Option<Instant>,
     audio_retry_at: Option<Instant>,
@@ -431,6 +432,7 @@ fn run_worker_cmd(
 ) {
     match cmd {
         WorkerCmd::Open { epoch, area } => {
+            w.start_baseline_ms = None;
             let first_frame = match w.api_first_frame {
                 Some(ff) => ff,
                 None => match ops.load_api() {
@@ -673,6 +675,8 @@ fn run_worker_cmd(
         }
         WorkerCmd::Start { epoch } => {
             let Some(handle) = w.player.as_ref().map(|p| p.handle) else { return };
+            let mut pre_ms: u64 = 0;
+            let has_pre = ops.get_playing_time(handle, &mut pre_ms) == 0;
             let cgen = shared.clock.current_gen();
             let rc = ops.start(handle);
             if rc != 0 {
@@ -686,7 +690,16 @@ fn run_worker_cmd(
                 );
                 shared.wake.notify_all();
             } else {
-                sample_clock(ops, handle, &shared.clock, cgen);
+                w.start_baseline_ms = Some(if has_pre { pre_ms } else { 0 });
+                if let Some(ms) = sample_clock(ops, handle, &shared.clock, cgen) {
+                    maybe_emit_clock_first_picture(
+                        shared,
+                        epoch,
+                        ms,
+                        w.start_baseline_ms,
+                        w.api_first_frame.unwrap_or(false),
+                    );
+                }
             }
         }
         WorkerCmd::Pause { epoch } => {
@@ -727,6 +740,7 @@ fn run_worker_cmd(
         }
         WorkerCmd::Seek { epoch, target_ms } => {
             let Some(handle) = w.player.as_ref().map(|p| p.handle) else { return };
+            w.start_baseline_ms = None;
             let rc = ops.seek(handle, target_ms);
             if rc != 0 {
                 let mut core = shared.core.lock().unwrap_or_else(|e| e.into_inner());
@@ -792,6 +806,7 @@ fn run_worker_cmd(
                 teardown_player(ops, &mut w.player)
             };
             w.sticky_leak = false;
+            w.start_baseline_ms = None;
             shared.clock.invalidate();
             let mut fx = Vec::new();
             {
@@ -803,7 +818,12 @@ fn run_worker_cmd(
     }
 }
 
-fn sample_clock(ops: &dyn EsPlusOps, handle: EsHandle, clock: &AtomicClockSample, gen: u64) {
+fn sample_clock(
+    ops: &dyn EsPlusOps,
+    handle: EsHandle,
+    clock: &AtomicClockSample,
+    gen: u64,
+) -> Option<u64> {
     let mut ms: u64 = 0;
     if ops.get_playing_time(handle, &mut ms) == 0 {
         let ns = i64::try_from(ms)
@@ -811,7 +831,33 @@ fn sample_clock(ops: &dyn EsPlusOps, handle: EsHandle, clock: &AtomicClockSample
             .and_then(|v| v.checked_mul(1_000_000))
             .unwrap_or(i64::MAX);
         clock.store_known(gen, Timestamp(ns), Instant::now());
+        Some(ms)
+    } else {
+        None
     }
+}
+
+fn maybe_emit_clock_first_picture(
+    shared: &Arc<SinkShared>,
+    epoch: SinkEpoch,
+    media_ms: u64,
+    baseline_ms: Option<u64>,
+    has_first_frame_cb: bool,
+) {
+    let mut fx = Vec::new();
+    {
+        let mut core = shared.core.lock().unwrap_or_else(|e| e.into_inner());
+        core.machine.step_into(
+            EsPlusEvent::ClockSampled {
+                epoch,
+                media_ms,
+                baseline_ms,
+                has_first_frame_cb,
+            },
+            &mut fx,
+        );
+    }
+    shared.apply_machine_effects(fx);
 }
 
 fn run_next_au(
@@ -1065,6 +1111,7 @@ fn worker_loop(ops: Arc<dyn EsPlusOps>, shared: Arc<SinkShared>) {
         api_first_frame: None,
         player: None,
         sticky_leak: false,
+        start_baseline_ms: None,
         next_clock_poll: Instant::now() + CLOCK_POLL_INTERVAL,
         video_retry_at: None,
         audio_retry_at: None,
@@ -1097,13 +1144,28 @@ fn worker_loop(ops: Arc<dyn EsPlusOps>, shared: Arc<SinkShared>) {
         // starve clock progression.
         let now = Instant::now();
         if let Some(handle) = w.player.as_ref().map(|p| p.handle) {
-            let (is_presenting, cgen) = {
+            let (presenting_epoch, cgen) = {
                 let core = shared.core.lock().unwrap_or_else(|e| e.into_inner());
-                (core.machine.phase() == SinkPhase::Presenting, shared.clock.current_gen())
+                let ep = if core.machine.phase() == SinkPhase::Presenting {
+                    core.machine.current_epoch()
+                } else {
+                    None
+                };
+                (ep, shared.clock.current_gen())
             };
-            if is_presenting && now >= w.next_clock_poll {
-                sample_clock(&*ops, handle, &shared.clock, cgen);
-                w.next_clock_poll = now + CLOCK_POLL_INTERVAL;
+            if let Some(epoch) = presenting_epoch {
+                if now >= w.next_clock_poll {
+                    if let Some(ms) = sample_clock(&*ops, handle, &shared.clock, cgen) {
+                        maybe_emit_clock_first_picture(
+                            &shared,
+                            epoch,
+                            ms,
+                            w.start_baseline_ms,
+                            w.api_first_frame.unwrap_or(false),
+                        );
+                    }
+                    w.next_clock_poll = now + CLOCK_POLL_INTERVAL;
+                }
             }
         }
 
@@ -1797,6 +1859,11 @@ impl PacketSink for EsPlusSink {
     fn release_pending(&self) -> bool {
         let core = self.shared.core.lock().unwrap_or_else(|e| e.into_inner());
         matches!(core.machine.phase(), SinkPhase::Releasing)
+    }
+
+    fn release_worker_finished(&self) -> bool {
+        let core = self.shared.core.lock().unwrap_or_else(|e| e.into_inner());
+        matches!(core.machine.phase(), SinkPhase::Idle | SinkPhase::Quarantined)
     }
 
     fn display_plane_ready(&self) -> bool {

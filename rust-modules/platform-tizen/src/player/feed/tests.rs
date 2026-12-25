@@ -10,9 +10,9 @@ use plx_base::task::MainThread;
 use plx_playback_contract::feed::PcmFormat;
 use plx_playback_contract::packet_sink::{
     AccessUnit, AuSide, BitstreamFormat, ClockSample, ConfigureTiming, KeyKind, OpenAnswer,
-    PacketSink, Rect, ReleaseOutcome, ReleaseTail, ReleaseTicket, RouteAudioKind, SeekAnswer,
-    SessionOpen, SinkEpoch, SinkErrorClass, SinkEvent, SinkPhase, Size, StreamKind, Submit,
-    Timestamp, Verb,
+    PacketSink, PictureSignal, Rect, ReleaseOutcome, ReleaseTail, ReleaseTicket, RouteAudioKind,
+    SeekAnswer, SessionOpen, SinkEpoch, SinkErrorClass, SinkEvent, SinkPhase, Size, StreamKind,
+    Submit, Timestamp, Verb,
 };
 use plx_playback_contract::packet_sink_fake::{
     run_packet_sink_conformance, sample_session_open, sample_stream_config, PacketSinkProbe,
@@ -52,6 +52,7 @@ struct RecordedPacket {
 #[derive(Default)]
 struct FakeScript {
     load_error: Option<ApiLoadError>,
+    has_first_frame: bool,
     open_rc: c_int,
     bind_display_timeout: bool,
     destroy_rc: c_int,
@@ -145,13 +146,14 @@ impl FakeEsPlusOps {
 impl EsPlusOps for FakeEsPlusOps {
     fn load_api(&self) -> Result<ApiReady, ApiLoadError> {
         self.load_calls.fetch_add(1, Ordering::AcqRel);
-        if let Some(err) = self.script.lock().unwrap().load_error.clone() {
+        let script = self.script.lock().unwrap();
+        if let Some(err) = script.load_error.clone() {
             return Err(err);
         }
         Ok(ApiReady {
             api_detail: "the player API bound from fake".to_owned(),
             layout_detail: "es_packet 64 / 64 (fake)".to_owned(),
-            first_frame: false,
+            first_frame: script.has_first_frame,
         })
     }
 
@@ -1189,6 +1191,159 @@ fn full_video_stream_does_not_block_audio_submission() {
             .count(),
         3
     );
+
+    assert_eq!(sink.release(ReleaseTicket::issue(&m)), ReleaseOutcome::Released);
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+    assert_eq!(sink.finish_release(&m), Poll::Ready(ReleaseTail::Done));
+}
+
+#[test]
+fn release_worker_finished_tracks_async_destroy_completion() {
+    let m = mt();
+    for (destroy_rc, expected_tail) in [(0, ReleaseTail::Done), (-38, ReleaseTail::Quarantined)] {
+        let ops = Arc::new(FakeEsPlusOps::new());
+        ops.set_destroy_rc(destroy_rc);
+        let sink = EsPlusSink::with_ops(Arc::clone(&ops) as Arc<dyn EsPlusOps>);
+        assert_eq!(sink.open(&m, &sample_session_open(), SinkEpoch(1)), OpenAnswer::Started);
+        assert!(sink.wait_idle(Duration::from_secs(2)));
+        assert_eq!(sink.configure(&m, &sample_stream_config(sink.traits())), Verb::Ok);
+        assert!(sink.wait_idle(Duration::from_secs(2)));
+
+        ops.set_hold_destroy(true);
+        assert_eq!(sink.release(ReleaseTicket::issue(&m)), ReleaseOutcome::Released);
+
+        let wait_destroy = std::time::Instant::now() + Duration::from_secs(2);
+        while ops.destroy_calls.load(Ordering::Acquire) == 0 {
+            assert!(
+                std::time::Instant::now() < wait_destroy,
+                "worker never entered ops.destroy"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        // While native teardown (`destroy`) is still in flight, the contract MUST NOT report
+        // `release_worker_finished() == true` (otherwise `FeedBackend::run_release_tail` hits
+        // `unreachable!` on `Poll::Pending`).
+        assert!(sink.release_pending());
+        assert!(!sink.release_worker_finished());
+        assert_eq!(sink.finish_release(&m), Poll::Pending);
+
+        ops.set_hold_destroy(false);
+        assert!(sink.wait_idle(Duration::from_secs(2)));
+        assert!(!sink.release_pending());
+        assert!(sink.release_worker_finished());
+        assert_eq!(sink.finish_release(&m), Poll::Ready(expected_tail));
+    }
+}
+
+#[test]
+fn first_frame_callback_emits_first_picture_once() {
+    let m = mt();
+    let ops = Arc::new(FakeEsPlusOps::new());
+    ops.script.lock().unwrap().has_first_frame = true;
+    let sink = EsPlusSink::with_ops(Arc::clone(&ops) as Arc<dyn EsPlusOps>);
+    assert_eq!(sink.traits().first_picture, PictureSignal::Event);
+
+    assert_eq!(sink.open(&m, &sample_session_open(), SinkEpoch(1)), OpenAnswer::Started);
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+    assert_eq!(sink.configure(&m, &sample_stream_config(sink.traits())), Verb::Ok);
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+
+    let user = ops.current_user_ptr().expect("user_data registered");
+    // SAFETY: `user` is owned by the open handle until `destroy == 0`.
+    unsafe {
+        espp::on_ready_to_prepare(espp::STREAM_VIDEO, user as *mut c_void);
+        espp::on_ready_to_prepare(espp::STREAM_AUDIO, user as *mut c_void);
+        espp::on_prepare_done(true, user as *mut c_void);
+    }
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+    assert_eq!(sink.start(&m), Verb::Ok);
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+
+    let mut events = Vec::new();
+    sink.drain_events(&m, &mut events);
+    assert!(
+        !events.iter().any(|ev| matches!(ev, SinkEvent::FirstPicture)),
+        "FirstPicture should wait for callback while clock has not advanced: {events:?}"
+    );
+
+    // Fire the native first-frame callback twice -> emit SinkEvent::FirstPicture exactly once.
+    // SAFETY: `user` stays valid until `release()`.
+    unsafe {
+        espp::on_first_frame(user as *mut c_void);
+        espp::on_first_frame(user as *mut c_void);
+    }
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+
+    let mut after = Vec::new();
+    sink.drain_events(&m, &mut after);
+    let first_pic_count =
+        after.iter().filter(|ev| matches!(ev, SinkEvent::FirstPicture)).count();
+    assert_eq!(first_pic_count, 1, "expected exactly one FirstPicture event: {after:?}");
+
+    assert_eq!(sink.release(ReleaseTicket::issue(&m)), ReleaseOutcome::Released);
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+    assert_eq!(sink.finish_release(&m), Poll::Ready(ReleaseTail::Done));
+}
+
+#[test]
+fn first_picture_fallback_emits_when_first_frame_export_absent_and_clock_advances() {
+    let m = mt();
+    let ops = Arc::new(FakeEsPlusOps::new());
+    ops.script.lock().unwrap().has_first_frame = false;
+    ops.set_playing_time_ms(0);
+    let sink = EsPlusSink::with_ops(Arc::clone(&ops) as Arc<dyn EsPlusOps>);
+
+    assert_eq!(sink.open(&m, &sample_session_open(), SinkEpoch(1)), OpenAnswer::Started);
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+    assert_eq!(sink.configure(&m, &sample_stream_config(sink.traits())), Verb::Ok);
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+
+    let user = ops.current_user_ptr().expect("user_data registered");
+    // SAFETY: `user` stays valid until `release()`.
+    unsafe {
+        espp::on_ready_to_prepare(espp::STREAM_VIDEO, user as *mut c_void);
+        espp::on_ready_to_prepare(espp::STREAM_AUDIO, user as *mut c_void);
+        espp::on_prepare_done(true, user as *mut c_void);
+    }
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+    assert_eq!(sink.start(&m), Verb::Ok);
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+
+    let mut before = Vec::new();
+    sink.drain_events(&m, &mut before);
+    assert!(
+        !before.iter().any(|ev| matches!(ev, SinkEvent::FirstPicture)),
+        "FirstPicture must not fire at 0ms before clock advances: {before:?}"
+    );
+
+    // Advance playing time without raising `on_first_frame` -> fallback emits FirstPicture once.
+    ops.set_playing_time_ms(120);
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut first_pic_count = 0usize;
+    loop {
+        let mut drained = Vec::new();
+        sink.drain_events(&m, &mut drained);
+        first_pic_count +=
+            drained.iter().filter(|ev| matches!(ev, SinkEvent::FirstPicture)).count();
+        if first_pic_count > 0 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "clock fallback did not emit SinkEvent::FirstPicture"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(first_pic_count, 1);
+
+    // Subsequent clock polls must NOT emit duplicate FirstPicture events.
+    ops.set_playing_time_ms(240);
+    std::thread::sleep(Duration::from_millis(75));
+    let mut extra = Vec::new();
+    sink.drain_events(&m, &mut extra);
+    let extra_count = extra.iter().filter(|ev| matches!(ev, SinkEvent::FirstPicture)).count();
+    assert_eq!(extra_count, 0, "fallback must emit FirstPicture at most once");
 
     assert_eq!(sink.release(ReleaseTicket::issue(&m)), ReleaseOutcome::Released);
     assert!(sink.wait_idle(Duration::from_secs(2)));

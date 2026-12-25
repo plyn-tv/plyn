@@ -668,7 +668,7 @@ fn load_libraries_in(dir: &std::path::Path) -> bool {
     // 11.2.0 ships FFmpeg 6 itself, and a bare SONAME there could open the television's copy
     // instead of ours.
     let dir = Some(dir);
-    SWS_OK.store(false, Ordering::Relaxed);
+    SWS_OK.store(false, Ordering::Release);
 
     // DEPENDENCY ORDER, and it is load-bearing. libavformat NEEDs libavcodec NEEDs libavutil by
     // SONAME, and these libraries carry no rpath (FFmpeg's configure evals its flags, so
@@ -708,7 +708,7 @@ fn load_libraries_in(dir: &std::path::Path) -> bool {
     // no configuration ever tested here.
     match swscale::load(dir) {
         plx_base::dynlib::Loaded::Ok(soname) => {
-            SWS_OK.store(true, Ordering::Relaxed);
+            SWS_OK.store(true, Ordering::Release);
             plx_base::eventlog::log(&format!("ff: bound swscale -> {soname}"));
         }
         _ => {
@@ -721,15 +721,16 @@ fn load_libraries_in(dir: &std::path::Path) -> bool {
 /// Can the bundled FFmpeg decode the route's audio codec `codec` (`route::stream_acodec`'s
 /// lower-case name) for a playback-speed session? Asked at Load, because a speed session declares
 /// PCM and so must decode — a codec missing from `ci/build-ffmpeg.sh`'s list means 1x instead.
+///
+/// Non-blocking on the frame thread: when bundled FFmpeg has not booted yet, this starts the
+/// off-frame prewarm once and returns `false` until the worker completes with `Release` ordering.
 pub fn speed_decoder_available(codec: &str) -> bool {
     #[cfg(any(test, feature = "test-support"))]
     if FORCE_SPEED_DECODER.load(Ordering::Relaxed) {
         return true;
     }
     if !abi_ok() {
-        let _ = ensure_lazy_booted();
-    }
-    if !abi_ok() {
+        prewarm_lazy_boot_async();
         return false;
     }
     let name = match codec {
@@ -903,13 +904,13 @@ pub fn force_speed_decoder_for_test(on: bool) {
 /// about the demuxer: false means every playback will refuse before it opens a socket, which from
 /// the outside looks identical to a stall.
 pub fn abi_ok() -> bool {
-    ABI_OK.load(std::sync::atomic::Ordering::Relaxed)
+    ABI_OK.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// Preserve the previous gate across a nested host FFmpeg fixture.
 #[cfg(any(test, feature = "test-support"))]
 pub fn swap_abi_for_test(on: bool) -> bool {
-    ABI_OK.swap(on, Ordering::Relaxed)
+    ABI_OK.swap(on, Ordering::AcqRel)
 }
 
 /// The three FFmpeg majors actually bound, for the read-out's build line. Zeroes before [`boot`]
@@ -937,8 +938,8 @@ pub fn boot() {
 /// directories without falling back to system library paths, and returns whether `abi_ok()` holds.
 pub fn boot_at(dir: &std::path::Path) -> bool {
     if !dir.is_absolute() {
-        ABI_OK.store(false, Ordering::Relaxed);
-        SWS_OK.store(false, Ordering::Relaxed);
+        ABI_OK.store(false, Ordering::Release);
+        SWS_OK.store(false, Ordering::Release);
         plx_base::eventlog::log(&format!(
             "ff: refusing non-absolute FFmpeg directory ({}) — playback will refuse",
             dir.display()
@@ -946,8 +947,8 @@ pub fn boot_at(dir: &std::path::Path) -> bool {
         return false;
     }
     if !dir.is_dir() {
-        ABI_OK.store(false, Ordering::Relaxed);
-        SWS_OK.store(false, Ordering::Relaxed);
+        ABI_OK.store(false, Ordering::Release);
+        SWS_OK.store(false, Ordering::Release);
         plx_base::eventlog::log(&format!(
             "ff: FFmpeg directory missing ({}) — playback will refuse",
             dir.display()
@@ -959,7 +960,7 @@ pub fn boot_at(dir: &std::path::Path) -> bool {
 
 fn boot_in(dir: &std::path::Path) -> bool {
     if !load_libraries_in(dir) {
-        ABI_OK.store(false, Ordering::Relaxed);
+        ABI_OK.store(false, Ordering::Release);
         plx_base::eventlog::log("ff: FFmpeg unavailable — the app runs, playback will refuse");
         return false;
     }
@@ -969,7 +970,7 @@ fn boot_in(dir: &std::path::Path) -> bool {
             "ff: avformat={} avcodec={} avutil={}", ver(fmt), ver(cod), ver(utl)
         ));
         let bad = (fmt >> 16, cod >> 16, utl >> 16) != (63, 63, 61);
-        ABI_OK.store(!bad, Ordering::Relaxed);
+        ABI_OK.store(!bad, Ordering::Release);
         if bad {
             plx_base::eventlog::log(
                 "ff: BUNDLED FFmpeg is not the one this build expects (want avformat 63 / \
@@ -981,7 +982,7 @@ fn boot_in(dir: &std::path::Path) -> bool {
     }
 }
 
-pub fn sws_ok() -> bool { SWS_OK.load(Ordering::Relaxed) }
+pub fn sws_ok() -> bool { SWS_OK.load(Ordering::Acquire) }
 
 #[cfg(test)]
 mod tests {
@@ -1079,28 +1080,67 @@ mod tests {
     }
 
     #[test]
-    fn speed_decoder_available_triggers_lazy_boot_at_most_once_across_concurrent_callers() {
+    fn speed_decoder_available_never_blocks_frame_and_runs_lazy_boot_at_most_once() {
         use std::sync::atomic::AtomicUsize;
+        use std::sync::{Condvar, Mutex};
 
         static CALLS: AtomicUsize = AtomicUsize::new(0);
-        fn counting_boot() -> bool {
+        static GATE: (Mutex<(bool, bool)>, Condvar) =
+            (Mutex::new((false, false)), Condvar::new());
+
+        fn blocking_boot() -> bool {
             CALLS.fetch_add(1, Ordering::AcqRel);
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            false
+            let (lock, cvar) = &GATE;
+            let mut st = lock.lock().unwrap();
+            st.0 = true;
+            cvar.notify_all();
+            while !st.1 {
+                st = cvar.wait(st).unwrap();
+            }
+            let dir = std::env::var_os("PLX_FFMPEG_DIR")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../pkg"));
+            if dir.is_dir() {
+                boot_at(&dir)
+            } else {
+                false
+            }
         }
 
         let _lock = plx_base::testlock::serial();
         CALLS.store(0, Ordering::Release);
-        let _guard = LazyBootTestGuard::new(counting_boot);
+        {
+            let mut st = GATE.0.lock().unwrap();
+            *st = (false, false);
+        }
+        let _guard = LazyBootTestGuard::new(blocking_boot);
 
-        prewarm_lazy_boot_async();
-        let t1 = std::thread::spawn(ensure_lazy_booted);
-        let t2 = std::thread::spawn(|| speed_decoder_available("aac"));
+        // First frame check starts off-frame prewarm and returns false immediately without
+        // waiting for the held booter (if it blocked here, releasing GATE below could never run).
+        assert!(!speed_decoder_available("aac"));
+        {
+            let (lock, cvar) = &GATE;
+            let mut st = lock.lock().unwrap();
+            while !st.0 {
+                st = cvar.wait(st).unwrap();
+            }
+            // Repeated checks while boot is in flight also return immediately without spawning again.
+            assert!(!speed_decoder_available("aac"));
+            st.1 = true;
+            cvar.notify_all();
+        }
 
-        assert!(!t1.join().unwrap());
-        assert!(!t2.join().unwrap());
         wait_prewarm_for_test();
-        assert!(!speed_decoder_available("ac3"));
+        let booted = ensure_lazy_booted();
+        assert_eq!(booted, abi_ok());
+        if booted {
+            assert!(
+                speed_decoder_available("aac"),
+                "once async prewarm publishes ABI_OK=true, subsequent frame checks probe the decoder"
+            );
+        } else {
+            assert!(!speed_decoder_available("ac3"));
+        }
         assert_eq!(CALLS.load(Ordering::Acquire), 1, "lazy boot must run at most once");
     }
 }

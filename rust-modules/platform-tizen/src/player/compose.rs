@@ -340,8 +340,9 @@ mod tests {
         assert!(plx_media::ff::lazy_boot_registered());
         assert!(!log_text.contains("ff: "));
 
-        // 2) URI-only compose + speed_decoder_available on an unbooted session lazily triggers
-        //    the registered booter without any earlier EsPlusSink::open.
+        // 2) URI-only compose + speed_decoder_available on an unbooted session returns false
+        //    immediately without blocking the frame thread, while kicking off off-frame prewarm
+        //    without any earlier EsPlusSink::open.
         let mut uri_adapter = PlayerAdapter::new(mt());
         let composed = compose_with(&mut uri_adapter, None, Some(uri_fake::FakeUriPort::default()));
         assert!(composed.resolver.is_some());
@@ -349,10 +350,31 @@ mod tests {
         assert!(!plx_media::ff::abi_ok());
 
         assert!(!plx_media::ff::speed_decoder_available("aac"));
-        assert!(
-            plx_media::ff::lazy_boot_settled().is_some(),
-            "speed_decoder_available on URI session must trigger registered lazy FFmpeg booter"
-        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while plx_media::ff::lazy_boot_settled().is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "speed_decoder_available on URI session must kick off async lazy FFmpeg boot"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    #[cfg(feature = "play-feed")]
+    #[test]
+    fn esplus_compose_advertises_rate_support_none_and_withholds_speed_offer() {
+        use plx_playback_contract::packet_sink::RateSupport;
+
+        let ops = Arc::new(feed_stub::StubEsPlusOps::new());
+        let sink: Arc<dyn PacketSink> = Arc::new(EsPlusSink::with_ops(ops));
+        let mut adapter = PlayerAdapter::new(mt());
+        host::compose_feed_with(&mut adapter, Some(sink));
+        assert_eq!(adapter.composed_feed_rate(), RateSupport::None);
+
+        let mut ps = plx_media::route::PlaybackSession::IDLE;
+        ps.install_backends(adapter.composed_backends());
+        ps.install_feed_rate(adapter.composed_feed_rate());
+        assert!(plx_media::player::speed_offer(&ps).is_empty());
     }
 
     #[test]

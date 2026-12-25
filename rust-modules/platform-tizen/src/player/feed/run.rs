@@ -448,21 +448,22 @@ fn teardown_player(ops: &dyn EsPlusOps, player_opt: &mut Option<WorkerPlayer>) -
 }
 
 fn step_callbacks(shared: &Arc<SinkShared>) -> bool {
-    let pending: Vec<(SinkEpoch, EsCallback)> = {
-        let mut core = shared.core.lock().unwrap_or_else(|e| e.into_inner());
-        core.callbacks.drain(..).collect()
-    };
-    if pending.is_empty() {
-        return false;
-    }
     let mut fx = Vec::new();
-    {
+    let reset_clock = {
         let mut core = shared.core.lock().unwrap_or_else(|e| e.into_inner());
+        if core.callbacks.is_empty() {
+            return false;
+        }
+        let pending: Vec<(SinkEpoch, EsCallback)> = core.callbacks.drain(..).collect();
         for (epoch, cb) in pending {
             core.machine.step_into(EsPlusEvent::NativeCallback { epoch, cb }, &mut fx);
         }
+        core.apply_effects(fx)
+    };
+    if reset_clock {
+        shared.clock.invalidate();
     }
-    shared.apply_machine_effects(fx);
+    shared.wake.notify_all();
     true
 }
 
@@ -920,10 +921,7 @@ fn sample_clock(
         {
             return None;
         }
-        let ns = i64::try_from(ms)
-            .ok()
-            .and_then(|v| v.checked_mul(1_000_000))
-            .unwrap_or(i64::MAX);
+        let ns = esplus_media_ms_to_content_ns(ms, core.machine.current_rate_permille());
         shared.clock.store_known(gen, Timestamp(ns), Instant::now());
     }
     Some(ms)
@@ -1642,6 +1640,24 @@ fn prepare_configure(streams: &StreamConfig) -> Result<(PreparedConfigure, Optio
     Ok((PreparedConfigure { video, audio }, hdr_color))
 }
 
+fn normalize_rate_permille(raw: i32) -> i32 {
+    if raw == 0 || raw == plx_playback_contract::RATE_NORMAL {
+        plx_playback_contract::RATE_NORMAL
+    } else {
+        raw
+    }
+}
+
+pub(super) fn esplus_media_ms_to_content_ns(ms: u64, rate_permille: i32) -> i64 {
+    let rate = i128::from(if rate_permille <= 0 {
+        plx_playback_contract::RATE_NORMAL
+    } else {
+        rate_permille
+    });
+    let content_ns = (i128::from(ms) * 1_000_000 * rate) / 1_000;
+    i64::try_from(content_ns).unwrap_or(i64::MAX)
+}
+
 fn ns_to_ms(ts: Timestamp) -> u64 {
     if ts.0 <= 0 {
         0
@@ -1665,6 +1681,21 @@ impl PacketSink for EsPlusSink {
     }
 
     fn open(&self, _mt: &MainThread, session: &SessionOpen, epoch: SinkEpoch) -> OpenAnswer {
+        let rate_permille = normalize_rate_permille(session.rate_permille);
+        let rate_supported = match ESPLUS_TRAITS.rate {
+            RateSupport::None => rate_permille == plx_playback_contract::RATE_NORMAL,
+            RateSupport::AtOpen { min_permille, max_permille }
+            | RateSupport::Live { min_permille, max_permille } => {
+                rate_permille >= min_permille && rate_permille <= max_permille
+            }
+        };
+        if !rate_supported {
+            log(&format!(
+                "esplus: refusing unsupported playback rate {rate_permille} permille under {:?}",
+                ESPLUS_TRAITS.rate
+            ));
+            return OpenAnswer::Refused;
+        }
         {
             let core = self.shared.core.lock().unwrap_or_else(|e| e.into_inner());
             if core.machine.unavailable().is_some() || core.machine.is_quarantined() {
@@ -1697,6 +1728,7 @@ impl PacketSink for EsPlusSink {
                     epoch,
                     has_video: session.video.is_some(),
                     has_audio: session.audio.is_some(),
+                    rate_permille,
                 },
                 &mut fx,
             );

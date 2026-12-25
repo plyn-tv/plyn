@@ -6511,6 +6511,16 @@ pub(in crate::app) mod lifecycle_regression_tests {
             Some(Arc::clone(&sink) as Arc<dyn PacketSink>),
         );
         assert!(rig.app.adapters.player.composed_backends().feed);
+        assert_eq!(
+            rig.app.adapters.player.composed_feed_rate(),
+            sink.traits().rate
+        );
+        crate::app::platform::publish_composition(
+            &mut rig.app.player.session,
+            &rig.app.adapters.player,
+            crate::app::platform::Composition { resolver: None },
+        );
+        assert_eq!(rig.app.player.session.feed_rate(), sink.traits().rate);
 
         start_film(&mut rig);
         assert!(rig.app.adapters.player.is_live());

@@ -1812,3 +1812,46 @@ fn open_never_blocks_frame_on_ffmpeg_boot_and_demux_readiness_awaits_result() {
         "expected SinkEvent::Opened(Err) on FFmpeg boot failure: {events:?}"
     );
 }
+
+#[test]
+fn unsupported_non_normal_rate_is_refused_and_clock_converts_by_rate() {
+    use plx_playback_contract::packet_sink::OpenFacts;
+
+    let _serial = plx_base::testlock::serial();
+    let m = mt();
+    let ops = Arc::new(FakeEsPlusOps::new());
+    let sink = Arc::new(EsPlusSink::with_ops(ops.clone()));
+
+    // 1) ESPLUS_TRAITS.rate is RateSupport::None -> non-1x opens are refused cleanly without touching worker/FFmpeg.
+    let mut bad_rate = sample_session_open();
+    bad_rate.rate_permille = 1500;
+    assert_eq!(sink.open(&m, &bad_rate, SinkEpoch(1)), OpenAnswer::Refused);
+    assert_eq!(sink.phase(), SinkPhase::Idle);
+    assert_eq!(ops.ffmpeg_boot_calls.load(Ordering::Acquire), 0);
+    assert_eq!(ops.load_calls.load(Ordering::Acquire), 0);
+
+    // 2) rate_permille == 0 normalizes to RATE_NORMAL (1000) and surfaces OpenFacts { applied_rate_permille: 1000 }.
+    let mut default_rate = sample_session_open();
+    default_rate.rate_permille = 0;
+    assert_eq!(sink.open(&m, &default_rate, SinkEpoch(2)), OpenAnswer::Started);
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+    let mut events = Vec::new();
+    sink.drain_events(&m, &mut events);
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            SinkEvent::Opened(Ok(OpenFacts { applied_rate_permille: 1000, .. }))
+        )),
+        "expected applied_rate_permille=1000 in Opened(Ok): {events:?}"
+    );
+
+    assert_eq!(sink.release(ReleaseTicket::issue(&m)), ReleaseOutcome::Released);
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+    assert_eq!(sink.finish_release(&m), Poll::Ready(ReleaseTail::Done));
+
+    // 3) ES+ media ms -> content ns scales linearly with rate_permille (e.g. 60s media at 1.5x == 90s content).
+    assert_eq!(super::run::esplus_media_ms_to_content_ns(60_000, 1000), 60_000_000_000);
+    assert_eq!(super::run::esplus_media_ms_to_content_ns(60_000, 1500), 90_000_000_000);
+    assert_eq!(super::run::esplus_media_ms_to_content_ns(60_000, 500), 30_000_000_000);
+    assert_eq!(super::run::esplus_media_ms_to_content_ns(45_000, 2000), 90_000_000_000);
+}

@@ -62,6 +62,9 @@ struct FakeScript {
     submit_full_count: usize,
     video_always_full: bool,
     submit_not_prepared_count: usize,
+    eos_not_prepared_count: usize,
+    eos_full_count: usize,
+    eos_calls: usize,
     submit_calls: usize,
     playing_time_ms: u64,
     auto_advance_ms: u64,
@@ -240,7 +243,17 @@ impl EsPlusOps for FakeEsPlusOps {
     }
 
     fn submit_eos_packet(&self, _h: EsHandle, stream_type: c_int) -> c_int {
-        self.script.lock().unwrap().ops_log.push(format!("eos:{stream_type}"));
+        let mut s = self.script.lock().unwrap();
+        s.eos_calls += 1;
+        if s.eos_not_prepared_count > 0 {
+            s.eos_not_prepared_count -= 1;
+            return espp::SUBMIT_NOT_PREPARED;
+        }
+        if s.eos_full_count > 0 {
+            s.eos_full_count -= 1;
+            return espp::SUBMIT_FULL;
+        }
+        s.ops_log.push(format!("eos:{stream_type}"));
         espp::SUBMIT_SUCCESS
     }
 
@@ -1422,6 +1435,134 @@ fn clock_stays_unknown_and_first_picture_suppressed_while_seeking() {
         assert!(std::time::Instant::now() < deadline, "clock never resumed after SeekDone");
         std::thread::sleep(Duration::from_millis(10));
     }
+
+    assert_eq!(sink.release(ReleaseTicket::issue(&m)), ReleaseOutcome::Released);
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+    assert_eq!(sink.finish_release(&m), Poll::Ready(ReleaseTail::Done));
+}
+
+#[test]
+fn eos_not_prepared_and_full_retry_without_dropping_or_erroring() {
+    let m = mt();
+    let (sink, ops, probe) = new_fake_sink();
+    assert_eq!(sink.open(&m, &sample_session_open(), SinkEpoch(1)), OpenAnswer::Started);
+    probe.native_opened(&sink, SinkEpoch(1));
+    assert_eq!(sink.configure(&m, &sample_stream_config(sink.traits())), Verb::Ok);
+    probe.native_ready_for_data(&sink, SinkEpoch(1), StreamKind::Video);
+    probe.native_ready_for_data(&sink, SinkEpoch(1), StreamKind::Audio);
+    probe.native_prepared(&sink, SinkEpoch(1));
+    assert_eq!(sink.start(&m), Verb::Ok);
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+
+    {
+        let mut s = ops.script.lock().unwrap();
+        s.eos_not_prepared_count = 1;
+        s.eos_full_count = 1;
+    }
+
+    assert_eq!(sink.end_of_stream(&m, StreamKind::Video), Verb::Ok);
+    // First attempt returns SUBMIT_NOT_PREPARED (0), closing Video gate and keeping EOS queued.
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+    {
+        let s = ops.script.lock().unwrap();
+        assert_eq!(s.eos_calls, 1);
+        assert!(s.ops_log.is_empty(), "EOS must not succeed on SUBMIT_NOT_PREPARED: {:?}", s.ops_log);
+    }
+    let mut events = Vec::new();
+    sink.drain_events(&m, &mut events);
+    assert!(
+        !events.iter().any(|ev| matches!(ev, SinkEvent::Error { .. })),
+        "temporary EOS refusals must not emit SinkEvent::Error: {events:?}"
+    );
+
+    // Re-opening Video readiness triggers EOS retry -> SUBMIT_FULL (3) -> backpressure retry ->
+    // SUBMIT_SUCCESS (4).
+    probe.native_ready_for_data(&sink, SinkEpoch(1), StreamKind::Video);
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+
+    {
+        let s = ops.script.lock().unwrap();
+        assert_eq!(s.eos_calls, 3);
+        assert_eq!(s.ops_log, vec![format!("eos:{}", espp::STREAM_VIDEO)]);
+    }
+    let mut after = Vec::new();
+    sink.drain_events(&m, &mut after);
+    assert!(
+        !after.iter().any(|ev| matches!(ev, SinkEvent::Error { .. })),
+        "SUBMIT_FULL EOS retry must not emit SinkEvent::Error: {after:?}"
+    );
+
+    assert_eq!(sink.release(ReleaseTicket::issue(&m)), ReleaseOutcome::Released);
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+    assert_eq!(sink.finish_release(&m), Poll::Ready(ReleaseTail::Done));
+}
+
+#[test]
+fn first_picture_not_emitted_on_unchanged_positive_clock_without_first_frame_cb() {
+    let m = mt();
+    let ops = Arc::new(FakeEsPlusOps::new());
+    ops.script.lock().unwrap().has_first_frame = false;
+    ops.set_playing_time_ms(30_000);
+    let sink = EsPlusSink::with_ops(Arc::clone(&ops) as Arc<dyn EsPlusOps>);
+
+    assert_eq!(sink.open(&m, &sample_session_open(), SinkEpoch(1)), OpenAnswer::Started);
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+    assert_eq!(sink.configure(&m, &sample_stream_config(sink.traits())), Verb::Ok);
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+
+    let user = ops.current_user_ptr().expect("user_data registered");
+    // SAFETY: `user` stays valid until `release()`.
+    unsafe {
+        espp::on_ready_to_prepare(espp::STREAM_VIDEO, user as *mut c_void);
+        espp::on_ready_to_prepare(espp::STREAM_AUDIO, user as *mut c_void);
+        espp::on_prepare_done(true, user as *mut c_void);
+    }
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+    assert_eq!(sink.start(&m), Verb::Ok);
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+
+    // Wait across multiple clock poll intervals while playing_time remains unchanged at 30_000ms.
+    std::thread::sleep(Duration::from_millis(80));
+    match sink.clock() {
+        ClockSample::Known { media, .. } => assert_eq!(media, Timestamp(30_000_000_000)),
+        other => panic!("expected Known clock at 30s, got {other:?}"),
+    }
+    let mut unchanged_events = Vec::new();
+    sink.drain_events(&m, &mut unchanged_events);
+    assert!(
+        !unchanged_events.iter().any(|ev| matches!(ev, SinkEvent::FirstPicture)),
+        "unchanged positive clock must not emit FirstPicture: {unchanged_events:?}"
+    );
+
+    // Advance strictly past 30_000ms -> emits FirstPicture once.
+    ops.set_playing_time_ms(30_050);
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut first_pic_count = 0usize;
+    loop {
+        let mut drained = Vec::new();
+        sink.drain_events(&m, &mut drained);
+        first_pic_count +=
+            drained.iter().filter(|ev| matches!(ev, SinkEvent::FirstPicture)).count();
+        if first_pic_count > 0 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "clock advance past baseline did not emit FirstPicture"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(first_pic_count, 1);
+
+    ops.set_playing_time_ms(30_100);
+    std::thread::sleep(Duration::from_millis(75));
+    let mut extra = Vec::new();
+    sink.drain_events(&m, &mut extra);
+    assert_eq!(
+        extra.iter().filter(|ev| matches!(ev, SinkEvent::FirstPicture)).count(),
+        0,
+        "FirstPicture must emit only once"
+    );
 
     assert_eq!(sink.release(ReleaseTicket::issue(&m)), ReleaseOutcome::Released);
     assert!(sink.wait_idle(Duration::from_secs(2)));

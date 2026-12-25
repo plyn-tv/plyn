@@ -165,7 +165,6 @@ pub enum EsPlusEvent {
         epoch: SinkEpoch,
         media_ms: u64,
         baseline_ms: Option<u64>,
-        has_first_frame_cb: bool,
     },
     ReleaseRequested,
     TeardownCompleted {
@@ -974,7 +973,6 @@ impl EsPlusMachine {
                 epoch,
                 media_ms,
                 baseline_ms,
-                has_first_frame_cb,
             } => match self.state {
                 EsPlusPhase::Presenting {
                     mut session,
@@ -988,9 +986,7 @@ impl EsPlusMachine {
                         && !session.first_picture_emitted
                     {
                         let advanced_from_start = baseline_ms.is_some_and(|b| media_ms > b);
-                        let ready_without_cb =
-                            !has_first_frame_cb && (media_ms > 0 || advanced_from_start);
-                        if ready_without_cb || advanced_from_start {
+                        if advanced_from_start {
                             session.first_picture_emitted = true;
                             self.state = EsPlusPhase::Presenting {
                                 session,

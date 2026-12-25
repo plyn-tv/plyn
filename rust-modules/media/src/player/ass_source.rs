@@ -464,7 +464,8 @@ impl Store {
                 TrackHeader::Authored(header) => {
                     // An unchanged inventory also preserves the per-track/global byte budgets.
                     // A demux reopen seeks to a video cue and may never resend a long sign.
-                    let (log, read_ms) = previous_authored.remove(&track).map_or((EventLog::default(), i64::MIN), |t| (t.log, t.read_ms));
+                    let (mut log, read_ms) = previous_authored.remove(&track).map_or((EventLog::default(), i64::MIN), |t| (t.log, t.read_ms));
+                    log.restart();
                     self.seen.insert(track, log.iter().cloned().collect());
                     // the renderer's header is the file's with the viewer's colour taken into its white styles
                     let file: Arc<[u8]> = header.into();
@@ -677,7 +678,7 @@ impl Store {
             return;
         }
         self.revision = self.revision.wrapping_add(1);
-        for source in self.tracks.values_mut() {
+        for (track, source) in &mut self.tracks {
             let Content::Embedded {
                 header,
                 events,
@@ -686,6 +687,17 @@ impl Store {
             else {
                 continue;
             };
+            // These are immutable facts about this media, not images from the old
+            // clock. Matroska seeks do not resend an earlier cue spanning the target.
+            let events = match self.authored.get_mut(track) {
+                // The new id makes every renderer load the track, so its log can start over with it.
+                Some(authored) => {
+                    authored.log.restart();
+                    authored.unread = true;
+                    Events::default()
+                }
+                None => events.clone(),
+            };
             *source = Arc::new(Source {
                 id: ass::next_source_id(),
                 revision: 0,
@@ -693,9 +705,7 @@ impl Store {
                 content: Content::Embedded {
                     header: header.clone(),
                     fonts: fonts.clone(),
-                    // These are immutable facts about this media, not images from the old
-                    // clock. Matroska seeks do not resend an earlier cue spanning the target.
-                    events: events.clone(),
+                    events,
                 },
             });
         }
@@ -1507,6 +1517,35 @@ mod tests {
         let held = embedded(&mut s, 0);
         assert_eq!(held.len(), MAX_EVENTS, "the window was cut by what it had to lose");
         assert!(held.contains(&sign), "the demuxer will not send it again after a skip to 300 s");
+    }
+
+    /// The events behind the playhead go as it moves on, and a rewind takes the playhead, and so the floor, back
+    /// behind everything retired so far.
+    #[test]
+    fn the_floor_retires_events_again_after_a_rewind_and_after_a_reopen() {
+        for reopen in [false, true] {
+            let (mut s, mut g) = authored_store(2);
+            let floor_ms = |n: i64| n * 1000 - 62_000;
+            for n in 0..1200 {
+                (0..2).for_each(|t| s.push(g, t, timed(n), floor_ms(n)));
+            }
+            if reopen {
+                g = s.begin("fixture", (0..2).map(|t| (t, TrackHeader::Authored(b"header".to_vec()))).collect(), vec![]);
+                s.selected_track = Some(0);
+            } else {
+                s.seek(g);
+            }
+            for n in 600..800 {
+                (0..2).for_each(|t| s.push(g, t, timed(n), floor_ms(n)));
+            }
+            for t in 0..2 {
+                let held = embedded(&mut s, t);
+                let behind = held.iter().filter(|e| e.end_ms() < floor_ms(799)).count();
+                assert_eq!(behind, 0, "track {t}, reopen {reopen}: lines the playhead has left are still held");
+                assert!(held.contains(&timed(1199)), "track {t}, reopen {reopen}: what is ahead stays");
+                assert_eq!(s.seen[&t], held.into_iter().collect());
+            }
+        }
     }
 
     /// A rewind rereads packets the window still holds, which join no log. What it keeps must still be

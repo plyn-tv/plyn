@@ -207,6 +207,13 @@ impl EventLog {
         retired
     }
 
+    /// Start a new layout with the same events: a new timeline, on which the playhead can be behind the
+    /// last deadline. A renderer that held the old layout has to load the track again.
+    pub fn restart(&mut self) {
+        let Extent { layout_epoch, pruned_before_ms, .. } = Extent::new_layout();
+        self.extent = Extent { layout_epoch, pruned_before_ms, ..self.extent };
+    }
+
     /// Move the events into full chunks. Their sequence numbers stay, so the layout does too.
     fn repack(&mut self) {
         let chunks = std::mem::take(&mut self.chunks);

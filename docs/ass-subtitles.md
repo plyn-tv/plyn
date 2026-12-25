@@ -165,7 +165,8 @@ no deadline describes start a new layout, which every renderer loads whole: the 
 backward seek left ahead of the demuxer, which goes first when the window has to be cut, and a part
 of one group that ends together and is too large to go or stay whole. A seek changes source
 identities while retaining known events, headers and fonts: Matroska does not resend earlier signs
-spanning the seek target.
+spanning the seek target. Each authored log starts a new layout with it, since a rewind takes the
+playhead behind the last deadline.
 Reread packets are deduplicated, and pruning follows a backward seek before the native clock
 rebases; a new playback discards the previous media's sources.
 Reload-based seeks and demux reopens also retain known events, after revalidating the exact

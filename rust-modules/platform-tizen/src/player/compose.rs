@@ -362,18 +362,26 @@ mod tests {
 
     #[cfg(feature = "play-feed")]
     #[test]
-    fn esplus_compose_advertises_rate_support_none_and_withholds_speed_offer() {
+    fn esplus_compose_advertises_at_open_speed_offer_for_supported_tracks() {
         use plx_playback_contract::packet_sink::RateSupport;
 
         let ops = Arc::new(feed_stub::StubEsPlusOps::new());
         let sink: Arc<dyn PacketSink> = Arc::new(EsPlusSink::with_ops(ops));
         let mut adapter = PlayerAdapter::new(mt());
         host::compose_feed_with(&mut adapter, Some(sink));
-        assert_eq!(adapter.composed_feed_rate(), RateSupport::None);
+        assert_eq!(
+            adapter.composed_feed_rate(),
+            RateSupport::AtOpen { min_permille: 500, max_permille: 2000 }
+        );
 
         let mut ps = plx_media::route::PlaybackSession::IDLE;
         ps.install_backends(adapter.composed_backends());
         ps.install_feed_rate(adapter.composed_feed_rate());
+        assert_eq!(
+            plx_media::player::speeds_within(24.0, plx_media::player::SPEED_MAX_FPS),
+            vec![500, 750, 1000, 1250, 1500, 1750, 2000]
+        );
+        // On a cold session without a booted audio decoder, speed_offer remains conservative until FFmpeg opens.
         assert!(plx_media::player::speed_offer(&ps).is_empty());
     }
 

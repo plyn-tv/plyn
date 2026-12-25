@@ -8,7 +8,7 @@
 //! session store's migration and the Feed's era all read it), and `0` is the answer they handle for "not a
 //! webOS set", which is what a host test and the desktop leave it at.
 use crate::layout;
-use plx_os::devcaps::{AppLossy, Caps, DvFirstPicture, ReceiverAdmission};
+use plx_os::devcaps::{AppLossy, Caps, DvFirstPicture, ReceiverAdmission, PCM_AUDIO_CODECS, PCM_MAX_CHANNELS};
 use plx_os::tv::device::{publish_platform, Platform};
 use plx_os::tv::LocaleReply;
 use std::collections::{BTreeMap, BTreeSet};
@@ -67,30 +67,36 @@ static TIZEN_CAPS: OnceLock<Caps> = OnceLock::new();
 
 pub fn tizen_caps() -> Caps {
     TIZEN_CAPS
-        .get_or_init(|| Caps {
-            hevc: true,
-            hevc_max: (3840, 2176),
-            h264_row: (3840, 2176, 60),
-            hevc_row: (3840, 2176, 60),
-            vp9: true,
-            vp9_row: (3840, 2176, 60),
-            vp9_bit_depth: 8,
-            av1: true,
-            av1_row: (3840, 2176, 60),
-            audio: "aac,ac3,eac3".to_owned(),
-            audio_channels: BTreeMap::from([
+        .get_or_init(|| {
+            let mut audio_channels = BTreeMap::from([
                 ("aac".to_owned(), 6),
                 ("ac3".to_owned(), 6),
                 ("eac3".to_owned(), 6),
-            ]),
-            native_ceiling: BTreeMap::new(),
-            video_ceiling: BTreeMap::new(),
-            app_lossy: AppLossy::Off,
-            app_lossy_in_force: BTreeSet::new(),
-            dv_first_picture: DvFirstPicture::AnyIrap,
-            dv_matroska: false,
-            dts_restored: false,
-            receiver: ReceiverAdmission::NONE,
+            ]);
+            for c in PCM_AUDIO_CODECS.split(',') {
+                audio_channels.insert(c.to_owned(), PCM_MAX_CHANNELS);
+            }
+            Caps {
+                hevc: true,
+                hevc_max: (3840, 2176),
+                h264_row: (3840, 2176, 60),
+                hevc_row: (3840, 2176, 60),
+                vp9: true,
+                vp9_row: (3840, 2176, 60),
+                vp9_bit_depth: 8,
+                av1: true,
+                av1_row: (3840, 2176, 60),
+                audio: format!("aac,ac3,eac3,{PCM_AUDIO_CODECS}"),
+                audio_channels,
+                native_ceiling: BTreeMap::new(),
+                video_ceiling: BTreeMap::new(),
+                app_lossy: AppLossy::Measured,
+                app_lossy_in_force: BTreeSet::new(),
+                dv_first_picture: DvFirstPicture::AnyIrap,
+                dv_matroska: false,
+                dts_restored: false,
+                receiver: ReceiverAdmission::NONE,
+            }
         })
         .clone()
 }
@@ -136,9 +142,10 @@ mod tests {
         );
     }
 
-    /// **Decision `O4`: conservative, retail-verified Tizen 6.0+ ES+ capabilities.**
-    /// Claims `h264`/`hevc`/`vp9`/`av1` at 3840x2176@60 (`vp9_bit_depth: 8`) and `aac,ac3,eac3`
-    /// 6ch native audio, with `AppLossy::Off` and no DTS/TrueHD until `W12b-3`.
+    /// **Decision `O4` / `W12b-3`: conservative, retail-verified Tizen 6.0+ ES+ capabilities.**
+    /// Claims `h264`/`hevc`/`vp9`/`av1` at 3840x2176@60 (`vp9_bit_depth: 8`), native `aac,ac3,eac3`
+    /// 6ch, app-decoded lossless `flac,alac,pcm` 2ch via `ff_pcm` S16LE, and `AppLossy::Measured`,
+    /// with no hardware DTS/TrueHD claims.
     #[test]
     fn tizen_caps_are_conservative_and_retail_verified() {
         let caps = tizen_caps();
@@ -151,15 +158,18 @@ mod tests {
         assert_eq!(caps.vp9_bit_depth, 8);
         assert!(caps.av1);
         assert_eq!(caps.av1_row, (3840, 2176, 60));
-        assert_eq!(caps.audio, "aac,ac3,eac3");
+        assert_eq!(caps.audio, "aac,ac3,eac3,flac,alac,pcm");
         assert!(!caps.audio.contains("dts") && !caps.audio.contains("dca") && !caps.audio.contains("truehd"));
         assert_eq!(caps.audio_channels.get("aac"), Some(&6));
         assert_eq!(caps.audio_channels.get("ac3"), Some(&6));
         assert_eq!(caps.audio_channels.get("eac3"), Some(&6));
+        assert_eq!(caps.audio_channels.get("flac"), Some(&PCM_MAX_CHANNELS));
+        assert_eq!(caps.audio_channels.get("alac"), Some(&PCM_MAX_CHANNELS));
+        assert_eq!(caps.audio_channels.get("pcm"), Some(&PCM_MAX_CHANNELS));
         assert!(!caps.audio_channels.contains_key("dts"));
         assert!(!caps.audio_channels.contains_key("dca"));
         assert!(!caps.audio_channels.contains_key("truehd"));
-        assert_eq!(caps.app_lossy, AppLossy::Off);
+        assert_eq!(caps.app_lossy, AppLossy::Measured);
         assert!(caps.app_lossy_in_force.is_empty());
         assert_eq!(caps.dv_first_picture, DvFirstPicture::AnyIrap);
         assert!(!caps.dv_matroska);

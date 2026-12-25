@@ -211,6 +211,8 @@ pub enum EmittedSinkEvent {
     Underrun { stream: StreamKind },
     Eos,
     DecoderRevoked,
+    AudioRefused,
+    SpeedAudioOk { ok: bool },
     Error { class: SinkErrorClass, code: i64 },
 }
 
@@ -239,6 +241,8 @@ impl EmittedSinkEvent {
             Self::Underrun { stream } => SinkEvent::Underrun { stream },
             Self::Eos => SinkEvent::Eos,
             Self::DecoderRevoked => SinkEvent::DecoderRevoked,
+            Self::AudioRefused => SinkEvent::AudioRefused,
+            Self::SpeedAudioOk { ok } => SinkEvent::SpeedAudioOk(ok),
             Self::Error { class, code } => SinkEvent::Error { class, code },
         }
     }
@@ -626,6 +630,14 @@ impl EsPlusMachine {
                             if ok {
                                 self.state = EsPlusPhase::Prepared { session };
                             }
+                            if session.rate_permille != plx_playback_contract::RATE_NORMAL
+                                && session.streams.has_audio
+                            {
+                                fx.push(EsPlusEffect::EmitSink {
+                                    epoch,
+                                    kind: EmittedSinkEvent::SpeedAudioOk { ok },
+                                });
+                            }
                             fx.push(EsPlusEffect::EmitSink {
                                 epoch,
                                 kind: EmittedSinkEvent::Prepared { ok },
@@ -755,6 +767,36 @@ impl EsPlusMachine {
                         });
                     }
                     EsCallback::Error(code) => {
+                        if code == -26476498 {
+                            match self.state {
+                                EsPlusPhase::Configuring { session }
+                                | EsPlusPhase::Priming { session }
+                                | EsPlusPhase::Prepared { session }
+                                | EsPlusPhase::Presenting { session, .. }
+                                    if session.epoch == epoch
+                                        && !session.first_picture_emitted
+                                        && session.streams.has_audio =>
+                                {
+                                    let kind = if session.rate_permille
+                                        != plx_playback_contract::RATE_NORMAL
+                                    {
+                                        EmittedSinkEvent::SpeedAudioOk { ok: false }
+                                    } else {
+                                        EmittedSinkEvent::AudioRefused
+                                    };
+                                    fx.push(EsPlusEffect::EmitSink { epoch, kind });
+                                }
+                                EsPlusPhase::Idle
+                                | EsPlusPhase::Unavailable(_)
+                                | EsPlusPhase::Opening { .. }
+                                | EsPlusPhase::Configuring { .. }
+                                | EsPlusPhase::Priming { .. }
+                                | EsPlusPhase::Prepared { .. }
+                                | EsPlusPhase::Presenting { .. }
+                                | EsPlusPhase::Releasing { .. }
+                                | EsPlusPhase::Quarantined => {}
+                            }
+                        }
                         fx.push(EsPlusEffect::EmitSink {
                             epoch,
                             kind: EmittedSinkEvent::Error {

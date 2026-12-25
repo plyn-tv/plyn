@@ -385,9 +385,12 @@ pub fn apply_events_to_shared(shared: &Shared, events: &[SinkEvent]) {
                     }
                 }
             }
-            SinkEvent::Diagnostic(_, _)
+            SinkEvent::Prepared { ok: false } => {
+                shared.load_failed.store(true, Ordering::Release);
+            }
+            SinkEvent::Prepared { ok: true }
+            | SinkEvent::Diagnostic(_, _)
             | SinkEvent::ReadyForData { .. }
-            | SinkEvent::Prepared { .. }
             | SinkEvent::PictureRouted
             | SinkEvent::SeekReady { .. }
             | SinkEvent::SeekDone

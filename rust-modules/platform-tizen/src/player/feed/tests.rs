@@ -59,6 +59,8 @@ struct FakeScript {
     hold_submit: bool,
     hold_submit_entered: bool,
     submit_full_count: usize,
+    submit_not_prepared_count: usize,
+    submit_calls: usize,
     playing_time_ms: u64,
     auto_advance_ms: u64,
     playing_time_reads: usize,
@@ -204,6 +206,11 @@ impl EsPlusOps for FakeEsPlusOps {
             s.hold_submit_entered = true;
             self.cond.notify_all();
             s = self.cond.wait(s).unwrap();
+        }
+        s.submit_calls += 1;
+        if s.submit_not_prepared_count > 0 {
+            s.submit_not_prepared_count -= 1;
+            return espp::SUBMIT_NOT_PREPARED;
         }
         if s.submit_full_count > 0 {
             s.submit_full_count -= 1;
@@ -638,6 +645,8 @@ fn configure_after_probe_and_ready_for_data_ordering_enforced() {
 
     assert_eq!(sink.seek(&m, Timestamp(5_000_000_000)), SeekAnswer::Accepted);
     assert_eq!(sink.clock(), ClockSample::Unknown);
+    assert_eq!(sink.submit(&m, &vau), Submit::Full);
+    probe.complete_seek(&sink, SinkEpoch(1), Timestamp(5_000_000_000));
     assert_eq!(sink.submit(&m, &vau), Submit::Accepted);
 
     assert!(sink.wait_idle(Duration::from_secs(2)));
@@ -839,6 +848,7 @@ fn submit_full_during_concurrent_seek_drops_stale_packet_without_refeed() {
 
     // Pre-seek AU must NOT have been re-queued, and video_full must NOT stay armed.
     assert_eq!(ops.submitted_packets().len(), 0, "stale pre-seek SUBMIT_FULL packet must be discarded");
+    probe.complete_seek(&sink, SinkEpoch(1), Timestamp(5_000_000_000));
     assert_eq!(sink.submit(&m, &sample_video_au(Timestamp(5_000_000_000), sink.traits().bitstream.h264)), Submit::Accepted);
     assert!(sink.wait_idle(Duration::from_secs(2)));
     let pkts = ops.submitted_packets();
@@ -1006,6 +1016,90 @@ fn continuous_au_feeding_does_not_starve_clock_updates() {
         sink.clock(),
         ClockSample::Known { media, .. } if media.0 > 150_000_000
     ));
+
+    assert_eq!(sink.release(ReleaseTicket::issue(&m)), ReleaseOutcome::Released);
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+    assert_eq!(sink.finish_release(&m), Poll::Ready(ReleaseTail::Done));
+}
+
+
+#[test]
+fn seek_closes_streams_until_ready_to_seek_and_holds_not_prepared_without_drop() {
+    let m = mt();
+    let (sink, ops, probe) = new_fake_sink();
+    let session = sample_session_open();
+    assert_eq!(sink.open(&m, &session, SinkEpoch(1)), OpenAnswer::Started);
+    probe.native_opened(&sink, SinkEpoch(1));
+    assert_eq!(sink.configure(&m, &sample_stream_config(sink.traits())), Verb::Ok);
+    probe.native_ready_for_data(&sink, SinkEpoch(1), StreamKind::Video);
+    probe.native_ready_for_data(&sink, SinkEpoch(1), StreamKind::Audio);
+    probe.native_prepared(&sink, SinkEpoch(1));
+    assert_eq!(sink.start(&m), Verb::Ok);
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+
+    let vau = sample_video_au(Timestamp(5_000_000_000), sink.traits().bitstream.h264);
+    let aau = AccessUnit {
+        stream: StreamKind::Audio,
+        data: &[0xFF, 0xF1, 0x4C, 0x80, 0x01, 0x1F, 0xFC, 0xDE],
+        pts: Timestamp(5_000_000_000),
+        duration: Some(Duration::from_millis(21)),
+        key: KeyKind::Key,
+        side: AuSide::None,
+    };
+
+    let calls_before_seek = ops.script.lock().unwrap().submit_calls;
+    assert_eq!(sink.seek(&m, Timestamp(5_000_000_000)), SeekAnswer::Accepted);
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+
+    // Before ReadyToSeek arrives, both streams stay gated -> Submit::Full with zero native submits.
+    assert_eq!(sink.submit(&m, &vau), Submit::Full);
+    assert_eq!(sink.submit(&m, &aau), Submit::Full);
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+    assert_eq!(
+        ops.script.lock().unwrap().submit_calls,
+        calls_before_seek,
+        "must not call submit_packet before ReadyToSeek"
+    );
+
+    let user = probe.wait_user_ptr(&sink);
+    // Open ONLY Video via ReadyToSeek -> Video submits cleanly while Audio stays gated.
+    // SAFETY: `user` is live in epoch 1.
+    unsafe { espp::on_ready_to_seek(espp::STREAM_VIDEO, 5_000, user as *mut c_void) };
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+    assert_eq!(sink.submit(&m, &vau), Submit::Accepted);
+    assert_eq!(sink.submit(&m, &aau), Submit::Full);
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+    assert_eq!(ops.submitted_packets().len(), 1);
+
+    // Even if native returns SUBMIT_NOT_PREPARED asynchronously, packet is retained cleanly
+    // without SinkEvent::Error until ReadyToSeek re-opens the stream.
+    ops.script.lock().unwrap().submit_not_prepared_count = 1;
+    let vau2 = sample_video_au(Timestamp(5_040_000_000), sink.traits().bitstream.h264);
+    assert_eq!(sink.submit(&m, &vau2), Submit::Accepted);
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+    assert_eq!(ops.submitted_packets().len(), 1, "not-prepared packet stays queued, not dropped");
+    // SAFETY: `user` is live in epoch 1.
+    unsafe {
+        espp::on_ready_to_seek(espp::STREAM_VIDEO, 5_040, user as *mut c_void);
+        espp::on_ready_to_seek(espp::STREAM_AUDIO, 5_000, user as *mut c_void);
+    }
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+    assert_eq!(sink.submit(&m, &aau), Submit::Accepted);
+    // SAFETY: `user` is live in epoch 1.
+    unsafe { espp::on_seek_done(user as *mut c_void) };
+    assert!(sink.wait_idle(Duration::from_secs(2)));
+
+    let pkts = ops.submitted_packets();
+    assert_eq!(pkts.len(), 3, "all three post-seek AUs must arrive with zero drops");
+    let mut events = Vec::new();
+    sink.drain_events(&m, &mut events);
+    assert!(
+        !events.iter().any(|e| matches!(e, SinkEvent::Error { .. })),
+        "no SUBMIT_NOT_PREPARED error expected across seek: {events:?}"
+    );
+    assert!(events.iter().any(|e| matches!(e, SinkEvent::SeekReady { stream: StreamKind::Video, .. })));
+    assert!(events.iter().any(|e| matches!(e, SinkEvent::SeekReady { stream: StreamKind::Audio, .. })));
+    assert!(events.iter().any(|e| matches!(e, SinkEvent::SeekDone)));
 
     assert_eq!(sink.release(ReleaseTicket::issue(&m)), ReleaseOutcome::Released);
     assert!(sink.wait_idle(Duration::from_secs(2)));

@@ -556,6 +556,19 @@ pub fn describe_loaded(what: &str, loaded: Loaded) -> Result<String, String> {
     }
 }
 
+/// Verify the optional `MatroskaColor` native size export against `size_of::<MatroskaColor>()`.
+///
+/// Returns `false` immediately when `loaded` is `Err(_)` without invoking `query_size`.
+pub(crate) fn verify_matroska_color_size<E>(
+    loaded: Result<(), E>,
+    query_size: impl FnOnce() -> c_int,
+) -> bool {
+    if loaded.is_err() {
+        return false;
+    }
+    c_int::try_from(std::mem::size_of::<MatroskaColor>()).ok() == Some(query_size())
+}
+
 /// Lazy `dlopen("libesplusplayer.so")` + struct size verification (`layout_matches`).
 pub fn probe_api() -> Result<ApiReady, ApiLoadError> {
     let api_detail = describe_loaded("the player API", esplus::load(None)).map_err(ApiLoadError::Api)?;
@@ -581,11 +594,13 @@ pub fn probe_api() -> Result<ApiReady, ApiLoadError> {
         return Err(ApiLoadError::Layout { api_detail, detail: layout_detail });
     }
     let first_frame = esplus_first_frame::load(None).ok();
-    let matroska_color = esplus_color_size::load(None).ok() && {
-        // SAFETY: `esplus_color_size` just bound cleanly; this function takes no args.
-        let native_size = unsafe { get_size_of_esplusplayer_matroska_color_info() };
-        c_int::try_from(std::mem::size_of::<MatroskaColor>()).ok() == Some(native_size)
-    };
+    let matroska_color = verify_matroska_color_size(
+        describe_loaded("the MatroskaColor size export", esplus_color_size::load(None)).map(|_| ()),
+        || {
+            // SAFETY: `esplus_color_size` just bound cleanly; this function takes no args.
+            unsafe { get_size_of_esplusplayer_matroska_color_info() }
+        },
+    );
     Ok(ApiReady { api_detail, layout_detail, first_frame, matroska_color })
 }
 
@@ -819,5 +834,32 @@ impl EsPlusOps for RealEsPlusOps {
 
     fn matroska_color_verified(&self) -> bool {
         self.matroska_color.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matroska_color_size_check_requires_present_and_matching_export() {
+        assert_eq!(std::mem::size_of::<MatroskaColor>(), 136);
+
+        let mut called = false;
+        assert!(!verify_matroska_color_size(Err("missing symbol"), || {
+            called = true;
+            136
+        }));
+        assert!(!called, "missing export must not invoke size query");
+
+        for bad in [132, 140, 0, -1] {
+            assert!(
+                !verify_matroska_color_size::<()>(Ok(()), || bad),
+                "mismatched export size {bad} must fail verification"
+            );
+        }
+
+        let expected = c_int::try_from(std::mem::size_of::<MatroskaColor>()).unwrap();
+        assert!(verify_matroska_color_size::<()>(Ok(()), || expected));
     }
 }

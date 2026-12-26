@@ -445,6 +445,7 @@ pub fn confirm_uri_audio_pick(ps: &mut PlaybackSession, audio: CarriedAudio, mem
     }
     ps.selection_known = true;
     ps.cur_memory_note = false;
+    ps.cur_preselected_sub_note = false;
     commit_in_place_route_projection(ps, false);
     queue_session_selection(ps);
     if let Some(memo) = memo { remember_track_pick(ps, TrackPick::Audio(memo)); }
@@ -472,6 +473,7 @@ pub fn confirm_uri_subtitle_pick(ps: &mut PlaybackSession, ordinal: i32, stream_
     // (`UriDriver::delivers_captions`) has the app draw the embedded track at `ordinal`.
     ps.cur_sub_client_drawable = app_draws && stream_id > 0 && ordinal >= 0;
     ps.cur_memory_note = false;
+    ps.cur_preselected_sub_note = false;
     commit_in_place_route_projection(ps, false);
     queue_session_subtitle(ps);
     if let Some(memo) = memo.filter(|_| changed) {
@@ -498,6 +500,7 @@ pub fn confirm_uri_sidecar_pick(ps: &mut PlaybackSession, stream_id: i64, memo: 
     ps.cur_sub_sidecar = true;
     ps.cur_sub_client_drawable = true;
     ps.cur_memory_note = false;
+    ps.cur_preselected_sub_note = false;
     commit_in_place_route_projection(ps, false);
     queue_session_subtitle(ps);
     if let Some(memo) = memo.filter(|_| changed) {

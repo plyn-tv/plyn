@@ -258,9 +258,10 @@ fn a_room_line_falls_back_cleanly_on_huds_without_a_kicker() {
     }
 
     // Closing a modal section runs a second `walk` for the fading section; neither a kicker-bearing
-    // package (`reference`) nor a kickerless one (`minimal`) may draw a duplicate notice.
+    // package whose Info panel omits `title.kicker` (`classic`) nor a kickerless one (`minimal`)
+    // may draw a duplicate fallback notice during the fade.
     for (name, json) in [
-        ("reference", REFERENCE),
+        ("classic", include_str!("../../../hud_format/fixtures/classic/hud.json")),
         ("minimal", include_str!("../../../hud_format/fixtures/minimal/hud.json")),
     ] {
         let compiled = load(json);

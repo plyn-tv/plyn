@@ -3,6 +3,6 @@
   "update.row": "Новая версия",
   "update.panel.eyebrow": "ДОСТУПНО ОБНОВЛЕНИЕ",
   "update.panel.versions": "Plyn {current} → {latest}",
-  "update.panel.body": "Откройте Homebrew Channel на телевизоре, чтобы обновить Plyn, или отсканируйте QR-код, чтобы скачать выпуск.",
-  "update.panel.qr_caption": "Страница выпуска"
+  "update.panel.body": "Чтобы обновить Plyn, откройте Homebrew Channel на телевизоре или отсканируйте QR-код и скачайте установочный пакет со страницы релиза.",
+  "update.panel.qr_caption": "Страница релиза"
 }

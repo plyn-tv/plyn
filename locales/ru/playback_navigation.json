@@ -11,7 +11,7 @@
   "settings.playback.uri_engine.off": "Стандартный",
   "settings.playback.uri_engine.on": "Экспериментальный",
   "settings.playback.remote_control": "Удалённое управление",
-  "settings.playback.remote_control.copy": "Позволяет приложениям Plex в вашей сети или учётной записи находить этот телевизор и управлять воспроизведением. «Выкл.» отключает обнаружение и удалённые команды.",
+  "settings.playback.remote_control.copy": "Приложения Plex в вашей сети или с вашей учётной записью смогут находить телевизор и управлять воспроизведением. При отключении поиск телевизора и команды управления недоступны.",
   "settings.playback.remote_control.on": "Вкл.",
   "settings.playback.remote_control.off": "Выкл."
 }

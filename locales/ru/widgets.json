@@ -58,8 +58,8 @@
   "widgets.card.show_new_episode": "{show} · Новая серия",
   "widgets.failure.jail": "Ошибка воспроизведения — песочница телевизора блокирует нативное видео",
   "widgets.failure.refused": "Ошибка воспроизведения — сервер не может воспроизвести или преобразовать файл",
-  "widgets.failure.direct_play_disabled": "Ошибка воспроизведения — прямое воспроизведение отключено",
-  "widgets.failure.no_backend": "Ошибка воспроизведения — этот телевизор не может воспроизвести файл в Plyn",
+  "widgets.failure.direct_play_disabled": "Просмотр недоступен. Прямое воспроизведение отключено.",
+  "widgets.failure.no_backend": "Plyn не может воспроизвести этот файл на этом телевизоре",
   "widgets.failure.audio_only": "Ошибка воспроизведения — сервер передал только аудио",
   "widgets.failure.no_video": "Ошибка воспроизведения — в файле нет видео",
   "widgets.failure.open": "Ошибка воспроизведения — не удалось открыть медиапоток",
@@ -267,13 +267,13 @@
   "widgets.verdict.tuners_busy": "Все тюнеры заняты",
   "widgets.live.channel_context": "{number} · {programme}",
   "widgets.live.badge": "В ЭФИРЕ",
-  "widgets.live.next_at": "Дальше в {time}",
+  "widgets.live.next_at": "Следующая в {time}",
   "widgets.live.entry_none": "Нет канала {number}",
-  "widgets.live.entry_more": "ещё +{count} · ▲ ▼ для прокрутки",
+  "widgets.live.entry_more": "Ещё {count} · ▲ ▼ для прокрутки",
   "widgets.live.playing": "Идёт",
   "widgets.tracks.style_font": "Шрифт",
   "widgets.tracks.style_edge": "Контур",
   "widgets.tracks.style_background": "Фон",
-  "widgets.tracks.style_font_fallback": "Нет букв для {language}: показ в Noto",
-  "widgets.tracks.style_font_fallback_note": "В этом шрифте нет букв для {language}, поэтому они показываются шрифтом Noto."
+  "widgets.tracks.style_font_fallback": "Нет букв для «{language}». Шрифт Noto.",
+  "widgets.tracks.style_font_fallback_note": "В выбранном шрифте нет символов языка «{language}». Они отображаются шрифтом Noto."
 }

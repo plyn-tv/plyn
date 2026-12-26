@@ -577,6 +577,7 @@ fn walk<H: Host>(
         // the end of the group being drawn: its children are drawn together, from their real heights
         let mut grouped_to = 0;
         let mut kicker_rect: Option<TitleLine> = None;
+        let mut tab_band: Option<(f32, f32)> = None;
         for (at, op) in state.ops[span.ops.clone()].iter().enumerate().map(|(k, op)| (span.ops.start + k, op)) {
             if at < grouped_to {
                 continue;
@@ -598,7 +599,16 @@ fn walk<H: Host>(
                     Some(Text::Title) => draw_title(f, row, q, kicker_rect.take(), Some(TitleLine::of(f, *rect, *size, bold, ink, *alpha, *max_lines, *leading))),
                     None => sections::text(f, q, *rect, bind, *size, bold, ink, *alpha, *max_lines, *leading),
                 },
-                DrawOp::Control(c) => draw_control(compiled, f, row, &e, q, state, c),
+                DrawOp::Control(c) => {
+                    draw_control(compiled, f, row, &e, q, state, c);
+                    if c.command == "toggle_section" {
+                        let right = c.rect.x + c.rect.w;
+                        tab_band = Some(match tab_band {
+                            Some((r, cy)) => (r.max(right), cy),
+                            None => (right, c.rect.cy()),
+                        });
+                    }
+                }
                 DrawOp::UpNext { rects, credits_rest, next_rest, credits_focus, next_focus, countdown } => {
                     if f.slot.is_up_next_pair() {
                         let layout = Layout {
@@ -663,6 +673,11 @@ fn walk<H: Host>(
             }
         }
         if let Some(kicker) = kicker_rect.take() { draw_title(f, row, q, Some(kicker), None); }
+        if let Some((tabs_right, cy)) = tab_band {
+            if !hides_transport && state.key.open == 0 && f.focus == GROUP_ROW && f.slot.marker().is_some() {
+                draw_standin_back_hint(q, tabs_right, cy, state.standin.anchor.right, f.measure);
+            }
+        }
         // right after the bar's band, so the still floats over the title block and the row above it
         // and under the tabs below, as classic orders them
         if let Some((live, track)) = bar.take() {
@@ -684,6 +699,33 @@ fn walk<H: Host>(
         }
     }
     offer_drawn
+}
+
+/// The bottom-right `Press [BACK] for controls` hint while a stand-in (Skip Intro, Skip Credits,
+/// Up Next) replaces the transport discs and holds focus — the exact condition under which BACK
+/// dismisses the offer and restores the discs.
+fn draw_standin_back_hint(
+    p: Painter,
+    tabs_right: f32,
+    cy: f32,
+    right_edge: f32,
+    measure: &dyn plx_machine::machine::Measure,
+) {
+    let hint = plx_ui::widgets::KeyHint::translated(
+        plx_os::i18n::msg::widgets_hint_controls("\u{fffc}"),
+        c"BACK",
+    );
+    let x = right_edge - hint.width(measure);
+    if x < tabs_right + theme::space::MD {
+        return;
+    }
+    let cap = plx_ui::widgets::CapLook {
+        ring: theme::CONTROL_RIM_IDLE_UNKEYED,
+        label: theme::TEXT_PRIMARY,
+        fill: None,
+        metrics: plx_ui::widgets::CapMetrics::ALERT,
+    };
+    hint.draw_with(p, x, cy, theme::TEXT_SECONDARY, cap, measure);
 }
 
 /// A section tab: the one control that draws while a panel owns the middle.
@@ -1201,6 +1243,73 @@ mod tests {
                 assert!(drew, "{} {c:?}: classic has a state for every frame", language.tag());
                 assert!(!drawn_census.0.is_empty(), "{} {c:?}: classic draws something", language.tag());
             }
+        }
+    }
+
+    /// The bottom-right `Press [BACK] for controls` hint stands on the tabs row whenever a stand-in
+    /// (Skip Intro, Skip Credits, Up Next — manual or automatic) owns focus on the bare transport,
+    /// and disappears when the discs are back, focus leaves the row, or a panel hides the transport.
+    #[test]
+    fn standin_back_controls_hint_draws_only_when_back_dismisses_the_offer() {
+        let _en = language_on_this_thread_for_test(Preference::En);
+        let hud = crate::player_hud::loaded::load_classic("0.0.0-test", plx_os::i18n::current(), &FM);
+        let auto_intro = {
+            let mut pr = prompt_for(marker(MarkerKind::Intro, false));
+            pr.automatic = true;
+            ControlSlot::Skip(pr)
+        };
+        let standins = [
+            ("skip-intro", ControlSlot::Skip(prompt_for(marker(MarkerKind::Intro, false)))),
+            ("auto-skip-intro", auto_intro),
+            ("skip-credits", ControlSlot::Skip(prompt_for(marker(MarkerKind::Credits, false)))),
+            ("up-next", ControlSlot::UpNext(marker(MarkerKind::Credits, true))),
+            ("auto-up-next", ControlSlot::AutomaticUpNext(marker(MarkerKind::Credits, true))),
+        ];
+        for (name, slot) in standins {
+            let (census, drew) = drawn(&hud.compiled, Case {
+                name, slot, focus: GROUP_ROW, btn: slot.primary_btn(), tab: 0, paused: false, transport: true,
+            });
+            assert!(drew);
+            let back = census.1.iter().find(|r| r.text == "BACK").unwrap_or_else(|| panic!("{name}: BACK cap must draw"));
+            assert_eq!(back.ink, theme::TEXT_PRIMARY, "{name}: cap label is TEXT_PRIMARY");
+            let post = census.1.iter().find(|r| r.text == " for controls").unwrap_or_else(|| panic!("{name}: hint prose must draw"));
+            assert_eq!(post.ink, theme::TEXT_SECONDARY, "{name}: hint prose is TEXT_SECONDARY");
+            assert!((post.at.x + post.at.w - crate::player_hud::classic::CTRL_RIGHT).abs() < 0.5, "{name}: right-aligned to CTRL_RIGHT");
+            let cap_ring = census.0.iter().find(|(tag, r)| *tag == 3 && (r.h - plx_ui::widgets::KEYCAP_H).abs() < 0.5)
+                .unwrap_or_else(|| panic!("{name}: keycap ring must draw")).1;
+            assert!((cap_ring.cy() - 981.0).abs() < 0.5, "{name}: vertically centred on the tabs row");
+
+            for (label, focus, transport) in [("scrubber", GROUP_SCRUB, true), ("tabs", GROUP_TABS, true), ("panel", GROUP_ROW, false)] {
+                let (hidden, _) = drawn(&hud.compiled, Case {
+                    name, slot, focus, btn: 0, tab: 0, paused: false, transport,
+                });
+                assert!(hidden.1.iter().all(|r| r.text != "BACK"), "{name}/{label}: hint must hide");
+            }
+        }
+        let (discs, _) = drawn(&hud.compiled, Case {
+            name: "discs", slot: ControlSlot::Discs(PAIR), focus: GROUP_ROW, btn: 0, tab: 0, paused: false, transport: true,
+        });
+        assert!(discs.1.iter().all(|r| r.text != "BACK"), "discs: hint must not draw when controls are already shown");
+    }
+
+    /// In every shipped language, `Press [BACK] for controls` fits cleanly to the right of the tabs.
+    #[test]
+    fn standin_back_controls_hint_fits_without_overlapping_tabs_in_every_language() {
+        for language in SHIPPED.iter().copied() {
+            let _language = language_on_this_thread_for_test(language);
+            let cx = plx_os::i18n::current();
+            let hud = crate::player_hud::loaded::load_classic("0.0.0-test", cx, &FM);
+            let (census, drew) = drawn(&hud.compiled, Case {
+                name: "skip-intro",
+                slot: ControlSlot::Skip(prompt_for(marker(MarkerKind::Intro, false))),
+                focus: GROUP_ROW,
+                btn: 0,
+                tab: 0,
+                paused: false,
+                transport: true,
+            });
+            assert!(drew, "{}", language.tag());
+            assert!(census.1.iter().any(|r| r.text == "BACK"), "{}: BACK hint must fit and draw", language.tag());
         }
     }
 

@@ -2448,17 +2448,31 @@ impl<'a> KeyHint<'a> {
         cy: f32,
         measure: &dyn plx_machine::machine::Measure,
     ) {
+        self.draw_with(p, x, cy, theme::TEXT_TERTIARY, CapLook::plain(theme::TEXT_SECONDARY), measure);
+    }
+
+    /// [`Self::draw`] with explicit prose ink and [`CapLook`] — for surfaces over live video where
+    /// the alert panels' tertiary/secondary ink washes out.
+    pub fn draw_with(
+        &self,
+        p: Painter,
+        x: f32,
+        cy: f32,
+        prose: [f32; 4],
+        cap: CapLook,
+        measure: &dyn plx_machine::machine::Measure,
+    ) {
         let sz = theme::size::CAPTION;
         let ty = plx_gfx::text::text_vcenter_y(sz, 0, cy);
         let layout = self.layout(measure);
-        p.text(self.pre.as_ptr(), x, ty, sz, theme::TEXT_TERTIARY, 0, 0);
-        key_cap(p, x + layout.key_x, cy, self.key, theme::TEXT_SECONDARY, measure);
+        p.text(self.pre.as_ptr(), x, ty, sz, prose, 0, 0);
+        key_cap_with(p, x + layout.key_x, cy, self.key, cap, measure);
         p.text(
             self.post.as_ptr(),
             x + layout.post_x,
             ty,
             sz,
-            theme::TEXT_TERTIARY,
+            prose,
             0,
             0,
         );

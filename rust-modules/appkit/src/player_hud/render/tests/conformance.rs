@@ -260,11 +260,10 @@ fn a_room_line_falls_back_cleanly_on_huds_without_a_kicker() {
     // Closing a modal section runs a second `walk` for the fading section; neither a kicker-bearing
     // package whose Info panel omits `title.kicker` (`classic`) nor a kickerless one (`minimal`)
     // may draw a duplicate fallback notice during the fade.
-    for (name, json) in [
-        ("classic", include_str!("../../../hud_format/fixtures/classic/hud.json")),
-        ("minimal", include_str!("../../../hud_format/fixtures/minimal/hud.json")),
+    for (name, compiled) in [
+        ("classic", crate::player_hud::loaded::classic_for_test()),
+        ("minimal", std::sync::Arc::new(load(include_str!("../../../hud_format/fixtures/minimal/hud.json")))),
     ] {
-        let compiled = load(json);
         let store = plx_data::stores::metadata::MetadataStore::default();
         let ps = plx_media::route::PlaybackSession::IDLE;
         let model = HudModel { duration_ns: 600_000_000_000, playpos_ns: 90_000_000_000, ..HudModel::default() };

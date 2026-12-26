@@ -262,7 +262,7 @@ fn a_room_line_falls_back_cleanly_on_huds_without_a_kicker() {
     // may draw a duplicate fallback notice during the fade.
     for (name, compiled) in [
         ("classic", crate::player_hud::loaded::classic_for_test()),
-        ("minimal", std::sync::Arc::new(load(include_str!("../../../hud_format/fixtures/minimal/hud.json")))),
+        ("minimal", load(include_str!("../../../hud_format/fixtures/minimal/hud.json"))),
     ] {
         let store = plx_data::stores::metadata::MetadataStore::default();
         let ps = plx_media::route::PlaybackSession::IDLE;

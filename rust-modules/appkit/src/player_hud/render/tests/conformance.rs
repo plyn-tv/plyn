@@ -249,10 +249,51 @@ fn a_room_line_falls_back_cleanly_on_huds_without_a_kicker() {
             "{name}: notice must not draw when room_line is None"
         );
         let noticed = titled_frame(&compiled, 0, false, Some(line));
-        assert!(
-            noticed.1.iter().any(|r| r.text == line),
-            "{name}: notice must still draw when package omits title.kicker: {:?}",
+        assert_eq!(
+            noticed.1.iter().filter(|r| r.text == line).count(),
+            1,
+            "{name}: notice must draw once when package omits title.kicker: {:?}",
             noticed.1
+        );
+    }
+
+    // Closing a modal section runs a second `walk` for the fading section; neither a kicker-bearing
+    // package (`reference`) nor a kickerless one (`minimal`) may draw a duplicate notice.
+    for (name, json) in [
+        ("reference", REFERENCE),
+        ("minimal", include_str!("../../../hud_format/fixtures/minimal/hud.json")),
+    ] {
+        let compiled = load(json);
+        let store = plx_data::stores::metadata::MetadataStore::default();
+        let ps = plx_media::route::PlaybackSession::IDLE;
+        let model = HudModel { duration_ns: 600_000_000_000, playpos_ns: 90_000_000_000, ..HudModel::default() };
+        let up = Countdown::default();
+        let mut row = HudMotion::new();
+        row.set_section_appear_for_test(Section::Info, 0.5);
+        let frame = Frame {
+            press: Default::default(),
+            entry: EntryId(0),
+            ps: &ps,
+            model: &model,
+            up: &up,
+            slot: ControlSlot::Discs(Controls::NONE),
+            busy: Busy::None,
+            focus: GROUP_SCRUB,
+            btn: 0,
+            tab: 0,
+            open: 0,
+            now: 1_000,
+            transport: true,
+            measure: &FM,
+            meta: store.view(),
+            room_line: Some(line),
+        };
+        let drew = census(|| with_df(|df| assert!(draw(&compiled, &frame, df, &mut row, Painter::root()))));
+        assert_eq!(
+            drew.1.iter().filter(|r| r.text == line).count(),
+            1,
+            "{name}: closing a section must draw the notice exactly once: {:?}",
+            drew.1
         );
     }
 }

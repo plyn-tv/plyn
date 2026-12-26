@@ -436,12 +436,13 @@ where
     let Some(state) = state_for(compiled, base, f) else { return DrawReceipt::default() };
     let layers = Layers::of(compiled, state, base, f, inline, row);
     let compact = state_for(compiled, 0, f);
+    let mut room = RoomLineTrack::default();
     if inline {
         let mut held: Vec<&str> = transport_ids(state).collect();
         for source in inline_sources(compiled, base, f).into_iter().filter(|source| source.key.open != base) {
             let fading = owed(source, &layers, |id| held.contains(&id));
             if !fading.is_empty() {
-                receipt.offer_drawn |= walk(compiled, source, f, df, row, p, &layers, Pick::Bands(&fading));
+                receipt.offer_drawn |= walk(compiled, source, f, df, row, p, &layers, Pick::Bands(&fading), &mut room);
                 held.extend(fading);
             }
         }
@@ -449,11 +450,11 @@ where
         if let Some(compact) = compact {
             let fading = owed(compact, &layers, |id| y_in(state, id).is_some());
             if !fading.is_empty() {
-                receipt.offer_drawn |= walk(compiled, compact, f, df, row, p, &layers, Pick::Bands(&fading));
+                receipt.offer_drawn |= walk(compiled, compact, f, df, row, p, &layers, Pick::Bands(&fading), &mut room);
             }
         }
     }
-    receipt.offer_drawn |= walk(compiled, state, f, df, row, p, &layers, Pick::All);
+    receipt.offer_drawn |= walk(compiled, state, f, df, row, p, &layers, Pick::All, &mut room);
     if !inline {
         let mut walked: Vec<&str> = Vec::new();
         for section in [Section::Chapters, Section::Info] {
@@ -465,11 +466,13 @@ where
                 let only_here = owed(leaving, &layers, |id| {
                     y_in(state, id).is_some() || compact.is_some_and(|c| y_in(c, id).is_some()) || walked.contains(&id)
                 });
-                receipt.offer_drawn |= walk(compiled, leaving, f, df, row, p, &layers, Pick::Leaving(bit, &only_here));
+                receipt.offer_drawn |=
+                    walk(compiled, leaving, f, df, row, p, &layers, Pick::Leaving(bit, &only_here), &mut room);
                 walked.extend(only_here);
             }
         }
     }
+    room.draw_fallback(f, p.alpha(row.preview.motion.chrome_alpha(f.now)));
     receipt
 }
 
@@ -493,7 +496,52 @@ pub fn draw_state<H: Host>(compiled: &Compiled, state: &CompiledState, f: &Frame
 where
     H::Elem: IndexElem,
 {
-    walk(compiled, state, f, df, row, p, &Layers::settled(), Pick::All);
+    let mut room = RoomLineTrack::default();
+    walk(compiled, state, f, df, row, p, &Layers::settled(), Pick::All, &mut room);
+    room.draw_fallback(f, p.alpha(row.preview.motion.chrome_alpha(f.now)));
+}
+
+/// Tracks whether any `walk` in this frame drew `Frame::room_line` in a visible `title.kicker`,
+/// plus the highest anchor rect seen across all walks, so the kickerless fallback draws at most
+/// once per frame after every walk finishes (never twice while a modal section is fading out).
+#[derive(Default)]
+struct RoomLineTrack {
+    drawn: bool,
+    eligible: bool,
+    anchor: Option<(Rect, Painter)>,
+}
+
+impl RoomLineTrack {
+    fn record_anchor(&mut self, rect: Rect, painter: Painter) {
+        if self.anchor.is_none_or(|(best, _)| rect.y < best.y) {
+            self.anchor = Some((rect, painter));
+        }
+    }
+
+    fn draw_fallback(&self, f: &Frame<'_>, pc: Painter) {
+        let Some(line) = f.room_line else { return };
+        if self.drawn || !self.eligible {
+            return;
+        }
+        let classic = TitleLook::default();
+        let (anchor, q) = self.anchor.unwrap_or((
+            Rect::new(classic.x, classic.title_y, plx_ui::consts::SCR_W - 2.0 * classic.x, 0.0),
+            pc,
+        ));
+        let line_h = 34.0;
+        let gap = if anchor.h <= 12.0 { 12.0 } else { 0.0 };
+        let y = (anchor.y - line_h - gap).max(plx_ui::theme::space::MD);
+        let rect = Rect::new(anchor.x, y, anchor.w, line_h);
+        TitleLine {
+            rect,
+            size: classic.kicker_size,
+            bold: true,
+            ink: plx_ui::theme::TEXT_PRIMARY,
+            max_lines: 1,
+            leading: line_h,
+        }
+        .draw(q, line, f.measure);
+    }
 }
 
 /// **Which spans a walk takes.**
@@ -531,6 +579,7 @@ fn walk<H: Host>(
     p: Painter,
     layers: &Layers<'_>,
     pick: Pick<'_>,
+    room: &mut RoomLineTrack,
 ) -> bool where
     H::Elem: IndexElem,
 {
@@ -544,6 +593,9 @@ fn walk<H: Host>(
     // the card has the room; the bar, the knob and both clocks stay. The same alpha restores them.
     let chrome_a = row.preview.motion.chrome_alpha(f.now);
     let chrome = chrome_a > 0.004;
+    if !hides_transport && chrome {
+        room.eligible = true;
+    }
     let pc = p.alpha(chrome_a);
     let walked = p;
     if (!f.transport && !layers.moving) || !chrome {
@@ -553,13 +605,6 @@ fn walk<H: Host>(
     // the kicker's rect, remembered until the title's op arrives: the pair draws as one (one clip, one
     // marquee key, the paused reveal restarting when either line changes)
     let mut bar: Option<(Playbar, Rect)> = None;
-    let mut room_line_drawn = false;
-    let mut notice_anchor: Option<(Rect, Painter)> = None;
-    let mut record_anchor = |rect: Rect, painter: Painter| {
-        if notice_anchor.is_none_or(|(best, _)| rect.y < best.y) {
-            notice_anchor = Some((rect, painter));
-        }
-    };
     let mut run = |span: &Span| {
         if !pick.takes(span) {
             return;
@@ -601,13 +646,13 @@ fn walk<H: Host>(
                 DrawOp::Text { bind, rect, size, bold, ink, alpha, max_lines, leading } => match text_of(bind) {
                     Some(Text::Kicker) => {
                         if let Some(previous) = kicker_rect.take() {
-                            room_line_drawn |= draw_title(f, row, q, Some(previous), None);
+                            room.drawn |= draw_title(f, row, q, Some(previous), None);
                         }
                         kicker_rect = Some(TitleLine::of(f, *rect, *size, bold, ink, *alpha, *max_lines, *leading));
                     }
                     Some(Text::Title) => {
-                        record_anchor(*rect, q);
-                        room_line_drawn |= draw_title(
+                        room.record_anchor(*rect, q);
+                        room.drawn |= draw_title(
                             f,
                             row,
                             q,
@@ -678,7 +723,7 @@ fn walk<H: Host>(
                         end_time_lane: clock_rects.end_time,
                     };
                     draw_playbar_look(q, live, look, f.measure);
-                    record_anchor(*track, q);
+                    room.record_anchor(*track, q);
                     bar = Some((live, *track));
                 }
                 DrawOp::Ground { rect, ink, radius } => sections::ground(q, *rect, *radius, ink, f),
@@ -692,7 +737,7 @@ fn walk<H: Host>(
             }
         }
         if let Some(kicker) = kicker_rect.take() {
-            room_line_drawn |= draw_title(f, row, q, Some(kicker), None);
+            room.drawn |= draw_title(f, row, q, Some(kicker), None);
         }
         if let Some((tabs_right, cy)) = tab_band {
             let shares_standin_band = !span.band.is_empty()
@@ -722,31 +767,6 @@ fn walk<H: Host>(
             if let Some(next) = state.spans[i + 1..].iter().find(|s| s.band == span.band) {
                 run(next);
             }
-        }
-    }
-    // Valid HUD packages such as `minimal` and `hero-center` omit `title.kicker`. When a live notice
-    // or Watch Party room line is active and no visible kicker drew it, fall back to a caption line
-    // anchored directly above the HUD's top title/playbar element so refusals are never silent.
-    if let Some(line) = f.room_line {
-        if !room_line_drawn && !hides_transport && chrome {
-            let classic = TitleLook::default();
-            let (anchor, q) = notice_anchor.unwrap_or((
-                Rect::new(classic.x, classic.title_y, plx_ui::consts::SCR_W - 2.0 * classic.x, 0.0),
-                pc,
-            ));
-            let line_h = 34.0;
-            let gap = if anchor.h <= 12.0 { 12.0 } else { 0.0 };
-            let y = (anchor.y - line_h - gap).max(plx_ui::theme::space::MD);
-            let rect = Rect::new(anchor.x, y, anchor.w, line_h);
-            TitleLine {
-                rect,
-                size: classic.kicker_size,
-                bold: true,
-                ink: plx_ui::theme::TEXT_PRIMARY,
-                max_lines: 1,
-                leading: line_h,
-            }
-            .draw(q, line, f.measure);
         }
     }
     offer_drawn

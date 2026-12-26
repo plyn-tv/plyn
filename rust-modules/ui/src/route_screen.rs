@@ -193,9 +193,9 @@ pub const PICTURE_TOP: f32 = 440.0;
 /// v2, `Sv2-6-Spec`: "48 bold on every Settings page"; the onboarding pages, sign-in, the documents
 /// and Filmography are the same family and take the same title): `--size-display` (48), bold,
 /// tracked `-.02em`, set as the board's CSS box (half-leading plus ascent under its top), standing
-/// on the column's guide with the crumb hanging ABOVE it so a nested page's title is at the root's
-/// y. There is no per-screen title style: a route that wants another title is a design-system
-/// change, made here for every route.
+/// on the column's guide with the crumb hanging ABOVE it on subviews (while [`RouteLayout::root`]
+/// aligns the Settings root's title with that crumb line). There is no per-screen title style: a
+/// route that wants another title is a design-system change, made here for every route.
 pub const TITLE_SIZE: std::os::raw::c_int = theme::size::DISPLAY;
 /// The title's line pitch: **1.05** of its rung, the design system's own number for display type
 /// (`components/panels/RouteScreen.jsx`), NOT [`TextView`]'s derived reading default of `sz * 1.32`,
@@ -1150,7 +1150,7 @@ impl RouteLayout {
 
     /// **The narrative column's vertical flow, stated once**: the title on the column's guide
     /// whether or not a crumb precedes it, the crumb hanging ABOVE the guide ([`CRUMB_RISE`] over
-    /// it, so a nested page's title is at the root's y), and the copy [`theme::space::MD`] under the
+    /// it, aligning with [`Self::root`]'s top guide), and the copy [`theme::space::MD`] under the
     /// title. `title_h` is the title's measured height (the title's own top does not depend on it).
     /// [`Self::draw_narrative`] and [`Self::narrative_copy_frame`] both read these spans.
     fn narrative_flow(self, has_crumb: bool, title_h: f32) -> NarrativeFlow {

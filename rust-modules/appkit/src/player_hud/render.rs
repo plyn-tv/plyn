@@ -674,8 +674,13 @@ fn walk<H: Host>(
         }
         if let Some(kicker) = kicker_rect.take() { draw_title(f, row, q, Some(kicker), None); }
         if let Some((tabs_right, cy)) = tab_band {
-            if !hides_transport && state.key.open == 0 && f.focus == GROUP_ROW && f.slot.marker().is_some() {
-                draw_standin_back_hint(q, tabs_right, cy, state.standin.anchor.right, f.measure);
+            let shares_standin_band = !span.band.is_empty()
+                && state.spans.iter().any(|s| {
+                    s.band == span.band
+                        && state.ops[s.ops.clone()].iter().any(|op| matches!(op, DrawOp::SkipPill { .. } | DrawOp::UpNext { .. }))
+                });
+            if !shares_standin_band && !hides_transport && state.key.open == 0 && f.focus == GROUP_ROW && f.slot.marker().is_some() {
+                draw_standin_back_hint(q, tabs_right, cy, state.standin.anchor.right, state.standin.row, f.measure);
             }
         }
         // right after the bar's band, so the still floats over the title block and the row above it
@@ -709,14 +714,21 @@ fn draw_standin_back_hint(
     tabs_right: f32,
     cy: f32,
     right_edge: f32,
+    offer_rect: Rect,
     measure: &dyn plx_machine::machine::Measure,
 ) {
     let hint = plx_ui::widgets::KeyHint::translated(
         plx_os::i18n::msg::widgets_hint_controls("\u{fffc}"),
         c"BACK",
     );
-    let x = right_edge - hint.width(measure);
+    let width = hint.width(measure);
+    let x = right_edge - width;
     if x < tabs_right + theme::space::MD {
+        return;
+    }
+    let hint_rect = Rect::new(x, cy - plx_ui::widgets::KEYCAP_H * 0.5, width, plx_ui::widgets::KEYCAP_H);
+    let overlap = hint_rect.intersect(offer_rect);
+    if overlap.w > 0.0 && overlap.h > 0.0 {
         return;
     }
     let cap = plx_ui::widgets::CapLook {
@@ -1293,10 +1305,11 @@ mod tests {
     }
 
     /// In every shipped language, `Press [BACK] to dismiss` fits cleanly to the right of both
-    /// `Info` and `Chapters` tabs.
+    /// `Info` and `Chapters` tabs under the real shipped font advances.
     #[test]
     fn standin_back_controls_hint_fits_without_overlapping_tabs_in_every_language() {
         let _serial = plx_base::testlock::serial();
+        let m = &plx_base::fontcov::advances::ShippedMeasure;
         let mut store = plx_data::stores::metadata::MetadataStore::default();
         plx_data::metadata::set_playing_chapters_for_test(
             store.state_mut(),
@@ -1308,16 +1321,22 @@ mod tests {
         let slot = ControlSlot::Skip(prompt_for(marker(MarkerKind::Intro, false)));
         for language in SHIPPED.iter().copied() {
             let _language = language_on_this_thread_for_test(language);
-            let cx = plx_os::i18n::current();
-            let hud = crate::player_hud::loaded::load_classic("0.0.0-test", cx, &FM);
+            let cx_i18n = plx_os::i18n::current();
+            let hud = crate::player_hud::loaded::load_classic("0.0.0-test", cx_i18n, m);
             let mut row = HudMotion::new();
             let frame = Frame {
                 press: Default::default(), entry: EntryId(0), ps: &ps, model: &model, up: &up, slot,
                 busy: Busy::None, focus: GROUP_ROW, btn: 0, tab: 0, open: 0, now: 1_000,
-                transport: true, measure: &FM, meta: store.view(), room_line: None,
+                transport: true, measure: m, meta: store.view(), room_line: None,
             };
+            let cx = plx_machine::machine::Cx {
+                views: (), tick: Tick::default(), measure: m, focus: FocusRead::default(),
+                press: PressRead::default(), owner: InputOwner::Entry(EntryId(0)),
+                modal: Default::default(), page_image: Default::default(), hold_hint: Default::default(),
+            };
+            let df = DrawFrame::<HostFixture>::new(&cx, Painter::root());
             let mut drew = false;
-            let c = census(|| drew = with_df(|df| draw(&hud.compiled, &frame, df, &mut row, Painter::root())));
+            let c = census(|| drew = draw(&hud.compiled, &frame, &df, &mut row, Painter::root()));
             assert!(drew, "{}", language.tag());
             assert!(c.1.iter().any(|r| r.text == plx_os::i18n::msg::widgets_player_chapters()), "{}: Chapters tab must be present", language.tag());
             assert!(c.1.iter().any(|r| r.text == "BACK"), "{}: BACK hint must fit beside Info + Chapters", language.tag());

@@ -2409,11 +2409,15 @@ impl<'a> KeyHint<'a> {
         metrics: CapMetrics,
         measure: &dyn plx_machine::machine::Measure,
     ) -> f32 {
-        self.layout(metrics, measure).width
+        self.layout_with(metrics, measure).width
     }
 
     /// One set of advances for measuring and painting, including the catalog's own spaces.
-    fn layout(&self, metrics: CapMetrics, measure: &dyn plx_machine::machine::Measure) -> KeyHintLayout {
+    fn layout(&self, measure: &dyn plx_machine::machine::Measure) -> KeyHintLayout {
+        self.layout_with(CapMetrics::ALERT, measure)
+    }
+
+    fn layout_with(&self, metrics: CapMetrics, measure: &dyn plx_machine::machine::Measure) -> KeyHintLayout {
         let sz = theme::size::CAPTION;
         let key_x = measure.width(&self.pre, sz, false)
             + if self.pre.is_empty() { 0.0 } else { self.fragment_gap };
@@ -2473,7 +2477,7 @@ impl<'a> KeyHint<'a> {
     ) {
         let sz = theme::size::CAPTION;
         let ty = plx_gfx::text::text_vcenter_y(sz, 0, cy);
-        let layout = self.layout(cap.metrics, measure);
+        let layout = self.layout_with(cap.metrics, measure);
         p.text(self.pre.as_ptr(), x, ty, sz, prose, 0, 0);
         key_cap_with(p, x + layout.key_x, cy, self.key, cap, measure);
         p.text(

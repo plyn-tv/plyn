@@ -2398,17 +2398,26 @@ impl<'a> KeyHint<'a> {
         Self { pre: pre.into(), key: CapFace::Glyph(key), post: post.into(), fragment_gap: 0.0 }
     }
 
-    /// Total width of the assembled line.
+    /// Total width of the assembled line (under [`CapMetrics::ALERT`]).
     pub fn width(&self, measure: &dyn plx_machine::machine::Measure) -> f32 {
-        self.layout(measure).width
+        self.width_with(CapMetrics::ALERT, measure)
+    }
+
+    /// Total width of the assembled line under named [`CapMetrics`].
+    pub fn width_with(
+        &self,
+        metrics: CapMetrics,
+        measure: &dyn plx_machine::machine::Measure,
+    ) -> f32 {
+        self.layout(metrics, measure).width
     }
 
     /// One set of advances for measuring and painting, including the catalog's own spaces.
-    fn layout(&self, measure: &dyn plx_machine::machine::Measure) -> KeyHintLayout {
+    fn layout(&self, metrics: CapMetrics, measure: &dyn plx_machine::machine::Measure) -> KeyHintLayout {
         let sz = theme::size::CAPTION;
         let key_x = measure.width(&self.pre, sz, false)
             + if self.pre.is_empty() { 0.0 } else { self.fragment_gap };
-        let post_x = key_x + key_cap_w(self.key, measure)
+        let post_x = key_x + key_cap_w_with(self.key, metrics, measure)
             + if self.post.is_empty() { 0.0 } else { self.fragment_gap };
         KeyHintLayout { key_x, post_x, width: post_x + measure.width(&self.post, sz, false) }
     }
@@ -2464,7 +2473,7 @@ impl<'a> KeyHint<'a> {
     ) {
         let sz = theme::size::CAPTION;
         let ty = plx_gfx::text::text_vcenter_y(sz, 0, cy);
-        let layout = self.layout(measure);
+        let layout = self.layout(cap.metrics, measure);
         p.text(self.pre.as_ptr(), x, ty, sz, prose, 0, 0);
         key_cap_with(p, x + layout.key_x, cy, self.key, cap, measure);
         p.text(

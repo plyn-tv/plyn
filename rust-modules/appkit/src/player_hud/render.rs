@@ -601,7 +601,7 @@ fn walk<H: Host>(
                 },
                 DrawOp::Control(c) => {
                     draw_control(compiled, f, row, &e, q, state, c);
-                    if c.command == "toggle_section" {
+                    if !c.is_action && c.widget == Widget::Pill && c.command == "toggle_section" {
                         let right = c.rect.x + c.rect.w;
                         tab_band = Some(match tab_band {
                             Some((r, cy)) => (r.max(right), cy),
@@ -1292,24 +1292,34 @@ mod tests {
         assert!(discs.1.iter().all(|r| r.text != "BACK"), "discs: hint must not draw when controls are already shown");
     }
 
-    /// In every shipped language, `Press [BACK] for controls` fits cleanly to the right of the tabs.
+    /// In every shipped language, `Press [BACK] for controls` fits cleanly to the right of both
+    /// `Info` and `Chapters` tabs.
     #[test]
     fn standin_back_controls_hint_fits_without_overlapping_tabs_in_every_language() {
+        let mut store = plx_data::stores::metadata::MetadataStore::default();
+        plx_data::metadata::set_playing_chapters_for_test(
+            store.state_mut(),
+            vec![plx_data::metadata::Chapter { index: 1, start_ms: 0, title: "Opening".into(), thumb: String::new() }],
+        );
+        let ps = plx_media::route::PlaybackSession::IDLE;
+        let model = HudModel { playpos_ns: 90_000_000_000, duration_ns: 600_000_000_000, ..HudModel::default() };
+        let up = Countdown::default();
+        let slot = ControlSlot::Skip(prompt_for(marker(MarkerKind::Intro, false)));
         for language in SHIPPED.iter().copied() {
             let _language = language_on_this_thread_for_test(language);
             let cx = plx_os::i18n::current();
             let hud = crate::player_hud::loaded::load_classic("0.0.0-test", cx, &FM);
-            let (census, drew) = drawn(&hud.compiled, Case {
-                name: "skip-intro",
-                slot: ControlSlot::Skip(prompt_for(marker(MarkerKind::Intro, false))),
-                focus: GROUP_ROW,
-                btn: 0,
-                tab: 0,
-                paused: false,
-                transport: true,
-            });
+            let mut row = HudMotion::new();
+            let frame = Frame {
+                press: Default::default(), entry: EntryId(0), ps: &ps, model: &model, up: &up, slot,
+                busy: Busy::None, focus: GROUP_ROW, btn: 0, tab: 0, open: 0, now: 1_000,
+                transport: true, measure: &FM, meta: store.view(), room_line: None,
+            };
+            let mut drew = false;
+            let c = census(|| drew = with_df(|df| draw(&hud.compiled, &frame, df, &mut row, Painter::root())));
             assert!(drew, "{}", language.tag());
-            assert!(census.1.iter().any(|r| r.text == "BACK"), "{}: BACK hint must fit and draw", language.tag());
+            assert!(c.1.iter().any(|r| r.text == plx_os::i18n::msg::widgets_player_chapters()), "{}: Chapters tab must be present", language.tag());
+            assert!(c.1.iter().any(|r| r.text == "BACK"), "{}: BACK hint must fit beside Info + Chapters", language.tag());
         }
     }
 

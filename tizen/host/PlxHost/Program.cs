@@ -752,18 +752,10 @@ namespace PlxHost
                 + " / OSArchitecture " + RuntimeInformation.OSArchitecture
                 + " / ProcessArchitecture " + RuntimeInformation.ProcessArchitecture
                 + " / IntPtr.Size " + IntPtr.Size);
-            string modelName = null;
-            foreach (string key in new[]
-            {
-                "http://tizen.org/feature/platform.native.api.version",
-                "http://tizen.org/system/platform.name",
-                "http://tizen.org/system/model_name",
-                "http://tizen.org/system/build.string",
-            })
-            {
-                string value = SystemString(key);
-                if (key == "http://tizen.org/system/model_name") modelName = value;
-            }
+            SystemString("http://tizen.org/feature/platform.native.api.version");
+            SystemString("http://tizen.org/system/platform.name");
+            string modelName = SystemString("http://tizen.org/system/model_name");
+            SystemString("http://tizen.org/system/build.string");
             string lib = LibraryPath(res);
             try
             {

@@ -1296,6 +1296,7 @@ mod tests {
     /// `Info` and `Chapters` tabs.
     #[test]
     fn standin_back_controls_hint_fits_without_overlapping_tabs_in_every_language() {
+        let _serial = plx_base::testlock::serial();
         let mut store = plx_data::stores::metadata::MetadataStore::default();
         plx_data::metadata::set_playing_chapters_for_test(
             store.state_mut(),

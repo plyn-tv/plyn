@@ -701,7 +701,7 @@ fn walk<H: Host>(
     offer_drawn
 }
 
-/// The bottom-right `Press [BACK] for controls` hint while a stand-in (Skip Intro, Skip Credits,
+/// The bottom-right `Press [BACK] to dismiss` hint while a stand-in (Skip Intro, Skip Credits,
 /// Up Next) replaces the transport discs and holds focus — the exact condition under which BACK
 /// dismisses the offer and restores the discs.
 fn draw_standin_back_hint(
@@ -1246,7 +1246,7 @@ mod tests {
         }
     }
 
-    /// The bottom-right `Press [BACK] for controls` hint stands on the tabs row whenever a stand-in
+    /// The bottom-right `Press [BACK] to dismiss` hint stands on the tabs row whenever a stand-in
     /// (Skip Intro, Skip Credits, Up Next — manual or automatic) owns focus on the bare transport,
     /// and disappears when the discs are back, focus leaves the row, or a panel hides the transport.
     #[test]
@@ -1272,7 +1272,7 @@ mod tests {
             assert!(drew);
             let back = census.1.iter().find(|r| r.text == "BACK").unwrap_or_else(|| panic!("{name}: BACK cap must draw"));
             assert_eq!(back.ink, theme::TEXT_PRIMARY, "{name}: cap label is TEXT_PRIMARY");
-            let post = census.1.iter().find(|r| r.text == " for controls").unwrap_or_else(|| panic!("{name}: hint prose must draw"));
+            let post = census.1.iter().find(|r| r.text == " to dismiss").unwrap_or_else(|| panic!("{name}: hint prose must draw"));
             assert_eq!(post.ink, theme::TEXT_SECONDARY, "{name}: hint prose is TEXT_SECONDARY");
             assert!((post.at.x + post.at.w - crate::player_hud::classic::CTRL_RIGHT).abs() < 0.5, "{name}: right-aligned to CTRL_RIGHT");
             let cap_ring = census.0.iter().find(|(tag, r)| *tag == 3 && (r.h - plx_ui::widgets::KEYCAP_H).abs() < 0.5)
@@ -1292,7 +1292,7 @@ mod tests {
         assert!(discs.1.iter().all(|r| r.text != "BACK"), "discs: hint must not draw when controls are already shown");
     }
 
-    /// In every shipped language, `Press [BACK] for controls` fits cleanly to the right of both
+    /// In every shipped language, `Press [BACK] to dismiss` fits cleanly to the right of both
     /// `Info` and `Chapters` tabs.
     #[test]
     fn standin_back_controls_hint_fits_without_overlapping_tabs_in_every_language() {

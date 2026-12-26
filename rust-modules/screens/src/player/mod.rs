@@ -775,10 +775,13 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Machine<H> for PlayerScreen 
     /// was a field of the loop's pointer machine whose producer had become unreachable.
     fn step(&mut self, ev: &Self::Ev, cx: &Cx<'_, H>, fx: &mut Effects<'_, H>) -> Handled {
         self.set_presentation(H::screen_inputs(cx).player_presentation.clone());
+        let had_notice = self.route_notice.shown(cx.tick.ms).is_some();
         if self.route_notice.follow(plx_media::route::route_notice(H::session(cx)), cx.tick.ms) {
             self.hud.dismissed = false;
             self.hud.exit_armed = false;
             self.hud.extend(cx.tick.ms, plx_appkit::player_hud::ROUTE_NOTICE_MS);
+            fx.invalidate(plx_machine::present::Provenance::Input);
+        } else if had_notice && self.route_notice.shown(cx.tick.ms).is_none() {
             fx.invalidate(plx_machine::present::Provenance::Input);
         }
         if self.room_line.follow(&H::screen_inputs(cx).watch_party, cx.tick.ms) {
@@ -3991,6 +3994,69 @@ pub(crate) mod step_ladder_tests {
             page.route_notice.shown(after + 100),
             Some(plx_os::i18n::msg::widgets_player_refused_stream_limit())
         );
+
+        // When playback stops or advances to the next queue item on a reused PlayerScreen, the
+        // session clears its notice publication (`None`); the cached notice must clear on the next
+        // tick instead of lingering over the next item's loading screen, without waking a hidden HUD.
+        let idle = plx_media::route::PlaybackSession::IDLE;
+        page.hud.hide(false);
+        let cx_next = cx_at(&idle, after + 200);
+        let mut buf_next = Vec::new();
+        let mut fx_next = Effects::new(&mut buf_next, plx_machine::machine::MachineId::Instance(InstanceId(1)), &mut present);
+        Machine::<TestHost>::step(&mut page, &ScreenEvent::Tick(cx_next.tick), &cx_next, &mut fx_next);
+        assert_eq!(page.route_notice.shown(after + 200), None, "clearing session notice must drop cached warning immediately");
+        assert!(page.hud.dismissed, "clearing a notice must not wake a dismissed HUD");
+    }
+
+    /// **A HUD package that omits `title.kicker` (`minimal`) still draws live refusal notices.**
+    #[test]
+    fn route_refusal_notice_draws_on_kickerless_hud_package() {
+        let _g = plx_base::testlock::serial();
+        let hud = plx_appkit::player_hud::loaded::load(
+            &plx_appkit::hud_format::fixtures::bytes("minimal"),
+            "0.0.0-test",
+            plx_os::i18n::english(),
+            &FixtureMeasure,
+        )
+        .expect("minimal hud loads")
+        .compiled;
+        let mut page = PlayerScreen::new(ENTRY, hud);
+        page.hud.hide(false);
+
+        let mut ps = plx_media::route::PlaybackSession::IDLE;
+        plx_media::route::set_route_notice_for_test(
+            &mut ps,
+            plx_media::route::RouteNoticeKind::SubtitleRefused(plx_media::route::RetranscodeRefusal::Server(
+                plx_media::route::DecisionCodes { general: Some(2000), transcode: Some(4007) },
+            )),
+        );
+        let cx = Cx {
+            views: &ps,
+            tick: Tick { ms: 10_000, dt_us: 16_667 },
+            measure: &FixtureMeasure,
+            focus: Default::default(),
+            press: Default::default(),
+            modal: Default::default(),
+            page_image: Default::default(),
+            hold_hint: Default::default(),
+            owner: InputOwner::Entry(ENTRY),
+        };
+        let mut present = plx_machine::present::Present::new();
+        let mut buf = Vec::new();
+        let mut fx = Effects::new(&mut buf, plx_machine::machine::MachineId::Instance(InstanceId(1)), &mut present);
+        Machine::<TestHost>::step(&mut page, &ScreenEvent::Tick(cx.tick), &cx, &mut fx);
+        assert!(!page.hud.dismissed, "refusal wakes HUD even on minimal package");
+
+        let sources = std::rc::Rc::new(std::cell::RefCell::new(plx_ui::frame::backdrop::Sources::default()));
+        sources.borrow_mut().begin(vec![]);
+        let _walk = plx_ui::frame::backdrop::discover(sources);
+        let mut df = DrawFrame::new(&cx, plx_ui::Painter::root());
+        let drawn: Vec<String> = plx_ui::draw_census::capture_runs(|| Screen::<TestHost>::draw(&mut page, &mut df))
+            .into_iter()
+            .map(|r| r.text)
+            .collect();
+        let want = plx_os::i18n::msg::widgets_player_refused_subtitles();
+        assert!(drawn.iter().any(|t| t == want), "minimal HUD must still display {want:?}: {drawn:?}");
     }
 
     /// **What the bar draws from owes a frame.** The bar shows where the viewer is

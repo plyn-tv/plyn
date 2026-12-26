@@ -234,6 +234,30 @@ fn a_room_line_takes_the_kicker_and_leaves_the_title_where_it_was() {
 }
 
 #[test]
+fn a_room_line_falls_back_cleanly_on_huds_without_a_kicker() {
+    let _serial = plx_base::testlock::serial();
+    let _en = language_on_this_thread_for_test(plx_os::i18n::Preference::En);
+    let line = "Your Plex server couldn’t switch subtitles.";
+    for (name, json) in [
+        ("minimal", include_str!("../../../hud_format/fixtures/minimal/hud.json")),
+        ("hero-center", include_str!("../../../hud_format/fixtures/hero-center/hud.json")),
+    ] {
+        let compiled = load(json);
+        let plain = titled_frame(&compiled, 0, false, None);
+        assert!(
+            !plain.1.iter().any(|r| r.text == line),
+            "{name}: notice must not draw when room_line is None"
+        );
+        let noticed = titled_frame(&compiled, 0, false, Some(line));
+        assert!(
+            noticed.1.iter().any(|r| r.text == line),
+            "{name}: notice must still draw when package omits title.kicker: {:?}",
+            noticed.1
+        );
+    }
+}
+
+#[test]
 fn a_facts_text_run_uses_its_declared_type_rung() {
     let _serial = plx_base::testlock::serial();
     let text = REFERENCE.replace(r#""badges": [], "size": "CAPTION""#, r#""badges": [], "size": "BODY""#);

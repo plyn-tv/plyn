@@ -553,6 +553,13 @@ fn walk<H: Host>(
     // the kicker's rect, remembered until the title's op arrives: the pair draws as one (one clip, one
     // marquee key, the paused reveal restarting when either line changes)
     let mut bar: Option<(Playbar, Rect)> = None;
+    let mut room_line_drawn = false;
+    let mut notice_anchor: Option<(Rect, Painter)> = None;
+    let mut record_anchor = |rect: Rect, painter: Painter| {
+        if notice_anchor.is_none_or(|(best, _)| rect.y < best.y) {
+            notice_anchor = Some((rect, painter));
+        }
+    };
     let mut run = |span: &Span| {
         if !pick.takes(span) {
             return;
@@ -592,10 +599,21 @@ fn walk<H: Host>(
                 _ if hides_transport && !is_section_tab(op) => {}
                 DrawOp::Text { bind, rect, size, bold, ink, alpha, max_lines, leading } => match text_of(bind) {
                     Some(Text::Kicker) => {
-                        if let Some(previous) = kicker_rect.take() { draw_title(f, row, q, Some(previous), None); }
+                        if let Some(previous) = kicker_rect.take() {
+                            room_line_drawn |= draw_title(f, row, q, Some(previous), None);
+                        }
                         kicker_rect = Some(TitleLine::of(f, *rect, *size, bold, ink, *alpha, *max_lines, *leading));
                     }
-                    Some(Text::Title) => draw_title(f, row, q, kicker_rect.take(), Some(TitleLine::of(f, *rect, *size, bold, ink, *alpha, *max_lines, *leading))),
+                    Some(Text::Title) => {
+                        record_anchor(*rect, q);
+                        room_line_drawn |= draw_title(
+                            f,
+                            row,
+                            q,
+                            kicker_rect.take(),
+                            Some(TitleLine::of(f, *rect, *size, bold, ink, *alpha, *max_lines, *leading)),
+                        );
+                    }
                     None => sections::text(f, q, *rect, bind, *size, bold, ink, *alpha, *max_lines, *leading),
                 },
                 DrawOp::Control(c) => draw_control(compiled, f, row, &e, q, state, c),
@@ -650,6 +668,7 @@ fn walk<H: Host>(
                         end_time_lane: clock_rects.end_time,
                     };
                     draw_playbar_look(q, live, look, f.measure);
+                    record_anchor(*track, q);
                     bar = Some((live, *track));
                 }
                 DrawOp::Ground { rect, ink, radius } => sections::ground(q, *rect, *radius, ink, f),
@@ -662,7 +681,9 @@ fn walk<H: Host>(
                 DrawOp::Strip { .. } => sections::strip(f, df, row, q, op, moved, compiled),
             }
         }
-        if let Some(kicker) = kicker_rect.take() { draw_title(f, row, q, Some(kicker), None); }
+        if let Some(kicker) = kicker_rect.take() {
+            room_line_drawn |= draw_title(f, row, q, Some(kicker), None);
+        }
         // right after the bar's band, so the still floats over the title block and the row above it
         // and under the tabs below, as classic orders them
         if let Some((live, track)) = bar.take() {
@@ -681,6 +702,31 @@ fn walk<H: Host>(
             if let Some(next) = state.spans[i + 1..].iter().find(|s| s.band == span.band) {
                 run(next);
             }
+        }
+    }
+    // Valid HUD packages such as `minimal` and `hero-center` omit `title.kicker`. When a live notice
+    // or Watch Party room line is active and no visible kicker drew it, fall back to a caption line
+    // anchored directly above the HUD's top title/playbar element so refusals are never silent.
+    if let Some(line) = f.room_line {
+        if !room_line_drawn && !hides_transport && chrome {
+            let classic = TitleLook::default();
+            let (anchor, q) = notice_anchor.unwrap_or((
+                Rect::new(classic.x, classic.title_y, plx_ui::consts::SCR_W - 2.0 * classic.x, 0.0),
+                pc,
+            ));
+            let line_h = 34.0;
+            let gap = if anchor.h <= 12.0 { 12.0 } else { 0.0 };
+            let y = (anchor.y - line_h - gap).max(plx_ui::theme::space::MD);
+            let rect = Rect::new(anchor.x, y, anchor.w, line_h);
+            TitleLine {
+                rect,
+                size: classic.kicker_size,
+                bold: true,
+                ink: plx_ui::theme::TEXT_PRIMARY,
+                max_lines: 1,
+                leading: line_h,
+            }
+            .draw(q, line, f.measure);
         }
     }
     offer_drawn
@@ -736,8 +782,8 @@ impl TitleLine {
 
 /// The title pair, in the cell the compile placed it: the kicker's rect and size, and the main line's. The
 /// main line's right edge is the bound both lines fit before (the `w: fill` cell's, golden-pinned for classic in
-/// `classic-title-right.golden.tsv`).
-fn draw_title(f: &Frame<'_>, row: &mut HudMotion, q: Painter, kicker: Option<TitleLine>, main: Option<TitleLine>) {
+/// `classic-title-right.golden.tsv`). Returns whether `f.room_line` was visibly drawn in the kicker.
+fn draw_title(f: &Frame<'_>, row: &mut HudMotion, q: Painter, kicker: Option<TitleLine>, main: Option<TitleLine>) -> bool {
     let separate = main.is_none_or(|main| main.max_lines > 1 || kicker.is_some_and(|k| k.max_lines > 1 || k.rect.x != main.rect.x || k.rect.w != main.rect.w));
     if separate {
         let words = |ptr: *const std::os::raw::c_char| if ptr.is_null() { String::new() } else { unsafe { std::ffi::CStr::from_ptr(ptr) }.to_string_lossy().into_owned() };
@@ -747,12 +793,13 @@ fn draw_title(f: &Frame<'_>, row: &mut HudMotion, q: Painter, kicker: Option<Tit
             (words(plx_media::route::ctxline_cptr(f.ps)), words(plx_media::route::title_cptr(f.ps)))
         };
         let context = f.room_line.map_or(context, str::to_owned);
+        let drew_room = f.room_line.is_some() && kicker.is_some();
         if let Some(line) = kicker { line.draw(q, &context, f.measure); }
         if let Some(line) = main { line.draw(q, &title, f.measure); }
         row.reset_title();
-        return;
+        return drew_room;
     }
-    let Some(main) = main else { return };
+    let Some(main) = main else { return false };
     let classic = TitleLook::default();
     let look = TitleLook {
         x: main.rect.x,
@@ -769,10 +816,12 @@ fn draw_title(f: &Frame<'_>, row: &mut HudMotion, q: Painter, kicker: Option<Tit
     let right = main.rect.x + main.rect.w;
     let paused = f.model.paused;
     let room_line = f.room_line.and_then(|line| CString::new(line).ok());
+    let mut drew_room = false;
     if let Some(line) = room_line {
         let episode = f.meta.now_playing().filter(|n| n.is_real_episode).and_then(|n| CString::new(n.title.clone()).ok());
         let title = episode.as_ref().map_or(plx_media::route::title_cptr(f.ps), |title| title.as_ptr());
         draw_player_title_at(q, look, Kicker::Context(line.as_ptr()), title, right, f.measure, paused, &row.title_clock);
+        drew_room = look.kicker_visible;
     } else if let Some(n) = f.meta.now_playing().filter(|n| n.is_real_episode) {
         let kicker = CString::new(plx_ui::fmt::episode_kicker(n.season, n.index, &n.ep_title)).unwrap_or_default();
         // an interior-NUL title drew nothing before the title was factored out: it still does
@@ -791,6 +840,7 @@ fn draw_title(f: &Frame<'_>, row: &mut HudMotion, q: Painter, kicker: Option<Tit
             &row.title_clock,
         );
     }
+    drew_room
 }
 
 /// The glyph a disc draws: one of the app's, or a package asset's SVG.

@@ -887,8 +887,16 @@ pub struct RouteNoticeShown {
 impl RouteNoticeShown {
     /// Observe the session's published notice on this tick; returns `true` when a brand-new notice
     /// armed so the player screen wakes the HUD and invalidates.
+    ///
+    /// When the session clears its published notice (e.g. `retire_stopped_playback` or a new
+    /// playback request on a reused `PlayerScreen` during Next/Previous queue navigation), any
+    /// cached notice is cleared immediately so an older item's warning cannot linger over the next
+    /// item's loading screen.
     pub fn follow(&mut self, notice: Option<plx_media::route::RouteNotice>, now: u32) -> bool {
-        let Some(notice) = notice else { return false };
+        let Some(notice) = notice else {
+            self.clear();
+            return false;
+        };
         if notice.serial == self.last_serial {
             return false;
         }

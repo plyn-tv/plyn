@@ -549,6 +549,10 @@ pub struct PlaybackSession {
     /// ([`super::plan::Plan::preselected_sub_note`]). Tracked beside [`Self::cur_memory_note`] so
     /// PR #1870's track-memory write-back and Forced-only rules keep their exact semantics.
     cur_preselected_sub_note: bool,
+    /// `true` when the pending subtitle change was derived from an audio pick (e.g. `ForcedOnly`
+    /// audio follow) rather than an explicit viewer subtitle pick, so a refused audio rebuild
+    /// blames audio instead of subtitles.
+    cur_sub_derived: bool,
     /// Latest one-shot user-visible route notice (live retranscode refusal or pre-selected subtitle
     /// withheld on a copy remux), read by the player screen through `publication()`.
     route_notice: Option<RouteNotice>,
@@ -2189,6 +2193,7 @@ impl PlaybackSession {
         cur_kind: String::new(),
         cur_memory_note: false,
         cur_preselected_sub_note: false,
+        cur_sub_derived: false,
         route_notice: None,
         next_notice_serial: 0,
         write_back: None,
@@ -2321,6 +2326,7 @@ impl PlaybackSession {
             cur_kind,
             cur_memory_note,
             cur_preselected_sub_note,
+            cur_sub_derived,
             route_notice,
             next_notice_serial: _,
             // The parked write is the loop's to send, not a screen's to see.
@@ -2432,6 +2438,7 @@ impl PlaybackSession {
             cur_kind: cur_kind.clone(),
             cur_memory_note: *cur_memory_note,
             cur_preselected_sub_note: *cur_preselected_sub_note,
+            cur_sub_derived: *cur_sub_derived,
             route_notice: *route_notice,
             next_notice_serial: 0,
             write_back: None,
@@ -2895,6 +2902,8 @@ struct AppliedSubtitle {
     memory_note: bool,
     /// Pre-selected Detail subtitle dropped on copy remux (`cur_preselected_sub_note`).
     preselected_sub_note: bool,
+    /// Whether the staged subtitle was derived from an audio pick (`cur_sub_derived`).
+    derived: bool,
     /// The `(audio, subtitle)` a retry asks for, with the mode above (`source_selection`). One value too: the
     /// forced track goes with its audio.
     source: Option<(i64, i64)>,
@@ -2910,6 +2919,7 @@ impl AppliedSubtitle {
             mode: ps.sub_mode,
             memory_note: ps.cur_memory_note,
             preselected_sub_note: ps.cur_preselected_sub_note,
+            derived: ps.cur_sub_derived,
             source: ps.source_selection.map(|source| (source.audio_sid, source.subtitle_sid)),
         }
     }
@@ -2922,6 +2932,7 @@ impl AppliedSubtitle {
         ps.sub_mode = self.mode;
         ps.cur_memory_note = self.memory_note;
         ps.cur_preselected_sub_note = self.preselected_sub_note;
+        ps.cur_sub_derived = self.derived;
         if let (Some(source), Some(pair)) = (ps.source_selection.as_mut(), self.source) {
             (source.audio_sid, source.subtitle_sid) = pair;
         }
@@ -4065,12 +4076,12 @@ fn classify_user_refusal_notice(
         return RouteNoticeKind::EnhancementRefused(refusal);
     }
     let sub_changed = applied.is_some_and(|a| ps.cur_sub_sid != a.subtitle.sid);
-    if sub_changed {
-        return RouteNoticeKind::SubtitleRefused(refusal);
-    }
     let audio_changed = applied.is_some_and(|a| {
         ps.cur_audio.as_ref().map(|t| t.sid) != a.audio.as_ref().map(|t| t.sid)
     });
+    if sub_changed && (!ps.cur_sub_derived || !audio_changed) {
+        return RouteNoticeKind::SubtitleRefused(refusal);
+    }
     if audio_changed {
         return RouteNoticeKind::AudioRefused(refusal);
     }
@@ -13908,6 +13919,7 @@ fn clear_track_selection(s: &mut PlaybackSession) {
     s.cur_sub_ordinal = -1;
     s.side_subs_refused = false;
     s.cur_preselected_sub_note = false;
+    s.cur_sub_derived = false;
     s.route_notice = None;
 }
 
@@ -14829,6 +14841,7 @@ fn apply_plan(ps: &mut PlaybackSession, meta: &mut plx_data::stores::metadata::M
             cur_kind,
             cur_memory_note: plan.memory_note,
             cur_preselected_sub_note: plan.preselected_sub_note,
+            cur_sub_derived: false,
             next_notice_serial: if plan.preselected_sub_note {
                 s.next_notice_serial.saturating_add(1).max(1)
             } else {
@@ -15016,6 +15029,9 @@ fn prepare_original_remux(
     // again this playback. Nothing enhanced was fetched, so re-deciding on the same replacement
     // session replaces its registration; a direct candidate needs no remux at all.
     if enhancement_fallback(decision.as_ref(), audio) == Fallback::Retry {
+        if let Some((mc, reason)) = decision.as_ref().and_then(|mc| refusal(mc).map(|r| (mc, r))) {
+            log_decision_refusal("abr: Original remux decision refused", mc, &reason);
+        }
         note_enhancement_refused(" in Original recovery; fell back", audio);
         if candidate.feeds_part() && !plan.subtitle_burn {
             let _ = c.transcode_stop(&replacement);
@@ -15643,6 +15659,9 @@ pub(super) fn request_retranscode(
     // A live toggle the server refuses (or silently ignores — audio `copy` despite the params)
     // is a rejected action: the current stream is retained and the menu shows what plays.
     if enhancement_fallback(Some(&decision), audio) == Fallback::Retry {
+        if let Some(reason) = refusal(&decision) {
+            log_decision_refusal("retranscode decision refused", &decision, &reason);
+        }
         note_enhancement_refused("; current stream retained", audio);
         retire_own_session(&qsess);
         return Err(RetranscodeRefusal::Enhancement);
@@ -17403,7 +17422,7 @@ pub(super) fn commit_subtitle_selection_routed(
     client_renderable: bool,
 ) -> bool {
     let mode = SubMode::of_stream(stream_id);
-    commit_subtitle_selection_inner(ps, sub_idx, stream_id, client_renderable, mode, true, true)
+    commit_subtitle_selection_inner(ps, sub_idx, stream_id, client_renderable, mode, true, true, false)
 }
 
 /// [`commit_subtitle_selection`] with the direct-play selection PUT optional. `put == false` is for
@@ -17423,10 +17442,12 @@ fn commit_subtitle_selection_inner(
     mode: SubMode,
     put: bool,
     applied: bool,
+    derived: bool,
 ) -> bool {
     // The mode is written with the pick, so the projection published below records both. A viewer's
     // pick ends any owed container-name re-match: the viewer has decided what is on screen.
     ps.sub_mode = mode;
+    ps.cur_sub_derived = derived;
     if let Some(ctx) = ps.track_ctx.as_mut() {
         ctx.rematch = None;
     }

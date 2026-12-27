@@ -1069,6 +1069,13 @@ fn video_menu_with_morph_opener_morphs_flat_and_hands_back_without_glass() {
 
     step(&mut m, Event::Opening);
     assert!(!m.handed_back());
+    assert_eq!(m.morph_opener(), Some(disc));
+    // Live opener tracking updates the morph's target rect (e.g. focus pop / band shift)
+    // without moving the settled `Host::Video` panel placement.
+    let moved_disc = Rect::new(1716.0, 780.0, 72.0, 72.0);
+    m.track_opener(moved_disc);
+    assert_eq!(m.morph_opener(), Some(moved_disc), "track_opener updates Host::Video morph rect");
+    assert_eq!(m.panel_rect(&M), settled_before, "track_opener preserves Host::Video settled placement");
     for _ in 0..30 {
         step(&mut m, Event::Tick { dt: 1.0 / 60.0, measure: &M, focus: Some(Id::Go.key().0) });
     }

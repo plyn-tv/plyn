@@ -854,18 +854,26 @@ impl<P: Copy, Id: PartialEq + Clone, A: Clone> Menu<P, Id, A> {
         c.u32(self.stack.len() as u32);
     }
 
-    /// **Where the control the glass grows out of is drawn NOW**: a [`Host::Grows`] whose control moves while
-    /// the menu is up (the profile chip rides the bar's tuck) starts and ends its morph on the live rect, and
-    /// the panel is laid over it. Call before every draw; inert for a host that does not grow.
+    /// **Where the control the menu grows out of is drawn NOW**: a [`Host::Grows`] whose control moves while
+    /// the menu is up (the profile chip rides the bar's tuck) starts and ends its morph on the live rect and
+    /// re-places its panel over it; a morphing [`Host::Video`] updates its morph opener rect without shifting
+    /// its settled `Host::Video::anchor`. Call before every draw; inert for hosts with no morph.
     pub fn track_opener(&mut self, drawn: Rect) {
         let MenuCore { mount, motion, .. } = &mut self.core;
-        if let Mount::Grows { pill, glass, .. } = mount {
-            // the panel is laid over the pill, so the rect measured for the old one is stale
-            if *pill != drawn {
-                *pill = drawn;
-                motion.forget_natural();
+        match mount {
+            Mount::Grows { pill, glass, .. } => {
+                // the panel is laid over the pill, so the rect measured for the old one is stale
+                if *pill != drawn {
+                    *pill = drawn;
+                    motion.forget_natural();
+                }
+                glass.track_opener(drawn);
             }
-            glass.track_opener(drawn);
+            Mount::Video { morph: Some((opener, pop)), .. } => {
+                *opener = drawn;
+                pop.track_opener(drawn);
+            }
+            _ => {}
         }
     }
 
@@ -905,6 +913,12 @@ impl<P: Copy, Id: PartialEq + Clone, A: Clone> Menu<P, Id, A> {
     #[cfg(test)]
     pub(crate) fn glass_opener(&self) -> Option<Rect> {
         self.core.glass().and_then(Popover::opener)
+    }
+
+    /// The live rect this menu is morphing from (`Host::Grows` or a morphing `Host::Video`).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn morph_opener(&self) -> Option<Rect> {
+        self.core.morph_popover().and_then(Popover::opener)
     }
 
     /// The focus pill handed to [`Popover::morph_focus_and_rows`] on this frame (`None` while a

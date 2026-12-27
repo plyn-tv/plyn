@@ -592,6 +592,11 @@ impl MoreMenuState {
         self.menu.set_video_morph(opener, fill);
     }
 
+    /// Track the live drawn rect of the HUD button this menu morphed from (`Screen::opener_rect`).
+    pub fn track_opener(&mut self, drawn: Rect) {
+        self.menu.track_opener(drawn);
+    }
+
     /// The page showing, `None` at the root.
     #[cfg(any(test, feature = "test-support"))]
     pub fn page(&self) -> Option<MorePage> {

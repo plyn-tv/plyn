@@ -1708,6 +1708,11 @@ impl TrackMenuState {
         self.menu.set_video_morph(opener, fill);
     }
 
+    /// Track the live drawn rect of the HUD button this menu morphed from (`Screen::opener_rect`).
+    pub fn track_opener(&mut self, drawn: Rect) {
+        self.menu.track_opener(drawn);
+    }
+
     /// The highlighted row, for the focus probe (`crate::focusprobe`) — a READ of the cursor the
     /// key ladder moves, and the reason it exists: `app.rs`'s UP/DOWN arm for this panel changes
     /// nothing else, so without this the fingerprint records the panel opening and closing and

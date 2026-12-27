@@ -328,6 +328,9 @@ pub struct Morph {
     lag: f32,
     /// True once a close has begun (`step(false, dt)`); cleared by `step(true, dt)` or `reset`.
     closing: bool,
+    /// Peak row opacity captured at the instant close begins (`open_rows` at close start), so
+    /// cancelling an in-flight open fades monotonically down instead of flashing brighter.
+    close_rows_cap: f32,
     /// Effective travel span `(span_w, span_h)` in px for adaptive opening damping.
     span: (f32, f32),
 }
@@ -340,6 +343,7 @@ impl Morph {
             out: Spring::at(0.0),
             lag: HEIGHT_LAG,
             closing: false,
+            close_rows_cap: 1.0,
             span: (DEFAULT_SPAN, DEFAULT_SPAN),
         }
     }
@@ -362,6 +366,7 @@ impl Morph {
         let still = dt;
         if open {
             self.closing = false;
+            self.close_rows_cap = 1.0;
             self.out.step(0.0, K_OUT, dt);
             self.out.land_if_still(0.0, still);
             let zw = adaptive_zeta(self.span.0);
@@ -383,6 +388,10 @@ impl Morph {
         self.lag = 0.0;
         if !self.closing {
             self.closing = true;
+            // Capture the current open row opacity so cancelling mid-open fades monotonically down
+            // instead of flashing up to 1.0 on the first closing frame.
+            let geom_p = (0.4 * self.w.pos.clamp(0.0, 1.0) + 0.6 * self.h.pos.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+            self.close_rows_cap = smooth(geom_p, ROWS_FROM_AT, ROWS_OPAQUE_AT);
             // Closing has 0% overshoot: never carry outward velocity from an interrupted open.
             self.w.vel = self.w.vel.min(0.0);
             self.h.vel = self.h.vel.min(0.0);
@@ -428,7 +437,7 @@ impl Morph {
         let geom_p = (0.4 * pw + 0.6 * ph).clamp(0.0, 1.0);
         let open_rows = smooth(geom_p, ROWS_FROM_AT, ROWS_OPAQUE_AT);
         let rows = if self.closing {
-            (1.0 - out) * smooth(geom_p, 0.08, 0.24)
+            self.close_rows_cap * (1.0 - out) * smooth(geom_p, 0.08, 0.24)
         } else {
             open_rows
         };
@@ -811,5 +820,34 @@ mod tests {
         assert_eq!(dim(&pop), 0.0);
         let plain = crate::popover::Popover::new();
         assert_eq!(plain.dim(0.30).ramp, None);
+    }
+
+    #[test]
+    fn interrupting_open_with_close_never_flashes_rows_brighter() {
+        let mut m = Morph::new();
+        m.set_span(PILL, LARGE_PANEL);
+        // Partially open so rows are partway through their 0.14..0.72 fade-in.
+        let mut peak_open = 0.0f32;
+        for _ in 0..8 {
+            m.step(true, DT);
+            peak_open = m.frame(Some(PILL), LARGE_PANEL, RAD).content_alpha;
+            if peak_open > 0.15 && peak_open < 0.70 {
+                break;
+            }
+        }
+        assert!(peak_open > 0.10 && peak_open < 0.75, "premise: mid-open rows alpha={peak_open}");
+        // Cancel immediately with close: row opacity must never jump above `peak_open`.
+        let mut prev = peak_open;
+        for step in 1..=30 {
+            m.step(false, DT);
+            let f = m.frame(Some(PILL), LARGE_PANEL, RAD);
+            assert!(
+                f.content_alpha <= prev + 1e-4,
+                "close step {step}: content_alpha flashed upward from {prev} to {}",
+                f.content_alpha,
+            );
+            prev = f.content_alpha;
+        }
+        assert_eq!(prev, 0.0, "cancelled open still fades rows cleanly to zero");
     }
 }

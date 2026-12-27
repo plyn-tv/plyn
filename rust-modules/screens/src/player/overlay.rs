@@ -1271,6 +1271,14 @@ impl<H: crate::registry::PlayerLike + crate::registry::MetadataLike> Screen<H> f
     fn opener(&self) -> Option<(EntryId, Option<FocusKey<u32>>)> {
         self.opener.map(|op| (op.host, Some(FocusKey { entry: op.host, elem: op.elem })))
     }
+    fn opener_rect(&mut self, drawn: Rect) {
+        match &mut self.panel {
+            Panel::Tracks(p) => p.track_opener(drawn),
+            Panel::More(p) => p.track_opener(drawn),
+            Panel::Room(p) => p.track_opener(drawn),
+            Panel::Timing(_) => {}
+        }
+    }
     fn opener_alpha(&self) -> f32 {
         match &self.panel {
             Panel::Tracks(p) => p.menu().opener_alpha(),

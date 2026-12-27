@@ -1673,6 +1673,13 @@ fn player_overlay_with_hud_opener_morphs_and_hands_back() {
     let c = cx();
     page.step(&ScreenEvent::Mount, &c, &mut Effects::new(&mut out, MachineId::Instance(INST), &mut present));
     assert!(!Screen::<TestHost>::handed_back(&page));
+    let moved_op = plx_ui::Rect::new(1716.0, 784.0, 70.0, 70.0);
+    Screen::<TestHost>::opener_rect(&mut page, moved_op);
+    if let Panel::More(more) = page.panel() {
+        assert_eq!(more.menu().morph_opener(), Some(moved_op), "opener_rect updates the live morph rect");
+    } else {
+        panic!("expected More panel");
+    }
     for i in 1..=30u32 {
         let tick = plx_machine::machine::Tick { ms: i * 16, dt_us: 16_667 };
         page.step(&ScreenEvent::Tick(tick), &c, &mut Effects::new(&mut out, MachineId::Instance(INST), &mut present));

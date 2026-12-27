@@ -1040,9 +1040,10 @@ impl Popover {
 /// The live-backdrop layer walk knows which z range the held image replaces. Sources below
 /// that replacement are occluded; a source above it sees the frozen image without invalidating it.
 pub mod host {
-    /// Exclusive borrower of the existing texture. It never allocates another FrameCache.
+    /// Borrow the shared page texture. Only the opening card survives its reuse at the floor.
     #[derive(Default)]
     pub struct TransitionSnapshot {
+        card: Option<plx_gfx::gfx::FrameCache>,
         target: Option<plx_base::surface::PageTarget>,
     }
     static TRANSITION_OWNS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1057,7 +1058,7 @@ pub mod host {
         }
         fn revision(&self) -> u64 { page_epoch() as u64 }
         fn resident_bytes(&self) -> usize {
-            cache(|c| c.resident_bytes())
+            cache(|c| c.resident_bytes()) + self.card.as_ref().map_or(0, |c| c.resident_bytes())
         }
         fn begin(&mut self) -> bool {
             if !self.available() || crate::frame::backdrop::source_walk() { return false; }
@@ -1080,12 +1081,51 @@ pub mod host {
             }
             cache(|c| c.draw_alpha(alpha));
         }
+        fn composite(&mut self, alpha: f32, expansion: Option<crate::containers::transition::Expansion>) {
+            let Some(frame) = expansion else {
+                self.drop_card();
+                return self.draw(alpha, true);
+            };
+            if !frame.incoming && self.card.is_none() {
+                // Inset past the focus rim. Render just this footprint from the existing
+                // page texture, without a framebuffer readback or a second screen walk.
+                let r = frame.origin.inset(3.0);
+                let mut card = plx_gfx::gfx::FrameCache::new();
+                if let Some(target) = card.render_region([r.x as i32, r.y as i32, r.w as i32, r.h as i32]) {
+                    cache(|c| c.draw_alpha(1.0));
+                    card.finish_region(target);
+                    self.card = Some(card);
+                } else {
+                    card.release();
+                }
+            }
+            let Some(card) = &self.card else { return self.draw(alpha, true) };
+            if frame.incoming {
+                let c = crate::theme::CLEAR_RGB;
+                plx_gfx::gfx::frame_clear(c.0, c.1, c.2);
+                if frame.cover < 1.0 {
+                    cache(|c| c.draw_cover(frame.bounds, frame.radius, 1.0));
+                }
+            } else {
+                self.draw(alpha, true);
+            }
+            if frame.cover > 0.0 {
+                card.draw_cover(frame.bounds, frame.radius, frame.cover);
+            }
+        }
         fn release(&mut self) {
+            self.drop_card();
             self.target = None;
             if TRANSITION_OWNS.swap(false, Relaxed) { invalidate(); }
         }
     }
 
+
+    impl TransitionSnapshot {
+        fn drop_card(&mut self) {
+            if let Some(mut card) = self.card.take() { card.release(); }
+        }
+    }
 
     use std::sync::atomic::Ordering::Relaxed;
 

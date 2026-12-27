@@ -6349,9 +6349,26 @@ pub(crate) fn open_detail(
         ..Default::default()
     };
     rig.seed_detail(sid, rk, spot);
-    match ret {
-        Some(ret) => nav_push_with_return(d, arg, ret),
-        None => nav_push(d, arg),
+    let ret = ret.unwrap_or_else(|| d.return_state());
+    let card = d.nav.top_page().and_then(|page| {
+        if d.nav.input_owner() != Some(InputOwner::Entry(page.id)) || ret.focus != d.focus() {
+            return None;
+        }
+        let cx = d.page_cx(Tick::default(), page.id, rig.views(), &rig.retained.measure);
+        let card = page.inst.as_ref()?.screen.focused_card(&cx, ret.focus, Some(At::Drawn))?;
+        // A deep link can push Detail while an unrelated poster has focus.
+        let item = card.item.downcast_ref::<plx_data::pms::PmsMovie>().or_else(|| {
+            match card.item.downcast_ref::<plx_data::search::Item>()? {
+                plx_data::search::Item::Media(item) => Some(item),
+                _ => None,
+            }
+        })?;
+        card.rect.filter(|_| item.sid == sid && (item.rk == rk || (season.is_some() && item.show_rk == rk)))
+    });
+    if let Some(rect) = card {
+        d.push_from_card(arg, ret, rect);
+    } else {
+        nav_push_with_return(d, arg, ret);
     }
 }
 

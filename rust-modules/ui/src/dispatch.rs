@@ -876,6 +876,7 @@ struct Presentation<H: Host> {
 }
 
 struct ParkedNav<H: Host> {
+    card: Option<super::Rect>,
     item: Stamped<H>,
     ret: ReturnState<H::Elem, H::Memory>,
     /// Capture `Navigation::next_style` when a `Present` is parked so two surfaces queued in the
@@ -1180,6 +1181,7 @@ where
         // entry that held input then (`ret.captured`); the owner now is not a stand-in for it.
         let present_style = matches!(&op, NavOp::Present(_)).then_some(self.nav.next_style);
         self.parked.push(ParkedNav {
+            card: None,
             item: Stamped {
                 from,
                 fx: Fx::Nav(op),
@@ -1189,11 +1191,20 @@ where
         });
     }
 
+    /// Keep the opener with this particular push until NAV COMMIT.
+    pub fn push_from_card(&mut self, arg: H::Arg, ret: ReturnState<H::Elem, H::Memory>, card: super::Rect) {
+        self.parked.push(ParkedNav {
+            item: Stamped { from: MachineId::Nav, fx: Fx::Nav(NavOp::Push(arg)) },
+            ret, present_style: None, card: Some(card),
+        });
+    }
+
     fn park(&mut self, item: Stamped<H>) {
         // The capturing owner travels with the op, stamped on the `ret` itself: where the `ret` lands is
         // decided at commit, by `ret.captured`.
         let present_style = matches!(&item.fx, Fx::Nav(NavOp::Present(_))).then_some(self.nav.next_style);
         self.parked.push(ParkedNav {
+            card: None,
             item,
             ret: self.return_state(),
             present_style,
@@ -2673,7 +2684,7 @@ where
                         page_image.bind_instance(inst.id);
                         let alpha = if paint == PagePaint::ReplacementCapture { 1.0 }
                             else { nav.tabs.stack.transition.page_alpha() };
-                        backdrop::draw_span("page.image", || page_snapshot.draw(alpha, true));
+                        backdrop::draw_span("page.image", || page_snapshot.composite(alpha, nav.tabs.stack.transition.expansion()));
                     } else if let Some(alpha) = paint.frozen_alpha() {
                         if !source_pass { *page_image_alpha = Some(alpha); }
                         // The image stands in for a page nothing draws this frame: it carries the
@@ -2683,7 +2694,13 @@ where
                         }
                         let _image_layer = backdrop::layer(Z(Z::CHROME.0 - 1), false);
                         let source_alpha = if source_pass { 1.0 } else { alpha };
-                        backdrop::draw_span("page.image", || page_snapshot.draw(source_alpha, !visible_live));
+                        backdrop::draw_span("page.image", || {
+                            if source_pass || visible_live {
+                                page_snapshot.draw(source_alpha, !visible_live);
+                            } else {
+                                page_snapshot.composite(alpha, nav.tabs.stack.transition.expansion());
+                            }
+                        });
                     }
                     set.pages += 1;
                     set.bytes += inst.screen.render_report().bytes;
@@ -3764,6 +3781,9 @@ where
                         self.nav.next_style = style;
                     }
                     life.extend(self.nav.request(op, p.ret));
+                    if let Some(card) = p.card {
+                        self.nav.tabs.stack.transition.expand_from(card);
+                    }
                 }
                 Fx::Mount(eid) => life.push(Life::Mount(eid)),
                 Fx::Unmount(eid) => life.push(Life::Unmount(eid)),

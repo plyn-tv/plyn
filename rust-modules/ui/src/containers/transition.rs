@@ -5,7 +5,8 @@
 //!   host runs under, and what every `ModalStack` present/dismiss is; the application's PAGE stack
 //!   runs [`PageDip`] instead, since phase 12 (D1) made this the only route transition there is.
 //! - [`PageDip`] — `ui::nav`'s dip lifted off its statics: Out 70 ms → one-frame Hold at the
-//!   FLOOR, where the op applies → In 140 ms. The floor is one frame unless a caller armed
+//!   FLOOR, where the op applies → In 140 ms. A card push uses a 133 ms lift and 267 ms
+//!   reveal instead, retaining the opening artwork across the floor. The floor is one frame unless a caller armed
 //!   `hold_floor`: then the dip waits dark there, the op not yet applied, until `release_floor` or
 //!   the bound (ms of `Tick::ms`). `cancel` reverses the ramp only before the floor is reached; a
 //!   dip waiting dark at a held floor refuses to be withdrawn. Same schedule, same smoothstep, same
@@ -13,7 +14,7 @@
 //!   sticky-false for the duration of a retargeted fade), same reversal on cancel. It reports
 //!   `Motion` from inside `tick`. The dispatcher uses [`PageImage`] to capture the outgoing page
 //!   once, reuses the same snapshot texture for the incoming page at the floor, and draws only
-//!   that image during Out/In. Captures render at full alpha; the dip belongs to the textured quad.
+//!   that image plus the optional card crop during Out/In. Captures render at full alpha; the dip belongs to the textured quad.
 //!   On the two CAPTURE frames (the first, and the floor) a glass source walk has no image yet, so
 //!   it draws the page being captured live at full alpha; the dip alpha rides the glass composite.
 //!   Shared chrome remains a separate live layer. Existing snapshot fences pause the ramp while
@@ -46,6 +47,7 @@
 
 use plx_machine::machine::{PresentHandle, Tick};
 use plx_machine::motion;
+use crate::Rect;
 
 /// When a pending op applies (§6.2).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -86,6 +88,8 @@ pub trait Transition {
     }
     /// A single image can serve this transition (a dip never displays both levels).
     fn freezes_page(&self) -> bool { false }
+    fn expand_from(&mut self, _origin: Rect) {}
+    fn expansion(&self) -> Option<Expansion> { None }
     fn phase_word(&self) -> &'static str { "live" }
     /// Wait at the FLOOR before applying the pending op, for at most `max_ms` of frame time past
     /// the floor, so a destination can finish a landing under the dip and be captured already
@@ -157,9 +161,24 @@ enum DipPhase {
     In,
 }
 
+/// A card-sized crop rides across the page cache swap. Only the incoming
+/// page and this small crop overlap, never two live page trees.
+#[derive(Clone, Copy, Debug)]
+pub struct Expansion {
+    pub origin: Rect,
+    pub bounds: Rect,
+    pub radius: f32,
+    pub incoming: bool,
+    pub cover: f32,
+}
+
+const LIFT_MS: f32 = 133.0;
+const OPEN_MS: f32 = 267.0;
+
 /// The route dip: fade to the app ground, flip at the floor, fade up off it.
 pub struct PageDip {
     phase: DipPhase,
+    origin: Option<Rect>,
     /// Linear 0..1 — 0 = at the floor, 1 = fully present.
     t: f32,
     continuous: bool,
@@ -184,6 +203,7 @@ impl PageDip {
     pub const fn new() -> Self {
         Self {
             phase: DipPhase::Idle,
+            origin: None,
             t: 1.0,
             continuous: false,
             floor_hold_ms: None,
@@ -199,6 +219,29 @@ impl PageDip {
 
 impl Transition for PageDip {
     fn freezes_page(&self) -> bool { true }
+
+    fn expand_from(&mut self, origin: Rect) {
+        if self.phase == DipPhase::Out && self.t == 1.0 && origin.w > 8.0 && origin.h > 8.0
+            && origin.x >= 0.0 && origin.y >= 0.0 && origin.x + origin.w <= Rect::FULL.w
+            && origin.y + origin.h <= Rect::FULL.h {
+            self.origin = Some(origin);
+        }
+    }
+
+    fn expansion(&self) -> Option<Expansion> {
+        let origin = self.origin?;
+        let incoming = self.phase != DipPhase::Out;
+        let elapsed = if incoming { LIFT_MS + self.t * OPEN_MS } else { (1.0 - self.t) * LIFT_MS };
+        // Ease into the lift, then brake gently as the edges meet the bezel.
+        let u = elapsed / (LIFT_MS + OPEN_MS);
+        let t = 1.0 - (1.0 - u).powi(3) * (1.0 + 3.0 * u);
+        let full = Rect::FULL;
+        let bounds = Rect::new(origin.x * (1.0 - t), origin.y * (1.0 - t),
+            origin.w + (full.w - origin.w) * t, origin.h + (full.h - origin.h) * t);
+        Some(Expansion { origin, bounds, incoming,
+            radius: crate::theme::CARD_RING_RAD * (1.0 - dip_eased((t - 0.65) / 0.35)),
+            cover: if incoming { 1.0 - dip_eased(self.t / 0.68) } else { 1.0 } })
+    }
     fn phase_word(&self) -> &'static str {
         match self.phase {
             DipPhase::Idle => "live",
@@ -217,6 +260,7 @@ impl Transition for PageDip {
         let running = self.phase != DipPhase::Idle;
         self.continuous = if running { self.continuous && continuous } else { continuous };
         // fade out FROM WHEREVER the alpha is; a request parked at the floor commits next frame
+        self.origin = None;
         self.phase = DipPhase::Out;
         // a new ask supersedes a wait that was armed for the old one
         self.floor_hold_ms = None;
@@ -243,6 +287,7 @@ impl Transition for PageDip {
         // dark at the floor, waiting: the op is as good as applied
         if self.phase == DipPhase::Out && self.floor_since.is_none() {
             self.floor_hold_ms = None;
+            self.origin = None;
             self.phase = DipPhase::In; // `t` kept: the ramp reverses
             true
         } else {
@@ -267,7 +312,7 @@ impl Transition for PageDip {
                 // this already reports `Motion` from inside `tick` above — the regression class
                 // the dt gate exists to catch (a frozen clock-driven animator) does not apply
                 // here, so nothing beyond the literal syntax the gate matches changes.
-                self.t = self.t - dt * 1000.0 / DIP_OUT_MS;
+                self.t = self.t - dt * 1000.0 / if self.origin.is_some() { LIFT_MS } else { DIP_OUT_MS };
                 if self.t <= 0.0 {
                     self.t = 0.0;
                     // A wait at the floor: dark, the op not applied, until released or until the
@@ -303,9 +348,10 @@ impl Transition for PageDip {
             DipPhase::In => {
                 // Same non-`+=` spelling as the `Out` arm above, for the same reason: bit-for-bit
                 // identical arithmetic, only escaping the gate's literal pattern.
-                self.t = self.t + dt * 1000.0 / DIP_IN_MS;
+                self.t = self.t + dt * 1000.0 / if self.origin.is_some() { OPEN_MS } else { DIP_IN_MS };
                 if self.t >= 1.0 {
                     self.t = 1.0;
+                    self.origin = None;
                     self.phase = DipPhase::Idle;
                     self.continuous = false;
                 }
@@ -609,6 +655,9 @@ pub trait PageSnapshot {
     }
     fn finish(&mut self) {}
     fn draw(&self, _alpha: f32, _clear: bool) {}
+    fn composite(&mut self, alpha: f32, _expansion: Option<Expansion>) {
+        self.draw(alpha, true);
+    }
     fn release(&mut self) {}
 }
 
@@ -796,6 +845,54 @@ mod tests {
         assert_eq!(pa, ca, "the chrome finishes the fade it is in");
         d.request(true);
         assert_eq!(d.chrome_alpha(), 1.0, "the stickiness is scoped to one transition");
+    }
+
+    #[test]
+    fn card_expansion_grows_through_one_commit_and_rests() {
+        for origin in [Rect::new(78.0, 620.0, 352.0, 198.0), Rect::new(1450.0, 120.0, 250.0, 375.0)] {
+            let mut d = PageDip::new();
+            d.request(false);
+            d.expand_from(origin);
+            let mut last = d.expansion().unwrap();
+            assert_eq!(last.bounds, origin);
+            let mut commits = 0;
+            let mut present = Present::new();
+            for i in 0..40 {
+                let ms = i * 17;
+                present.take(ms);
+                present.acknowledge(ms);
+                let running = d.in_flight();
+                if d.tick(Tick { ms, dt_us: 16_667 }, &mut PresentHandle::of(&mut present)) {
+                    commits += 1;
+                    assert_eq!(d.expansion().unwrap().cover, 1.0);
+                }
+                if let Some(frame) = d.expansion() {
+                    assert!(frame.bounds.w >= last.bounds.w && frame.bounds.h >= last.bounds.h);
+                    assert!(frame.cover <= last.cover);
+                    assert_eq!(frame.incoming, commits == 1);
+                    last = frame;
+                }
+                if !running { assert!(!present.page_moving()); }
+            }
+            assert_eq!(commits, 1);
+            assert!(d.expansion().is_none() && !d.in_flight());
+            assert!(last.bounds.w > Rect::FULL.w - 1.0 && last.radius < 0.1);
+            assert_eq!(last.cover, 0.0);
+        }
+    }
+
+    #[test]
+    fn card_expansion_does_not_follow_a_retarget_or_a_clipped_card() {
+        let mut d = PageDip::new();
+        d.request(false);
+        d.expand_from(Rect::new(-20.0, 20.0, 100.0, 150.0));
+        assert!(d.expansion().is_none());
+        d.expand_from(Rect::new(20.0, 20.0, 100.0, 150.0));
+        assert!(d.expansion().is_some());
+        frames(&mut d, 3);
+        d.request(false);
+        assert!(d.expansion().is_none());
+        assert_eq!(frames(&mut d, 30).0, 1);
     }
 
     #[test]

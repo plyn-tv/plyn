@@ -2311,6 +2311,42 @@ fn live_4k_planned_conversion_refusal_lowers_to_1080p_on_feed_refusal_video() {
     ));
     assert_eq!(dispatch_live_refusal_conversion_with(&mut ps_fhd, true), RecoveryDispatch::Refused);
     drop(rx_fhd);
+    drop(_g2);
+
+    // An undescribed planned live conversion (`(0, 0)`, which declared 4K60) must also drop to
+    // 1080p under `FEED_REFUSAL_VIDEO` on a numbered pipeline refusal.
+    let mut ps_unk = PlaybackSession::IDLE;
+    let _g3 = fresh_registry(&mut ps_unk);
+    restore_quality(Quality::Auto);
+    let unk_hevc = r#"{"MediaContainer":{"Metadata":[{"Media":[{"videoCodec":"hevc","audioCodec":"aac","Part":[{"key":"/livetv/sessions/9b9fe727-0000-46db-b94c-ef512e3e61d2/cid-live/index.m3u8?offset=-1.000000","decision":"directplay"}]}]}]}}"#.to_owned();
+    let (port_unk, rx_unk) = live_pms_custom(false, unk_hevc, Some(LIVE_TRANSCODED));
+    let sid_unk = plx_plex::plex::register_for_test("route-live-unk-lower", "127.0.0.1", port_unk, "tok-live", "cid-live");
+    let mut meta_unk = plx_data::stores::metadata::MetadataStore::default();
+    assert!(request_live(&mut ps_unk, &mut meta_unk, plx_os::devcaps::caps(), sid_unk, "7",
+        "C101.242.ersatztv.org", "Undescribed HEVC Channel"));
+    assert!(wait_resolve_workers_for_test(Duration::from_secs(10)));
+    let plan_unk = pump_play(&mut ps_unk, &mut meta_unk).expect("the tune lands");
+    settle_plan_start_in_unit_test(&mut ps_unk, plan_unk.route_start);
+    assert!(ps_unk.backend_planned_feed_allowed());
+    assert!(ps_unk.backend_offer_admitted(
+        plx_playback_contract::BackendKind::Feed,
+        crate::route::backend_policy::OfferId::FEED_PMS_HLS,
+    ));
+    assert_eq!(sink_max_raster(&ps_unk), (0, 0));
+    assert!(matches!(dispatch_live_refusal_conversion_with(&mut ps_unk, true), RecoveryDispatch::Flying { .. }));
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let landing_unk = loop {
+        if let Some(landing) = take_ready_recovery_flight(&mut ps_unk) {
+            break landing;
+        }
+        assert!(std::time::Instant::now() < deadline, "the undescribed 1080p recovery never landed");
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    assert!(matches!(landing_unk.verdict, RecoveryVerdict::Install));
+    assert_eq!(ps_unk.planned_feed_offer(), Some(crate::route::backend_policy::OfferId::FEED_REFUSAL_VIDEO));
+    assert!(ps_unk.backend_planned_feed_allowed());
+    assert_eq!(sink_max_raster(&ps_unk), (1920, 1080));
+    drop(rx_unk);
 }
 
 /// **A 4K H.264 Live TV direct play refused by the pipeline (`num=601`) converts directly under
@@ -2351,6 +2387,8 @@ fn live_4k_direct_play_refusal_converts_at_1080p_ceiling() {
     assert_eq!(sink_max_raster(&ps), (1920, 1080));
     assert!(hls_abr_control(&ps).is_none());
     let reqs: Vec<String> = std::iter::from_fn(|| rx.recv_timeout(Duration::from_millis(500)).ok()).collect();
+    assert!(!reqs.iter().any(|r| r.starts_with("GET /video/:/transcode/universal/stop?")),
+        "a live direct play has no physical transcoder to stop: {reqs:?}");
     assert!(reqs.iter().any(|r| {
         r.starts_with("GET /video/:/transcode/universal/decision?")
             && query_param(r, "directPlay") == Some("0")

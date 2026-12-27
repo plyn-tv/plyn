@@ -1423,6 +1423,14 @@ mod backend_offer_session_tests {
             CandidatePurpose::NewCandidate));
         assert!(!session.backend_planned_feed_allowed(),
             "a new URL or later refusal cannot replenish the spent audio conversion");
+
+        // A VOD FixedHls fallback (e.g. StartAutoHls after an admitted FEED_REFUSAL_AUDIO reload
+        // fails) must still classify as FEED_PMS_HLS rather than the already-spent refusal recipe.
+        session.cur_contract.delivery = plx_plex::plex::TranscodeDelivery::FixedHls { seconds_per_segment: 2 };
+        assert_eq!(session.installed_feed_recipe(), OfferId::FEED_PMS_HLS);
+        assert!(session.qualify_installed_feed_offer(CandidatePurpose::NewCandidate));
+        assert!(session.backend_planned_feed_allowed(),
+            "VOD Auto HLS fallback after FEED_REFUSAL_AUDIO must pass the Feed start door");
     }
 
     #[test]
@@ -1858,14 +1866,18 @@ impl PlaybackSession {
             } else {
                 super::backend_policy::OfferId::FEED_ORIGINAL
             }
+        } else if is_live(self)
+            && self.planned_feed_offer == Some(super::backend_policy::OfferId::FEED_REFUSAL_VIDEO)
+        {
+            super::backend_policy::OfferId::FEED_REFUSAL_VIDEO
+        } else if matches!(self.cur_contract.delivery,
+            plx_plex::plex::TranscodeDelivery::FixedHls { .. }) {
+            super::backend_policy::OfferId::FEED_PMS_HLS
         } else if matches!(self.planned_feed_offer, Some(
             super::backend_policy::OfferId::FEED_REFUSAL_AUDIO
             | super::backend_policy::OfferId::FEED_REFUSAL_VIDEO
             | super::backend_policy::OfferId::FEED_REFUSAL_BOTH)) {
             self.planned_feed_offer.expect("checked recovery recipe")
-        } else if matches!(self.cur_contract.delivery,
-            plx_plex::plex::TranscodeDelivery::FixedHls { .. }) {
-            super::backend_policy::OfferId::FEED_PMS_HLS
         } else if self.cur_contract.remux {
             if self.planned_feed_offer == Some(
                 super::backend_policy::OfferId::FEED_ORIGINAL_TRIAL_REMUX) {
@@ -6263,17 +6275,19 @@ pub fn dispatch_live_refusal_conversion_with(
     }
     let (floor_w, floor_h) = plx_os::devcaps::VIDEO_REFUSAL_FLOOR;
     let (cur_w, cur_h) = sink_max_raster(ps);
-    let above_fhd = u32::from(cur_w) > floor_w || u32::from(cur_h) > floor_h;
+    // Match `sink_envelope`'s `!fits_fhd` rule: unknown raster (0 on an axis) also declared 4K60.
+    let exceeds_fhd =
+        cur_w == 0 || cur_h == 0 || u32::from(cur_w) > floor_w || u32::from(cur_h) > floor_h;
     let may_qualify = |offer| {
         ps.backend_policy
             .as_ref()
             .is_none_or(|policy| policy.may_qualify(plx_playback_contract::BackendKind::Feed, offer))
     };
     let (offer, ceiling) = if may_qualify(LIVE_CONVERSION_RECIPE) {
-        let ceiling = (lower_video && above_fhd).then(|| crate::abr::Rung::P1080High.ceiling());
+        let ceiling = (lower_video && exceeds_fhd).then(|| crate::abr::Rung::P1080High.ceiling());
         (LIVE_CONVERSION_RECIPE, ceiling)
     } else if lower_video
-        && above_fhd
+        && exceeds_fhd
         && may_qualify(super::backend_policy::OfferId::FEED_REFUSAL_VIDEO)
     {
         (
@@ -15070,6 +15084,10 @@ pub(super) struct RetranscodeClaimInputs {
     /// ([`dispatch_live_refusal_conversion`]): the source is the session the tune is recording, there
     /// is no Part to select, and the session is the server's to stop — never this encode's.
     live: Option<plx_plex::plex::livetv::LiveSession>,
+    /// Whether the replaced Live TV route already opened a physical universal transcoder
+    /// (`!ps.tsession.is_empty()`), so `request_retranscode` stops it physically before re-asking
+    /// `/decision` on the same session id without issuing a spurious stop on live direct play.
+    live_transcoding: bool,
 }
 
 /// What one accepted `/decision` attempt produced: the session the worker started and committed
@@ -15251,7 +15269,7 @@ pub(super) fn request_retranscode(
     );
     if let Some(live) = &inputs.live {
         sp.source = plx_plex::plex::TranscodeSource::Live(&live.key);
-        if !inputs.expected.encoder().is_empty() {
+        if inputs.live_transcoding {
             // A planned live conversion already opened a physical transcoder under `qsess` (e.g. a
             // 4K H.264 live transcode refused with `num=601`). Stop that physical encoder before
             // re-asking `/decision` on the same session id so PMS starts a fresh encoder under the
@@ -15451,6 +15469,7 @@ fn prepare_retranscode_inputs(
         rk,
         media_index: cur_media_index(ps),
         live,
+        live_transcoding: !ps.tsession.is_empty(),
     })
 }
 

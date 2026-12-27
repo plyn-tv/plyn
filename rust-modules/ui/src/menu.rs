@@ -607,7 +607,10 @@ impl MenuCore {
                 if let Some(ground) = ground {
                     glass.panel(m, shown, RADIUS, f.underlay, ground);
                 }
-                glass.morph_rows(m, shown, RADIUS, |m| self.motion.draw_rows(m, natural, table, f.measure));
+                let target_pill = table.focus_pill(natural);
+                glass.morph_focus_and_rows(m, shown, RADIUS, target_pill, |m, pill_y| {
+                    self.motion.draw_rows_with_pill_override(m, natural, table, pill_y, f.measure)
+                });
             }
             mount => {
                 // beside a card the glass fades in where it stands; every other card rises into place, from the
@@ -1045,6 +1048,7 @@ impl<P: Copy, Id: PartialEq + Clone, A: Clone> Menu<P, Id, A> {
         let natural = self.panel_rect(measure);
         self.core.motion.step(dt, natural);
         if let Some(glass) = self.core.glass_mut() {
+            glass.set_morph_panel(natural);
             glass.update(dt);
         }
         if let Some(i) = focus.and_then(|key| self.form.index_of_key(crate::form::RowKey(key))) {

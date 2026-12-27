@@ -615,6 +615,15 @@ impl Popover {
     pub fn track_opener(&mut self, drawn: Rect) {
         self.from = Some(drawn);
     }
+    /// Inform the morph of the panel's target rect so its adaptive damping scales down relative
+    /// overshoot on larger menus while keeping smaller menus lively.
+    pub fn set_morph_panel(&mut self, panel: Rect) {
+        if self.style == OpenStyle::Morph {
+            if let Some(from) = self.from {
+                self.morph.set_span(from, panel);
+            }
+        }
+    }
     /// (re)open: restart the fade+slide from 0.
     pub fn open(&mut self) {
         self.from = None;
@@ -853,9 +862,9 @@ impl Popover {
     ///   the arc crosses is cut by the arc, as on iOS 26, and not by a straight edge. The scope nests
     ///   with a table's own rect clip: the table narrows the scissor and keeps the arc. Settled, no
     ///   scope is open and the rows are not cut at all (they are laid out inside the panel's corners);
-    /// - they are **scaled about the panel anchor** ([`popover_morph::rows_anchor`](crate::popover_morph::rows_anchor))
-    ///   by the rows' lens spring ([`popover_morph::K_LENS`](crate::popover_morph::K_LENS)), which
-    ///   overshoots to ~1.12 (the shrinking slab's height ratio on a close);
+    /// - they are **scaled uniformly about the panel anchor** ([`popover_morph::rows_anchor`](crate::popover_morph::rows_anchor))
+    ///   from [`popover_morph::CONTENT_SCALE_FROM`](crate::popover_morph::CONTENT_SCALE_FROM) (0.94) to 1.0,
+    ///   decoupled from the container's aspect ratio on both open and close;
     /// - they are drawn at [`Frame::content_alpha`](crate::popover_morph::Frame::content_alpha), which
     ///   is 0 until the glass has begun to widen (the third glass frame) and never above the glass's
     ///   own alpha, so a row is never the surface's only content. A frame on which they are invisible
@@ -866,19 +875,63 @@ impl Popover {
     /// same arguments as [`panel`](Self::panel). Anything but an unsettled morph (the fade+slide,
     /// or a morph at rest) draws through `p` as it always did.
     pub fn morph_rows(&self, p: Painter, panel: Rect, rad: f32, draw: impl FnOnce(Painter)) {
+        self.morph_focus_and_rows(p, panel, rad, None, |p, _| draw(p));
+    }
+
+    /// [`Self::morph_rows`] with continuous white focus-pill bridging: when the opener has a flat
+    /// focused fill (`opener_fill`) and the table exposes a focused selection pill (`target_pill`),
+    /// the white pill is drawn at full opacity inside the glass clip, morphing continuously from
+    /// the opener button's rect and radius into the selected row's highlight pill and back, while
+    /// passing its unzoomed vertical band to `draw` so row ink stays dark over the gliding pill.
+    pub fn morph_focus_and_rows(
+        &self,
+        p: Painter,
+        panel: Rect,
+        rad: f32,
+        target_pill: Option<crate::table::FocusPill>,
+        draw: impl FnOnce(Painter, Option<crate::table::MorphPill>),
+    ) {
         if self.style != OpenStyle::Morph || self.morph.settled() {
-            return draw(p);
+            return draw(p, None);
         }
         let f = self.morph.frame(self.from, panel, rad);
-        if f.content_alpha <= 0.0 && !p.records() {
+        let has_bridge = !p.records() && f.ground_alpha > 0.0 && self.from.is_some() && self.opener_fill.is_some() && target_pill.is_some();
+        if !has_bridge && f.content_alpha <= 0.0 && !p.records() {
             return;
         }
-        let p = p.alpha(f.content_alpha);
         // opened on the UN-zoomed painter, in the glass's own screen px; the zoomed painter below maps
         // its own vertices into the same px, so the lens stays where the glass is
         let _clip = crate::screen::ClipScope::open_rounded_in(p, f.rect, f.radius);
         let zoom = crate::popover_morph::rows_zoom(self.from, panel, f.rows_scale);
-        draw(p.clipped(f.rect).zoomed(zoom));
+        let pill_override = if let (Some(opener), Some(opener_fill), Some(target)) = (
+            self.from.filter(|_| has_bridge),
+            self.opener_fill,
+            target_pill,
+        ) {
+            let zoomed_target = Rect::new(
+                zoom.ox + (target.rect.x - zoom.ox) * zoom.s,
+                zoom.oy + (target.rect.y - zoom.oy) * zoom.s,
+                target.rect.w * zoom.s,
+                target.rect.h * zoom.s,
+            );
+            let (focus_rect, focus_rad) = f.focus_pill(opener, zoomed_target, target.radius * zoom.s);
+            let focus_color = theme::cross(opener_fill, target.fill, f.focus_color_t);
+            let focus_alpha = 1.0 + (target.alpha - 1.0) * f.focus_color_t;
+            p.alpha(focus_alpha).rrect(focus_rect, focus_rad, focus_rad, focus_color);
+            let inv_s = if zoom.s.abs() > 1e-4 { 1.0 / zoom.s } else { 1.0 };
+            let unzoomed_top = zoom.oy + (focus_rect.y - zoom.oy) * inv_s;
+            let unzoomed_bot = zoom.oy + (focus_rect.y + focus_rect.h - zoom.oy) * inv_s;
+            Some(crate::table::MorphPill {
+                y_band: (unzoomed_top, unzoomed_bot),
+                non_selected_alpha: f.other_rows_alpha,
+                selected_only_ink: f.closing,
+            })
+        } else {
+            None
+        };
+        if f.content_alpha > 0.0 || p.records() {
+            draw(p.alpha(f.content_alpha).clipped(f.rect).zoomed(zoom), pill_override);
+        }
     }
 
     /// What [`panel`](Self::panel) draws as the ground this frame, or `None` for nothing yet.

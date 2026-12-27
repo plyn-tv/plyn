@@ -319,13 +319,15 @@ pub enum RecoveryEffect {
     /// Fly the HLS contingency a cold Auto Original retained (`dispatch_unopened_auto_hls`).
     StartAutoHls,
     /// **A Live TV channel's own rung**: convert the session the tune is already recording through
-    /// the live universal transcoder (`dispatch_live_refusal_conversion`). Never for
+    /// the live universal transcoder (`dispatch_live_refusal_conversion_with`). Never for
     /// [`LoadRefusal::LiveStalled`], which reads out with the rung unspent. A channel's playlist is
     /// whatever the tuner emitted — a cut that begins mid-GOP with no parameter sets decodes to
     /// nothing — and the server can always transcode that same session, which is the route the
     /// official client and this app's own live conversion use. `flight` is the ordinal of the
-    /// flight among the request's.
-    LiveTranscode { flight: u32 },
+    /// flight among the request's; `lower_video` is true on a numbered pipeline refusal
+    /// (`LoadRefusal::Refused`, e.g. `num=601`), permitting a 4K live stream (direct play or
+    /// planned conversion) to drop to the 1080p ceiling.
+    LiveTranscode { flight: u32, lower_video: bool },
     /// Reload the SAME direct play with the app decoding `audio` itself (stereo 48 kHz PCM) instead
     /// of the pipeline's decoder or the server: the app-decode rung (the very last one for a source of
     /// more than two channels, which the app would mix down; a stereo source's comes before the manual
@@ -413,7 +415,7 @@ enum State {
 
 /// A rung's minimal decision data; the event reducer alone applies its entry obligations.
 enum RecoveryDecision {
-    LiveTranscode,
+    LiveTranscode { lower_video: bool },
     Rollback { audio: Option<Facet> },
     Facet(Facet),
     AutoHls { audio: Option<Facet>, video: Option<Facet> },
@@ -587,10 +589,10 @@ impl OpenRecovery {
         }
         let hls = matches!(&decision, RecoveryDecision::AutoHls { .. });
         match decision {
-            RecoveryDecision::LiveTranscode => {
+            RecoveryDecision::LiveTranscode { lower_video } => {
                 self.live_spent = true;
                 self.flights += 1;
-                fx.push(RecoveryEffect::LiveTranscode { flight: self.flights });
+                fx.push(RecoveryEffect::LiveTranscode { flight: self.flights, lower_video });
                 self.state = State::Flight { rung: Rung::Live, cause: refusal, facts: facts.clone() };
                 self.rescue = None;
             }
@@ -761,7 +763,9 @@ impl OpenRecovery {
         if facts.live {
             // Conversion reads the same tuner session. A stalled playlist has no input to convert.
             return if refusal != LoadRefusal::LiveStalled && !self.live_spent && !facts.forced {
-                RecoveryDecision::LiveTranscode
+                RecoveryDecision::LiveTranscode {
+                    lower_video: matches!(refusal, LoadRefusal::Refused { .. }),
+                }
             } else {
                 RecoveryDecision::Error { codec: None }
             };
@@ -1044,7 +1048,7 @@ mod tests {
         let mut m = machine();
         let cause = LoadRefusal::Refused { num: 601 };
         let (handled, fx) = run(&mut m, refused(cause, live_facts()));
-        assert_eq!((handled, fx), (Handled::Yes, vec![RecoveryEffect::LiveTranscode { flight: 1 }]));
+        assert_eq!((handled, fx), (Handled::Yes, vec![RecoveryEffect::LiveTranscode { flight: 1, lower_video: true }]));
         assert_eq!(m.phase(), Phase::Flight);
         let (handled, fx) = run(&mut m, RecoveryEvent::FlightRefused);
         assert_eq!((handled, fx), (Handled::Yes, vec![RecoveryEffect::ShowError { refusal: cause }]));
@@ -1076,7 +1080,7 @@ mod tests {
         // Try Again: the next Load of the request re-opens the ladder, with the rung unspent.
         run(&mut m, RecoveryEvent::LoadStarted);
         let (_, fx) = run(&mut m, refused(LoadRefusal::SourceFailed, live_facts()));
-        assert_eq!(fx, vec![RecoveryEffect::LiveTranscode { flight: 1 }], "a decode failure still converts");
+        assert_eq!(fx, vec![RecoveryEffect::LiveTranscode { flight: 1, lower_video: false }], "a decode failure still converts");
         // And the conversion's own playlist stalling reads out as well.
         run(&mut m, RecoveryEvent::FlightLanded { lanes: None });
         run(&mut m, RecoveryEvent::LoadStarted);

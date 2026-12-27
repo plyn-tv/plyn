@@ -1033,12 +1033,22 @@ pub(super) fn decision_live_codecs(
     Some((video.codec.to_lowercase(), audio))
 }
 
-/// Output `(width, height)` of the selected `Media` in a `/decision` response when both axes are
-/// positive. Used for Live TV sessions (whose tune has no library metadata item) so `sink_max_raster`
-/// declares the channel's actual raster instead of falling back to 4K60.
+/// Output `(width, height)` of the selected `Media` (falling back to its video `Part.Stream` when
+/// `Media` omits dimensions) in a `/decision` response when both axes are positive. Used for Live
+/// TV sessions (whose tune has no library metadata item) so `sink_max_raster` declares the
+/// channel's actual raster instead of falling back to 4K60.
 pub(super) fn decision_output_raster(mc: &plx_plex::plex::MediaContainer) -> Option<(i64, i64)> {
     let media = mc.metadata.first()?.decided_media()?;
-    (media.width > 0 && media.height > 0).then_some((media.width, media.height))
+    if media.width > 0 && media.height > 0 {
+        return Some((media.width, media.height));
+    }
+    media
+        .part
+        .first()?
+        .stream
+        .iter()
+        .find(|s| s.stream_type == 1 && s.width > 0 && s.height > 0)
+        .map(|s| (s.width, s.height))
 }
 
 fn decision_pms_output(mc: &plx_plex::plex::MediaContainer, source_has_audio: bool)

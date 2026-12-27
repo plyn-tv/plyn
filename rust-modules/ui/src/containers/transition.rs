@@ -234,7 +234,8 @@ impl Transition for PageDip {
         let elapsed = if incoming { LIFT_MS + self.t * OPEN_MS } else { (1.0 - self.t) * LIFT_MS };
         // Ease into the lift, then brake gently as the edges meet the bezel.
         let u = elapsed / (LIFT_MS + OPEN_MS);
-        let t = 1.0 - (1.0 - u).powi(3) * (1.0 + 3.0 * u);
+        let v = 1.0 - u;
+        let t = 1.0 - v * v * v * (1.0 + 3.0 * u);
         let full = Rect::FULL;
         let bounds = Rect::new(origin.x * (1.0 - t), origin.y * (1.0 - t),
             origin.w + (full.w - origin.w) * t, origin.h + (full.h - origin.h) * t);

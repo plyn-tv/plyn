@@ -2295,6 +2295,7 @@ where
                 let paint = image.plan(entry.id, transition.in_flight(),
                     transition.page_alpha(), self.last_tick.ms, valid,
                     self.page_quiescent);
+                let paint = self.page_snapshot.covered_paint(transition.as_ref(), paint);
                 if let Some(alpha) = paint.frozen_alpha() {
                     // Only a held image blocks: the replacement capture walks the page live to take
                     // the image it shows, and a blocking layer there refuses the page's own glass in
@@ -2508,6 +2509,7 @@ where
                     self.nav.tabs.stack.transition.page_alpha(), tick.ms, valid, page_quiescent)
             })
         } else { super::containers::transition::PagePaint::Live };
+        let paint = self.page_snapshot.covered_paint(self.nav.tabs.stack.transition.as_ref(), paint);
         let page_suppressed = matches!(paint, super::containers::transition::PagePaint::Held(_))
             || (host_render == HostRender::Cached
                 && !self.host_reflow()
@@ -2695,6 +2697,9 @@ where
                         let _image_layer = backdrop::layer(Z(Z::CHROME.0 - 1), false);
                         let source_alpha = if source_pass { 1.0 } else { alpha };
                         backdrop::draw_span("page.image", || {
+                            if source_pass && alpha == 0.0 && page_snapshot.has_card() {
+                                return;
+                            }
                             if source_pass || visible_live {
                                 page_snapshot.draw(source_alpha, !visible_live);
                             } else {

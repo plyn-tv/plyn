@@ -5,7 +5,7 @@
 //!   host runs under, and what every `ModalStack` present/dismiss is; the application's PAGE stack
 //!   runs [`PageDip`] instead, since phase 12 (D1) made this the only route transition there is.
 //! - [`PageDip`] — `ui::nav`'s dip lifted off its statics: Out 70 ms → one-frame Hold at the
-//!   FLOOR, where the op applies → In 140 ms. A card push uses a 133 ms lift and 267 ms
+//!   FLOOR, where the op applies → In 140 ms. A card push uses a 100 ms lift and 320 ms
 //!   reveal instead, retaining the opening artwork across the floor. The floor is one frame unless a caller armed
 //!   `hold_floor`: then the dip waits dark there, the op not yet applied, until `release_floor` or
 //!   the bound (ms of `Tick::ms`). `cancel` reverses the ramp only before the floor is reached; a
@@ -172,8 +172,8 @@ pub struct Expansion {
     pub cover: f32,
 }
 
-const LIFT_MS: f32 = 133.0;
-const OPEN_MS: f32 = 267.0;
+const LIFT_MS: f32 = 100.0;
+const OPEN_MS: f32 = 320.0;
 
 /// The route dip: fade to the app ground, flip at the floor, fade up off it.
 pub struct PageDip {
@@ -240,7 +240,7 @@ impl Transition for PageDip {
             origin.w + (full.w - origin.w) * t, origin.h + (full.h - origin.h) * t);
         Some(Expansion { origin, bounds, incoming,
             radius: crate::theme::CARD_RING_RAD * (1.0 - dip_eased((t - 0.65) / 0.35)),
-            cover: if incoming { 1.0 - dip_eased(self.t / 0.68) } else { 1.0 } })
+            cover: if incoming { 1.0 - dip_eased((self.t - 0.30) / 0.56) } else { 1.0 } })
     }
     fn phase_word(&self) -> &'static str {
         match self.phase {
@@ -326,7 +326,9 @@ impl Transition for PageDip {
                         self.floor_hold_ms = None;
                     }
                     self.floor_since = None;
-                    self.phase = DipPhase::Hold;
+                    // The opaque card bridges the swap. Advance immediately next
+                    // frame so its edges never pause halfway across the screen.
+                    self.phase = if self.origin.is_some() { DipPhase::In } else { DipPhase::Hold };
                     true
                 } else {
                     false
@@ -655,6 +657,20 @@ pub trait PageSnapshot {
     }
     fn finish(&mut self) {}
     fn draw(&self, _alpha: f32, _clear: bool) {}
+    fn has_card(&self) -> bool { false }
+
+    /// Keep the incoming page on the budgeted text recorder while the card
+    /// completely hides it. Enter has already started the metadata request.
+    /// No outgoing pixels qualify as the new entry's snapshot.
+    fn covered_paint(&self, transition: &dyn Transition, paint: PagePaint) -> PagePaint {
+        if paint == PagePaint::Capture && self.has_card()
+            && transition.expansion().is_some_and(|e| e.incoming && e.cover == 1.0) {
+            PagePaint::Held(0.0)
+        } else {
+            paint
+        }
+    }
+
     fn composite(&mut self, alpha: f32, _expansion: Option<Expansion>) {
         self.draw(alpha, true);
     }
@@ -879,6 +895,25 @@ mod tests {
             assert!(last.bounds.w > Rect::FULL.w - 1.0 && last.radius < 0.1);
             assert_eq!(last.cover, 0.0);
         }
+    }
+
+    #[test]
+    fn card_expansion_warms_the_destination_only_while_hidden() {
+        struct Crop(bool);
+        impl PageSnapshot for Crop {
+            fn has_card(&self) -> bool { self.0 }
+        }
+        let mut d = PageDip::new();
+        d.request(false);
+        d.expand_from(Rect::new(80.0, 620.0, 352.0, 198.0));
+        assert_eq!(frames(&mut d, 6).0, 1);
+        assert_eq!(Crop(false).covered_paint(&d, PagePaint::Capture), PagePaint::Capture);
+        for _ in 0..5 {
+            assert_eq!(Crop(true).covered_paint(&d, PagePaint::Capture), PagePaint::Held(0.0));
+            frames(&mut d, 1);
+        }
+        frames(&mut d, 1);
+        assert_eq!(Crop(true).covered_paint(&d, PagePaint::Capture), PagePaint::Capture);
     }
 
     #[test]

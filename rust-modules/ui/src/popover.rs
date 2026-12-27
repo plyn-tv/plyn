@@ -1081,6 +1081,7 @@ pub mod host {
             }
             cache(|c| c.draw_alpha(alpha));
         }
+        fn has_card(&self) -> bool { self.card.is_some() }
         fn composite(&mut self, alpha: f32, expansion: Option<crate::containers::transition::Expansion>) {
             let Some(frame) = expansion else {
                 self.drop_card();

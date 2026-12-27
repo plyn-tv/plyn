@@ -587,6 +587,11 @@ impl MoreMenuState {
         &self.menu
     }
 
+    /// Enable the shared morph animation from the player HUD button `opener`.
+    pub fn set_morph_opener(&mut self, opener: Rect, fill: Option<[f32; 4]>) {
+        self.menu.set_video_morph(opener, fill);
+    }
+
     /// The page showing, `None` at the root.
     #[cfg(any(test, feature = "test-support"))]
     pub fn page(&self) -> Option<MorePage> {

@@ -29,8 +29,8 @@
 //! 3. **Content**:
 //!    - Uniform subtle scale from [`CONTENT_SCALE_FROM`] (0.94) to 1.0 — decoupled from container
 //!      aspect ratio on both open and close (no stretching/squishing with `rect.h / panel.h`).
-//!    - On open, content fades in from 20% to 75% of opening progress ([`ROWS_FROM_AT`],
-//!      [`ROWS_OPAQUE_AT`]).
+//!    - On open, content fades in from 14% to 72% of opening progress ([`ROWS_FROM_AT`],
+//!      [`ROWS_OPAQUE_AT`]), overlapping the opener label dissolve ([`OPENER_OUT_AT`]).
 //!    - On close, content lingers through the first half of the collapse ([`K_OUT`]) before fading
 //!      cleanly away ahead of the opener label's return.
 //!

@@ -589,6 +589,16 @@ impl Popover {
             scrim
         }
     }
+    /// [`Self::dim`] over the hardware video plane: neutral flat ink (`Scrim::over_video`) that
+    /// follows the morph when [`morphing`](Self::morphing), never sampling the page.
+    pub fn dim_over_video(&self, weight: f32) -> crate::screen::Scrim {
+        let scrim = crate::screen::Scrim::over_video(weight);
+        if self.style == OpenStyle::Morph {
+            scrim.following(self.morph.frame(None, Rect::FULL, 0.0).dim)
+        } else {
+            scrim
+        }
+    }
     /// The opener's rect the morph grows from and lands back on: the one handed to
     /// [`open_from`](Self::open_from) / [`track_opener`](Self::track_opener), `None` before either.
     pub fn opener(&self) -> Option<Rect> {
@@ -854,6 +864,15 @@ impl Popover {
         self.ground_done();
     }
 
+    /// Draw a MORPHING flat panel over the hardware video plane (`Host::Video`): same morphing
+    /// rect, corner radius, and `ground_alpha` ramp as [`Self::panel`], painted as the flat
+    /// `PANEL_TOP`/`PANEL_BOT` card (no glass blur or framebuffer readback over video).
+    pub fn flat_panel(&self, p: Painter, r: Rect, rad: f32) {
+        if let Some(g) = self.ground(r, rad) {
+            p.alpha(g.alpha).rect(g.rect, g.radius, theme::PANEL_TOP, theme::PANEL_BOT, 0.0);
+        }
+    }
+
     /// Draw a MORPHING popover's rows through `draw`, in the shared choreography the board states:
     ///
     /// - the rows are **cut by the surface's round lens** ([`Frame::rect`](crate::popover_morph::Frame::rect)
@@ -951,9 +970,9 @@ impl Popover {
         }
         // ONE ramp for the glass and its shadow, the fill's share of the morph's progress: an
         // opening rect that has left the opener is never at full strength, so the first glass frame
-        // is a soft edge over the opener (which fades over the first 15% of the progress, the glass
-        // over the first 18%) rather than an opaque slab. A close's slab is the droplet's, whole
-        // glass until it is drained (`popover_morph`).
+        // is a soft edge over the opener (which fades over `OPENER_OUT_AT` = 52%, the glass over
+        // `FILL_AT` = 18%) rather than an opaque slab. On close the frosted slab stays whole glass
+        // while collapsing straight back into the opener (`popover_morph`).
         let (alpha, shadow) = if self.from.is_some() { (f.ground_alpha, f.ground_alpha) } else { (f.ground_alpha, 1.0) };
         Some(MorphGround { rect: f.rect, radius: f.radius, alpha, shadow, morph: f.glass_morph(self.opener_fill) })
     }

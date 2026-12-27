@@ -501,6 +501,54 @@ where
     room.draw_fallback(f, p.alpha(row.preview.motion.chrome_alpha(f.now)));
 }
 
+/// Redraw ONLY the focused `GROUP_ROW` control `btn` at `p` (already multiplied by `opener_alpha`
+/// on `Z::OPENER` by the dispatcher's lift pass), matching [`draw_with_receipt`]'s band transform
+/// and chrome alpha so a morphing player menu consumes and hands back its HUD button seamlessly.
+pub fn draw_lifted_row_control(compiled: &Compiled, f: &Frame<'_>, row: &HudMotion, p: Painter, btn: i32) {
+    if readout_owns_frame(f.busy) {
+        return;
+    }
+    let presented = row.presented();
+    let inline = !compiled.sections_modal();
+    let base = if inline { f.open | presented } else { f.open };
+    let Some(state) = state_for(compiled, base, f) else { return };
+    let Some(target_id) = usize::try_from(btn).ok().and_then(|i| state.row_ids.get(i)).and_then(Option::as_deref) else {
+        return;
+    };
+    let layers = Layers::of(compiled, state, base, f, inline, row);
+    let hides_transport = state.key.open == 0 && !f.transport && !layers.moving;
+    let chrome_a = row.preview.motion.chrome_alpha(f.now);
+    let chrome = chrome_a > 0.004;
+    let pc = p.alpha(chrome_a);
+    let e = hud_env();
+    let lifted_frame = Frame { focus: GROUP_ROW, btn, ..*f };
+    for span in &state.spans {
+        if span.chrome == Chrome::Fades && !chrome {
+            continue;
+        }
+        let m = layers.motion_of(&span.band);
+        if m.alpha <= 0.0 {
+            continue;
+        }
+        let q = if span.chrome == Chrome::Fades { pc } else { p };
+        let dy = if span.band.is_empty() { 0.0 } else { m.dy };
+        let q = if dy != 0.0 { q.translate(0.0, dy) } else { q };
+        let q = if m.alpha < 1.0 { q.alpha(m.alpha) } else { q };
+        let q = layers.paint(span.section, q);
+        for op in &state.ops[span.ops.clone()] {
+            if hides_transport && !is_section_tab(op) {
+                continue;
+            }
+            if let DrawOp::Control(c) = op {
+                if !c.is_action && c.id == target_id {
+                    draw_control(compiled, &lifted_frame, row, &e, q, state, c);
+                    return;
+                }
+            }
+        }
+    }
+}
+
 /// Tracks whether any `walk` in this frame drew `Frame::room_line` in a visible `title.kicker`,
 /// plus the highest anchor rect seen across all walks, so the kickerless fallback draws at most
 /// once per frame after every walk finishes (never twice while a modal section is fading out).

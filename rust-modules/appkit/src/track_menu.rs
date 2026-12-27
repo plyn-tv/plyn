@@ -1703,6 +1703,11 @@ impl TrackMenuState {
         &self.menu
     }
 
+    /// Enable the shared morph animation from the player HUD button `opener`.
+    pub fn set_morph_opener(&mut self, opener: Rect, fill: Option<[f32; 4]>) {
+        self.menu.set_video_morph(opener, fill);
+    }
+
     /// The highlighted row, for the focus probe (`crate::focusprobe`) — a READ of the cursor the
     /// key ladder moves, and the reason it exists: `app.rs`'s UP/DOWN arm for this panel changes
     /// nothing else, so without this the fingerprint records the panel opening and closing and
@@ -1910,8 +1915,8 @@ impl TrackMenuState {
     ) -> TrackOk {
         let out = match ev {
             Event::Ok(key) if key != TITLE_KEY => return self.ok(key, ps, meta),
-            // a focus move asks for no page, so it needs no session
-            Event::Focused(_) => self.step_pages(ev),
+            // lifecycle / focus events ask for no page, so they need no session
+            Event::Opening | Event::Closing | Event::Focused(_) => self.step_pages(ev),
             ev => self.step_full(ps, meta, ev, RootCtx::default()),
         };
         match out {

@@ -406,6 +406,16 @@ impl PlayerScreen {
         let mut model = self.model;
         model.skip_progress = (self.draw_slot().automatic_marker().is_some() && self.auto_skip.pending())
             .then(|| self.auto_skip.progress());
+        let lifted_btn = df
+            .lifted
+            .filter(|k| k.entry == self.entry)
+            .and_then(|k| k.elem.index())
+            .and_then(plx_appkit::player_hud::row_index);
+        let btn = if self.hud.nav.focus == GROUP_ROW && lifted_btn == Some(self.hud.nav.btn) {
+            -1
+        } else {
+            self.hud.nav.btn
+        };
         let frame = plx_appkit::player_hud::render::Frame {
             entry: self.entry,
             press: plx_machine::machine::PressRead {
@@ -421,7 +431,7 @@ impl PlayerScreen {
             slot: self.draw_slot(),
             busy: self.room_line.busy(self.busy),
             focus: self.hud.nav.focus,
-            btn: self.hud.nav.btn,
+            btn,
             tab: self.hud.nav.tab,
             now,
             transport: self.middle_up(),
@@ -2612,6 +2622,13 @@ impl PlayerScreen {
     /// region (the failure read-out's quality entry has no disc). `None` where the package has no state for
     /// the frame, and for a panel that is not a menu: the mount then uses the menu's own default.
     pub fn menu_anchor(&self, kind: overlay::OverlayKind, chapters: bool) -> Option<Rect> {
+        self.menu_opener(kind, chapters).map(|m| m.anchor)
+    }
+
+    /// [`Self::menu_anchor`] paired with the single HUD control (`PlayerMenuOpener`) the shared
+    /// morph grows out of and collapses back into (`None` when the failure read-out owns the frame
+    /// or the transport row is hidden).
+    pub fn menu_opener(&self, kind: overlay::OverlayKind, chapters: bool) -> Option<overlay::PlayerMenuAnchor> {
         let command = match kind {
             overlay::OverlayKind::Tracks { .. } => "open_tracks",
             overlay::OverlayKind::More { .. } => "open_more",
@@ -2626,8 +2643,45 @@ impl PlayerScreen {
             .and_then(|id| id.as_deref())
             .and_then(index_of)
             .filter(|&i| state.controls[i].command == command);
-        let opener = held.or_else(|| state.controls.iter().position(|c| c.command == command));
-        Some(opener.and_then(|i| state.menu_anchor(i)).unwrap_or(state.standin.row))
+        let anchor_opener = held.or_else(|| state.controls.iter().position(|c| c.command == command));
+        let anchor = anchor_opener.and_then(|i| state.menu_anchor(i)).unwrap_or(state.standin.row);
+        // For the morph's visual origin, match the specific tab's disc (Audio vs Subtitles) when
+        // opened by shortcut rather than by pressing a focused disc directly.
+        let tab_opener = match kind {
+            overlay::OverlayKind::Tracks { tab } => {
+                let want = if tab == 0 {
+                    plx_appkit::player_hud::command::TrackTab::Audio
+                } else {
+                    plx_appkit::player_hud::command::TrackTab::Subtitles
+                };
+                state.controls.iter().position(|c| {
+                    c.act == Some(plx_appkit::player_hud::command::HudCommand::OpenTracks(want))
+                })
+            }
+            _ => None,
+        };
+        let morph_opener = held.or(tab_opener).or(anchor_opener);
+        let opener = (!plx_appkit::player_hud::readout_owns_frame(self.busy) && self.middle_up())
+            .then(|| {
+                let c = state.controls.get(morph_opener?)?;
+                let row_i = state.row_ids.iter().position(|id| id.as_deref() == Some(c.id.as_str()))?;
+                let btn = i32::try_from(row_i).ok()?;
+                let s = self.row.scale(btn, Default::default());
+                let (w, h) = (c.rect.w * s, c.rect.h * s);
+                let rect = Rect::new(c.rect.cx() - w * 0.5, c.rect.cy() - h * 0.5, w, h);
+                let fill = match c.focus {
+                    plx_appkit::hud_format::compile::Focus::Accent => Some(plx_ui::theme::ACCENT),
+                    plx_appkit::hud_format::compile::Focus::Ring => None,
+                };
+                Some(overlay::PlayerMenuOpener {
+                    host: self.entry,
+                    elem: plx_appkit::player_hud::control_elem(btn),
+                    rect,
+                    fill,
+                })
+            })
+            .flatten();
+        Some(overlay::PlayerMenuAnchor { anchor, opener })
     }
 
     /// **The folded rows More's root lists** for the content playing: the commands the compiled package places in
@@ -3311,6 +3365,42 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Screen<H> for PlayerScreen {
             self.repair_alert.draw(cancel, affirm, f.measure, f.route_navigation(), f.press);
         }
         self.record_stops(f, hud_drawn);
+    }
+    fn redraw_focused(&self, f: &mut DrawFrame<'_, '_, H>, focus: Option<FocusKey<u32>>) {
+        let Some(key) = focus.filter(|k| k.entry == self.entry) else { return };
+        let Some(btn) = plx_appkit::player_hud::row_index(key.elem) else { return };
+        let ps = H::session(f.cx);
+        let now = f.cx.tick.ms;
+        if plx_media::route::is_live(ps) || !self.hud_drawn(ps, now) {
+            return;
+        }
+        let mut model = self.model;
+        model.skip_progress = (self.draw_slot().automatic_marker().is_some() && self.auto_skip.pending())
+            .then(|| self.auto_skip.progress());
+        let frame = plx_appkit::player_hud::render::Frame {
+            entry: self.entry,
+            press: plx_machine::machine::PressRead {
+                scale: f.press.scale, identity: f.press.identity,
+                live: f.press.live, active: f.press.active,
+                is_long: f.press.is_long, held_ms: f.press.held_ms,
+                owner: f.press.owner,
+            },
+            ps,
+            model: &model,
+            up: &self.up_next,
+            open: self.hud.sections.bits(),
+            slot: self.draw_slot(),
+            busy: self.room_line.busy(self.busy),
+            focus: GROUP_ROW,
+            btn,
+            tab: self.hud.nav.tab,
+            now,
+            transport: self.middle_up(),
+            measure: f.measure,
+            meta: H::metadata(f.cx),
+            room_line: self.route_notice.shown(now).or_else(|| self.room_line.shown(now)),
+        };
+        plx_appkit::player_hud::render::draw_lifted_row_control(&self.compiled, &frame, &self.row, f.painter, btn);
     }
     fn render(&self) -> RenderStrategy {
         RenderStrategy::VideoPlane

@@ -157,6 +157,7 @@ pub fn dip_eased(t: f32) -> f32 {
 enum DipPhase {
     Idle,
     Out,
+    Retract,
     Hold,
     In,
 }
@@ -230,7 +231,7 @@ impl Transition for PageDip {
 
     fn expansion(&self) -> Option<Expansion> {
         let origin = self.origin?;
-        let incoming = self.phase != DipPhase::Out;
+        let incoming = self.phase == DipPhase::In;
         let elapsed = if incoming { LIFT_MS + self.t * OPEN_MS } else { (1.0 - self.t) * LIFT_MS };
         // Ease into the lift, then brake gently as the edges meet the bezel.
         let u = elapsed / (LIFT_MS + OPEN_MS);
@@ -241,12 +242,13 @@ impl Transition for PageDip {
             origin.w + (full.w - origin.w) * t, origin.h + (full.h - origin.h) * t);
         Some(Expansion { origin, bounds, incoming,
             radius: crate::theme::CARD_RING_RAD * (1.0 - dip_eased((t - 0.65) / 0.35)),
-            cover: if incoming { 1.0 - dip_eased((self.t - 0.30) / 0.56) } else { 1.0 } })
+            // Keep the two title treatments superimposed for at most 80 ms.
+            cover: if incoming { 1.0 - dip_eased((self.t - 0.30) / 0.25) } else { 1.0 } })
     }
     fn phase_word(&self) -> &'static str {
         match self.phase {
             DipPhase::Idle => "live",
-            DipPhase::Out => "out",
+            DipPhase::Out | DipPhase::Retract => "out",
             DipPhase::Hold => "hold",
             DipPhase::In => "in",
         }
@@ -288,8 +290,7 @@ impl Transition for PageDip {
         // dark at the floor, waiting: the op is as good as applied
         if self.phase == DipPhase::Out && self.floor_since.is_none() {
             self.floor_hold_ms = None;
-            self.origin = None;
-            self.phase = DipPhase::In; // `t` kept: the ramp reverses
+            self.phase = if self.origin.is_some() { DipPhase::Retract } else { DipPhase::In };
             true
         } else {
             false
@@ -298,7 +299,7 @@ impl Transition for PageDip {
 
     fn tick(&mut self, t: Tick, present: &mut PresentHandle<'_>) -> bool {
         let dt = t.dt();
-        if matches!(self.phase, DipPhase::Out | DipPhase::In) {
+        if matches!(self.phase, DipPhase::Out | DipPhase::Retract | DipPhase::In) {
             present.note(plx_machine::present::PresentEvent::Motion);
         }
         match self.phase {
@@ -348,10 +349,15 @@ impl Transition for PageDip {
                 }
                 false
             }
-            DipPhase::In => {
+            DipPhase::In | DipPhase::Retract => {
                 // Same non-`+=` spelling as the `Out` arm above, for the same reason: bit-for-bit
                 // identical arithmetic, only escaping the gate's literal pattern.
-                self.t = self.t + dt * 1000.0 / if self.origin.is_some() { OPEN_MS } else { DIP_IN_MS };
+                let duration = match (self.phase, self.origin) {
+                    (DipPhase::Retract, _) => LIFT_MS,
+                    (_, Some(_)) => OPEN_MS,
+                    _ => DIP_IN_MS,
+                };
+                self.t = self.t + dt * 1000.0 / duration;
                 if self.t >= 1.0 {
                     self.t = 1.0;
                     self.origin = None;
@@ -896,6 +902,22 @@ mod tests {
             assert!(last.bounds.w > Rect::FULL.w - 1.0 && last.radius < 0.1);
             assert_eq!(last.cover, 0.0);
         }
+    }
+
+    #[test]
+    fn card_expansion_reverses_without_switching_images_on_early_back() {
+        let mut d = PageDip::new();
+        d.request(false);
+        d.expand_from(Rect::new(80.0, 620.0, 352.0, 198.0));
+        frames(&mut d, 4);
+        let before = d.expansion().unwrap().bounds;
+        assert!(d.cancel());
+        assert_eq!(d.expansion().unwrap().bounds, before);
+        frames(&mut d, 1);
+        let reversed = d.expansion().unwrap();
+        assert!(!reversed.incoming && reversed.bounds.w < before.w);
+        assert_eq!(frames(&mut d, 6).0, 0);
+        assert!(!d.in_flight());
     }
 
     #[test]

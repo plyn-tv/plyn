@@ -9578,8 +9578,9 @@ pub fn set_stream_codecs(ps: &mut PlaybackSession, vc: &str, ac: &str) {
 ///   branch mid-play both use `Ceiling::admits` over these same `cur_src` numbers, Forced Direct
 ///   Play maps to Original (ceiling `None`), and the Original handoff installs
 ///   `EncodeContract::original`;
-/// * a fixed quality's HLS: the same cap;
-/// * Auto: the bounding box of every FEASIBLE actuator (`HlsActuatorCatalog::widest_feasible_raster`),
+/// * a fixed quality's HLS (and any Live TV `FixedHls` conversion, which has no ABR rung climbing):
+///   the same cap;
+/// * Auto (VOD): the bounding box of every FEASIBLE actuator (`HlsActuatorCatalog::widest_feasible_raster`),
 ///   because a rung commit never re-issues `Load` and the controller may climb to the 4K point
 ///   inside the one declaration — a ceiling sized to the bootstrap rung (`plan.ceiling`, which is
 ///   the STARTING rung and not the maximum) would be exceeded on the first climb.
@@ -9607,7 +9608,7 @@ pub fn sink_max_raster(ps: &PlaybackSession) -> (u16, u16) {
     match s.cur_contract.delivery {
         plx_plex::plex::TranscodeDelivery::ProgressiveMkv => capped(),
         plx_plex::plex::TranscodeDelivery::FixedHls { .. } => {
-            if applied_quality() == Quality::Auto {
+            if applied_quality() == Quality::Auto && !is_live(ps) {
                 auto_catalog(ps).widest_feasible_raster()
             } else {
                 capped()
@@ -15057,6 +15058,9 @@ pub(super) struct AppliedRetranscode {
     /// The lane verdicts PMS's `/decision` stated for this build (`plan::decision_lanes`): what the
     /// failed-open ladder's proof rule reads when this is a facet flight's landing.
     pub(super) lanes: crate::player::recovery::Lanes,
+    /// Output `(width, height)` reported by a Live TV conversion `/decision` (when positive), so
+    /// `sink_max_raster` declares the channel's actual raster on reload even after an undescribed open.
+    live_raster: Option<(i64, i64)>,
     /// Returned by `replace_active_encoder_for`/`replace_active_hls_for` at the moment this
     /// worker actually committed the route. `take_ready_flight` re-checks it against
     /// the CURRENT route before applying: the worker's own ticket check ran before this commit,
@@ -15167,6 +15171,7 @@ pub(super) struct PreparedEncode {
     contract: plx_plex::plex::EncodeContract,
     enhancement: EnhancementOutcome,
     lanes: crate::player::recovery::Lanes,
+    live_raster: Option<(i64, i64)>,
 }
 
 /// One `/decision` attempt, gated on `inputs.expected` throughout — the network body of a
@@ -15252,12 +15257,18 @@ pub(super) fn request_retranscode(
             },
         );
     }
-    let output_codecs = if inputs.live.is_some() {
-        decision_live_codecs(&decision)
-            .map(|(v, a)| (v, a.as_deref().map(audio_declaration).unwrap_or_default()))
-            .unwrap_or((fallback_vcodec, fallback_acodec))
+    let (output_codecs, live_raster) = if inputs.live.is_some() {
+        (
+            decision_live_codecs(&decision)
+                .map(|(v, a)| (v, a.as_deref().map(audio_declaration).unwrap_or_default()))
+                .unwrap_or((fallback_vcodec, fallback_acodec)),
+            decision_output_raster(&decision),
+        )
     } else {
-        decision_codecs(&decision).unwrap_or((fallback_vcodec, fallback_acodec))
+        (
+            decision_codecs(&decision).unwrap_or((fallback_vcodec, fallback_acodec)),
+            None,
+        )
     };
     let (dovi, dv_decision) = copied_video_dv(
         Some(&decision),
@@ -15274,6 +15285,7 @@ pub(super) fn request_retranscode(
         contract,
         enhancement: classify_outcome(&inputs.caps, Some(&decision), inputs.carried_audio.as_ref(), audio),
         lanes: decision_lanes(&decision),
+        live_raster,
         qsess,
     })
 }
@@ -15316,7 +15328,7 @@ pub(super) fn commit_retranscode(
         "retranscode rk={} audio={} sub={} offset={} -> transcode start",
         inputs.rk, inputs.audio_sid, inputs.subtitle_sid, inputs.offset_secs,
     ));
-    let PreparedEncode { qsess, url, vcodec, acodec, dovi, dv_decision, contract, enhancement, lanes } = prepared;
+    let PreparedEncode { qsess, url, vcodec, acodec, dovi, dv_decision, contract, enhancement, lanes, live_raster } = prepared;
     Ok(AppliedRetranscode {
         recovery_offer: None,
         qsess,
@@ -15328,6 +15340,7 @@ pub(super) fn commit_retranscode(
         contract,
         enhancement,
         lanes,
+        live_raster,
         ticket,
         client: inputs.client,
         superseded,
@@ -15425,6 +15438,10 @@ pub(super) fn install_retranscode_outcome(ps: &mut PlaybackSession, applied: &Ap
     let mut projection = route_projection(ps);
     apply_retranscode_outcome_to_projection(&mut projection, applied);
     install_route_projection(ps, &projection);
+    if let Some((w, h)) = applied.live_raster {
+        ps.cur_src.1 = w;
+        ps.cur_src.2 = h;
+    }
     let s = &*ps;
     // Logged HERE, where the outcome actually becomes the session's, and not in the worker: a
     // landing that goes stale before the drain must not print "enhancement: applied" for a route

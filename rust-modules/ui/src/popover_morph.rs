@@ -331,6 +331,9 @@ pub struct Morph {
     /// Peak row opacity captured at the instant close begins (`open_rows` at close start), so
     /// cancelling an in-flight open fades monotonically down instead of flashing brighter.
     close_rows_cap: f32,
+    /// Extra vertical lead (`open_focus_y - ph_raw`) captured at the instant close begins, decayed
+    /// smoothly with `1 - out` so cancelling an in-flight open never snaps the focus pill backward.
+    close_focus_y_lead: f32,
     /// Effective travel span `(span_w, span_h)` in px for adaptive opening damping.
     span: (f32, f32),
 }
@@ -344,6 +347,7 @@ impl Morph {
             lag: HEIGHT_LAG,
             closing: false,
             close_rows_cap: 1.0,
+            close_focus_y_lead: 0.0,
             span: (DEFAULT_SPAN, DEFAULT_SPAN),
         }
     }
@@ -367,6 +371,7 @@ impl Morph {
         if open {
             self.closing = false;
             self.close_rows_cap = 1.0;
+            self.close_focus_y_lead = 0.0;
             self.out.step(0.0, K_OUT, dt);
             self.out.land_if_still(0.0, still);
             let zw = adaptive_zeta(self.span.0);
@@ -388,10 +393,14 @@ impl Morph {
         self.lag = 0.0;
         if !self.closing {
             self.closing = true;
-            // Capture the current open row opacity so cancelling mid-open fades monotonically down
-            // instead of flashing up to 1.0 on the first closing frame.
-            let geom_p = (0.4 * self.w.pos.clamp(0.0, 1.0) + 0.6 * self.h.pos.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+            // Capture the current open row opacity and vertical focus-pill lead so cancelling
+            // mid-open continues smoothly from the drawn frame without flashing or snapping.
+            let pw = self.w.pos.clamp(0.0, 1.0);
+            let ph_raw = self.h.pos.max(0.0);
+            let geom_p = (0.4 * pw + 0.6 * ph_raw.min(1.0)).clamp(0.0, 1.0);
             self.close_rows_cap = smooth(geom_p, ROWS_FROM_AT, ROWS_OPAQUE_AT);
+            let open_fy = ph_raw.max(smooth(pw, 0.0, 0.72));
+            self.close_focus_y_lead = (open_fy - ph_raw).max(0.0);
             // Closing has 0% overshoot: never carry outward velocity from an interrupted open.
             self.w.vel = self.w.vel.min(0.0);
             self.h.vel = self.h.vel.min(0.0);
@@ -455,7 +464,11 @@ impl Morph {
         // On open, let the focus pill glide vertically slightly ahead of the slower full-panel
         // height spring so top-row text (below a section header like SORT) fades in squarely onto
         // the white pill rather than slightly below it; clamped to the container in `focus_pill`.
-        let focus_y_t = if self.closing { ph_raw } else { ph_raw.max(smooth(pw, 0.0, 0.72)) };
+        let focus_y_t = if self.closing {
+            ph_raw + self.close_focus_y_lead * (1.0 - out)
+        } else {
+            ph_raw.max(smooth(pw, 0.0, 0.72))
+        };
 
         let Some(f) = from else {
             let ga = if self.closing { smooth(lead, 0.0, 0.12) } else { fill_at(lead) };
@@ -849,5 +862,47 @@ mod tests {
             prev = f.content_alpha;
         }
         assert_eq!(prev, 0.0, "cancelled open still fades rows cleanly to zero");
+    }
+
+    #[test]
+    fn interrupting_open_with_close_never_snaps_focus_pill_vertically() {
+        let mut m = Morph::new();
+        m.set_span(PILL, LARGE_PANEL);
+        // Step partway into open where width leads height (`smooth(pw, 0, 0.72) > ph`).
+        for _ in 0..5 {
+            m.step(true, DT);
+        }
+        let before = m.frame(Some(PILL), LARGE_PANEL, RAD);
+        assert!(
+            before.focus_y_t > before.ph + 0.05,
+            "premise: mid-open focus_y_t ({}) leads ph ({})",
+            before.focus_y_t,
+            before.ph,
+        );
+        let row = Rect::new(LARGE_PANEL.x + 12.0, LARGE_PANEL.y + 72.0, LARGE_PANEL.w - 24.0, 56.0);
+        let before_pill = before.focus_pill(PILL, row, 12.0).0;
+
+        // First closing frame must continue smoothly from `before.focus_y_t` instead of snapping
+        // straight down to `ph_raw`.
+        m.step(false, DT);
+        let first_close = m.frame(Some(PILL), LARGE_PANEL, RAD);
+        let close_pill = first_close.focus_pill(PILL, row, 12.0).0;
+        assert!(
+            (first_close.focus_y_t - before.focus_y_t).abs() < 0.12,
+            "focus_y_t must not snap on open->close transition: before={}, first_close={}, ph={}",
+            before.focus_y_t,
+            first_close.focus_y_t,
+            first_close.ph,
+        );
+        assert!(
+            (close_pill.y - before_pill.y).abs() < 12.0,
+            "focus pill y must continue smoothly on cancel: before={}, after={}",
+            before_pill.y,
+            close_pill.y,
+        );
+        for _ in 0..40 {
+            m.step(false, DT);
+        }
+        assert!(m.closed(), "cancelled morph still closes cleanly");
     }
 }

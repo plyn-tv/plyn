@@ -424,6 +424,18 @@ enum RecoveryDecision {
     Error { codec: Option<String> },
 }
 
+/// How far this request's Live TV recovery has progressed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LiveRecovery {
+    /// No live conversion has been tried yet.
+    Unspent,
+    /// An uncapped conversion ran after a non-`Refused` open failure (`SourceFailed`/`TimedOut`);
+    /// one `lower_video` attempt remains if the pipeline then refuses that converted stream.
+    Converted,
+    /// A pipeline-refusal (`lower_video`) conversion ran; no further live rung remains.
+    Lowered,
+}
+
 /// The ladder for one play request. See the module doc.
 #[derive(Clone, Debug)]
 pub struct OpenRecovery {
@@ -445,9 +457,8 @@ pub struct OpenRecovery {
     /// The codec the app-decode rung put in force ([`attempt_for`]); `Some` = the rung is spent, which
     /// is once per request.
     in_app: Option<String>,
-    /// The Live TV rung is spent: a channel is converted once per request, so a conversion that
-    /// fails reads out instead of asking the server for another one.
-    live_spent: bool,
+    /// How far this request's Live TV recovery has progressed (`Unspent` -> `Converted` -> `Lowered`).
+    live_recovery: LiveRecovery,
     /// A refused attempt was an app decode: a later clean landing proves nothing about any facet.
     unprovable: bool,
     /// The request's first refusal that [`LoadRefusal::reports`], with the stream it named; kept for
@@ -497,7 +508,7 @@ impl OpenRecovery {
             flights: 0,
             pictured: false,
             in_app: None,
-            live_spent: false,
+            live_recovery: LiveRecovery::Unspent,
             unprovable: false,
             refused: None,
             rescue: None,
@@ -590,7 +601,11 @@ impl OpenRecovery {
         let hls = matches!(&decision, RecoveryDecision::AutoHls { .. });
         match decision {
             RecoveryDecision::LiveTranscode { lower_video } => {
-                self.live_spent = true;
+                self.live_recovery = if lower_video {
+                    LiveRecovery::Lowered
+                } else {
+                    LiveRecovery::Converted
+                };
                 self.flights += 1;
                 fx.push(RecoveryEffect::LiveTranscode { flight: self.flights, lower_video });
                 self.state = State::Flight { rung: Rung::Live, cause: refusal, facts: facts.clone() };
@@ -762,12 +777,18 @@ impl OpenRecovery {
     fn decide(&self, refusal: LoadRefusal, facts: &OpenFacts) -> RecoveryDecision {
         if facts.live {
             // Conversion reads the same tuner session. A stalled playlist has no input to convert.
-            return if refusal != LoadRefusal::LiveStalled && !self.live_spent && !facts.forced {
-                RecoveryDecision::LiveTranscode {
-                    lower_video: matches!(refusal, LoadRefusal::Refused { .. }),
+            if refusal == LoadRefusal::LiveStalled || facts.forced {
+                return RecoveryDecision::Error { codec: None };
+            }
+            let lower_video = matches!(refusal, LoadRefusal::Refused { .. });
+            return match self.live_recovery {
+                LiveRecovery::Unspent => RecoveryDecision::LiveTranscode { lower_video },
+                LiveRecovery::Converted if lower_video => {
+                    RecoveryDecision::LiveTranscode { lower_video: true }
                 }
-            } else {
-                RecoveryDecision::Error { codec: None }
+                LiveRecovery::Converted | LiveRecovery::Lowered => {
+                    RecoveryDecision::Error { codec: None }
+                }
             };
         }
         if facts.pending_original {
@@ -1086,6 +1107,35 @@ mod tests {
         run(&mut m, RecoveryEvent::LoadStarted);
         let (_, fx) = run(&mut m, refused(LoadRefusal::LiveStalled, live_facts()));
         assert_eq!(fx, vec![RecoveryEffect::ShowError { refusal: LoadRefusal::LiveStalled }]);
+    }
+
+    /// A non-`Refused` conversion (`SourceFailed`, uncapped) leaves one `lower_video` attempt open
+    /// if the pipeline then refuses the converted 4K/unknown-raster stream (`num=601`), and a
+    /// refusal after that reads out.
+    #[test]
+    fn a_live_source_failure_conversion_leaves_one_lowered_attempt_for_pipeline_refusal() {
+        let mut m = machine();
+        let (_, fx) = run(&mut m, refused(LoadRefusal::SourceFailed, live_facts()));
+        assert_eq!(fx, vec![RecoveryEffect::LiveTranscode { flight: 1, lower_video: false }]);
+        run(&mut m, RecoveryEvent::FlightLanded { lanes: None });
+        run(&mut m, RecoveryEvent::LoadStarted);
+
+        // A second SourceFailed does not loop.
+        let (_, fx) = run(&mut m, refused(LoadRefusal::SourceFailed, live_facts()));
+        assert_eq!(fx, vec![RecoveryEffect::ShowError { refusal: LoadRefusal::SourceFailed }]);
+
+        // A numbered pipeline refusal after the uncapped conversion gets the one lowered attempt.
+        let mut m2 = machine();
+        run(&mut m2, refused(LoadRefusal::SourceFailed, live_facts()));
+        run(&mut m2, RecoveryEvent::FlightLanded { lanes: None });
+        run(&mut m2, RecoveryEvent::LoadStarted);
+        let cause = LoadRefusal::Refused { num: 601 };
+        let (_, fx) = run(&mut m2, refused(cause, live_facts()));
+        assert_eq!(fx, vec![RecoveryEffect::LiveTranscode { flight: 2, lower_video: true }]);
+        run(&mut m2, RecoveryEvent::FlightLanded { lanes: None });
+        run(&mut m2, RecoveryEvent::LoadStarted);
+        let (_, fx) = run(&mut m2, refused(cause, live_facts()));
+        assert_eq!(fx, vec![RecoveryEffect::ShowError { refusal: cause }]);
     }
 
     fn h264_4k() -> Option<StreamVideo> {

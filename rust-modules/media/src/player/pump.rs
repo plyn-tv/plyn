@@ -422,7 +422,9 @@ fn drive_open_recovery(ps: &mut crate::route::PlaybackSession, first: super::rec
                     // wherever the tuner was, so it may carry no parameter sets at all), or a 4K
                     // live H.264 stream was refused by the pipeline (`num=601`). The server is
                     // already recording that session: read it through the live universal transcoder.
-                    super::log(&format!("open recovery: converting the live channel (flight {flight}/1)"));
+                    super::log(&format!(
+                        "open recovery: converting the live channel (flight {flight}, lower_video={lower_video})"
+                    ));
                     crate::route::dispatch_live_refusal_conversion_with(ps, lower_video)
                 }
                 RecoveryEffect::DecodeInApp { audio, refusal } => {

@@ -91,6 +91,8 @@ pub trait Transition {
     fn expand_from(&mut self, _origin: Rect) {}
     fn request_pop(&mut self, continuous: bool) { self.request(continuous); }
     fn expansion(&self) -> Option<Expansion> { None }
+    fn retains_card(&self) -> bool { false }
+    fn rewinding_card(&self) -> bool { false }
     fn phase_word(&self) -> &'static str { "live" }
     /// Wait at the FLOOR before applying the pending op, for at most `max_ms` of frame time past
     /// the floor, so a destination can finish a landing under the dip and be captured already
@@ -231,7 +233,13 @@ impl Transition for PageDip {
         }
     }
 
+    fn retains_card(&self) -> bool {
+        self.origin.is_some() && !(self.phase == DipPhase::Out && self.t == 1.0)
+    }
+    fn rewinding_card(&self) -> bool { self.phase == DipPhase::Rewind }
+
     fn expansion(&self) -> Option<Expansion> {
+        if self.phase == DipPhase::Idle { return None; }
         let origin = self.origin?;
         let incoming = matches!(self.phase, DipPhase::In | DipPhase::Rewind);
         let elapsed = if incoming { LIFT_MS + self.t * OPEN_MS } else { (1.0 - self.t) * LIFT_MS };
@@ -260,7 +268,7 @@ impl Transition for PageDip {
     }
 
     fn request_pop(&mut self, continuous: bool) {
-        if self.phase == DipPhase::In && self.origin.is_some() {
+        if matches!(self.phase, DipPhase::Idle | DipPhase::In) && self.origin.is_some() {
             // Detail already owns input. Rewind to the opaque crop, commit the
             // pop there, then finish the same motion over the restored shelf.
             self.phase = DipPhase::Rewind;
@@ -325,7 +333,7 @@ impl Transition for PageDip {
                 false
             }
             DipPhase::Rewind => {
-                self.t = (self.t - dt * 1000.0 / OPEN_MS).max(0.0);
+                self.t = (self.t - dt * 1000.0 / 200.0).max(0.0);
                 if self.t > 0.0 { return false; }
                 self.phase = DipPhase::Retract;
                 true
@@ -382,7 +390,8 @@ impl Transition for PageDip {
                 self.t = self.t + dt * 1000.0 / duration;
                 if self.t >= 1.0 {
                     self.t = 1.0;
-                    self.origin = None;
+                    // Retain one opener for Back, never a stack of textures.
+                    if self.phase == DipPhase::Retract { self.origin = None; }
                     self.phase = DipPhase::Idle;
                     self.continuous = false;
                 }
@@ -687,6 +696,7 @@ pub trait PageSnapshot {
     fn finish(&mut self) {}
     fn draw(&self, _alpha: f32, _clear: bool) {}
     fn has_card(&self) -> bool { false }
+    fn discard_card(&mut self) {}
 
     /// Keep the incoming page on the budgeted text recorder while the card
     /// completely hides it. Enter has already started the metadata request.
@@ -957,6 +967,19 @@ mod tests {
         assert!(d.expansion().unwrap().bounds.w < before.bounds.w);
         assert_eq!(frames(&mut d, 30).0, 1);
         assert!(!d.in_flight());
+    }
+
+    #[test]
+    fn card_expansion_returns_after_rest_and_releases_the_crop() {
+        let mut d = PageDip::new();
+        d.request(false);
+        d.expand_from(Rect::new(80.0, 620.0, 352.0, 198.0));
+        frames(&mut d, 90);
+        assert!(d.retains_card() && !d.in_flight() && d.expansion().is_none());
+        d.request_pop(false);
+        assert_eq!(d.expansion().unwrap().bounds, Rect::FULL);
+        assert_eq!(frames(&mut d, 30).0, 1);
+        assert!(!d.retains_card() && !d.in_flight());
     }
 
     #[test]

@@ -1785,10 +1785,18 @@ where
                     // Back during the lift belongs to the pending push. Decide before
                     // the stack ticks across its floor or Home can fold the shelf and
                     // the next OK will activate Detail's Play button.
-                    if key == Key::Back && edge == Edge::Down && !keyboard
-                        && self.nav.tabs.stack.transition.expansion().is_some()
-                        && self.owner_entry().is_some_and(|id| self.nav.tabs.stack.cancel(id)) {
-                        continue;
+                    if edge == Edge::Down && !keyboard {
+                        let transition = self.nav.tabs.stack.transition.as_ref();
+                        // While returning, OK reverses the pop instead of playing
+                        // the title on a page already leaving the screen.
+                        let withdraw = if transition.rewinding_card() {
+                            key == Key::Ok
+                        } else {
+                            key == Key::Back && transition.expansion().is_some()
+                        };
+                        if withdraw && self.owner_entry().is_some_and(|id| self.nav.tabs.stack.cancel(id)) {
+                            continue;
+                        }
                     }
                     if matches!(key, Key::Up | Key::Down | Key::Left | Key::Right) && edge == Edge::Down {
                         self.input.hit.note_dpad();
@@ -2526,6 +2534,12 @@ where
             super::tex::preserve_drawn();
         }
         if !source_pass && (pages || host_render != HostRender::Live || video_plane) {
+            let transition = self.nav.tabs.stack.transition.as_ref();
+            // The first outgoing capture of another push replaces the previous
+            // opener even when two different shelves share identical geometry.
+            if !transition.retains_card() || video_plane {
+                self.page_snapshot.discard_card();
+            }
             self.page_image = image;
 
             if matches!(paint, super::containers::transition::PagePaint::Live) {

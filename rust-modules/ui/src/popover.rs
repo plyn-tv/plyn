@@ -1082,9 +1082,11 @@ pub mod host {
             cache(|c| c.draw_alpha(alpha));
         }
         fn has_card(&self) -> bool { self.card.is_some() }
+        fn discard_card(&mut self) {
+            if let Some(mut card) = self.card.take() { card.release(); }
+        }
         fn composite(&mut self, alpha: f32, expansion: Option<crate::containers::transition::Expansion>) {
             let Some(frame) = expansion else {
-                self.drop_card();
                 return self.draw(alpha, true);
             };
             if !frame.incoming && self.card.is_none() {
@@ -1115,18 +1117,11 @@ pub mod host {
             }
         }
         fn release(&mut self) {
-            self.drop_card();
             self.target = None;
             if TRANSITION_OWNS.swap(false, Relaxed) { invalidate(); }
         }
     }
 
-
-    impl TransitionSnapshot {
-        fn drop_card(&mut self) {
-            if let Some(mut card) = self.card.take() { card.release(); }
-        }
-    }
 
     use std::sync::atomic::Ordering::Relaxed;
 

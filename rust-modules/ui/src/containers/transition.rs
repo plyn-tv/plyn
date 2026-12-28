@@ -259,7 +259,7 @@ impl Transition for PageDip {
         match self.phase {
             DipPhase::Idle => "live",
             // The card covers the commit frame without spending an extra tick in Hold.
-            DipPhase::In | DipPhase::Retract if self.t == 0.0 => "hold",
+            DipPhase::In | DipPhase::Retract if self.origin.is_some() && self.t == 0.0 => "hold",
             DipPhase::Out | DipPhase::Rewind => "out",
             DipPhase::Hold => "hold",
             DipPhase::In | DipPhase::Retract => "in",

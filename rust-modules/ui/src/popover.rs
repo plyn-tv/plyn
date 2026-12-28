@@ -1040,10 +1040,26 @@ impl Popover {
 /// The live-backdrop layer walk knows which z range the held image replaces. Sources below
 /// that replacement are occluded; a source above it sees the frozen image without invalidating it.
 pub mod host {
+    use plx_machine::machine::EntryId;
+
+    enum ShelfRestore {
+        Waiting(u32),
+        Fading(u32),
+    }
+
+    struct SavedOpener {
+        parent: EntryId,
+        card: (plx_gfx::gfx::FrameCache, crate::Rect),
+        shelf: Option<plx_gfx::gfx::FrameCache>,
+    }
+
     /// Borrow the shared page texture. Retain the opener and a quarter-scale
     /// shelf across the page swap and return.
     #[derive(Default)]
     pub struct TransitionSnapshot {
+        parent: Option<EntryId>,
+        saved: Vec<SavedOpener>,
+        restoring: Option<ShelfRestore>,
         card: Option<(plx_gfx::gfx::FrameCache, crate::Rect)>,
         handoff: crate::containers::transition::CardHandoff,
         shelf: Option<plx_gfx::gfx::FrameCache>,
@@ -1063,6 +1079,8 @@ pub mod host {
         fn resident_bytes(&self) -> usize {
             cache(|c| c.resident_bytes()) + self.card.as_ref().map_or(0, |(c, _)| c.resident_bytes())
                 + self.shelf.as_ref().map_or(0, |c| c.resident_bytes())
+                + self.saved.iter().map(|s| s.card.0.resident_bytes()
+                    + s.shelf.as_ref().map_or(0, |c| c.resident_bytes())).sum::<usize>()
         }
         fn begin(&mut self) -> bool {
             if !self.available() || crate::frame::backdrop::source_walk() { return false; }
@@ -1086,7 +1104,60 @@ pub mod host {
             cache(|c| c.draw_alpha(alpha));
         }
         fn has_card(&self) -> bool { self.card.is_some() }
+        fn select_opener(&mut self, parent: Option<EntryId>, retain: &dyn Fn(EntryId) -> bool) {
+            self.saved.retain_mut(|s| {
+                if retain(s.parent) { return true; }
+                s.card.0.release();
+                if let Some(shelf) = &mut s.shelf { shelf.release(); }
+                false
+            });
+            if self.parent == parent { return; }
+            if let Some(id) = self.parent.filter(|id| retain(*id)) {
+                if let Some(card) = self.card.take() {
+                    self.saved.push(SavedOpener { parent: id, card, shelf: self.shelf.take() });
+                }
+            }
+            self.discard_card();
+            self.parent = parent;
+            if let Some(i) = self.saved.iter().position(|s| Some(s.parent) == parent) {
+                let saved = self.saved.swap_remove(i);
+                self.card = Some(saved.card);
+                self.shelf = saved.shelf;
+                self.handoff = crate::containers::transition::CardHandoff::Done;
+            }
+        }
+        fn restoring_shelf(&self) -> bool { self.restoring.is_some() }
+        fn restore_shelf(&mut self, now: u32, ready: bool, retract: bool) {
+            use crate::containers::transition::{dip_eased, DIP_IN_MS};
+            let Some(shelf) = &self.shelf else { return };
+            if retract {
+                if !ready { self.restoring.get_or_insert(ShelfRestore::Waiting(now)); }
+                return;
+            }
+            // Let the parent run normally underneath the saved row. Bound
+            // the cover even when the server never answers.
+            if let Some(ShelfRestore::Waiting(start)) = self.restoring {
+                if ready || now.wrapping_sub(start) >= 750 {
+                    self.restoring = Some(ShelfRestore::Fading(now));
+                }
+            }
+            let opacity = match self.restoring {
+                Some(ShelfRestore::Waiting(_)) => 1.0,
+                Some(ShelfRestore::Fading(start)) => 1.0 - dip_eased(now.wrapping_sub(start) as f32 / DIP_IN_MS),
+                None => return,
+            };
+            if opacity == 0.0 {
+                self.discard_card();
+                return;
+            }
+            shelf.draw_alpha(opacity);
+            if let Some((card, rect)) = &self.card {
+                card.draw_cover(*rect, crate::theme::CARD_RING_RAD, opacity);
+            }
+            plx_machine::motion::report::note_motion();
+        }
         fn discard_card(&mut self) {
+            self.restoring = None;
             self.handoff = Default::default();
             if let Some((mut card, _)) = self.card.take() { card.release(); }
             if let Some(mut shelf) = self.shelf.take() { shelf.release(); }
@@ -1185,13 +1256,23 @@ pub mod host {
                         crate::Painter::root().tex_uv(art.id, uv, frame.bounds, frame.radius, crate::theme::TINT_WHITE);
                         plx_gfx::gfx::set_page_frozen(was);
                         frame.content
+                    } else if art.id == 0 && frame.content < 1.0 {
+                        // A portrait has no wide backdrop. Fade the entire
+                        // destination in as the window approaches full size.
+                        card.draw_cover(frame.bounds, frame.radius, 1.0 - 0.65 * frame.approach);
+                        frame.content
                     } else { 1.0 };
                     if content > 0.0 {
                         cache(|c| c.draw_cover(frame.bounds, frame.radius, content));
                     }
                 }
             } else {
-                cache(|c| c.draw_cover(shelf_bounds, 0.0, shelf_alpha + (1.0 - shelf_alpha) * alpha));
+                let opacity = shelf_alpha + (1.0 - shelf_alpha) * alpha;
+                if let Some(shelf) = self.shelf.as_ref().filter(|_| self.restoring.is_some()) {
+                    shelf.draw_cover(shelf_bounds, 0.0, opacity);
+                } else {
+                    cache(|c| c.draw_cover(shelf_bounds, 0.0, opacity));
+                }
             }
             if frame.cover > 0.0 {
                 card.draw_cover(frame.artwork, frame.radius, frame.cover);

@@ -968,6 +968,30 @@ impl DetailScreen {
         }
     }
 
+    /// The episode caption opens details for the still above it. Keep the
+    /// caption as the return focus and leave the still's Play action alone.
+    pub fn child_opener<H: ContentLike + crate::registry::MetadataLike + PlayerLike>(
+        &self, focus: Option<FocusKey<u32>>, cx: &Cx<'_, H>, target: &ContentArg,
+    ) -> Option<(Rect, String)> {
+        let meta = H::metadata(cx);
+        let key = focus.filter(|k| k.entry == self.entry)?;
+        let d = self.detail(meta)?;
+        match (self.locate(key.elem, meta)?, target) {
+            (Located::Episode(i, episodes::Row::Text), ContentArg::Detail { sid, rk })
+                if *sid == d.sid && !meta.season_loading() => {
+                let ep = d.episodes.get(i).filter(|ep| ep.rk == *rk)?;
+                let still = self.key_of(Located::Episode(i, episodes::Row::Still))?;
+                Some((self.place(&still, cx, At::Drawn)?.rect, ep.thumb.clone()))
+            }
+            (Located::Cast(i), ContentArg::Person { sid, key, guid, .. }) if *sid == d.sid => {
+                let credit = d.credit(i)?;
+                if credit.person_key() != *key || credit.tag_key != *guid { return None; }
+                Some((self.focused_rect(focus, cx, At::Drawn)?, String::new()))
+            }
+            _ => None,
+        }
+    }
+
     pub fn focused_rect<H: ContentLike + crate::registry::MetadataLike + PlayerLike>(
         &self,
         focus: Option<FocusKey<u32>>,
@@ -2035,8 +2059,10 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Focusable<H> f
         if known && (self.return_pending || self.restore_intent.is_some())
             && (self.refresh != DetailRefreshPhase::None
                 || meta.detail_request_status(self.sid, &self.rk) == Some(true)
-                || self.detail(meta).is_some() && (meta.season_loading() || self.return_waiting(meta)
-                    || self.restore_related_pending(meta))) {
+                // Enter(Restored) also queues an ordinary re-read after a
+                // child replaced the metadata slot. Its effect has not run yet.
+                || self.return_waiting(meta)
+                || self.detail(meta).is_some() && (meta.season_loading() || self.restore_related_pending(meta))) {
             return want;
         }
         if self.detail(meta).is_some() {
@@ -2898,6 +2924,11 @@ impl DetailScreen {
 }
 
 impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Screen<H> for DetailScreen {
+    fn return_ready(&self, cx: &Cx<'_, H>) -> bool {
+        let meta = H::metadata(cx);
+        self.failed(meta) || (self.detail(meta).is_some() && !self.return_waiting(meta))
+    }
+
     fn transition_art(&self, cx: &Cx<'_, H>, expired: bool, keep_opener: bool) -> (plx_ui::tex::ArtTex, plx_ui::containers::transition::CardReadiness) {
         use plx_ui::containers::transition::CardReadiness;
         let meta = H::metadata(cx);

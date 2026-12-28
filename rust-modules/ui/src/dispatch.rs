@@ -2530,6 +2530,19 @@ where
         } else { super::containers::transition::PagePaint::Live };
         let transition = self.nav.tabs.stack.transition.as_ref();
         let expansion = transition.expansion();
+        let retract = expansion.is_some_and(|f| !f.incoming) && !transition.lifting_card();
+        let restoring = eligible && !transition.in_flight() && self.page_snapshot.restoring_shelf();
+        if !source_pass && (pages || host_render != HostRender::Live || video_plane) {
+            let stack = &self.nav.tabs.stack;
+            let source = if restoring || expansion.is_some_and(|f| !f.incoming) {
+                stack.top()
+            } else if transition.retains_card() {
+                stack.under_top()
+            } else {
+                None
+            };
+            self.page_snapshot.select_opener(source.map(|e| e.id), &|id| stack.keeps_opener(id));
+        }
         let mut waiting = false;
         let mut art = super::tex::ArtTex::default();
         if eligible && !source_pass && self.page_snapshot.has_card() && transition.retains_card() {
@@ -2576,7 +2589,7 @@ where
             let transition = self.nav.tabs.stack.transition.as_ref();
             // The first outgoing capture of another push replaces the previous
             // opener even when two different shelves share identical geometry.
-            if !transition.retains_card() || video_plane {
+            if !(transition.retains_card() || restoring) || video_plane {
                 self.page_snapshot.discard_card();
             }
             self.page_image = image;
@@ -2778,6 +2791,10 @@ where
                     }
                     if waiting && top_entry == Some(e.id) && !visible_live {
                         page_snapshot.draw_waiting_card(expansion, tick.ms, art);
+                    }
+                    if !source_pass && eligible && top_entry == Some(e.id) && (retract || restoring) {
+                        let ready = inst.screen.return_ready(&page_cx);
+                        page_snapshot.restore_shelf(tick.ms, ready, retract);
                     }
                     set.pages += 1;
                     set.bytes += inst.screen.render_report().bytes;
@@ -5385,6 +5402,30 @@ mod preserve_drawn_tests {
         assert_eq!(tex::prepare(&mut budget, &mut up, &mut ph, || 16_667), 0);
         d.draw_with_glass_below(&mut rig, &mut glass, true, Z::ALL);
         assert_evicted_on_next_prepare(&mut up, &mut budget, &mut present, 33_334);
+    }
+
+    #[test]
+    fn nested_card_returns_use_each_opener_in_reverse_order() {
+        let _serial = plx_base::testlock::serial();
+        let (mut d, mut rig, _) = booted();
+        d.nav.tabs.stack.transition = Box::new(PageDip::new());
+        let outer = crate::Rect::new(90.0, 200.0, 220.0, 330.0);
+        let inner = crate::Rect::new(600.0, 500.0, 320.0, 180.0);
+        let mut ms = 0;
+        for (page, expected) in [(Some(91), outer), (Some(92), inner), (None, inner), (None, outer)] {
+            if let Some(n) = page {
+                d.push_from_card(FixtureArg::Page(n), d.return_state(), expected);
+            } else {
+                d.request(MachineId::Nav, NavOp::Pop);
+            }
+            for frame in 0..40 {
+                ms += 16;
+                d.frame_with(&mut rig, tick(ms), vec![], vec![], &mut NoTap, false);
+                if frame == 1 {
+                    assert_eq!(d.nav.tabs.stack.transition.expansion().map(|f| f.origin), Some(expected));
+                }
+            }
+        }
     }
 
     #[test]

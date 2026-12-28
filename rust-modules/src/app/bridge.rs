@@ -6360,34 +6360,49 @@ pub(crate) fn open_detail(
     sid: plx_plex::plex::ServerId, rk: &str, season: Option<std::os::raw::c_int>,
     ret: Option<ReturnState<u32, PageMemory>>,
 ) {
-    use plx_ui::screen::ScreenArg;
-    let arg = AppArg::Content(ContentArg::Detail { sid, rk: rk.to_string() });
+    push_content(d, rig, ContentArg::Detail { sid, rk: rk.to_string() }, season,
+        ret.unwrap_or_else(|| d.return_state()));
+}
+
+pub(crate) fn push_content(
+    d: &mut Dispatcher<AppHost>, rig: &mut Bridge, target: ContentArg,
+    season: Option<std::os::raw::c_int>, ret: ReturnState<u32, PageMemory>,
+) {
     // The page is already on its way (a second press inside the push's dip-out): the pending push
     // is inert against its twin (`NavStack::is_inert`) and its prepared body has spent its seed,
     // so a seed written now would only linger for some later, unseeded mount of this item. The
     // player's `enter_player` answers the same question the same way.
-    if d.nav.tabs.stack.pending_dest().is_some_and(|pending| pending.same_instance(&arg)) {
+    if matches!(d.nav.tabs.stack.pending_dest(), Some(AppArg::Content(pending)) if pending.same_item(&target)) {
         return;
     }
     let spot = plx_data::metadata::Spot {
         season: season.map(|s| s as i64),
         ..Default::default()
     };
-    let ret = ret.unwrap_or_else(|| d.return_state());
     let card = d.nav.top_page().and_then(|page| {
         if d.nav.input_owner() != Some(InputOwner::Entry(page.id)) || ret.focus != d.focus() {
             return None;
         }
         let cx = d.page_cx(Tick::default(), page.id, rig.views(), &rig.retained.measure);
-        let card = page.inst.as_ref()?.screen.focused_card(&cx, ret.focus, Some(At::Drawn))?;
+        let screen = &page.inst.as_ref()?.screen;
+        if let Some(detail) = screen.as_any().and_then(|s| s.downcast_ref::<plx_screens::detail::DetailScreen>()) {
+            if let Some(opener) = detail.child_opener(ret.focus, &cx, &target) {
+                return Some(opener);
+            }
+        }
+        let ContentArg::Detail { sid, rk } = &target else { return None };
+        let card = screen.focused_card(&cx, ret.focus, Some(At::Drawn))?;
         // A deep link can push Detail while an unrelated poster has focus.
         let item = card_media(card.item)?;
-        let rect = card.rect.filter(|_| item.sid == sid && (item.rk == rk || (season.is_some() && item.show_rk == rk)))?;
+        let rect = card.rect.filter(|_| item.sid == *sid && (item.rk == *rk || (season.is_some() && item.show_rk == *rk)))?;
         let art = plx_screens::detail::card_backdrop(item).to_owned();
         Some((rect, art))
     });
     let (rect, art) = card.unzip();
-    rig.seed_detail(sid, rk, spot, art.unwrap_or_default());
+    if let ContentArg::Detail { sid, rk } = &target {
+        rig.seed_detail(*sid, rk, spot, art.unwrap_or_default());
+    }
+    let arg = AppArg::Content(target);
     if let Some(rect) = rect {
         d.push_from_card(arg, ret, rect);
     } else {

@@ -148,6 +148,9 @@ pub trait Screen<H: Host>: Machine<H, Ev = ScreenEvent<H>> + Focusable<H> {
         Default::default()
     }
 
+    /// Can the live shelf replace its saved image after a nested Back?
+    fn return_ready(&self, _cx: &Cx<'_, H>) -> bool { true }
+
     /// The heartbeat word — byte-identical to today's route word (§15.3).
     fn name(&self) -> &'static str;
     /// **The accessibility namespace** (`a11y::A11yPath`, the `<ns>` of an id `<ns>.<path>`): the

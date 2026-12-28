@@ -89,6 +89,7 @@ pub trait Transition {
     /// A single image can serve this transition (a dip never displays both levels).
     fn freezes_page(&self) -> bool { false }
     fn expand_from(&mut self, _origin: Rect) {}
+    fn restore_opener(&mut self, _origin: Rect) {}
     fn request_pop(&mut self, continuous: bool) { self.request(continuous); }
     fn expansion(&self) -> Option<Expansion> { None }
     fn retains_card(&self) -> bool { false }
@@ -314,6 +315,12 @@ impl Transition for PageDip {
         CommitPoint::Floor
     }
 
+    fn restore_opener(&mut self, origin: Rect) {
+        if self.phase == DipPhase::Idle {
+            self.origin = Some(origin);
+        }
+    }
+
     fn request_pop(&mut self, continuous: bool) {
         if matches!(self.phase, DipPhase::Idle | DipPhase::In) && self.origin.is_some() {
             // Detail already owns input. Rewind to the opaque crop, commit the
@@ -437,7 +444,7 @@ impl Transition for PageDip {
                 self.t = self.t + dt * 1000.0 / duration;
                 if self.t >= 1.0 {
                     self.t = 1.0;
-                    // Retain one opener for Back, never a stack of textures.
+                    // The stack remembers the other committed levels.
                     if self.phase == DipPhase::Retract { self.origin = None; }
                     self.phase = DipPhase::Idle;
                     self.continuous = false;
@@ -854,6 +861,10 @@ pub trait PageSnapshot {
     fn finish(&mut self) {}
     fn draw(&self, _alpha: f32, _clear: bool) {}
     fn has_card(&self) -> bool { false }
+    fn select_opener(&mut self, _parent: Option<plx_machine::machine::EntryId>,
+        _retain: &dyn Fn(plx_machine::machine::EntryId) -> bool) {}
+    fn restoring_shelf(&self) -> bool { false }
+    fn restore_shelf(&mut self, _now: u32, _ready: bool, _retract: bool) {}
     fn discard_card(&mut self) {}
     fn handoff(&mut self) -> Option<&mut CardHandoff> { None }
     fn draw_waiting_card(&self, _frame: Option<Expansion>, _now: u32, _art: crate::tex::ArtTex) {}

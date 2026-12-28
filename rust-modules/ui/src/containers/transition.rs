@@ -250,7 +250,10 @@ impl Transition for PageDip {
         let u = elapsed / (LIFT_MS + OPEN_MS);
         // Bias smoothstep toward the first half without a long stationary tail
         // at fullscreen. Both endpoints still have zero velocity.
-        let t = dip_eased(u + 0.4 * u * (1.0 - u));
+        let travel = dip_eased(u + 0.4 * u * (1.0 - u));
+        // Feather the last few pixels into the live page. At 60 Hz the
+        // final composed frame should already be within one pixel of it.
+        let t = travel + (1.0 - travel) * dip_eased((u - 0.8) / 0.2);
         let full = Rect::FULL;
         let bounds = Rect::new(origin.x * (1.0 - t), origin.y * (1.0 - t),
             origin.w + (full.w - origin.w) * t, origin.h + (full.h - origin.h) * t);

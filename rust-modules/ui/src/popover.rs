@@ -1106,14 +1106,14 @@ pub mod host {
             if frame.incoming {
                 let c = crate::theme::CLEAR_RGB;
                 plx_gfx::gfx::frame_clear(c.0, c.1, c.2);
-                if frame.cover < 1.0 {
-                    cache(|c| c.draw_cover(frame.bounds, frame.radius, 1.0));
+                if frame.page_opacity > 0.0 {
+                    cache(|c| c.draw_cover(frame.bounds, frame.radius, frame.page_opacity));
                 }
             } else {
                 self.draw(alpha, true);
             }
             if frame.cover > 0.0 {
-                card.draw_cover(frame.bounds, frame.radius, frame.cover);
+                card.draw_cover(frame.artwork, frame.radius, frame.cover);
             }
         }
         fn release(&mut self) {

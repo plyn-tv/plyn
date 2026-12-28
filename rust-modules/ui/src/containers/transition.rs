@@ -171,7 +171,10 @@ enum DipPhase {
 #[derive(Clone, Copy, Debug)]
 pub struct Expansion {
     pub origin: Rect,
+    /// The poster and the page can have very different aspect ratios.
     pub bounds: Rect,
+    pub artwork: Rect,
+    pub page_opacity: f32,
     pub radius: f32,
     pub incoming: bool,
     pub cover: f32,
@@ -259,10 +262,32 @@ impl Transition for PageDip {
         let full = Rect::FULL;
         let bounds = Rect::new(origin.x * (1.0 - t), origin.y * (1.0 - t),
             origin.w + (full.w - origin.w) * t, origin.h + (full.h - origin.h) * t);
-        Some(Expansion { origin, bounds, incoming,
-            radius: crate::theme::CARD_RING_RAD * (1.0 - dip_eased((t - 0.65) / 0.35)),
-            // Keep the crop opaque for 73 ms of warmup, then hand off in 44 ms.
-            cover: if incoming { 1.0 - dip_eased((self.t - 0.30) / 0.18) } else { 1.0 } })
+        let radius = crate::theme::CARD_RING_RAD * (1.0 - dip_eased((t - 0.65) / 0.35));
+        if origin.h > origin.w {
+            // Keep the entire cover readable. Lift it slightly towards the
+            // centre, then unfold the wide page behind it from the same shelf
+            // position. Neither image changes its aspect ratio during the swap.
+            let lift = dip_eased(u / 0.60);
+            let scale = (1.0 + 0.32 * lift).min(full.h / origin.h);
+            let mut artwork = origin.scaled(scale);
+            artwork.x = (artwork.x + (full.cx() - origin.cx()) * 0.12 * lift)
+                .clamp(0.0, (full.w - artwork.w).max(0.0));
+            artwork.y = (artwork.y + (full.cy() - origin.cy()) * 0.12 * lift)
+                .clamp(0.0, (full.h - artwork.h).max(0.0));
+            let bounds = if incoming {
+                // Expand around the poster's relative position within the grid.
+                let margin = 0.52 * (1.0 - t);
+                Rect::new(origin.cx() * margin, origin.cy() * margin,
+                    full.w * (1.0 - margin), full.h * (1.0 - margin))
+            } else { artwork };
+            let reveal = if incoming { dip_eased((self.t - 0.12) / 0.43) } else { 0.0 };
+            return Some(Expansion { origin, bounds, artwork, radius, incoming,
+                page_opacity: reveal, cover: 1.0 - dip_eased(reveal / 0.76) });
+        }
+        // Keep a wide crop opaque for 73 ms of warmup, then hand off in 44 ms.
+        let cover = if incoming { 1.0 - dip_eased((self.t - 0.30) / 0.18) } else { 1.0 };
+        Some(Expansion { origin, bounds, artwork: bounds, radius, incoming, cover,
+            page_opacity: if cover < 1.0 { 1.0 } else { 0.0 } })
     }
     fn phase_word(&self) -> &'static str {
         match self.phase {
@@ -714,7 +739,7 @@ pub trait PageSnapshot {
     /// No outgoing pixels qualify as the new entry's snapshot.
     fn covered_paint(&self, transition: &dyn Transition, paint: PagePaint) -> PagePaint {
         if paint == PagePaint::Capture && self.has_card()
-            && transition.expansion().is_some_and(|e| e.incoming && e.cover == 1.0) {
+            && transition.expansion().is_some_and(|e| e.incoming && e.page_opacity == 0.0) {
             PagePaint::Held(0.0)
         } else {
             paint
@@ -944,6 +969,31 @@ mod tests {
             assert!(d.expansion().is_none() && !d.in_flight());
             assert!(last.bounds.w > Rect::FULL.w - 1.0 && last.radius < 0.1);
             assert_eq!(last.cover, 0.0);
+        }
+    }
+
+    #[test]
+    fn poster_lifts_whole_and_reveals_a_wide_page_in_both_directions() {
+        for origin in [Rect::new(0.0, 0.0, 250.0, 375.0), Rect::new(1670.0, 705.0, 250.0, 375.0)] {
+            let mut d = PageDip::new();
+            d.request(false);
+            d.expand_from(origin);
+            for _ in 0..2 {
+                let mut overlap = false;
+                while let Some(frame) = d.expansion() {
+                    let art = frame.artwork;
+                    assert!((art.w / art.h - origin.w / origin.h).abs() < 0.001);
+                    assert!(art.w <= origin.w * 1.33 && art.x >= 0.0 && art.y >= 0.0);
+                    assert!(art.x + art.w <= Rect::FULL.w && art.y + art.h <= Rect::FULL.h);
+                    if frame.page_opacity > 0.0 {
+                        assert!((frame.bounds.w / frame.bounds.h - 16.0 / 9.0).abs() < 0.001);
+                        overlap |= frame.cover > 0.0;
+                    }
+                    frames(&mut d, 1);
+                }
+                assert!(overlap);
+                if d.retains_card() { d.request_pop(false); }
+            }
         }
     }
 

@@ -227,3 +227,39 @@ fn enhancement_fallback_keeps_route_on_2007_and_retries_on_2000_or_audio_copy() 
     assert_eq!(enhancement_fallback(Some(&audio_copy), audio), Fallback::Retry);
 }
 
+#[test]
+fn decision_codes_cause_classifies_stream_limit_and_video_transcoding_refusals() {
+    // 2007 takes precedence over 4010 and over video_remux_only (account cap != server cap).
+    assert_eq!(
+        DecisionCodes { general: Some(DECISION_STREAM_LIMIT), transcode: None }.cause(false),
+        RefusalCause::StreamLimit
+    );
+    assert_eq!(
+        DecisionCodes { general: Some(DECISION_STREAM_LIMIT), transcode: Some(DECISION_VIDEO_TRANSCODE_LIMIT) }
+            .cause(true),
+        RefusalCause::StreamLimit
+    );
+    // 4010 splits by cached server video_remux_only flag.
+    assert_eq!(
+        DecisionCodes { general: Some(DECISION_UNPLAYABLE), transcode: Some(DECISION_VIDEO_TRANSCODE_LIMIT) }
+            .cause(true),
+        RefusalCause::VideoTranscodingOff
+    );
+    assert_eq!(
+        DecisionCodes { general: Some(DECISION_UNPLAYABLE), transcode: Some(DECISION_VIDEO_TRANSCODE_LIMIT) }
+            .cause(false),
+        RefusalCause::VideoTranscodingLimit
+    );
+    // Other codes / absent codes stay Unexplained.
+    assert_eq!(
+        DecisionCodes { general: Some(DECISION_UNPLAYABLE), transcode: Some(4007) }.cause(true),
+        RefusalCause::Unexplained
+    );
+    assert_eq!(
+        DecisionCodes { general: Some(DECISION_UNPLAYABLE), transcode: None }.cause(true),
+        RefusalCause::Unexplained
+    );
+    assert_eq!(DecisionCodes::default().cause(true), RefusalCause::Unexplained);
+    assert_eq!(DecisionCodes::default().cause(false), RefusalCause::Unexplained);
+}
+

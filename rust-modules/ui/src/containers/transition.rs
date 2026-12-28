@@ -258,9 +258,11 @@ impl Transition for PageDip {
     fn phase_word(&self) -> &'static str {
         match self.phase {
             DipPhase::Idle => "live",
-            DipPhase::Out | DipPhase::Retract | DipPhase::Rewind => "out",
+            // The card covers the commit frame without spending an extra tick in Hold.
+            DipPhase::In | DipPhase::Retract if self.t == 0.0 => "hold",
+            DipPhase::Out | DipPhase::Rewind => "out",
             DipPhase::Hold => "hold",
-            DipPhase::In => "in",
+            DipPhase::In | DipPhase::Retract => "in",
         }
     }
     fn commit_point(&self) -> CommitPoint {

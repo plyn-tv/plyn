@@ -81,6 +81,18 @@ impl Rig {
         from
     }
 
+    /// Inject input just after the return commits, regardless of the opener's duration.
+    fn under_return_image(&mut self) {
+        for _ in 0..60 {
+            if self.frames.last().unwrap().phase == "hold" {
+                self.run(3);
+                return;
+            }
+            self.run(1);
+        }
+        panic!("return never committed");
+    }
+
     /// The first frame at or after `from` on which `is` holds.
     fn first(&self, from: usize, is: impl Fn(&Frame) -> bool) -> usize {
         from + self.frames[from..].iter().position(is).expect("the run reached that frame")
@@ -165,7 +177,7 @@ fn a_key_pressed_under_the_back_dips_image_is_slept_through_and_grows_after_it()
     let mut rig = Rig::new("library-back-key");
     rig.open_detail();
     let from = rig.back(0);
-    rig.run(8);
+    rig.under_return_image();
     let floor = rig.floor(from);
     assert!(matches!(rig.frames.last().unwrap().paint, PagePaint::Held(_)) && rig.frames.len() > floor + 2,
         "premise: the dip's image is up (floor on frame {floor})");
@@ -195,7 +207,7 @@ fn focus_leaving_the_grid_under_the_back_dips_image_is_slept_through() {
         let mut rig = Rig::new("library-back-leave");
         rig.open_detail();
         let from = rig.back(0);
-        rig.run(8);
+        rig.under_return_image();
         assert!(matches!(rig.frames.last().unwrap().paint, PagePaint::Held(_)), "premise: the dip's image is up");
         let pressed = rig.frames.len();
         rig.key(key);

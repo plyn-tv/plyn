@@ -1126,12 +1126,12 @@ pub mod host {
                 let c = crate::theme::CLEAR_RGB;
                 plx_gfx::gfx::frame_clear(c.0, c.1, c.2);
                 if let Some(shelf) = &self.shelf {
-                    if frame.page_opacity < 1.0 {
-                        shelf.draw_alpha(shelf_alpha * (1.0 - frame.page_opacity));
+                    if alpha < 0.75 {
+                        shelf.draw_alpha(shelf_alpha * (1.0 - alpha / 0.75));
                     }
                 }
-                if frame.page_opacity > 0.0 {
-                    cache(|c| c.draw_cover(frame.bounds, frame.radius, frame.page_opacity));
+                if frame.cover < 1.0 {
+                    cache(|c| c.draw_cover(frame.bounds, frame.radius, 1.0));
                 }
             } else {
                 self.draw(shelf_alpha + (1.0 - shelf_alpha) * alpha, true);

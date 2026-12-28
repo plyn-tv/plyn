@@ -208,6 +208,7 @@ pub(super) fn bare_held(sid: ServerId, rk: &str) -> DetailScreen {
         about_rows: about::Rows::new(),
         ground: AmbientWash::flat(theme::SURFACE_APP),
         opener_art: String::new(),
+        title_only: Default::default(),
         selected: {
             let pms_state = plx_data::pms::PmsState::default();
             plx_data::pms::movie(&pms_state, plx_data::pms::index_of_rk(&pms_state, sid, rk).max(0) as usize)

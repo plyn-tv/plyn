@@ -359,6 +359,8 @@ pub struct DetailScreen {
     selected: Option<plx_data::pms::PmsMovie>,
     /// Movie backdrop from the exact opener, including items absent from Home.
     pub(crate) opener_art: String,
+    /// Presentation only. Preserve the title shown at the reveal deadline until unmount.
+    title_only: Cell<bool>,
     /// Skeleton spinner clock, in ms — cached each tick from [`spin_phase`](Self::spin_phase)'s
     /// `advance`. Render-only, never hashed.
     spin_ms: f32,
@@ -625,6 +627,7 @@ impl DetailScreen {
             about_rows: about::Rows::new(),
             ground,
             opener_art: String::new(),
+            title_only: Cell::new(false),
             selected,
             spin_ms: 0.0,
             spin_phase: plx_machine::motion::Phase::default(),
@@ -1060,6 +1063,10 @@ impl DetailScreen {
     /// own `(sid, rk)`, so a covered page never reads the failure of the one over it.
     fn failed(&self, meta: plx_data::metadata::MetadataView<'_>) -> bool {
         matches!(meta.detail_slot(self.sid, &self.rk), plx_data::metadata::DetailSlot::Failed)
+    }
+
+    fn logo_path<'a>(&self, d: &'a Detail) -> &'a str {
+        if self.title_only.get() { "" } else { d.logo.as_deref().unwrap_or(&d.rk) }
     }
 
     fn selected(&self) -> Option<&plx_data::pms::PmsMovie> {
@@ -2881,7 +2888,7 @@ impl DetailScreen {
 }
 
 impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Screen<H> for DetailScreen {
-    fn transition_art(&self, cx: &Cx<'_, H>) -> (plx_ui::tex::ArtTex, plx_ui::containers::transition::CardReadiness) {
+    fn transition_art(&self, cx: &Cx<'_, H>, expired: bool) -> (plx_ui::tex::ArtTex, plx_ui::containers::transition::CardReadiness) {
         use plx_ui::containers::transition::CardReadiness;
         let meta = H::metadata(cx);
         if self.failed(meta) || self.scroll.pos > 0.0 || self.full_trailer() {
@@ -2893,10 +2900,11 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Screen<H> for 
         let readiness = if let Some(item) = d {
             // Resolve the same logo as draw_hero while the opener still covers
             // the text fallback. A settled miss is a final title in type.
-            let logo = item.logo.as_deref().unwrap_or(&item.rk);
+            let logo = self.logo_path(item);
             let pending_logo = !logo.is_empty()
                 && plx_ui::tex::logo_src(item.sid.raw(), logo).is_none()
                 && !plx_ui::tex::logo_failed(item.sid.raw(), logo);
+            if expired && pending_logo { self.title_only.set(true); }
             if pending_logo || (!path.is_empty() && art.id == 0
                 && !plx_ui::tex::failed_on(sid.raw(), path, 1920, 1080, false)) {
                 CardReadiness::WaitingForArt
@@ -3284,7 +3292,7 @@ impl DetailScreen {
         use plx_ui::detail_layout::HERO_TEXT_W;
 
         let (sid, logo) = if let Some(d) = d {
-            (d.sid, d.logo.as_deref().unwrap_or(&d.rk))
+            (d.sid, self.logo_path(d))
         } else {
             self.selected()
                 .map(|m| (m.sid, m.logo.as_deref().unwrap_or(&m.rk)))
@@ -3599,7 +3607,7 @@ impl DetailScreen {
             return;
         }
         let band = plx_ui::hero_logo::band_h(LogoRung::Compact);
-        HeroLogo::new(d.sid.raw(), d.logo.as_deref().unwrap_or(&d.rk), &d.title, LogoRung::Compact)
+        HeroLogo::new(d.sid.raw(), self.logo_path(d), &d.title, LogoRung::Compact)
             .align(HAlign::Center)
             .draw(
                 p.alpha(alpha),

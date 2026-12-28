@@ -142,7 +142,8 @@ impl Scrim {
 pub trait Screen<H: Host>: Machine<H, Ev = ScreenEvent<H>> + Focusable<H> {
     /// The current frame's clean backdrop for a card reveal. A texture is
     /// borrowed only for this composite, never retained across cache eviction.
-    fn transition_art(&self, _cx: &Cx<'_, H>) -> (crate::tex::ArtTex, crate::containers::transition::CardReadiness) {
+    /// At the deadline the destination can commit its visible fallback.
+    fn transition_art(&self, _cx: &Cx<'_, H>, _expired: bool) -> (crate::tex::ArtTex, crate::containers::transition::CardReadiness) {
         Default::default()
     }
 

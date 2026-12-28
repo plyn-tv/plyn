@@ -754,7 +754,18 @@ impl CardHandoff {
         matches!(self, Self::Waiting { .. } | Self::WaitingForArt { .. } | Self::Backdrop { .. })
     }
 
+    /// The last point at which a pending asset may influence the reveal.
+    /// Both the presentation and its destination consult the same deadline.
+    pub fn art_expired(&self, now: u32) -> bool {
+        match *self {
+            Self::WaitingForArt { landed, .. } | Self::Backdrop { landed: Some(landed), .. } =>
+                now.wrapping_sub(landed) >= 300,
+            _ => false,
+        }
+    }
+
     pub fn advance(&mut self, now: u32, status: CardReadiness, expanding: bool, resident: bool) {
+        let expired = self.art_expired(now);
         use CardReadiness as R;
         if status == R::Bypass {
             *self = Self::Done;
@@ -771,8 +782,7 @@ impl CardHandoff {
             }
             Self::Backdrop { since, ref mut landed } => {
                 if status == R::WaitingForArt { landed.get_or_insert(now); }
-                if !expanding && (status == R::Ready || (status == R::WaitingForArt
-                    && landed.is_some_and(|t| now.wrapping_sub(t) >= 300))) {
+                if !expanding && (status == R::Ready || (status == R::WaitingForArt && expired)) {
                     *self = Self::Fade { since, start: now };
                 }
                 return;
@@ -797,7 +807,7 @@ impl CardHandoff {
                     _ => now,
                 };
                 // A missing image must never hold usable metadata hostage.
-                if !expanding && now.wrapping_sub(landed) >= 300 {
+                if !expanding && expired {
                     Self::Dissolve { since, start: now }
                 } else {
                     Self::WaitingForArt { since, landed }
@@ -1194,6 +1204,21 @@ mod tests {
         h.advance(1410, Ready, false, false);
         h.advance(1430, Loading, true, false);
         assert!(!h.active());
+    }
+
+    #[test]
+    fn stalled_logo_has_one_deadline_for_both_openers() {
+        for resident in [false, true] {
+            let mut h = CardHandoff::default();
+            h.advance(10, CardReadiness::Loading, true, resident);
+            h.advance(900, CardReadiness::WaitingForArt, false, resident);
+            assert!(!h.art_expired(1199));
+            assert!(h.art_expired(1200));
+            h.advance(1200, CardReadiness::WaitingForArt, false, resident);
+            assert!(!h.opaque());
+            h.advance(1560, CardReadiness::WaitingForArt, false, resident);
+            assert!(!h.active());
+        }
     }
 
     #[test]

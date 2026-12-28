@@ -6439,3 +6439,14 @@ fn a_movie_outside_home_uses_the_opener_until_its_own_metadata_arrives() {
     let item = Detail { sid: ServerId::UNSET, art: "/movie/art/new".into(), ..Default::default() };
     assert_eq!(page.art_identity(Some(&item)), (ServerId::UNSET, "/movie/art/new"));
 }
+
+#[test]
+fn the_episode_opener_uses_its_own_still_before_metadata() {
+    let mut page = DetailScreen::new(EntryId(7), ServerId::UNSET, "ep".into(),
+        plx_data::pms::HubsSnapshot::empty_for_test().view());
+    page.selected = Some(plx_data::pms::PmsMovie {
+        kind: 3, rk: "ep".into(), still: "/ep/still".into(), art: "/show/art".into(),
+        ..Default::default()
+    });
+    assert_eq!(page.art_identity(None).1, "/ep/still");
+}

@@ -6333,7 +6333,7 @@ fn card_media(item: &dyn std::any::Any) -> Option<&plx_data::pms::PmsMovie> {
     })
 }
 
-/// One speculative image for the seated movie. The ordinary poster queue owns
+/// One speculative image for the focused card. The ordinary poster queue owns
 /// admission, eviction and upload. No metadata or logo requests before OK.
 pub(crate) fn warm_detail(d: &Dispatcher<AppHost>, rig: &Bridge) {
     let Some(focus) = d.focus() else { return };
@@ -6343,8 +6343,9 @@ pub(crate) fn warm_detail(d: &Dispatcher<AppHost>, rig: &Bridge) {
     let Some(item) = page.inst.as_ref()
         .and_then(|i| i.screen.focused_card(&cx, Some(focus), None))
         .and_then(|c| card_media(c.item)) else { return };
-    if item.kind == 0 && !item.art.is_empty() {
-        plx_ui::widgets::warm_tex_on(item.sid.raw(), &item.art, 1920, 1080, 0);
+    let path = plx_screens::detail::card_backdrop(item);
+    if !path.is_empty() {
+        plx_ui::widgets::warm_tex_on(item.sid.raw(), path, 1920, 1080, 0);
     }
 }
 
@@ -6382,7 +6383,7 @@ pub(crate) fn open_detail(
         // A deep link can push Detail while an unrelated poster has focus.
         let item = card_media(card.item)?;
         let rect = card.rect.filter(|_| item.sid == sid && (item.rk == rk || (season.is_some() && item.show_rk == rk)))?;
-        let art = if item.kind == 0 && item.rk == rk { item.art.clone() } else { String::new() };
+        let art = plx_screens::detail::card_backdrop(item).to_owned();
         Some((rect, art))
     });
     let (rect, art) = card.unzip();

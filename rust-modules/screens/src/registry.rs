@@ -3073,7 +3073,8 @@ impl plx_ui::screen::ScreenArg for AppArg {
 /// **What a detail page that is about to mount should be RESTORED to** — the one payload the
 /// container's own `ReturnState` cannot supply, because the page has never been on this stack.
 ///
-/// A movie card also brings its backdrop path, even when absent from Home. Other users are the `/tmp/plxnative-detail` boot trigger (a hard cut onto a page nobody
+/// A card also brings its backdrop path, even when absent from Home. Other users are the
+/// `/tmp/plxnative-detail` boot trigger (a hard cut onto a page nobody
 /// navigated from) and a show opened ON A PARTICULAR SEASON, which is the mount a page argument
 /// cannot express: an argument names a PAGE, and a season is a tab inside one. It was a
 /// `ui::trail::Node` until phase 12, i.e. a whole history entry used as a carrier for its `Spot`.

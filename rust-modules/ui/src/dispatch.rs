@@ -2537,12 +2537,13 @@ where
             let pending = self.page_snapshot.handoff().is_some_and(|h| h.active());
             if expansion.is_some_and(|f| f.incoming && f.cover < 1.0 && f.content < 1.0)
                 || (pending && (opening || expansion.is_none())) {
-                let expired = !opening && self.page_snapshot.handoff().is_some_and(|h| h.art_expired(tick.ms));
+                let (expired, keep_opener) = self.page_snapshot.handoff().map_or((false, false), |h|
+                    (!opening && h.art_expired(tick.ms), h.keep_opener()));
                 let (picture, readiness) = self.nav.top_page().and_then(|entry| {
                     let inst = entry.inst.as_ref()?;
                     let Split { views, measure, .. } = rig.split();
                     let cx = self.page_cx(tick, entry.id, views, measure);
-                    Some(inst.screen.transition_art(&cx, expired))
+                    Some(inst.screen.transition_art(&cx, expired, keep_opener))
                 }).unwrap_or_default();
                 art = picture;
                 if let Some(h) = self.page_snapshot.handoff() {

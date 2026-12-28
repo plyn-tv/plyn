@@ -735,8 +735,8 @@ pub enum CardReadiness {
 pub enum CardHandoff {
     #[default]
     Start,
-    Backdrop { since: u32, landed: Option<u32> },
-    Fade { since: u32, start: u32 },
+    Backdrop { since: u32, landed: Option<u32>, from_card: bool },
+    Fade { since: u32, start: u32, from_card: bool },
     Waiting { since: u32 },
     WaitingForArt { since: u32, landed: u32 },
     Dissolve { since: u32, start: u32 },
@@ -752,6 +752,10 @@ impl CardHandoff {
 
     pub fn opaque(&self) -> bool {
         matches!(self, Self::Waiting { .. } | Self::WaitingForArt { .. } | Self::Backdrop { .. })
+    }
+
+    pub fn keep_opener(&self) -> bool {
+        matches!(self, Self::Backdrop { from_card: true, .. } | Self::Fade { from_card: true, .. })
     }
 
     /// The last point at which a pending asset may influence the reveal.
@@ -777,13 +781,13 @@ impl CardHandoff {
                 return;
             }
             Self::Start if resident => {
-                *self = Self::Backdrop { since: now, landed: (status == R::WaitingForArt).then_some(now) };
+                *self = Self::Backdrop { since: now, from_card: status == R::Loading, landed: (status == R::WaitingForArt).then_some(now) };
                 return;
             }
-            Self::Backdrop { since, ref mut landed } => {
+            Self::Backdrop { since, ref mut landed, from_card } => {
                 if status == R::WaitingForArt { landed.get_or_insert(now); }
                 if !expanding && (status == R::Ready || (status == R::WaitingForArt && expired)) {
-                    *self = Self::Fade { since, start: now };
+                    *self = Self::Fade { since, start: now, from_card };
                 }
                 return;
             }
@@ -862,7 +866,7 @@ impl CardHandoff {
     pub fn spinner(&self, now: u32) -> f32 {
         let since = match *self {
             Self::Waiting { since } | Self::WaitingForArt { since, .. } | Self::Backdrop { since, .. } => since,
-            Self::Fade { since, start } => return dip_eased((start.wrapping_sub(since) as f32 - 420.0) / 140.0) * (1.0 - self.content(now)),
+            Self::Fade { since, start, .. } => return dip_eased((start.wrapping_sub(since) as f32 - 420.0) / 140.0) * (1.0 - self.content(now)),
             Self::Dissolve { since, start } => return dip_eased((start.wrapping_sub(since) as f32 - 420.0) / 140.0) * self.opacity(now),
             _ => return 0.0,
         };
@@ -1156,6 +1160,20 @@ mod tests {
         assert_eq!(h.content(1310), 1.0);
         h.advance(1310, CardReadiness::Ready, false, true);
         assert!(!h.active());
+    }
+
+    #[test]
+    fn only_a_visible_catalog_backdrop_survives_the_metadata_swap() {
+        for initial in [CardReadiness::Loading, CardReadiness::WaitingForArt] {
+            let mut h = CardHandoff::default();
+            h.advance(10, initial, true, true);
+            h.advance(100, CardReadiness::WaitingForArt, true, true);
+            assert_eq!(h.keep_opener(), initial == CardReadiness::Loading);
+            h.advance(350, CardReadiness::Ready, false, true);
+            assert_eq!(h.keep_opener(), initial == CardReadiness::Loading);
+            h.advance(610, CardReadiness::Ready, false, true);
+            assert!(!h.keep_opener());
+        }
     }
 
     #[test]

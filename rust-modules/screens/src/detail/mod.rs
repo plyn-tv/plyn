@@ -357,7 +357,7 @@ pub struct DetailScreen {
     /// [`selected`](Self::selected)'s callers); it is never re-read from the catalog afterward, so
     /// a hub republish while this page is open does not change what it reports.
     selected: Option<plx_data::pms::PmsMovie>,
-    /// Movie backdrop from the exact opener, including items absent from Home.
+    /// Backdrop from the exact opener, including items absent from Home.
     pub(crate) opener_art: String,
     /// Presentation only. Preserve the title shown at the reveal deadline until unmount.
     title_only: Cell<bool>,
@@ -539,6 +539,16 @@ struct LayoutPin<'a> {
 impl Drop for LayoutPin<'_> {
     fn drop(&mut self) {
         self.screen.layout_pinned.set(self.was);
+    }
+}
+
+/// The same key for speculative loading, the opening card and a hub fallback.
+/// Episode thumbs are show posters in a listing. Only the still is episode-specific.
+pub fn card_backdrop(item: &plx_data::pms::PmsMovie) -> &str {
+    match item.kind {
+        3 if !item.still.is_empty() => &item.still,
+        0..=3 => &item.art,
+        _ => "",
     }
 }
 
@@ -2888,7 +2898,7 @@ impl DetailScreen {
 }
 
 impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Screen<H> for DetailScreen {
-    fn transition_art(&self, cx: &Cx<'_, H>, expired: bool) -> (plx_ui::tex::ArtTex, plx_ui::containers::transition::CardReadiness) {
+    fn transition_art(&self, cx: &Cx<'_, H>, expired: bool, keep_opener: bool) -> (plx_ui::tex::ArtTex, plx_ui::containers::transition::CardReadiness) {
         use plx_ui::containers::transition::CardReadiness;
         let meta = H::metadata(cx);
         if self.failed(meta) || self.scroll.pos > 0.0 || self.full_trailer() {
@@ -2914,10 +2924,13 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Screen<H> for 
         } else {
             CardReadiness::Loading
         };
-        // The metadata response can supply a newer stamped URL. Keep sampling
-        // the opener while the new image resolves, without retaining a GL id.
-        let opener = if art.id == 0 && !self.opener_art.is_empty() && path != self.opener_art {
-            plx_ui::tex::resolve_art_on(self.sid.raw(), &self.opener_art, 1920, 1080, false, None)
+        // A show's on-deck episode may differ from the pressed card. Keep
+        // the already visible image under the page for the whole crossfade.
+        // Look up its key every frame so eviction cannot leave a stale GL id.
+        let (source, initial) = self.art_identity(None);
+        let opener = if keep_opener && !initial.is_empty() && (source, initial) != (sid, path) {
+            let old = plx_ui::tex::resolve_art_on(source.raw(), initial, 1920, 1080, false, None);
+            if old.id != 0 { old } else { art }
         } else { art };
         (opener, readiness)
     }
@@ -3230,7 +3243,7 @@ impl DetailScreen {
         }
         if !self.opener_art.is_empty() { return (self.sid, &self.opener_art); }
         self.selected()
-            .map(|m| (m.sid, m.art.as_str()))
+            .map(|m| (m.sid, card_backdrop(m)))
             .unwrap_or((self.sid, ""))
     }
 

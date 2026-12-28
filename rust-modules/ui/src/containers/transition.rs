@@ -90,6 +90,7 @@ pub trait Transition {
     fn freezes_page(&self) -> bool { false }
     fn expand_from(&mut self, _origin: Rect) {}
     fn restore_opener(&mut self, _origin: Rect) {}
+    fn portrait_to(&mut self, _target: Rect) {}
     fn request_pop(&mut self, continuous: bool) { self.request(continuous); }
     fn expansion(&self) -> Option<Expansion> { None }
     fn retains_card(&self) -> bool { false }
@@ -173,6 +174,7 @@ enum DipPhase {
 #[derive(Clone, Copy, Debug)]
 pub struct Expansion {
     pub origin: Rect,
+    pub portrait: bool,
     /// The poster and the page can have very different aspect ratios.
     pub bounds: Rect,
     pub artwork: Rect,
@@ -193,10 +195,16 @@ const OPEN_MS: f32 = 244.0;
 /// the same velocity across the cache swap, even when it interrupts a push.
 const RETURN_RATE: f32 = 4.0 / 3.0;
 
+#[derive(Clone, Copy)]
+struct CardOrigin {
+    rect: Rect,
+    portrait: Option<Rect>,
+}
+
 /// The route dip: fade to the app ground, flip at the floor, fade up off it.
 pub struct PageDip {
     phase: DipPhase,
-    origin: Option<Rect>,
+    origin: Option<CardOrigin>,
     /// Linear 0..1 — 0 = at the floor, 1 = fully present.
     t: f32,
     continuous: bool,
@@ -242,7 +250,7 @@ impl Transition for PageDip {
         if self.phase == DipPhase::Out && self.t == 1.0 && origin.w > 8.0 && origin.h > 8.0
             && origin.x >= 0.0 && origin.y >= 0.0 && origin.x + origin.w <= Rect::FULL.w
             && origin.y + origin.h <= Rect::FULL.h {
-            self.origin = Some(origin);
+            self.origin = Some(CardOrigin { rect: origin, portrait: None });
         }
     }
 
@@ -256,11 +264,23 @@ impl Transition for PageDip {
 
     fn expansion(&self) -> Option<Expansion> {
         if self.phase == DipPhase::Idle { return None; }
-        let origin = self.origin?;
+        let CardOrigin { rect: origin, portrait } = self.origin?;
         let incoming = matches!(self.phase, DipPhase::In | DipPhase::Rewind);
         let elapsed = if incoming { LIFT_MS + self.t * OPEN_MS } else { (1.0 - self.t) * LIFT_MS };
-        // Ease into the lift, then brake gently as the edges meet the bezel.
         let u = elapsed / (LIFT_MS + OPEN_MS);
+        if let Some(target) = portrait {
+            // Start travelling during the lift, so the floor never parks
+            // the face. The two circles coincide before the profile fades in.
+            let raised = origin.scaled(1.0 + 0.08 * dip_eased(elapsed / LIFT_MS));
+            let travel = dip_eased((u - 0.08) / 0.60);
+            let artwork = if travel == 1.0 { target }
+                else { crate::popover_morph::rect_at(Some(raised), target, travel) };
+            let content = dip_eased((u - 0.68) / 0.32);
+            return Some(Expansion { origin, portrait: true, bounds: Rect::FULL, artwork,
+                radius: artwork.w * 0.5, incoming, cover: 1.0 - content,
+                content, shelf_scale: 1.0, approach: dip_eased(u / 0.72) });
+        }
+        // Ease into the lift, then brake gently as the edges meet the bezel.
         // Bias smoothstep toward the first half without a long stationary tail
         // at fullscreen. Both endpoints still have zero velocity.
         let travel = dip_eased(u + 0.4 * u * (1.0 - u));
@@ -289,7 +309,7 @@ impl Transition for PageDip {
             let bounds = Rect::new(poster.x * (1.0 - spread), poster.y * (1.0 - spread),
                 poster.w + (full.w - poster.w) * spread, poster.h + (full.h - poster.h) * spread);
             let artwork = bounds.contain(origin.w, origin.h);
-            return Some(Expansion { origin, bounds, artwork, radius, incoming, content, shelf_scale,
+            return Some(Expansion { origin, portrait: false, bounds, artwork, radius, incoming, content, shelf_scale,
                 approach: spread, cover: 1.0 - dip_eased(p / 0.35) });
         }
         // Trade the small shelf thumbnail for the full-resolution image
@@ -299,7 +319,7 @@ impl Transition for PageDip {
         let v = (LIFT_MS + 0.10 * OPEN_MS) / (LIFT_MS + OPEN_MS);
         let start = dip_eased(v + 0.4 * v * (1.0 - v));
         let approach = ((t - start) / (1.0 - start)).clamp(0.0, 1.0);
-        Some(Expansion { origin, bounds, artwork: bounds, radius, incoming, cover, content, shelf_scale, approach })
+        Some(Expansion { origin, portrait: false, bounds, artwork: bounds, radius, incoming, cover, content, shelf_scale, approach })
     }
     fn phase_word(&self) -> &'static str {
         match self.phase {
@@ -315,9 +335,15 @@ impl Transition for PageDip {
         CommitPoint::Floor
     }
 
+    fn portrait_to(&mut self, target: Rect) {
+        if let Some(origin) = &mut self.origin {
+            origin.portrait = Some(target);
+        }
+    }
+
     fn restore_opener(&mut self, origin: Rect) {
         if self.phase == DipPhase::Idle {
-            self.origin = Some(origin);
+            self.origin = Some(CardOrigin { rect: origin, portrait: None });
         }
     }
 
@@ -1072,6 +1098,40 @@ mod tests {
         assert_eq!(pa, ca, "the chrome finishes the fade it is in");
         d.request(true);
         assert_eq!(d.chrome_alpha(), 1.0, "the stickiness is scoped to one transition");
+    }
+
+    #[test]
+    fn portrait_travels_as_one_circle_and_reverses_at_the_current_frame() {
+        let start = Rect::new(1410.0, 204.0, 192.0, 192.0);
+        let target = Rect::new(96.0, 60.0, 320.0, 320.0);
+        for back_at in [3, 10, 18, 30] {
+            let mut d = PageDip::new();
+            d.request(false);
+            d.expand_from(start);
+            d.portrait_to(target);
+            let mut last = start;
+            for _ in 0..back_at {
+                if let Some(f) = d.expansion() {
+                    assert_eq!(f.artwork.w, f.artwork.h);
+                    assert_eq!(f.radius, f.artwork.w * 0.5);
+                    assert!(f.artwork.x <= last.x && f.artwork.w <= target.w);
+                    if f.content > 0.0 { assert_eq!(f.artwork, target); }
+                    last = f.artwork;
+                }
+                frames(&mut d, 1);
+            }
+            let at_back = d.expansion().map_or(target, |f| f.artwork);
+            if d.lifting_card() { assert!(d.cancel()); } else { d.request_pop(false); }
+            assert_eq!(d.expansion().unwrap().artwork, at_back);
+            let mut x = at_back.x;
+            while let Some(f) = d.expansion() {
+                assert!(f.artwork.x >= x && f.artwork.x <= start.x);
+                assert_eq!(f.radius, f.artwork.w * 0.5);
+                x = f.artwork.x;
+                frames(&mut d, 1);
+            }
+            assert!(!d.retains_card());
+        }
     }
 
     #[test]

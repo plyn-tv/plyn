@@ -1241,6 +1241,32 @@ pub mod host {
             let shelf_bounds = crate::Rect::FULL.scaled(frame.shelf_scale);
             let c = crate::theme::CLEAR_RGB;
             plx_gfx::gfx::frame_clear(c.0, c.1, c.2);
+            if frame.portrait {
+                let dim = 1.0 - frame.approach;
+                let opacity = dim * dim;
+                if frame.incoming {
+                    if let Some(shelf) = self.shelf.as_ref().filter(|_| opacity > 0.0) {
+                        shelf.draw_alpha(opacity);
+                    }
+                    if frame.content > 0.0 { cache(|c| c.draw_alpha(frame.content)); }
+                } else if opacity > 0.0 {
+                    cache(|c| c.draw_alpha(opacity));
+                }
+                // Both the full page and its reduced shelf contain the old
+                // headshot. Erase it under the lifted circle, including the
+                // soft edge of the downsampled copy.
+                if opacity > 0.0 && frame.approach > 0.0 {
+                    let was = plx_gfx::gfx::set_page_frozen(false);
+                    let slot = frame.origin.inset(-4.0);
+                    let ground = crate::theme::SURFACE_APP;
+                    crate::Painter::root().rect(slot, slot.w * 0.5, ground, ground, 0.0);
+                    plx_gfx::gfx::set_page_frozen(was);
+                }
+                // Only yield the crop when the live-size photo is underneath.
+                let blend = crate::containers::transition::dip_eased((frame.content - 0.70) / 0.30);
+                card.draw_cover(frame.artwork, frame.radius, 1.0 - blend);
+                return;
+            }
             if frame.incoming {
                 if let Some(shelf) = &self.shelf {
                     if alpha < 0.75 {
@@ -1257,7 +1283,7 @@ pub mod host {
                         plx_gfx::gfx::set_page_frozen(was);
                         frame.content
                     } else if art.id == 0 && frame.content < 1.0 {
-                        // A portrait has no wide backdrop. Fade the entire
+                        // No wide backdrop is available. Fade the entire
                         // destination in as the window approaches full size.
                         let fade = crate::containers::transition::dip_eased(frame.approach / 0.80);
                         if fade < 1.0 {

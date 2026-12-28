@@ -3886,10 +3886,21 @@ where
                 _ => unreachable!("only structural ops are parked"),
             }
         }
-        if let Some(eid) = self.nav.stage_page_target() {
+        let staged = self.nav.stage_page_target();
+        if let Some(eid) = staged {
             self.stage_mount(rig, parts, eid);
         }
         life.extend(self.nav.commit());
+        // Follow the staged header, then the measured child. On Back keep
+        // its last position once the child leaves the stack at the floor.
+        let stack = &mut self.nav.tabs.stack;
+        if let Some(frame) = stack.transition.expansion() {
+            let child = if frame.incoming { stack.top() } else { staged.and_then(|id| stack.entry(id)) };
+            if let Some(rect) = child.and_then(|e| e.inst.as_ref())
+                .and_then(|i| i.screen.transition_portrait()) {
+                stack.transition.portrait_to(rect);
+            }
+        }
         for step in life {
             match step {
                 Life::Mount(eid) => self.mount(rig, parts, eid, &mut post, report),

@@ -148,6 +148,9 @@ pub trait Screen<H: Host>: Machine<H, Ev = ScreenEvent<H>> + Focusable<H> {
         Default::default()
     }
 
+    /// Destination of a round headshot shared with the opening card.
+    fn transition_portrait(&self) -> Option<Rect> { None }
+
     /// Can the live shelf replace its saved image after a nested Back?
     fn return_ready(&self, _cx: &Cx<'_, H>) -> bool { true }
 

@@ -39,6 +39,12 @@ pub fn store_fed_totals(video: i64, audio: i64) {
     ATOT.store(audio, Ordering::Relaxed);
 }
 
+/// Set the demuxer's receiver passthrough mode for host FFmpeg integration tests.
+#[cfg(feature = "test-support")]
+pub fn set_receiver_plan_for_test(plan: &plx_playback_contract::feed::ReceiverAudioPlan) {
+    crate::ff::set_receiver_plan(plan);
+}
+
 pub fn reset_fed_counters() {
     VTOT.store(0, Ordering::Relaxed);
     ATOT.store(0, Ordering::Relaxed);
@@ -3607,6 +3613,77 @@ mod neutral_open_tests {
             eng.max_fed_audio_pts - audio_base < PRIME_AUDIO_NS,
             "3 chunks (64 ms span) past T_1 must not falsely satisfy PRIME_AUDIO_NS"
         );
+
+        // Repeat with a non-zero post-seek rebase shift (`pts_shift = -seek_base_pts`,
+        // `seek_base_pts = 0`): `opens` matches raw unshifted `pts == first_audio_pts` while
+        // `audio_start_fp` records the rebased `fp = t1 + shift`.
+        drain_aq(&mut eng);
+        TEST_SHARED.pts_shift.store(-seek_base_pts, Ordering::Relaxed);
+        TEST_SHARED.first_audio_pts.store(i64::MIN, Ordering::Release);
+        eng.seek_base_pts = 0;
+        eng.max_fed_video_pts = 0;
+        eng.max_fed_audio_pts = 0;
+        eng.audio_start_fp = None;
+        eng.audio_stale_dropped = 0;
+        let mut rebased_packer = plx_media_codecs::iec61937::Mat::default();
+        let mut rebased_headroom = crate::ff::PreAudioHeadroom::default();
+        let aqv_p2: *mut aq::AuQueue = &mut **eng.aq_video.as_mut().unwrap();
+        let aqa_p2: *mut aq::AuQueue = &mut **eng.aq_audio.as_mut().unwrap();
+        let gate2 = crate::ff::audio_push_gate(aqv_p2, 0);
+        for i in 0..10_i64 {
+            let chunks = crate::ff::pack_receiver_hbr_truehd_packet(
+                &mut rebased_packer,
+                &non_sync,
+                t0 + i * 833_333,
+                false,
+            )
+            .unwrap();
+            assert_eq!(
+                crate::ff::push_progressive_audio_chunks(
+                    aqv_p2,
+                    aqa_p2,
+                    chunks,
+                    plx_media_codecs::iec61937::FRAME_NS,
+                    gate2,
+                    &mut rebased_headroom,
+                    &mut media,
+                    || false,
+                ),
+                0
+            );
+        }
+        let mut input2 =
+            include_bytes!("../../../tests/fixtures/receiver-truehd-silence.thd").as_slice();
+        let mut pts2 = t1;
+        while !input2.is_empty() {
+            let size = usize::from(u16::from_be_bytes([input2[0], input2[1]]) & 0xfff) * 2;
+            let (packet, rest) = input2.split_at(size);
+            input2 = rest;
+            let chunks =
+                crate::ff::pack_receiver_hbr_truehd_packet(&mut rebased_packer, packet, pts2, false)
+                    .unwrap();
+            assert_eq!(
+                crate::ff::push_progressive_audio_chunks(
+                    aqv_p2,
+                    aqa_p2,
+                    chunks,
+                    plx_media_codecs::iec61937::FRAME_NS,
+                    gate2,
+                    &mut rebased_headroom,
+                    &mut media,
+                    || false,
+                ),
+                0
+            );
+            pts2 += 833_333;
+        }
+        assert_eq!(TEST_SHARED.first_audio_pts.load(Ordering::Acquire), t1);
+        feed_audio_lane(&mt, &mut eng, zero_clock_us);
+        assert_eq!(eng.audio_stale_dropped, 0);
+        assert_eq!(eng.audio_start_fp, Some(t1 - seek_base_pts));
+        let rebased_base = audio_prime_base_pts(eng.audio_start_fp, eng.seek_base_pts);
+        assert_eq!(rebased_base, t1 - seek_base_pts);
+        assert!(eng.max_fed_audio_pts - rebased_base < PRIME_AUDIO_NS);
 
         drain_aq(&mut eng);
         crate::aq::aq_destroy(&mut **eng.aq_video.as_mut().unwrap());

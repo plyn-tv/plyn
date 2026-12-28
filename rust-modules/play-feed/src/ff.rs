@@ -7466,7 +7466,8 @@ pub(crate) fn push_progressive_audio_au(
     media: &mut dyn plx_playback_contract::demux::DemuxMedia,
     drain: impl FnMut() -> bool,
 ) -> c_int {
-    if headroom.first_audio_ns.is_none() {
+    let first = headroom.first_audio_ns.is_none();
+    if first {
         // Before the push, so the feed thread that pops this AU sees it: the
         // audio lane feeds a late-starting track's first AU on this mark.
         media.publish(DemuxEffect::FirstAudioPts(au_pts));
@@ -7483,6 +7484,10 @@ pub(crate) fn push_progressive_audio_au(
         drain,
     );
     if rv != 0 {
+        if first {
+            // The AU never entered `aqa_p`, so roll back the unpublished mark.
+            media.publish(DemuxEffect::FirstAudioPts(i64::MIN));
+        }
         return rv;
     }
     let step = headroom.after_audio(au_pts);
@@ -7538,6 +7543,65 @@ pub(crate) fn push_progressive_audio_chunks(
         }
     }
     0
+}
+
+/// Flush any trailing buffered PCM batch or HBR carrier chunks at clean EOF. Returns `true` if
+/// every trailing AU was accepted (clean EOF preserved) or `false` if a push was aborted or failed
+/// (publishing the matching failure effects when neither queue was aborted).
+fn flush_progressive_audio_eof(
+    aq_p: *mut AuQueue,
+    aqa_p: *mut AuQueue,
+    pcm_batch: Option<&mut crate::ff_pcm::AuBatcher>,
+    hbr_dts_packer: Option<&mut receiver::DtsHd>,
+    hbr_truehd_packer: Option<&mut receiver::Mat>,
+    headroom: &mut PreAudioHeadroom,
+    media: &mut dyn plx_playback_contract::demux::DemuxMedia,
+    mut drain: impl FnMut() -> bool,
+) -> bool {
+    let gate = audio_push_gate(aq_p, headroom.video_reach_ns());
+    let mut rv = 0;
+    if let Some((au_pts, au)) = pcm_batch.and_then(|b| b.take()) {
+        rv = push_progressive_audio_au(
+            aq_p,
+            aqa_p,
+            au,
+            au_pts,
+            -1,
+            gate,
+            headroom,
+            media,
+            &mut drain,
+        );
+    }
+    if rv == 0 {
+        let tail_chunks = if let Some(packer) = hbr_dts_packer {
+            packer.finish()
+        } else if let Some(packer) = hbr_truehd_packer {
+            packer.finish()
+        } else {
+            Vec::new()
+        };
+        rv = push_progressive_audio_chunks(
+            aq_p,
+            aqa_p,
+            tail_chunks,
+            receiver::FRAME_NS,
+            gate,
+            headroom,
+            media,
+            &mut drain,
+        );
+    }
+    if rv == 0 {
+        return true;
+    }
+    if rv == crate::aq::PUSH_CEILING {
+        media.publish(DemuxEffect::FailFault(DemuxFault::NoUsableVideo));
+        media.publish(DemuxEffect::IoFailed);
+    } else if unsafe { !crate::aq::aq_is_aborted(aq_p) && !crate::aq::aq_is_aborted(aqa_p) } {
+        media.publish(DemuxEffect::IoFailed);
+    }
+    false
 }
 
 #[cfg(test)]
@@ -8886,33 +8950,12 @@ pub fn demux(
                         // loop and never surfaces as a read error.
                         reached_eof = !state.io_failed && !crate::aq::aq_is_aborted(aq_p);
                         if reached_eof {
-                            let gate = audio_push_gate(aq_p, headroom.video_reach_ns());
-                            if let Some((au_pts, au)) = pcm_batch.as_mut().and_then(|b| b.take()) {
-                                let _ = push_progressive_audio_au(
-                                    aq_p,
-                                    aqa_p,
-                                    au,
-                                    au_pts,
-                                    -1,
-                                    gate,
-                                    &mut headroom,
-                                    session.media(),
-                                    || state.drain_wire(),
-                                );
-                            }
-                            let tail_chunks = if let Some(packer) = hbr_dts_packer.as_mut() {
-                                packer.finish()
-                            } else if let Some(packer) = hbr_truehd_packer.as_mut() {
-                                packer.finish()
-                            } else {
-                                Vec::new()
-                            };
-                            let _ = push_progressive_audio_chunks(
+                            reached_eof = flush_progressive_audio_eof(
                                 aq_p,
                                 aqa_p,
-                                tail_chunks,
-                                receiver::FRAME_NS,
-                                gate,
+                                pcm_batch.as_mut(),
+                                hbr_dts_packer.as_mut(),
+                                hbr_truehd_packer.as_mut(),
                                 &mut headroom,
                                 session.media(),
                                 || state.drain_wire(),
@@ -9858,7 +9901,65 @@ mod progressive_audio_push_tests {
         assert_eq!(eof_headroom.first_audio_ns, Some(7_000_000_000));
         let _ = drain_audio_pts_and_dur(aqa_p);
 
-        // Failed push (aborted queue) must not update headroom or publish AudioTailNs.
+        // Headroom releases only once emitted chunks reach AUDIO_LEAD_IN_NS + LEAD_IN_MARGIN_NS
+        // past T_1 (never counted from skipped pre-major-sync T_0).
+        let lead_in_span = crate::feed_state::AUDIO_LEAD_IN_NS + LEAD_IN_MARGIN_NS;
+        let mut lead_aq = crate::aq::aq_new(1024);
+        let mut lead_aqa = crate::aq::aq_new(2 * 1024 * 1024);
+        let lead_aq_p: *mut AuQueue = &mut *lead_aq;
+        let lead_aqa_p: *mut AuQueue = &mut *lead_aqa;
+        let mut lead_headroom = PreAudioHeadroom::default();
+        let mut lead_media = AudioEffects::default();
+        let lead_gate = audio_push_gate(lead_aq_p, 0);
+        assert_eq!(
+            lead_headroom.before_video(true, true, 0),
+            VideoStep::Grant(PRE_AUDIO_VIDEO_HEADROOM)
+        );
+        crate::aq::aq_set_headroom(lead_aq_p, PRE_AUDIO_VIDEO_HEADROOM);
+        assert_eq!(
+            push_progressive_audio_au(
+                lead_aq_p, lead_aqa_p, &half_block, t1, -1, lead_gate, &mut lead_headroom,
+                &mut lead_media, || false,
+            ),
+            0
+        );
+        assert!(!lead_headroom.released, "first emitted AU must not release headroom yet");
+        assert_eq!(
+            push_progressive_audio_au(
+                lead_aq_p,
+                lead_aqa_p,
+                &half_block,
+                t1 + lead_in_span - 1,
+                -1,
+                lead_gate,
+                &mut lead_headroom,
+                &mut lead_media,
+                || false,
+            ),
+            0
+        );
+        assert!(!lead_headroom.released, "just under lead-in past T_1 must keep headroom granted");
+        assert_eq!(
+            push_progressive_audio_au(
+                lead_aq_p,
+                lead_aqa_p,
+                &half_block,
+                t1 + lead_in_span,
+                -1,
+                lead_gate,
+                &mut lead_headroom,
+                &mut lead_media,
+                || false,
+            ),
+            0
+        );
+        assert!(lead_headroom.released, "reaching lead-in past T_1 must release video headroom");
+        let _ = drain_audio_pts_and_dur(lead_aqa_p);
+        crate::aq::aq_destroy(lead_aq_p);
+        crate::aq::aq_destroy(lead_aqa_p);
+
+        // Failed first push (aborted queue) must roll back FirstAudioPts to i64::MIN and not
+        // update headroom or publish AudioTailNs.
         let mut fail_headroom = PreAudioHeadroom::default();
         let mut fail_media = AudioEffects::default();
         crate::aq::aq_abort(aqa_p);
@@ -9867,8 +9968,35 @@ mod progressive_audio_push_tests {
             || false,
         );
         assert_ne!(rv, 0);
+        assert_eq!(
+            fail_media.first_audio_pts,
+            [9_000_000_000, i64::MIN],
+            "failed first audio push must roll back FirstAudioPts to i64::MIN"
+        );
         assert_eq!(fail_headroom.first_audio_ns, None);
         assert!(fail_media.audio_tails.is_empty());
+
+        // EOF flush on an aborted audio queue must return false so clean EOF is not signalled.
+        let mut aborted_batch =
+            crate::ff_pcm::AuBatcher::new(crate::ff_pcm::PcmOut::exact(48_000, 16, 2));
+        assert!(aborted_batch.push(8_000_000_000, &half_block).is_none());
+        let mut aborted_headroom = PreAudioHeadroom::default();
+        let mut aborted_media = AudioEffects::default();
+        assert!(
+            !flush_progressive_audio_eof(
+                aq_p,
+                aqa_p,
+                Some(&mut aborted_batch),
+                None,
+                None,
+                &mut aborted_headroom,
+                &mut aborted_media,
+                || false,
+            ),
+            "aborted EOF flush must clear reached_eof"
+        );
+        assert_eq!(aborted_media.first_audio_pts, [8_000_000_000, i64::MIN]);
+        assert!(aborted_media.audio_tails.is_empty());
 
         crate::aq::aq_destroy(aq_p);
         crate::aq::aq_destroy(aqa_p);

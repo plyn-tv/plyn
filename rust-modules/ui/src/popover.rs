@@ -1044,7 +1044,8 @@ pub mod host {
     /// shelf across the page swap and return.
     #[derive(Default)]
     pub struct TransitionSnapshot {
-        card: Option<plx_gfx::gfx::FrameCache>,
+        card: Option<(plx_gfx::gfx::FrameCache, crate::Rect)>,
+        handoff: crate::containers::transition::CardHandoff,
         shelf: Option<plx_gfx::gfx::FrameCache>,
         target: Option<plx_base::surface::PageTarget>,
     }
@@ -1060,7 +1061,7 @@ pub mod host {
         }
         fn revision(&self) -> u64 { page_epoch() as u64 }
         fn resident_bytes(&self) -> usize {
-            cache(|c| c.resident_bytes()) + self.card.as_ref().map_or(0, |c| c.resident_bytes())
+            cache(|c| c.resident_bytes()) + self.card.as_ref().map_or(0, |(c, _)| c.resident_bytes())
                 + self.shelf.as_ref().map_or(0, |c| c.resident_bytes())
         }
         fn begin(&mut self) -> bool {
@@ -1086,8 +1087,49 @@ pub mod host {
         }
         fn has_card(&self) -> bool { self.card.is_some() }
         fn discard_card(&mut self) {
-            if let Some(mut card) = self.card.take() { card.release(); }
+            self.handoff = Default::default();
+            if let Some((mut card, _)) = self.card.take() { card.release(); }
             if let Some(mut shelf) = self.shelf.take() { shelf.release(); }
+        }
+        fn handoff(&mut self) -> Option<&mut crate::containers::transition::CardHandoff> {
+            Some(&mut self.handoff)
+        }
+        fn draw_waiting_card(&self, frame: Option<crate::containers::transition::Expansion>, now: u32, art: crate::tex::ArtTex) {
+            use crate::{Env, Painter, Rect, View};
+            use crate::widgets::Spinner;
+            let Some((card, origin)) = &self.card else { return };
+            let (bounds, radius) = frame.map_or((Rect::FULL, 0.0), |f| (f.bounds, f.radius));
+            let (alpha, clean) = self.handoff.layers(now, art.id != 0);
+            let wide = origin.w >= origin.h;
+            let progress = ((bounds.w - origin.w) / (Rect::FULL.w - origin.w).max(1.0)).clamp(0.0, 1.0);
+            let dim = crate::containers::transition::dip_eased(progress);
+            let was = plx_gfx::gfx::set_page_frozen(false);
+            let p = Painter::root();
+            if clean > 0.0 && alpha < 1.0 {
+                let uv = bounds.cover_uv(art.w, art.h, crate::Crop::Centre);
+                p.alpha(clean).tex_uv(art.id, uv, bounds, radius, crate::theme::TINT_WHITE);
+            }
+            if alpha > 0.0 {
+                if wide {
+                    card.draw_cover(bounds, radius, alpha);
+                    let shade = |amount| crate::theme::with_a(crate::theme::SURFACE_APP, alpha * dim * amount);
+                    p.rect(bounds, radius, shade(0.08), shade(0.48), 0.0);
+                } else {
+                    let ground = crate::theme::ROUTE_GROUND_FALLBACK;
+                    p.alpha(alpha).rect(bounds, radius, ground[0], ground[1], 0.0);
+                    let poster = bounds.contain(origin.w, origin.h).scaled(1.0 - 0.29 * dim);
+                    card.draw_cover(poster, crate::theme::CARD_RING_RAD, alpha);
+                }
+            }
+            if frame.is_none() {
+                plx_machine::motion::report::note_motion();
+                let spinner = self.handoff.spinner(now);
+                if spinner > 0.0 {
+                    Spinner::new(bounds.w * 0.5, bounds.h * 0.92, Spinner::R_PAGE)
+                        .phase(now).draw(&Env::inert(), p.alpha(spinner));
+                }
+            }
+            plx_gfx::gfx::set_page_frozen(was);
         }
         fn composite(&mut self, alpha: f32, expansion: Option<crate::containers::transition::Expansion>, art: crate::tex::ArtTex) {
             let Some(frame) = expansion else {
@@ -1101,7 +1143,7 @@ pub mod host {
                 if let Some(target) = card.render_region([r.x as i32, r.y as i32, r.w as i32, r.h as i32]) {
                     cache(|c| c.draw_alpha(1.0));
                     card.finish_region(target);
-                    self.card = Some(card);
+                    self.card = Some((card, frame.origin));
                     // Only the dimmed grid needs to survive the page texture swap.
                     // Downsample on the GPU, with no second layout or readback.
                     let small = [0, 0, 480, 270];
@@ -1118,7 +1160,7 @@ pub mod host {
                     card.release();
                 }
             }
-            let Some(card) = &self.card else { return self.draw(alpha, true) };
+            let Some((card, _)) = &self.card else { return self.draw(alpha, true) };
             let shelf_alpha = if self.shelf.is_some() { 0.46 } else { 0.0 };
             let shelf_bounds = crate::Rect::FULL.scaled(frame.shelf_scale);
             let c = crate::theme::CLEAR_RGB;
@@ -1129,6 +1171,7 @@ pub mod host {
                         shelf.draw_cover(shelf_bounds, 0.0, shelf_alpha * (1.0 - alpha / 0.75));
                     }
                 }
+                if self.handoff.opaque() { return; }
                 if frame.cover < 1.0 {
                     // Match the page's full-bleed artwork without sampling its
                     // controls. No extra page walk or full-size texture.

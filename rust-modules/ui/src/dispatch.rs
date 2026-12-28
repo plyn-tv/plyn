@@ -1545,7 +1545,10 @@ where
     /// GPU residency/availability is deliberately NOT a logical input (another runtime can evict it).
     pub fn page_image_read(&self) -> plx_machine::machine::PageImageRead {
         let (_, render) = self.nav.modals.host_policy();
+        // A visible opener is still the selected card. Sleeping its grid
+        // would close the label band and pull the row below it upwards.
         if render != HostRender::Live || self.nav.suspended
+            || self.nav.tabs.stack.transition.lifting_card()
             || !self.nav.tabs.stack.transition.freezes_page() || self.video_plane_frame() {
             return Default::default();
         }
@@ -2527,16 +2530,34 @@ where
         } else { super::containers::transition::PagePaint::Live };
         let transition = self.nav.tabs.stack.transition.as_ref();
         let expansion = transition.expansion();
-        let art = if eligible && !source_pass && self.page_snapshot.has_card()
-            && expansion.is_some_and(|f| f.incoming && f.cover < 1.0 && f.content < 1.0) {
-            self.nav.top_page().and_then(|entry| {
-                let inst = entry.inst.as_ref()?;
-                let Split { views, measure, .. } = rig.split();
-                let cx = self.page_cx(tick, entry.id, views, measure);
-                Some(inst.screen.transition_art(&cx))
-            }).unwrap_or_default()
-        } else { Default::default() };
-        let paint = self.page_snapshot.covered_paint(transition, paint, art.id != 0);
+        let mut waiting = false;
+        let mut art = super::tex::ArtTex::default();
+        if eligible && !source_pass && self.page_snapshot.has_card() && transition.retains_card() {
+            let opening = expansion.is_some_and(|f| f.incoming);
+            let pending = self.page_snapshot.handoff().is_some_and(|h| h.active());
+            if expansion.is_some_and(|f| f.incoming && f.cover < 1.0 && f.content < 1.0)
+                || (pending && (opening || expansion.is_none())) {
+                let (picture, readiness) = self.nav.top_page().and_then(|entry| {
+                    let inst = entry.inst.as_ref()?;
+                    let Split { views, measure, .. } = rig.split();
+                    let cx = self.page_cx(tick, entry.id, views, measure);
+                    Some(inst.screen.transition_art(&cx))
+                }).unwrap_or_default();
+                art = picture;
+                if let Some(h) = self.page_snapshot.handoff() {
+                    h.advance(tick.ms, readiness, opening);
+                    waiting = h.active();
+                }
+            }
+        }
+        // Keep the text recorder working under the opaque card, including
+        // slow loads at fullscreen. Start drawing the page with the dissolve.
+        let covered = waiting && self.page_snapshot.handoff().is_some_and(|h| h.opaque());
+        let paint = if covered {
+            super::containers::transition::PagePaint::Held(0.0)
+        } else {
+            self.page_snapshot.covered_paint(transition, paint, art.id != 0)
+        };
         let page_suppressed = matches!(paint, super::containers::transition::PagePaint::Held(_))
             || (host_render == HostRender::Cached
                 && !self.host_reflow()
@@ -2730,6 +2751,10 @@ where
                         let _image_layer = backdrop::layer(Z(Z::CHROME.0 - 1), false);
                         let source_alpha = if source_pass { 1.0 } else { alpha };
                         backdrop::draw_span("page.image", || {
+                            if covered && expansion.is_none() {
+                                // The fullscreen card replaces every pixel of the held page.
+                                return;
+                            }
                             if source_pass && alpha == 0.0 && page_snapshot.has_card() {
                                 return;
                             }
@@ -2744,6 +2769,9 @@ where
                                 page_snapshot.composite(opacity, expansion, art);
                             }
                         });
+                    }
+                    if waiting && top_entry == Some(e.id) {
+                        page_snapshot.draw_waiting_card(expansion, tick.ms, art);
                     }
                     set.pages += 1;
                     set.bytes += inst.screen.render_report().bytes;
@@ -5351,6 +5379,20 @@ mod preserve_drawn_tests {
         assert_eq!(tex::prepare(&mut budget, &mut up, &mut ph, || 16_667), 0);
         d.draw_with_glass_below(&mut rig, &mut glass, true, Z::ALL);
         assert_evicted_on_next_prepare(&mut up, &mut budget, &mut present, 33_334);
+    }
+
+    #[test]
+    fn card_lift_keeps_the_outgoing_grid_awake_under_its_snapshot() {
+        let _serial = plx_base::testlock::serial();
+        plx_machine::motion::report::frame_begin(1.0 / 60.0);
+        let (mut d, mut rig, _) = booted();
+        d.page_snapshot = Box::<TestSnapshot>::default();
+        d.nav.tabs.stack.transition = Box::new(PageDip::new());
+        d.nav.tabs.stack.transition.request(false);
+        d.nav.tabs.stack.transition.expand_from(crate::Rect::new(90.0, 200.0, 220.0, 330.0));
+        d.draw(&mut rig, true);
+        assert!(d.page_image.is_held());
+        assert!(!d.page_image_read().is_held(), "the selected row must keep its caption band");
     }
 
     #[test]

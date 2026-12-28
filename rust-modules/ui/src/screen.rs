@@ -142,8 +142,8 @@ impl Scrim {
 pub trait Screen<H: Host>: Machine<H, Ev = ScreenEvent<H>> + Focusable<H> {
     /// The current frame's clean backdrop for a card reveal. A texture is
     /// borrowed only for this composite, never retained across cache eviction.
-    fn transition_art(&self, _cx: &Cx<'_, H>) -> crate::tex::ArtTex {
-        crate::tex::ArtTex::default()
+    fn transition_art(&self, _cx: &Cx<'_, H>) -> (crate::tex::ArtTex, crate::containers::transition::CardReadiness) {
+        Default::default()
     }
 
     /// The heartbeat word — byte-identical to today's route word (§15.3).

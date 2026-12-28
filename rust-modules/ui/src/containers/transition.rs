@@ -92,6 +92,7 @@ pub trait Transition {
     fn request_pop(&mut self, continuous: bool) { self.request(continuous); }
     fn expansion(&self) -> Option<Expansion> { None }
     fn retains_card(&self) -> bool { false }
+    fn lifting_card(&self) -> bool { false }
     fn rewinding_card(&self) -> bool { false }
     fn phase_word(&self) -> &'static str { "live" }
     /// Wait at the FLOOR before applying the pending op, for at most `max_ms` of frame time past
@@ -245,6 +246,9 @@ impl Transition for PageDip {
 
     fn retains_card(&self) -> bool {
         self.origin.is_some() && !(self.phase == DipPhase::Out && self.t == 1.0)
+    }
+    fn lifting_card(&self) -> bool {
+        self.origin.is_some() && matches!(self.phase, DipPhase::Out | DipPhase::Retract)
     }
     fn rewinding_card(&self) -> bool { self.phase == DipPhase::Rewind }
 
@@ -710,6 +714,104 @@ impl PagePaint {
     }
 }
 
+/// The destination may have its data before its picture, or vice versa.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum CardReadiness {
+    #[default]
+    Bypass,
+    Loading,
+    WaitingForArt,
+    Ready,
+}
+
+/// Presentation only. Never delay navigation or retain a borrowed texture.
+/// Once exposed, a page cannot return to its opener on a later cache miss.
+#[derive(Default)]
+pub enum CardHandoff {
+    #[default]
+    Start,
+    Waiting { since: u32 },
+    WaitingForArt { since: u32, landed: u32 },
+    Dissolve { since: u32, start: u32 },
+    Done,
+}
+
+impl CardHandoff {
+    pub fn active(&self) -> bool {
+        !matches!(self, Self::Start | Self::Done)
+    }
+
+    pub fn opaque(&self) -> bool {
+        matches!(self, Self::Waiting { .. } | Self::WaitingForArt { .. })
+    }
+
+    pub fn advance(&mut self, now: u32, status: CardReadiness, expanding: bool) {
+        use CardReadiness as R;
+        if status == R::Bypass {
+            *self = Self::Done;
+            return;
+        }
+        let since = match *self {
+            Self::Start if status == R::Ready || !expanding => {
+                *self = Self::Done;
+                return;
+            }
+            Self::Start => now,
+            Self::Waiting { since } | Self::WaitingForArt { since, .. } => since,
+            Self::Dissolve { start, .. } => {
+                if now.wrapping_sub(start) >= 180 { *self = Self::Done; }
+                return;
+            }
+            Self::Done => return,
+        };
+        *self = match status {
+            R::Loading => Self::Waiting { since },
+            R::WaitingForArt => {
+                let landed = match *self {
+                    Self::WaitingForArt { landed, .. } => landed,
+                    _ => now,
+                };
+                // A missing image must never hold usable metadata hostage.
+                if !expanding && now.wrapping_sub(landed) >= 300 {
+                    Self::Dissolve { since, start: now }
+                } else {
+                    Self::WaitingForArt { since, landed }
+                }
+            }
+            _ if expanding => Self::Waiting { since },
+            _ => Self::Dissolve { since, start: now },
+        };
+    }
+
+    pub fn opacity(&self, now: u32) -> f32 {
+        match *self {
+            Self::Dissolve { start, .. } => 1.0 - dip_eased(now.wrapping_sub(start) as f32 / 180.0),
+            _ => f32::from(self.active()),
+        }
+    }
+
+    /// Separate the opener's baked-in title from the page's live one.
+    /// The clean picture alone fills the midpoint of the dissolve.
+    pub fn layers(&self, now: u32, has_art: bool) -> (f32, f32) {
+        if let Self::Dissolve { start, .. } = *self {
+            if has_art {
+                let elapsed = now.wrapping_sub(start) as f32;
+                return (1.0 - dip_eased(elapsed / 90.0), 1.0 - dip_eased((elapsed - 90.0) / 90.0));
+            }
+        }
+        (self.opacity(now), 0.0)
+    }
+
+    pub fn spinner(&self, now: u32) -> f32 {
+        let since = match *self {
+            Self::Waiting { since } | Self::WaitingForArt { since, .. } => since,
+            Self::Dissolve { since, start } => return dip_eased((start.wrapping_sub(since) as f32 - 420.0) / 140.0) * self.opacity(now),
+            _ => return 0.0,
+        };
+        dip_eased((now.wrapping_sub(since) as f32 - 420.0) / 140.0)
+    }
+}
+
 /// A bounded snapshot backend. Production borrows the modal cache; host fixtures record calls.
 pub trait PageSnapshot {
     fn available(&self) -> bool {
@@ -735,6 +837,8 @@ pub trait PageSnapshot {
     fn draw(&self, _alpha: f32, _clear: bool) {}
     fn has_card(&self) -> bool { false }
     fn discard_card(&mut self) {}
+    fn handoff(&mut self) -> Option<&mut CardHandoff> { None }
+    fn draw_waiting_card(&self, _frame: Option<Expansion>, _now: u32, _art: crate::tex::ArtTex) {}
 
     /// While the card or resident artwork covers the entire page, spend
     /// the draw on text warmup. Capture the page when its controls appear.
@@ -973,6 +1077,47 @@ mod tests {
             assert!(last.bounds.w > Rect::FULL.w - 1.0 && last.radius < 0.1);
             assert_eq!(last.cover, 0.0);
         }
+    }
+
+    #[test]
+    fn cold_card_stays_whole_until_the_page_and_art_arrive() {
+        use CardReadiness::*;
+        let mut h = CardHandoff::default();
+        h.advance(10, Loading, true);
+        h.advance(240, Loading, false);
+        assert!(h.opaque());
+        assert_eq!(h.opacity(240), 1.0);
+        assert_eq!(h.spinner(240), 0.0);
+        h.advance(950, WaitingForArt, false);
+        assert_eq!(h.spinner(950), 1.0);
+        h.advance(1050, Ready, false);
+        assert!(!h.opaque());
+        assert_eq!(h.opacity(1050), 1.0);
+        assert_eq!(h.opacity(1140), 0.5);
+        assert_eq!(h.layers(1140, true), (0.0, 1.0));
+        assert_eq!(h.layers(1140, false), (0.5, 0.0));
+        h.advance(1230, Ready, false);
+        h.advance(1250, Loading, true);
+        assert!(!h.active());
+    }
+
+    #[test]
+    fn missing_art_is_bounded_and_errors_and_warm_pages_are_never_covered() {
+        use CardReadiness::*;
+        let mut h = CardHandoff::default();
+        h.advance(0, WaitingForArt, true);
+        h.advance(300, WaitingForArt, false);
+        h.advance(480, WaitingForArt, false);
+        assert!(!h.active());
+        for ready in [Ready, Bypass] {
+            let mut h = CardHandoff::default();
+            h.advance(0, ready, true);
+            assert!(!h.active());
+        }
+        let mut h = CardHandoff::default();
+        h.advance(0, Loading, true);
+        h.advance(100, Bypass, false);
+        assert!(!h.active());
     }
 
     #[test]

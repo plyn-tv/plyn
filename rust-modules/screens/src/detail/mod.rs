@@ -2878,13 +2878,23 @@ impl DetailScreen {
 }
 
 impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Screen<H> for DetailScreen {
-    fn transition_art(&self, cx: &Cx<'_, H>) -> plx_ui::tex::ArtTex {
+    fn transition_art(&self, cx: &Cx<'_, H>) -> (plx_ui::tex::ArtTex, plx_ui::containers::transition::CardReadiness) {
+        use plx_ui::containers::transition::CardReadiness;
         let meta = H::metadata(cx);
         if self.failed(meta) || self.scroll.pos > 0.0 || self.full_trailer() {
-            return plx_ui::tex::ArtTex::default();
+            return Default::default();
         }
-        let (sid, path) = self.art_identity(self.detail(meta));
-        plx_ui::tex::resolve_art_on(sid.raw(), path, 1920, 1080, false, None)
+        let d = self.detail(meta);
+        let (sid, path) = self.art_identity(d);
+        let art = plx_ui::tex::resolve_art_on(sid.raw(), path, 1920, 1080, false, None);
+        let readiness = if d.is_none() {
+            CardReadiness::Loading
+        } else if !path.is_empty() && art.id == 0 {
+            CardReadiness::WaitingForArt
+        } else {
+            CardReadiness::Ready
+        };
+        (art, readiness)
     }
 
     /// The Related / collection shelf card only; a season tab or an episode is not a catalog item.

@@ -256,8 +256,9 @@ struct Index {
     /// space the filesystem can spare (see [`byte_cap`]). `None` before initialization.
     cap: Option<u64>,
     /// Recently published write descriptors held for deferred `POSIX_FADV_DONTNEED` once async
-    /// writeback finishes.
-    recent_writes: VecDeque<File>,
+    /// writeback finishes. Keyed by entry name so eviction, replacement, and removal close
+    /// unlinked descriptors immediately and release their disk blocks.
+    recent_writes: VecDeque<(String, File)>,
 }
 
 #[derive(Default)]
@@ -472,14 +473,14 @@ impl Cache {
             self.publish_size(index);
             return false;
         }
-        index.recent_writes.push_back(f);
+        index.forget(&key.name);
+        index.insert(key.name.clone(), size, SystemTime::now());
+        index.recent_writes.push_back((key.name.clone(), f));
         while index.recent_writes.len() > RECENT_WRITE_CAP {
-            if let Some(old) = index.recent_writes.pop_front() {
+            if let Some((_, old)) = index.recent_writes.pop_front() {
                 drop_page_cache(&old);
             }
         }
-        index.forget(&key.name);
-        index.insert(key.name.clone(), size, SystemTime::now());
         self.counters.write.fetch_add(1, Ordering::Relaxed);
         self.publish_size(index);
         true
@@ -539,9 +540,7 @@ impl Cache {
     fn clear(&self) {
         let mut index = self.index.lock().unwrap_or_else(|e| e.into_inner());
         self.generation.fetch_add(1, Ordering::AcqRel);
-        for f in index.recent_writes.drain(..) {
-            drop_page_cache(&f);
-        }
+        index.recent_writes.clear();
         // The directory we wrote to may no longer be at its original pathname.
         if let Some(root) = &index.root {
             sweep(root);
@@ -597,6 +596,7 @@ impl Index {
             self.bytes -= entry.size;
             self.lru.remove(&(entry.order, name.into()));
         }
+        self.recent_writes.retain(|(entry_name, _)| entry_name != name);
     }
 
     fn touch(&mut self, name: &str, now: SystemTime) {

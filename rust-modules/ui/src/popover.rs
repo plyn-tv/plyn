@@ -1098,41 +1098,40 @@ pub mod host {
             use crate::{Env, Painter, Rect, View};
             use crate::widgets::Spinner;
             let Some((card, origin)) = &self.card else { return };
-            let (bounds, radius) = frame.map_or((Rect::FULL, 0.0), |f| (f.bounds, f.radius));
-            let (alpha, clean) = self.handoff.layers(now, art.id != 0);
-            let wide = origin.w >= origin.h;
-            let progress = ((bounds.w - origin.w) / (Rect::FULL.w - origin.w).max(1.0)).clamp(0.0, 1.0);
-            let dim = crate::containers::transition::dip_eased(progress);
+            let (bounds, radius, open) = self.handoff.window(*origin, frame, now);
+            let alpha = match self.handoff {
+                crate::containers::transition::CardHandoff::Backdrop { .. } => frame.map_or(0.0, |f| f.cover),
+                _ => self.handoff.opacity(now),
+            };
+            let c = crate::theme::CLEAR_RGB;
+            plx_gfx::gfx::frame_clear(c.0, c.1, c.2);
+            if let Some(shelf) = &self.shelf {
+                let scale = frame.map_or(0.973, |f| f.shelf_scale);
+                shelf.draw_cover(Rect::FULL.scaled(scale), 0.0, 0.46 * (1.0 - open));
+            }
             let was = plx_gfx::gfx::set_page_frozen(false);
             let p = Painter::root();
-            if clean > 0.0 && alpha < 1.0 {
-                let uv = bounds.cover_uv(art.w, art.h, crate::Crop::Centre);
-                p.alpha(clean).tex_uv(art.id, uv, bounds, radius, crate::theme::TINT_WHITE);
+            if alpha < 1.0 {
+                let content = self.handoff.content(now);
+                if art.id != 0 && content < 1.0 {
+                    let uv = bounds.cover_uv(art.w, art.h, crate::Crop::Centre);
+                    p.tex_uv(art.id, uv, bounds, radius, crate::theme::TINT_WHITE);
+                }
+                if content > 0.0 {
+                    cache(|c| c.draw_cover(bounds, radius, content));
+                }
             }
             if alpha > 0.0 {
-                if wide {
-                    card.draw_cover(bounds, radius, alpha);
-                    let shade = |amount| crate::theme::with_a(crate::theme::SURFACE_APP, alpha * dim * amount);
-                    p.rect(bounds, radius, shade(0.08), shade(0.48), 0.0);
-                } else {
-                    let ground = crate::theme::ROUTE_GROUND_FALLBACK;
-                    p.alpha(alpha).rect(bounds, radius, ground[0], ground[1], 0.0);
-                    let poster = bounds.contain(origin.w, origin.h).scaled(1.0 - 0.29 * dim);
-                    card.draw_cover(poster, crate::theme::CARD_RING_RAD, alpha);
-                }
+                card.draw_cover(bounds.contain(origin.w, origin.h), radius, alpha);
             }
-            if frame.is_none() {
-                plx_machine::motion::report::note_motion();
-                // Record the wait even before the delayed indicator appears.
-                // Its trailing fade runs over a loaded page and owes no fetch.
-                if self.handoff.opaque() {
-                    crate::placeholder::note(p, crate::placeholder::Reason::DetailSpinner, "");
-                }
-                let spinner = self.handoff.spinner(now);
-                if spinner > 0.0 {
-                    Spinner::new(bounds.w * 0.5, bounds.h * 0.92, Spinner::R_PAGE)
-                        .phase(now).draw(&Env::inert(), p.alpha(spinner));
-                }
+            plx_machine::motion::report::note_motion();
+            if self.handoff.opaque() && frame.is_none() {
+                crate::placeholder::note(p, crate::placeholder::Reason::DetailSpinner, "");
+            }
+            let spinner = self.handoff.spinner(now);
+            if spinner > 0.0 {
+                Spinner::new(Rect::FULL.w * 0.5, Rect::FULL.h * 0.93, Spinner::R_PAGE)
+                    .phase(now).draw(&Env::inert(), p.alpha(spinner));
             }
             plx_gfx::gfx::set_page_frozen(was);
         }
@@ -1176,7 +1175,6 @@ pub mod host {
                         shelf.draw_cover(shelf_bounds, 0.0, shelf_alpha * (1.0 - alpha / 0.75));
                     }
                 }
-                if self.handoff.opaque() { return; }
                 if frame.cover < 1.0 {
                     // Match the page's full-bleed artwork without sampling its
                     // controls. No extra page walk or full-size texture.

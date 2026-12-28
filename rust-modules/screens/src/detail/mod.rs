@@ -357,6 +357,8 @@ pub struct DetailScreen {
     /// [`selected`](Self::selected)'s callers); it is never re-read from the catalog afterward, so
     /// a hub republish while this page is open does not change what it reports.
     selected: Option<plx_data::pms::PmsMovie>,
+    /// Movie backdrop from the exact opener, including items absent from Home.
+    pub(crate) opener_art: String,
     /// Skeleton spinner clock, in ms — cached each tick from [`spin_phase`](Self::spin_phase)'s
     /// `advance`. Render-only, never hashed.
     spin_ms: f32,
@@ -622,6 +624,7 @@ impl DetailScreen {
             season_metrics: season::Metrics::new(),
             about_rows: about::Rows::new(),
             ground,
+            opener_art: String::new(),
             selected,
             spin_ms: 0.0,
             spin_phase: plx_machine::motion::Phase::default(),
@@ -2887,14 +2890,28 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Screen<H> for 
         let d = self.detail(meta);
         let (sid, path) = self.art_identity(d);
         let art = plx_ui::tex::resolve_art_on(sid.raw(), path, 1920, 1080, false, None);
-        let readiness = if d.is_none() {
-            CardReadiness::Loading
-        } else if !path.is_empty() && art.id == 0 {
-            CardReadiness::WaitingForArt
+        let readiness = if let Some(item) = d {
+            // Resolve the same logo as draw_hero while the opener still covers
+            // the text fallback. A settled miss is a final title in type.
+            let logo = item.logo.as_deref().unwrap_or(&item.rk);
+            let pending_logo = !logo.is_empty()
+                && plx_ui::tex::logo_src(item.sid.raw(), logo).is_none()
+                && !plx_ui::tex::logo_failed(item.sid.raw(), logo);
+            if pending_logo || (!path.is_empty() && art.id == 0
+                && !plx_ui::tex::failed_on(sid.raw(), path, 1920, 1080, false)) {
+                CardReadiness::WaitingForArt
+            } else {
+                CardReadiness::Ready
+            }
         } else {
-            CardReadiness::Ready
+            CardReadiness::Loading
         };
-        (art, readiness)
+        // The metadata response can supply a newer stamped URL. Keep sampling
+        // the opener while the new image resolves, without retaining a GL id.
+        let opener = if art.id == 0 && !self.opener_art.is_empty() && path != self.opener_art {
+            plx_ui::tex::resolve_art_on(self.sid.raw(), &self.opener_art, 1920, 1080, false, None)
+        } else { art };
+        (opener, readiness)
     }
 
     /// The Related / collection shelf card only; a season tab or an episode is not a catalog item.
@@ -3203,6 +3220,7 @@ impl DetailScreen {
             };
             return (d.sid, path);
         }
+        if !self.opener_art.is_empty() { return (self.sid, &self.opener_art); }
         self.selected()
             .map(|m| (m.sid, m.art.as_str()))
             .unwrap_or((self.sid, ""))

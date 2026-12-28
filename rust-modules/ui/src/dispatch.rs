@@ -2545,16 +2545,21 @@ where
                 }).unwrap_or_default();
                 art = picture;
                 if let Some(h) = self.page_snapshot.handoff() {
-                    h.advance(tick.ms, readiness, opening);
+                    h.advance(tick.ms, readiness, opening, art.id != 0);
                     waiting = h.active();
                 }
             }
         }
-        // Keep the text recorder working under the opaque card, including
-        // slow loads at fullscreen. Start drawing the page with the dissolve.
+        // Warm behind the opener, then capture the finished destination once.
+        // Its layout and artwork cannot change halfway through the zoom.
         let covered = waiting && self.page_snapshot.handoff().is_some_and(|h| h.opaque());
         let paint = if covered {
             super::containers::transition::PagePaint::Held(0.0)
+        } else if waiting {
+            let valid = self.page_snapshot.valid() && self.nav.top_page().is_some_and(|e|
+                e.inst.as_ref().is_some_and(|i| image.read(e.id, i.id).is_held()));
+            if valid { super::containers::transition::PagePaint::Held(1.0) }
+            else { super::containers::transition::PagePaint::Capture }
         } else {
             self.page_snapshot.covered_paint(transition, paint, art.id != 0)
         };
@@ -2740,7 +2745,9 @@ where
                         page_image.bind_instance(inst.id);
                         let alpha = if paint == PagePaint::ReplacementCapture { 1.0 }
                             else { nav.tabs.stack.transition.page_alpha() };
-                        backdrop::draw_span("page.image", || page_snapshot.composite(alpha, expansion, art));
+                        if !waiting {
+                            backdrop::draw_span("page.image", || page_snapshot.composite(alpha, expansion, art));
+                        }
                     } else if let Some(alpha) = paint.frozen_alpha() {
                         if !source_pass { *page_image_alpha = Some(alpha); }
                         // The image stands in for a page nothing draws this frame: it carries the
@@ -2751,10 +2758,7 @@ where
                         let _image_layer = backdrop::layer(Z(Z::CHROME.0 - 1), false);
                         let source_alpha = if source_pass { 1.0 } else { alpha };
                         backdrop::draw_span("page.image", || {
-                            if covered && expansion.is_none() {
-                                // The fullscreen card replaces every pixel of the held page.
-                                return;
-                            }
+                            if waiting { return; }
                             if source_pass && alpha == 0.0 && page_snapshot.has_card() {
                                 return;
                             }
@@ -2770,7 +2774,7 @@ where
                             }
                         });
                     }
-                    if waiting && top_entry == Some(e.id) {
+                    if waiting && top_entry == Some(e.id) && !visible_live {
                         page_snapshot.draw_waiting_card(expansion, tick.ms, art);
                     }
                     set.pages += 1;

@@ -1553,8 +1553,8 @@ impl Bridge<'_> {
 
     /// Restore a detail page that is about to mount to a `Spot` no `ReturnState` holds — see
     /// [`plx_screens::registry::DetailSeed`].
-    pub(crate) fn seed_detail(&mut self, sid: plx_plex::plex::ServerId, rk: &str, spot: plx_data::metadata::Spot) {
-        self.mounter.seed = Some(plx_screens::registry::DetailSeed { sid, rk: rk.to_string(), spot });
+    pub(crate) fn seed_detail(&mut self, sid: plx_plex::plex::ServerId, rk: &str, spot: plx_data::metadata::Spot, art: String) {
+        self.mounter.seed = Some(plx_screens::registry::DetailSeed { sid, rk: rk.to_string(), spot, art });
     }
 
     /// Where the next player instance returns to — see `AppMounter::player_origin`.
@@ -6324,6 +6324,30 @@ fn nav_peer(d: &mut Dispatcher<AppHost>, arg: AppArg, ret: Option<ReturnState<u3
     }
 }
 
+fn card_media(item: &dyn std::any::Any) -> Option<&plx_data::pms::PmsMovie> {
+    item.downcast_ref::<plx_data::pms::PmsMovie>().or_else(|| {
+        match item.downcast_ref::<plx_data::search::Item>()? {
+            plx_data::search::Item::Media(item) => Some(item),
+            _ => None,
+        }
+    })
+}
+
+/// One speculative image for the seated movie. The ordinary poster queue owns
+/// admission, eviction and upload. No metadata or logo requests before OK.
+pub(crate) fn warm_detail(d: &Dispatcher<AppHost>, rig: &Bridge) {
+    let Some(focus) = d.focus() else { return };
+    let Some(page) = d.nav.top_page().filter(|e| e.id == focus.entry) else { return };
+    if d.nav.tabs.stack.transition.in_flight() || !plx_ui::tex::source_idle() { return; }
+    let cx = d.page_cx(Tick::default(), page.id, rig.views(), &rig.retained.measure);
+    let Some(item) = page.inst.as_ref()
+        .and_then(|i| i.screen.focused_card(&cx, Some(focus), None))
+        .and_then(|c| card_media(c.item)) else { return };
+    if item.kind == 0 && !item.art.is_empty() {
+        plx_ui::widgets::warm_tex_on(item.sid.raw(), &item.art, 1920, 1080, 0);
+    }
+}
+
 /// **Open a DETAIL page** — the one forward entry, so a new way in cannot push without seeding or
 /// seed without pushing (`app::nav::nav_open` + `to_detail` + `seed_node`, in one call).
 ///
@@ -6348,7 +6372,6 @@ pub(crate) fn open_detail(
         season: season.map(|s| s as i64),
         ..Default::default()
     };
-    rig.seed_detail(sid, rk, spot);
     let ret = ret.unwrap_or_else(|| d.return_state());
     let card = d.nav.top_page().and_then(|page| {
         if d.nav.input_owner() != Some(InputOwner::Entry(page.id)) || ret.focus != d.focus() {
@@ -6357,15 +6380,14 @@ pub(crate) fn open_detail(
         let cx = d.page_cx(Tick::default(), page.id, rig.views(), &rig.retained.measure);
         let card = page.inst.as_ref()?.screen.focused_card(&cx, ret.focus, Some(At::Drawn))?;
         // A deep link can push Detail while an unrelated poster has focus.
-        let item = card.item.downcast_ref::<plx_data::pms::PmsMovie>().or_else(|| {
-            match card.item.downcast_ref::<plx_data::search::Item>()? {
-                plx_data::search::Item::Media(item) => Some(item),
-                _ => None,
-            }
-        })?;
-        card.rect.filter(|_| item.sid == sid && (item.rk == rk || (season.is_some() && item.show_rk == rk)))
+        let item = card_media(card.item)?;
+        let rect = card.rect.filter(|_| item.sid == sid && (item.rk == rk || (season.is_some() && item.show_rk == rk)))?;
+        let art = if item.kind == 0 && item.rk == rk { item.art.clone() } else { String::new() };
+        Some((rect, art))
     });
-    if let Some(rect) = card {
+    let (rect, art) = card.unzip();
+    rig.seed_detail(sid, rk, spot, art.unwrap_or_default());
+    if let Some(rect) = rect {
         d.push_from_card(arg, ret, rect);
     } else {
         nav_push_with_return(d, arg, ret);

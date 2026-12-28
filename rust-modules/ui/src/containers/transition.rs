@@ -181,6 +181,7 @@ pub struct Expansion {
     /// Reveal the controls only after the cover is gone and the page is wide.
     pub content: f32,
     pub shelf_scale: f32,
+    pub approach: f32,
 }
 
 // Finish just inside five nominal ticks. Five integer-ms ticks at 60 Hz
@@ -248,7 +249,7 @@ impl Transition for PageDip {
         self.origin.is_some() && !(self.phase == DipPhase::Out && self.t == 1.0)
     }
     fn lifting_card(&self) -> bool {
-        self.origin.is_some() && matches!(self.phase, DipPhase::Out | DipPhase::Retract)
+        self.origin.is_some() && self.phase == DipPhase::Out
     }
     fn rewinding_card(&self) -> bool { self.phase == DipPhase::Rewind }
 
@@ -288,12 +289,16 @@ impl Transition for PageDip {
                 poster.w + (full.w - poster.w) * spread, poster.h + (full.h - poster.h) * spread);
             let artwork = bounds.contain(origin.w, origin.h);
             return Some(Expansion { origin, bounds, artwork, radius, incoming, content, shelf_scale,
-                cover: 1.0 - dip_eased(p / 0.35) });
+                approach: spread, cover: 1.0 - dip_eased(p / 0.35) });
         }
         // Trade the small shelf thumbnail for the full-resolution image
         // before magnification makes their framing difference noticeable.
         let cover = 1.0 - dip_eased((p - 0.10) / 0.14);
-        Some(Expansion { origin, bounds, artwork: bounds, radius, incoming, cover, content, shelf_scale })
+        // A cold handoff may only divert the remaining travel after the cover starts fading.
+        let v = (LIFT_MS + 0.10 * OPEN_MS) / (LIFT_MS + OPEN_MS);
+        let start = dip_eased(v + 0.4 * v * (1.0 - v));
+        let approach = ((t - start) / (1.0 - start)).clamp(0.0, 1.0);
+        Some(Expansion { origin, bounds, artwork: bounds, radius, incoming, cover, content, shelf_scale, approach })
     }
     fn phase_word(&self) -> &'static str {
         match self.phase {
@@ -730,11 +735,15 @@ pub enum CardReadiness {
 pub enum CardHandoff {
     #[default]
     Start,
+    Backdrop { since: u32, landed: Option<u32> },
+    Fade { since: u32, start: u32 },
     Waiting { since: u32 },
     WaitingForArt { since: u32, landed: u32 },
     Dissolve { since: u32, start: u32 },
     Done,
 }
+
+const REVEAL_MS: u32 = 360;
 
 impl CardHandoff {
     pub fn active(&self) -> bool {
@@ -742,10 +751,10 @@ impl CardHandoff {
     }
 
     pub fn opaque(&self) -> bool {
-        matches!(self, Self::Waiting { .. } | Self::WaitingForArt { .. })
+        matches!(self, Self::Waiting { .. } | Self::WaitingForArt { .. } | Self::Backdrop { .. })
     }
 
-    pub fn advance(&mut self, now: u32, status: CardReadiness, expanding: bool) {
+    pub fn advance(&mut self, now: u32, status: CardReadiness, expanding: bool, resident: bool) {
         use CardReadiness as R;
         if status == R::Bypass {
             *self = Self::Done;
@@ -756,10 +765,26 @@ impl CardHandoff {
                 *self = Self::Done;
                 return;
             }
+            Self::Start if resident => {
+                *self = Self::Backdrop { since: now, landed: (status == R::WaitingForArt).then_some(now) };
+                return;
+            }
+            Self::Backdrop { since, ref mut landed } => {
+                if status == R::WaitingForArt { landed.get_or_insert(now); }
+                if !expanding && (status == R::Ready || (status == R::WaitingForArt
+                    && landed.is_some_and(|t| now.wrapping_sub(t) >= 300))) {
+                    *self = Self::Fade { since, start: now };
+                }
+                return;
+            }
+            Self::Fade { start, .. } => {
+                if now.wrapping_sub(start) >= 260 { *self = Self::Done; }
+                return;
+            }
             Self::Start => now,
             Self::Waiting { since } | Self::WaitingForArt { since, .. } => since,
             Self::Dissolve { start, .. } => {
-                if now.wrapping_sub(start) >= 180 { *self = Self::Done; }
+                if now.wrapping_sub(start) >= REVEAL_MS { *self = Self::Done; }
                 return;
             }
             Self::Done => return,
@@ -783,28 +808,51 @@ impl CardHandoff {
         };
     }
 
+    /// Keep a cold opener in its own aspect on the shelf. Reserve the
+    /// fullscreen part of the travel for the actual destination. On Back
+    /// the same bounds follow the reversing lift, including mid-wait.
+    pub fn window(&self, origin: Rect, frame: Option<Expansion>, now: u32) -> (Rect, f32, f32) {
+        let full = Rect::FULL;
+        if matches!(self, Self::Backdrop { .. } | Self::Fade { .. }) {
+            return frame.map_or((full, 0.0, 1.0), |f| (f.bounds, f.radius, f.approach));
+        }
+        let progress = frame.map_or(1.0, |f| f.approach);
+        let elapsed = match *self {
+            Self::Dissolve { start, .. } => now.wrapping_sub(start) as f32 / REVEAL_MS as f32,
+            _ => 0.0,
+        };
+        let open = dip_eased(elapsed + 0.55 * elapsed * (1.0 - elapsed));
+        let target = full.contain(origin.w, origin.h).scaled(if origin.h > origin.w { 0.74 } else { 0.68 });
+        let base = frame.map_or(full, |f| f.bounds);
+        let k = progress * (1.0 - open);
+        // Finish widening before the first letter at the left edge can become visible.
+        let dy = (full.h - target.h) * k;
+        let wide = dy * full.w / full.h;
+        let dx = wide + ((full.w - target.w) * k - wide) * (1.0 - dip_eased(open / 0.72));
+        let bounds = Rect::new(base.x + dx * 0.5, base.y + dy * 0.5, base.w - dx, base.h - dy);
+        (bounds, crate::theme::CARD_RING_RAD * (1.0 - open), open)
+    }
+
+    pub fn content(&self, now: u32) -> f32 {
+        match *self {
+            Self::Fade { start, .. } => dip_eased(now.wrapping_sub(start) as f32 / 260.0),
+            Self::Dissolve { start, .. } => dip_eased((now.wrapping_sub(start) as f32 - 190.0) / 170.0),
+            _ => 0.0,
+        }
+    }
+
     pub fn opacity(&self, now: u32) -> f32 {
         match *self {
-            Self::Dissolve { start, .. } => 1.0 - dip_eased(now.wrapping_sub(start) as f32 / 180.0),
+            Self::Fade { .. } | Self::Backdrop { .. } => 0.0,
+            Self::Dissolve { start, .. } => 1.0 - dip_eased(now.wrapping_sub(start) as f32 / 175.0),
             _ => f32::from(self.active()),
         }
     }
 
-    /// Separate the opener's baked-in title from the page's live one.
-    /// The clean picture alone fills the midpoint of the dissolve.
-    pub fn layers(&self, now: u32, has_art: bool) -> (f32, f32) {
-        if let Self::Dissolve { start, .. } = *self {
-            if has_art {
-                let elapsed = now.wrapping_sub(start) as f32;
-                return (1.0 - dip_eased(elapsed / 90.0), 1.0 - dip_eased((elapsed - 90.0) / 90.0));
-            }
-        }
-        (self.opacity(now), 0.0)
-    }
-
     pub fn spinner(&self, now: u32) -> f32 {
         let since = match *self {
-            Self::Waiting { since } | Self::WaitingForArt { since, .. } => since,
+            Self::Waiting { since } | Self::WaitingForArt { since, .. } | Self::Backdrop { since, .. } => since,
+            Self::Fade { since, start } => return dip_eased((start.wrapping_sub(since) as f32 - 420.0) / 140.0) * (1.0 - self.content(now)),
             Self::Dissolve { since, start } => return dip_eased((start.wrapping_sub(since) as f32 - 420.0) / 140.0) * self.opacity(now),
             _ => return 0.0,
         };
@@ -1080,24 +1128,71 @@ mod tests {
     }
 
     #[test]
+    fn resident_backdrop_opens_before_metadata_and_fades_content_in_place() {
+        let mut h = CardHandoff::default();
+        h.advance(10, CardReadiness::Loading, true, true);
+        let origin = Rect::new(90.0, 230.0, 248.0, 372.0);
+        for ms in [250, 950] {
+            h.advance(ms, CardReadiness::Loading, false, true);
+            assert_eq!(h.window(origin, None, ms).0, Rect::FULL);
+            assert_eq!(h.opacity(ms), 0.0);
+            assert_eq!(h.content(ms), 0.0);
+            assert!(h.opaque());
+        }
+        h.advance(1050, CardReadiness::Ready, false, true);
+        assert!(!h.opaque());
+        assert_eq!(h.content(1050), 0.0);
+        assert_eq!(h.content(1180), 0.5);
+        assert_eq!(h.content(1310), 1.0);
+        h.advance(1310, CardReadiness::Ready, false, true);
+        assert!(!h.active());
+    }
+
+    #[test]
+    fn cold_card_never_steps_back_at_the_image_swap() {
+        let mut h = CardHandoff::default();
+        h.advance(10, CardReadiness::Loading, true, false);
+        for origin in [Rect::new(980.0, 700.0, 420.0, 236.0), Rect::new(90.0, 230.0, 248.0, 372.0)] {
+            let mut d = PageDip::new();
+            d.request(false);
+            d.expand_from(origin);
+            let mut width = origin.w;
+            while let Some(f) = d.expansion() {
+                let r = if f.incoming && f.cover < 1.0 { h.window(origin, Some(f), 0).0 } else { f.bounds };
+                assert!(r.w + 0.02 >= width, "{width} -> {}", r.w);
+                width = r.w;
+                frames(&mut d, 1);
+            }
+        }
+    }
+
+    #[test]
     fn cold_card_stays_whole_until_the_page_and_art_arrive() {
         use CardReadiness::*;
         let mut h = CardHandoff::default();
-        h.advance(10, Loading, true);
-        h.advance(240, Loading, false);
+        h.advance(10, Loading, true, false);
+        h.advance(240, Loading, false, false);
         assert!(h.opaque());
         assert_eq!(h.opacity(240), 1.0);
         assert_eq!(h.spinner(240), 0.0);
-        h.advance(950, WaitingForArt, false);
+        h.advance(950, WaitingForArt, false, false);
         assert_eq!(h.spinner(950), 1.0);
-        h.advance(1050, Ready, false);
+        h.advance(1050, Ready, false, false);
         assert!(!h.opaque());
         assert_eq!(h.opacity(1050), 1.0);
-        assert_eq!(h.opacity(1140), 0.5);
-        assert_eq!(h.layers(1140, true), (0.0, 1.0));
-        assert_eq!(h.layers(1140, false), (0.5, 0.0));
-        h.advance(1230, Ready, false);
-        h.advance(1250, Loading, true);
+        for origin in [Rect::new(90.0, 230.0, 248.0, 372.0), Rect::new(980.0, 700.0, 420.0, 236.0)] {
+            let (mut last, _, _) = h.window(origin, None, 1050);
+            assert!(last.w < Rect::FULL.w * 0.75);
+            assert!((last.w / last.h - origin.w / origin.h).abs() < 0.001);
+            for ms in 1051..=1410 {
+                let (bounds, _, _) = h.window(origin, None, ms);
+                assert!(bounds.w >= last.w && bounds.h >= last.h);
+                last = bounds;
+            }
+            assert_eq!(last, Rect::FULL);
+        }
+        h.advance(1410, Ready, false, false);
+        h.advance(1430, Loading, true, false);
         assert!(!h.active());
     }
 
@@ -1105,18 +1200,18 @@ mod tests {
     fn missing_art_is_bounded_and_errors_and_warm_pages_are_never_covered() {
         use CardReadiness::*;
         let mut h = CardHandoff::default();
-        h.advance(0, WaitingForArt, true);
-        h.advance(300, WaitingForArt, false);
-        h.advance(480, WaitingForArt, false);
+        h.advance(0, WaitingForArt, true, false);
+        h.advance(300, WaitingForArt, false, false);
+        h.advance(660, WaitingForArt, false, false);
         assert!(!h.active());
         for ready in [Ready, Bypass] {
             let mut h = CardHandoff::default();
-            h.advance(0, ready, true);
+            h.advance(0, ready, true, false);
             assert!(!h.active());
         }
         let mut h = CardHandoff::default();
-        h.advance(0, Loading, true);
-        h.advance(100, Bypass, false);
+        h.advance(0, Loading, true, false);
+        h.advance(100, Bypass, false, false);
         assert!(!h.active());
     }
 

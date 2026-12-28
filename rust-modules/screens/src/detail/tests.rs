@@ -6427,3 +6427,13 @@ fn the_play_pill_reads_disabled_when_no_playback_driver_is_composed() {
     assert_eq!(inks[1], Some(plx_ui::theme::INK_DISABLED), "no driver: the disabled ink");
     assert!(inks[0].is_some() && inks[0] != inks[1], "a driver composed: the ordinary ink");
 }
+
+#[test]
+fn a_movie_outside_home_uses_the_opener_until_its_own_metadata_arrives() {
+    let mut page = DetailScreen::new(EntryId(7), ServerId::UNSET, "movie".into(),
+        plx_data::pms::HubsSnapshot::empty_for_test().view());
+    page.opener_art = "/movie/art".into();
+    assert_eq!(page.art_identity(None), (ServerId::UNSET, "/movie/art"));
+    let item = Detail { sid: ServerId::UNSET, art: "/movie/art/new".into(), ..Default::default() };
+    assert_eq!(page.art_identity(Some(&item)), (ServerId::UNSET, "/movie/art/new"));
+}

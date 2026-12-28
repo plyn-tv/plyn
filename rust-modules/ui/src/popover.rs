@@ -1040,8 +1040,8 @@ impl Popover {
 /// The live-backdrop layer walk knows which z range the held image replaces. Sources below
 /// that replacement are occluded; a source above it sees the frozen image without invalidating it.
 pub mod host {
-    /// Borrow the shared page texture. Retain the opener and, for portraits,
-    /// a quarter-resolution backdrop across the page swap and return.
+    /// Borrow the shared page texture. Retain the opener and a quarter-scale
+    /// shelf across the page swap and return.
     #[derive(Default)]
     pub struct TransitionSnapshot {
         card: Option<plx_gfx::gfx::FrameCache>,
@@ -1102,19 +1102,17 @@ pub mod host {
                     cache(|c| c.draw_alpha(1.0));
                     card.finish_region(target);
                     self.card = Some(card);
-                    {
-                        // Only the dimmed grid needs to survive the page texture swap.
-                        // Downsample on the GPU, with no second layout or readback.
-                        let small = [0, 0, 480, 270];
-                        let mut shelf = plx_gfx::gfx::FrameCache::new();
-                        if let Some(target) = shelf.render_region(small) {
-                            let rect = crate::Rect::new(0.0, 0.0, small[2] as f32, small[3] as f32);
-                            cache(|c| c.draw_cover(rect, 0.0, 1.0));
-                            shelf.finish_region(target);
-                            self.shelf = Some(shelf);
-                        } else {
-                            shelf.release();
-                        }
+                    // Only the dimmed grid needs to survive the page texture swap.
+                    // Downsample on the GPU, with no second layout or readback.
+                    let small = [0, 0, 480, 270];
+                    let mut shelf = plx_gfx::gfx::FrameCache::new();
+                    if let Some(target) = shelf.render_region(small) {
+                        let rect = crate::Rect::new(0.0, 0.0, small[2] as f32, small[3] as f32);
+                        cache(|c| c.draw_cover(rect, 0.0, 1.0));
+                        shelf.finish_region(target);
+                        self.shelf = Some(shelf);
+                    } else {
+                        shelf.release();
                     }
                 } else {
                     card.release();

@@ -286,8 +286,9 @@ impl Transition for PageDip {
             return Some(Expansion { origin, bounds, artwork, radius, incoming, content, shelf_scale,
                 cover: 1.0 - dip_eased(p / 0.35) });
         }
-        // Keep a wide crop opaque for 73 ms of warmup, then hand off in 44 ms.
-        let cover = if incoming { 1.0 - dip_eased((self.t - 0.30) / 0.18) } else { 1.0 };
+        // Trade the small shelf thumbnail for the full-resolution image
+        // before magnification makes their framing difference noticeable.
+        let cover = 1.0 - dip_eased((p - 0.10) / 0.14);
         Some(Expansion { origin, bounds, artwork: bounds, radius, incoming, cover, content, shelf_scale })
     }
     fn phase_word(&self) -> &'static str {
@@ -735,12 +736,13 @@ pub trait PageSnapshot {
     fn has_card(&self) -> bool { false }
     fn discard_card(&mut self) {}
 
-    /// Keep the incoming page on the budgeted text recorder while the card
-    /// completely hides it. Enter has already started the metadata request.
-    /// No outgoing pixels qualify as the new entry's snapshot.
-    fn covered_paint(&self, transition: &dyn Transition, paint: PagePaint) -> PagePaint {
+    /// While the card or resident artwork covers the entire page, spend
+    /// the draw on text warmup. Capture the page when its controls appear.
+    /// Without art the first exposed frame still needs the page snapshot.
+    fn covered_paint(&self, transition: &dyn Transition, paint: PagePaint, has_art: bool) -> PagePaint {
         if paint == PagePaint::Capture && self.has_card()
-            && transition.expansion().is_some_and(|e| e.incoming && e.cover == 1.0) {
+            && transition.expansion().is_some_and(|e| e.incoming
+                && (e.cover == 1.0 || (has_art && e.content == 0.0))) {
             PagePaint::Held(0.0)
         } else {
             paint
@@ -1136,13 +1138,14 @@ mod tests {
         d.request(false);
         d.expand_from(Rect::new(80.0, 620.0, 352.0, 198.0));
         assert_eq!(frames(&mut d, 5).0, 1);
-        assert_eq!(Crop(false).covered_paint(&d, PagePaint::Capture), PagePaint::Capture);
-        for _ in 0..5 {
-            assert_eq!(Crop(true).covered_paint(&d, PagePaint::Capture), PagePaint::Held(0.0));
+        assert_eq!(Crop(false).covered_paint(&d, PagePaint::Capture, true), PagePaint::Capture);
+        for i in 0..11 {
+            let paint = |resident| Crop(true).covered_paint(&d, PagePaint::Capture, resident);
+            let held = PagePaint::Held(0.0);
+            assert_eq!(paint(false), if i < 2 { held } else { PagePaint::Capture });
+            assert_eq!(paint(true), if i < 9 { held } else { PagePaint::Capture });
             frames(&mut d, 1);
         }
-        frames(&mut d, 1);
-        assert_eq!(Crop(true).covered_paint(&d, PagePaint::Capture), PagePaint::Capture);
     }
 
     #[test]

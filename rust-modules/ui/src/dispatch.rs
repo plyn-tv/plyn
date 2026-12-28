@@ -2311,7 +2311,7 @@ where
                 let paint = image.plan(entry.id, transition.in_flight(),
                     transition.page_alpha(), self.last_tick.ms, valid,
                     self.page_quiescent);
-                let paint = self.page_snapshot.covered_paint(transition.as_ref(), paint);
+                let paint = self.page_snapshot.covered_paint(transition.as_ref(), paint, false);
                 if let Some(alpha) = paint.frozen_alpha() {
                     // Only a held image blocks: the replacement capture walks the page live to take
                     // the image it shows, and a blocking layer there refuses the page's own glass in
@@ -2525,7 +2525,18 @@ where
                     self.nav.tabs.stack.transition.page_alpha(), tick.ms, valid, page_quiescent)
             })
         } else { super::containers::transition::PagePaint::Live };
-        let paint = self.page_snapshot.covered_paint(self.nav.tabs.stack.transition.as_ref(), paint);
+        let transition = self.nav.tabs.stack.transition.as_ref();
+        let expansion = transition.expansion();
+        let art = if eligible && !source_pass && self.page_snapshot.has_card()
+            && expansion.is_some_and(|f| f.incoming && f.cover < 1.0 && f.content < 1.0) {
+            self.nav.top_page().and_then(|entry| {
+                let inst = entry.inst.as_ref()?;
+                let Split { views, measure, .. } = rig.split();
+                let cx = self.page_cx(tick, entry.id, views, measure);
+                Some(inst.screen.transition_art(&cx))
+            }).unwrap_or_default()
+        } else { Default::default() };
+        let paint = self.page_snapshot.covered_paint(transition, paint, art.id != 0);
         let page_suppressed = matches!(paint, super::containers::transition::PagePaint::Held(_))
             || (host_render == HostRender::Cached
                 && !self.host_reflow()
@@ -2699,11 +2710,6 @@ where
                         stops.extend(page_stops.iter().cloned());
                     }
                     drop(capture_guard);
-                    let expansion = nav.tabs.stack.transition.expansion();
-                    let art = if !source_pass && page_snapshot.has_card()
-                        && expansion.is_some_and(|f| f.incoming && f.cover < 1.0 && f.content < 1.0) {
-                        inst.screen.transition_art(&page_cx)
-                    } else { Default::default() };
                     if capture {
                         if paint == PagePaint::ReplacementCapture {
                             page_image.replacement_captured(e.id);
@@ -2730,7 +2736,12 @@ where
                             if source_pass || visible_live {
                                 page_snapshot.draw(source_alpha, !visible_live);
                             } else {
-                                page_snapshot.composite(alpha, expansion, art);
+                                // A covered capture reports zero source alpha so the old
+                                // page cannot leak into glass. The shelf still tracks motion.
+                                let opacity = if expansion.is_some() {
+                                    nav.tabs.stack.transition.page_alpha()
+                                } else { alpha };
+                                page_snapshot.composite(opacity, expansion, art);
                             }
                         });
                     }

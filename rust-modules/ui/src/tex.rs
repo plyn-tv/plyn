@@ -444,8 +444,15 @@ pub fn set_residency_budget(bytes: usize) {
     clear_frame_memo();
 }
 
+/// Active render-cache residency ceiling in 1× authored bytes (unscaled by [`render_area`]).
+pub fn residency_budget_bytes() -> usize {
+    CACHE.with(|c| c.borrow().bytes_max / render_area().max(1))
+}
+
 /// The eviction-reversal scene uses a smaller REAL residency ceiling so it can
-/// evict textures while their source slots still exist; ordinary runs keep 44 MiB.
+/// evict textures while their source slots still exist; ordinary runs keep the boot-selected
+/// ceiling (`TEX_RESIDENT_BYTES_MAX`, 44 MiB, or `TEX_RESIDENT_BYTES_LOW_RAM_MAX`, 24 MiB, on
+/// `< 1.5 GiB` sets).
 #[cfg(feature = "devtriggers")]
 pub fn scene_residency_budget(bytes: usize) {
     set_residency_budget(bytes);

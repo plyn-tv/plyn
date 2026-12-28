@@ -219,7 +219,7 @@ impl Scene {
             // transition, not a test setter manufacturing P_EVICTED slots. The eviction scene
             // tightens it to its measured window once warm (pressure_ceiling).
             if mode != Mode::Settle { plx_ui::tex::scene_residency_budget(PRESSURE_MIB << 20); }
-            plx_base::eventlog::log(&format!("poster-gate: kind={} phase=armed budget_mib={}", mode.word(), if mode == Mode::Settle { plx_ui::tex::TEX_RESIDENT_BYTES_MAX >> 20 } else { PRESSURE_MIB }));
+            plx_base::eventlog::log(&format!("poster-gate: kind={} phase=armed budget_mib={}", mode.word(), if mode == Mode::Settle { plx_ui::tex::residency_budget_bytes() >> 20 } else { PRESSURE_MIB }));
         }
     }
     fn positioned(app: &mut App, target: Target) -> bool {

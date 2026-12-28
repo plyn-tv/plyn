@@ -152,6 +152,27 @@ static int open_fd_log(const char *path, int flags) {
     return fd;
 }
 
+#if defined(__linux__) && defined(__GLIBC__)
+/* Match `LOW_RAM_MEM_KIB` in rust-modules/src/app/adapters/poster.rs (1.5 GiB).
+ * Returns 1 only when /proc/meminfo reports MemTotal below that threshold so 2 GiB+ sets keep
+ * glibc's default dynamic mmap/trim tuning untouched. */
+static int is_low_ram_host(void) {
+    FILE *f = fopen("/proc/meminfo", "r");
+    if (!f) return 0;
+    char line[128];
+    unsigned long kib = 0;
+    int found = 0;
+    while (fgets(line, sizeof line, f)) {
+        if (sscanf(line, "MemTotal: %lu kB", &kib) == 1) {
+            found = 1;
+            break;
+        }
+    }
+    fclose(f);
+    return found && kib < (1536UL * 1024UL);
+}
+#endif
+
 int main(int argc, char **argv) {
     /* Sentry Native launches this executable with exactly one envelope path after the crashed
      * process is already beyond saving. Recognise and move it BEFORE opening (and truncating) any
@@ -159,15 +180,15 @@ int main(int argc, char **argv) {
      * proceeds as a normal launch; Rust validates the exact SDK directory, UUID and file type. */
     if (argc == 2 && plx_sentry_spool_external(argv[1])) return 0;
 #if defined(__linux__) && defined(__GLIBC__)
-    /* Keep decoded poster RGBA buffers (250x375x4 ≈ 375 KiB) above glibc's dynamic mmap
-     * threshold so they munmap() straight back to the kernel when dropped after glTexImage2D
-     * instead of accumulating across per-thread arenas and getting swapped into eswap on
-     * 1 GiB webOS TV Lite sets. */
-    mallopt(M_MMAP_THRESHOLD, 128 * 1024);
-    mallopt(M_TRIM_THRESHOLD, 128 * 1024);
-#ifdef M_ARENA_MAX
-    mallopt(M_ARENA_MAX, 2);
-#endif
+    /* On low-RAM sets (< 1.5 GiB, e.g. 1 GiB webOS TV Lite with swappiness=100 eswap), keep
+     * decoded poster RGBA buffers (250x375x4 ≈ 375 KiB) above glibc's mmap threshold so they
+     * munmap() straight back to the kernel when dropped after glTexImage2D instead of lingering in
+     * heap arenas and getting swapped out. Avoid capping M_ARENA_MAX so mixed-priority threads
+     * (nice 0 render thread vs nice +10/+15 workers) do not contend on shared arena locks. */
+    if (is_low_ram_host()) {
+        mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+        mallopt(M_TRIM_THRESHOLD, 128 * 1024);
+    }
 #endif
     elogf = open_event_log();
     /* The crash handler's own descriptors, both opened BEFORE `install_crash_tracer` arms the

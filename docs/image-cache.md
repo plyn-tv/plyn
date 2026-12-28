@@ -45,11 +45,13 @@ A catalog refresh failure keeps dated cached entries available and does not prev
 
 RAM residency remains independent of library size: 64 source slots and a 44 MiB GPU texture
 budget (24 MiB on low-RAM sets reporting `MemTotal < 1.5 GiB`, e.g. 1 GiB webOS TV Lite sets).
-Demand workers run at lowered Linux priority (`nice +10`) and stop claiming requests when combined
-decoded and pending-upload pixels reach 8 MiB (4 MiB on `< 1.5 GiB` sets); already active decodes
-can temporarily exceed this admission threshold. On Linux, disk cache reads and writes issue a
-best-effort `POSIX_FADV_DONTNEED` hint so compressed artwork files do not compete with the app and
-compositor for anonymous RAM on `swappiness=100` swap systems. If the GPU evicts an image while its source slot survives, the next draw requests its
+Demand workers run at lowered Linux priority (`nice +10`, refresh at `+15`) and stop claiming
+requests when combined decoded and pending-upload pixels reach 8 MiB (4 MiB on `< 1.5 GiB` sets);
+already active decodes can temporarily exceed this admission threshold. On Linux, disk cache reads
+issue `POSIX_FADV_DONTNEED` immediately, and writes kick off async writeback and re-issue
+`POSIX_FADV_DONTNEED` over a bounded ring of recently written descriptors once writeback settles so
+compressed artwork files do not compete with the app and compositor for anonymous RAM on
+`swappiness=100` swap systems. If the GPU evicts an image while its source slot survives, the next draw requests its
 pixels again through the same disk-first path, subject to the source's residency backoff (a card is
 deferred only while its placement is still unknown, one sample; a moving card is no longer
 deferred unless the dev trigger `plxnative-cardspeed=<px/s>` arms the decline). Sign-out advances the cache epoch and sweeps all

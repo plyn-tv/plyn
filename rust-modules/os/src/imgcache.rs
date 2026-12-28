@@ -9,7 +9,7 @@
 //! Limits cover committed files; one atomic-write temporary can additionally occupy MAX_FILE.
 
 use super::storage::{directory_names, open_at, rename_at, unlink_at};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
@@ -25,6 +25,9 @@ const TOUCH_AFTER: Duration = Duration::from_secs(3600);
 pub const MAX_FILE: usize = 4 * 1024 * 1024;
 const MAX_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_ENTRIES: usize = 8192;
+/// Ring of recently written descriptors kept so a deferred `POSIX_FADV_DONTNEED` can evict clean
+/// pages after background writeback finishes without blocking the worker on flash sync.
+const RECENT_WRITE_CAP: usize = 8;
 const MAGIC: &[u8; 8] = b"PLXIMG02";
 const HEADER_LEN: usize = 24;
 
@@ -252,6 +255,9 @@ struct Index {
     /// The byte ceiling for THIS root, set once it is chosen: [`Limits::bytes`] clamped to the
     /// space the filesystem can spare (see [`byte_cap`]). `None` before initialization.
     cap: Option<u64>,
+    /// Recently published write descriptors held for deferred `POSIX_FADV_DONTNEED` once async
+    /// writeback finishes.
+    recent_writes: VecDeque<File>,
 }
 
 #[derive(Default)]
@@ -446,8 +452,10 @@ impl Cache {
             let _ = unlink_at(root, &tmp);
             return false;
         }
+        // Kick off non-blocking async writeback (`WB_SYNC_NONE`); dirty pages are skipped here and
+        // evicted by the deferred `drop_page_cache` pass once this descriptor ages out of
+        // `index.recent_writes`.
         drop_page_cache(&f);
-        drop(f);
         let old_size = index.entries.get(&key.name).map_or(0, |e| e.size);
         let added_entries = usize::from(!index.entries.contains_key(&key.name));
         let enough = self.make_room(
@@ -463,6 +471,12 @@ impl Cache {
             let _ = unlink_at(root, &tmp);
             self.publish_size(index);
             return false;
+        }
+        index.recent_writes.push_back(f);
+        while index.recent_writes.len() > RECENT_WRITE_CAP {
+            if let Some(old) = index.recent_writes.pop_front() {
+                drop_page_cache(&old);
+            }
         }
         index.forget(&key.name);
         index.insert(key.name.clone(), size, SystemTime::now());
@@ -525,6 +539,9 @@ impl Cache {
     fn clear(&self) {
         let mut index = self.index.lock().unwrap_or_else(|e| e.into_inner());
         self.generation.fetch_add(1, Ordering::AcqRel);
+        for f in index.recent_writes.drain(..) {
+            drop_page_cache(&f);
+        }
         // The directory we wrote to may no longer be at its original pathname.
         if let Some(root) = &index.root {
             sweep(root);

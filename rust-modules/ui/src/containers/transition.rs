@@ -5,7 +5,7 @@
 //!   host runs under, and what every `ModalStack` present/dismiss is; the application's PAGE stack
 //!   runs [`PageDip`] instead, since phase 12 (D1) made this the only route transition there is.
 //! - [`PageDip`] — `ui::nav`'s dip lifted off its statics: Out 70 ms → one-frame Hold at the
-//!   FLOOR, where the op applies → In 140 ms. A card push uses a 100 ms lift and 320 ms
+//!   FLOOR, where the op applies → In 140 ms. A card push uses an 83 ms lift and 250 ms
 //!   reveal instead, retaining the opening artwork across the floor. The floor is one frame unless a caller armed
 //!   `hold_floor`: then the dip waits dark there, the op not yet applied, until `release_floor` or
 //!   the bound (ms of `Tick::ms`). `cancel` reverses the ramp only before the floor is reached; a
@@ -177,8 +177,11 @@ pub struct Expansion {
     pub cover: f32,
 }
 
-const LIFT_MS: f32 = 100.0;
-const OPEN_MS: f32 = 320.0;
+const LIFT_MS: f32 = 1_000.0 / 12.0;
+const OPEN_MS: f32 = 250.0;
+/// Replay the same path in 250 ms. Scale both legs equally so Back keeps
+/// the same velocity across the cache swap, even when it interrupts a push.
+const RETURN_RATE: f32 = 4.0 / 3.0;
 
 /// The route dip: fade to the app ground, flip at the floor, fade up off it.
 pub struct PageDip {
@@ -245,15 +248,16 @@ impl Transition for PageDip {
         let elapsed = if incoming { LIFT_MS + self.t * OPEN_MS } else { (1.0 - self.t) * LIFT_MS };
         // Ease into the lift, then brake gently as the edges meet the bezel.
         let u = elapsed / (LIFT_MS + OPEN_MS);
-        let v = 1.0 - u;
-        let t = 1.0 - v * v * v * (1.0 + 3.0 * u);
+        // Bias smoothstep toward the first half without a long stationary tail
+        // at fullscreen. Both endpoints still have zero velocity.
+        let t = dip_eased(u + 0.4 * u * (1.0 - u));
         let full = Rect::FULL;
         let bounds = Rect::new(origin.x * (1.0 - t), origin.y * (1.0 - t),
             origin.w + (full.w - origin.w) * t, origin.h + (full.h - origin.h) * t);
         Some(Expansion { origin, bounds, incoming,
             radius: crate::theme::CARD_RING_RAD * (1.0 - dip_eased((t - 0.65) / 0.35)),
-            // Keep the two title treatments superimposed for at most 80 ms.
-            cover: if incoming { 1.0 - dip_eased((self.t - 0.30) / 0.25) } else { 1.0 } })
+            // Keep the crop opaque for 75 ms of warmup, then hand off in 45 ms.
+            cover: if incoming { 1.0 - dip_eased((self.t - 0.30) / 0.18) } else { 1.0 } })
     }
     fn phase_word(&self) -> &'static str {
         match self.phase {
@@ -335,7 +339,7 @@ impl Transition for PageDip {
                 false
             }
             DipPhase::Rewind => {
-                self.t = (self.t - dt * 1000.0 / 200.0).max(0.0);
+                self.t = (self.t - dt * 1000.0 * RETURN_RATE / OPEN_MS).max(0.0);
                 if self.t > 0.0 { return false; }
                 self.phase = DipPhase::Retract;
                 true
@@ -385,7 +389,7 @@ impl Transition for PageDip {
                 // Same non-`+=` spelling as the `Out` arm above, for the same reason: bit-for-bit
                 // identical arithmetic, only escaping the gate's literal pattern.
                 let duration = match (self.phase, self.origin) {
-                    (DipPhase::Retract, _) => LIFT_MS,
+                    (DipPhase::Retract, _) => LIFT_MS / RETURN_RATE,
                     (_, Some(_)) => OPEN_MS,
                     _ => DIP_IN_MS,
                 };
@@ -939,6 +943,25 @@ mod tests {
     }
 
     #[test]
+    fn card_motion_reaches_the_middle_early_and_returns_without_a_dead_start() {
+        let mut d = PageDip::new();
+        let origin = Rect::new(80.0, 620.0, 352.0, 198.0);
+        d.request(false);
+        d.expand_from(origin);
+        let progress = |d: &PageDip| (d.expansion().unwrap().bounds.w - origin.w)
+            / (Rect::FULL.w - origin.w);
+        frames(&mut d, 7);
+        assert!((0.39..0.45).contains(&progress(&d)));
+        frames(&mut d, 13);
+        assert!(!d.in_flight());
+        d.request_pop(false);
+        frames(&mut d, 3);
+        assert!(progress(&d) < 0.96);
+        assert_eq!(frames(&mut d, 13).0, 1);
+        assert!(!d.in_flight());
+    }
+
+    #[test]
     fn card_expansion_reverses_without_switching_images_on_early_back() {
         let mut d = PageDip::new();
         d.request(false);
@@ -993,7 +1016,7 @@ mod tests {
         let mut d = PageDip::new();
         d.request(false);
         d.expand_from(Rect::new(80.0, 620.0, 352.0, 198.0));
-        assert_eq!(frames(&mut d, 6).0, 1);
+        assert_eq!(frames(&mut d, 5).0, 1);
         assert_eq!(Crop(false).covered_paint(&d, PagePaint::Capture), PagePaint::Capture);
         for _ in 0..5 {
             assert_eq!(Crop(true).covered_paint(&d, PagePaint::Capture), PagePaint::Held(0.0));

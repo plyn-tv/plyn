@@ -493,12 +493,12 @@ pub fn go_home() {
     if !plx_base::task::spawn_small("platform home", move || {
         #[cfg(feature = "devtriggers")]
         if probe { ls2_probe(); }
-        else if !launch_home() {
+        else if !(launch_default_app() || launch_home()) {
             if sam_only { plx_base::eventlog::log("gohome: no fallback — the trigger forced SAM only"); }
             else { HOME_MINIMIZE.store(true, std::sync::atomic::Ordering::Release); }
         }
         #[cfg(not(feature = "devtriggers"))]
-        if !launch_home() {
+        if !(launch_default_app() || launch_home()) {
             if sam_only { plx_base::eventlog::log("gohome: no fallback — the trigger forced SAM only"); }
             else { HOME_MINIMIZE.store(true, std::sync::atomic::Ordering::Release); }
         }
@@ -524,6 +524,14 @@ pub fn poll_home() {
 /// rather than assumed: a wrong id comes back `returnValue: false` and falls through to the
 /// minimize leg instead of leaving the user on a screen whose BACK did nothing.
 const HOME_APP_ID: &str = "com.webos.app.home";
+
+#[cfg(test)]
+fn launch_default_app() -> bool {
+    plx_base::eventlog::log(
+        "gohome: no LS2 bus off-device — the root press would call launchDefaultApp(idleApp) on a television",
+    );
+    true
+}
 
 #[cfg(test)]
 fn launch_home() -> bool {
@@ -701,10 +709,24 @@ pub fn sound_output() -> plx_os::tv::sound::Reply {
 }
 
 #[cfg(not(test))]
+fn launch_default_app() -> bool {
+    sam_call(
+        "launchDefaultApp",
+        "luna://com.webos.applicationManager/launchDefaultApp",
+        r#"{"category":"idleApp"}"#,
+    )
+}
+
+#[cfg(not(test))]
 fn launch_home() -> bool {
     let payload = format!("{{\"id\":\"{HOME_APP_ID}\"}}");
+    sam_call("SAM", "luna://com.webos.applicationManager/launch", &payload)
+}
+
+#[cfg(not(test))]
+fn sam_call(label: &str, uri: &str, payload: &str) -> bool {
     let started = std::time::Instant::now();
-    let outcome = ls2::call_once("luna://com.webos.applicationManager/launch", &payload);
+    let outcome = ls2::call_once(uri, payload);
     let ms = started.elapsed().as_millis();
     match outcome {
         // The whole reply, not a parse: it is one short platform-authored line, it names the
@@ -715,7 +737,7 @@ fn launch_home() -> bool {
             let ok =
                 reply.contains("\"returnValue\":true") || reply.contains("\"returnValue\": true");
             let verdict = if ok { "accepted" } else { "rejected" };
-            plx_base::eventlog::log(&format!("gohome: SAM {verdict} in {ms}ms → {reply}"));
+            plx_base::eventlog::log(&format!("gohome: {label} {verdict} in {ms}ms → {reply}"));
             ok
         }
         // **Four different failures used to arrive as one sentence**, which is exactly the kind of
@@ -723,7 +745,7 @@ fn launch_home() -> bool {
         // refused this app a registration, the call was never submitted, or the reply really did
         // time out. They are three different bugs and only one of them is about SAM.
         Err(ls2::Fail::Setup { stage, detail, .. }) if detail.is_empty() => {
-            plx_base::eventlog::log(&format!("gohome: LS2 setup failed stage={stage} after {ms}ms"));
+            plx_base::eventlog::log(&format!("gohome: {label} LS2 setup failed stage={stage} after {ms}ms"));
             false
         }
         // The hub's own words, when it gave any. The register refusal that shipped with this
@@ -731,12 +753,12 @@ fn launch_home() -> bool {
         // which nobody reading the app's evidence knew to open.
         Err(ls2::Fail::Setup { stage, detail, .. }) => {
             plx_base::eventlog::log(&format!(
-                "gohome: LS2 setup failed stage={stage} after {ms}ms — {detail}"
+                "gohome: {label} LS2 setup failed stage={stage} after {ms}ms — {detail}"
             ));
             false
         }
         Err(ls2::Fail::Timeout) => {
-            plx_base::eventlog::log(&format!("gohome: SAM timed out in {ms}ms"));
+            plx_base::eventlog::log(&format!("gohome: {label} timed out in {ms}ms"));
             false
         }
     }

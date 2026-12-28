@@ -337,7 +337,7 @@
    "test": "plxnative_modules::app::bridge::home_retention_tests::home_worker_results_cross_the_addressed_dispatcher_ingest_once"
   }
  ],
- "generated": "2026-12-28T19:08:09Z",
+ "generated": "2026-12-28T19:39:23Z",
  "metrics": [
   {
    "change30_pct": null,
@@ -489,8 +489,8 @@
   {
    "change30_pct": 13.0,
    "change7_pct": -0.0,
-   "d30": 1151,
-   "delta30": 150,
+   "d30": 1151.5,
+   "delta30": 149.5,
    "delta7": -0.5,
    "group": "ci",
    "id": "nightly|ARM build + gates / build + verify",
@@ -720,8 +720,8 @@
   {
    "change30_pct": 21.2,
    "change7_pct": 15.9,
-   "d30": 33,
-   "delta30": 7,
+   "d30": 33.0,
+   "delta30": 7.0,
    "delta7": 5.5,
    "group": "ci",
    "id": "nightly|publish nightly prerelease",
@@ -741,8 +741,8 @@
   {
    "change30_pct": 7.1,
    "change7_pct": -9.1,
-   "d30": 28,
-   "delta30": 2,
+   "d30": 28.0,
+   "delta30": 2.0,
    "delta7": -3.0,
    "group": "ci",
    "id": "nightly|plan today's nightly",

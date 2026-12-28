@@ -18,6 +18,9 @@
 #include <fcntl.h>
 #include <sys/stat.h>   /* fchmod — the log sinks are created 0640, see open_fd_log */
 #include <errno.h>      /* open_fd_log tells a missing sink (create it) from a refused one */
+#if defined(__linux__) && defined(__GLIBC__)
+#include <malloc.h>     /* mallopt — keep poster RGBA buffers out of per-thread swap arenas */
+#endif
 
 FILE *elogf = NULL;   /* shared event/diagnostic log (extern in app.h); used by the
                        * crash handler here and by the starfish.c seam. Opened "w" each
@@ -155,6 +158,17 @@ int main(int argc, char **argv) {
      * ordinary app log, starting SDL, or arming another handler. A lookalike argument returns 0 and
      * proceeds as a normal launch; Rust validates the exact SDK directory, UUID and file type. */
     if (argc == 2 && plx_sentry_spool_external(argv[1])) return 0;
+#if defined(__linux__) && defined(__GLIBC__)
+    /* Keep decoded poster RGBA buffers (250x375x4 ≈ 375 KiB) above glibc's dynamic mmap
+     * threshold so they munmap() straight back to the kernel when dropped after glTexImage2D
+     * instead of accumulating across per-thread arenas and getting swapped into eswap on
+     * 1 GiB webOS TV Lite sets. */
+    mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+    mallopt(M_TRIM_THRESHOLD, 128 * 1024);
+#ifdef M_ARENA_MAX
+    mallopt(M_ARENA_MAX, 2);
+#endif
+#endif
     elogf = open_event_log();
     /* The crash handler's own descriptors, both opened BEFORE `install_crash_tracer` arms the
      * handler — so a signal can never reach code that has to open something first, which is the

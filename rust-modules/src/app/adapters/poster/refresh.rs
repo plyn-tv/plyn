@@ -81,6 +81,7 @@ pub(super) fn shutdown() {
 }
 
 fn run() {
+    super::lower_worker_priority();
     loop {
         let job = {
             let mut guard = QUEUE.lock().unwrap_or_else(|e| e.into_inner());

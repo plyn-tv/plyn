@@ -446,6 +446,7 @@ impl Cache {
             let _ = unlink_at(root, &tmp);
             return false;
         }
+        drop_page_cache(&f);
         drop(f);
         let old_size = index.entries.get(&key.name).map_or(0, |e| e.size);
         let added_entries = usize::from(!index.entries.contains_key(&key.name));
@@ -602,6 +603,20 @@ impl Index {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn drop_page_cache(file: &File) {
+    use std::os::unix::io::AsRawFd;
+    // Best-effort hint: artwork is kept in our own TexCache / decoded buffers, so leaving a
+    // duplicate copy in the kernel page cache on swappiness=100 eswap TVs only pushes the app
+    // and compositor's anonymous pages into swap.
+    unsafe {
+        let _ = libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn drop_page_cache(_file: &File) {}
+
 fn read_file(root: &File, name: &str, legacy: bool) -> Option<(Vec<u8>, u64)> {
     let max = MAX_FILE + if legacy { 0 } else { HEADER_LEN };
     let file = open_at(root, name, libc::O_RDONLY, 0).ok()?;
@@ -611,10 +626,11 @@ fn read_file(root: &File, name: &str, legacy: bool) -> Option<(Vec<u8>, u64)> {
     }
     let mut bytes = Vec::with_capacity(meta.len() as usize);
     // The bound also holds if another process grows the file after metadata().
-    file
+    let read_res = (&file)
         .take((max + 1) as u64)
-        .read_to_end(&mut bytes)
-        .ok()?;
+        .read_to_end(&mut bytes);
+    drop_page_cache(&file);
+    read_res.ok()?;
     if bytes.is_empty() || bytes.len() > max {
         return None;
     }

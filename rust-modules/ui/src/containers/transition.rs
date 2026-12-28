@@ -5,7 +5,7 @@
 //!   host runs under, and what every `ModalStack` present/dismiss is; the application's PAGE stack
 //!   runs [`PageDip`] instead, since phase 12 (D1) made this the only route transition there is.
 //! - [`PageDip`] — `ui::nav`'s dip lifted off its statics: Out 70 ms → one-frame Hold at the
-//!   FLOOR, where the op applies → In 140 ms. A card push uses an 83 ms lift and 250 ms
+//!   FLOOR, where the op applies → In 140 ms. A card push uses an 82 ms lift and 244 ms
 //!   reveal instead, retaining the opening artwork across the floor. The floor is one frame unless a caller armed
 //!   `hold_floor`: then the dip waits dark there, the op not yet applied, until `release_floor` or
 //!   the bound (ms of `Tick::ms`). `cancel` reverses the ramp only before the floor is reached; a
@@ -177,9 +177,11 @@ pub struct Expansion {
     pub cover: f32,
 }
 
-const LIFT_MS: f32 = 1_000.0 / 12.0;
-const OPEN_MS: f32 = 250.0;
-/// Replay the same path in 250 ms. Scale both legs equally so Back keeps
+// Finish just inside five nominal ticks. Five integer-ms ticks at 60 Hz
+// can total only 83 ms, so a fractional boundary would waste the sixth.
+const LIFT_MS: f32 = 82.0;
+const OPEN_MS: f32 = 244.0;
+/// Replay the same path in about 245 ms. Scale both legs equally so Back keeps
 /// the same velocity across the cache swap, even when it interrupts a push.
 const RETURN_RATE: f32 = 4.0 / 3.0;
 
@@ -259,7 +261,7 @@ impl Transition for PageDip {
             origin.w + (full.w - origin.w) * t, origin.h + (full.h - origin.h) * t);
         Some(Expansion { origin, bounds, incoming,
             radius: crate::theme::CARD_RING_RAD * (1.0 - dip_eased((t - 0.65) / 0.35)),
-            // Keep the crop opaque for 75 ms of warmup, then hand off in 45 ms.
+            // Keep the crop opaque for 73 ms of warmup, then hand off in 44 ms.
             cover: if incoming { 1.0 - dip_eased((self.t - 0.30) / 0.18) } else { 1.0 } })
     }
     fn phase_word(&self) -> &'static str {
@@ -942,6 +944,21 @@ mod tests {
             assert!(d.expansion().is_none() && !d.in_flight());
             assert!(last.bounds.w > Rect::FULL.w - 1.0 && last.radius < 0.1);
             assert_eq!(last.cover, 0.0);
+        }
+    }
+
+    #[test]
+    fn card_lift_does_not_spend_a_frame_on_a_fractional_millisecond() {
+        let mut d = PageDip::new();
+        d.request(false);
+        d.expand_from(Rect::new(1000.0, 750.0, 440.0, 248.0));
+        let mut present = Present::new();
+        let mut left = 1000.0;
+        for (i, dt_us) in [17_000, 16_000, 17_000, 17_000, 16_000, 17_000].into_iter().enumerate() {
+            d.tick(Tick { ms: i as u32 * 17, dt_us }, &mut PresentHandle::of(&mut present));
+            let x = d.expansion().unwrap().bounds.x;
+            if i >= 3 { assert!(left - x > 50.0, "frame {i}: {left} -> {x}"); }
+            left = x;
         }
     }
 

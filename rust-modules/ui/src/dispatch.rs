@@ -2699,6 +2699,11 @@ where
                         stops.extend(page_stops.iter().cloned());
                     }
                     drop(capture_guard);
+                    let expansion = nav.tabs.stack.transition.expansion();
+                    let art = if !source_pass && page_snapshot.has_card()
+                        && expansion.is_some_and(|f| f.incoming && f.cover < 1.0 && f.content < 1.0) {
+                        inst.screen.transition_art(&page_cx)
+                    } else { Default::default() };
                     if capture {
                         if paint == PagePaint::ReplacementCapture {
                             page_image.replacement_captured(e.id);
@@ -2708,7 +2713,7 @@ where
                         page_image.bind_instance(inst.id);
                         let alpha = if paint == PagePaint::ReplacementCapture { 1.0 }
                             else { nav.tabs.stack.transition.page_alpha() };
-                        backdrop::draw_span("page.image", || page_snapshot.composite(alpha, nav.tabs.stack.transition.expansion()));
+                        backdrop::draw_span("page.image", || page_snapshot.composite(alpha, expansion, art));
                     } else if let Some(alpha) = paint.frozen_alpha() {
                         if !source_pass { *page_image_alpha = Some(alpha); }
                         // The image stands in for a page nothing draws this frame: it carries the
@@ -2725,7 +2730,7 @@ where
                             if source_pass || visible_live {
                                 page_snapshot.draw(source_alpha, !visible_live);
                             } else {
-                                page_snapshot.composite(alpha, nav.tabs.stack.transition.expansion());
+                                page_snapshot.composite(alpha, expansion, art);
                             }
                         });
                     }

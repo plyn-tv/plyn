@@ -1089,7 +1089,7 @@ pub mod host {
             if let Some(mut card) = self.card.take() { card.release(); }
             if let Some(mut shelf) = self.shelf.take() { shelf.release(); }
         }
-        fn composite(&mut self, alpha: f32, expansion: Option<crate::containers::transition::Expansion>) {
+        fn composite(&mut self, alpha: f32, expansion: Option<crate::containers::transition::Expansion>, art: crate::tex::ArtTex) {
             let Some(frame) = expansion else {
                 return self.draw(alpha, true);
             };
@@ -1102,7 +1102,7 @@ pub mod host {
                     cache(|c| c.draw_alpha(1.0));
                     card.finish_region(target);
                     self.card = Some(card);
-                    if frame.origin.h > frame.origin.w {
+                    {
                         // Only the dimmed grid needs to survive the page texture swap.
                         // Downsample on the GPU, with no second layout or readback.
                         let small = [0, 0, 480, 270];
@@ -1122,19 +1122,31 @@ pub mod host {
             }
             let Some(card) = &self.card else { return self.draw(alpha, true) };
             let shelf_alpha = if self.shelf.is_some() { 0.46 } else { 0.0 };
+            let shelf_bounds = crate::Rect::FULL.scaled(frame.shelf_scale);
+            let c = crate::theme::CLEAR_RGB;
+            plx_gfx::gfx::frame_clear(c.0, c.1, c.2);
             if frame.incoming {
-                let c = crate::theme::CLEAR_RGB;
-                plx_gfx::gfx::frame_clear(c.0, c.1, c.2);
                 if let Some(shelf) = &self.shelf {
                     if alpha < 0.75 {
-                        shelf.draw_alpha(shelf_alpha * (1.0 - alpha / 0.75));
+                        shelf.draw_cover(shelf_bounds, 0.0, shelf_alpha * (1.0 - alpha / 0.75));
                     }
                 }
                 if frame.cover < 1.0 {
-                    cache(|c| c.draw_cover(frame.bounds, frame.radius, 1.0));
+                    // Match the page's full-bleed artwork without sampling its
+                    // controls. No extra page walk or full-size texture.
+                    let content = if art.id != 0 && frame.content < 1.0 {
+                        let uv = frame.bounds.cover_uv(art.w, art.h, crate::Crop::Centre);
+                        let was = plx_gfx::gfx::set_page_frozen(false);
+                        crate::Painter::root().tex_uv(art.id, uv, frame.bounds, frame.radius, crate::theme::TINT_WHITE);
+                        plx_gfx::gfx::set_page_frozen(was);
+                        frame.content
+                    } else { 1.0 };
+                    if content > 0.0 {
+                        cache(|c| c.draw_cover(frame.bounds, frame.radius, content));
+                    }
                 }
             } else {
-                self.draw(shelf_alpha + (1.0 - shelf_alpha) * alpha, true);
+                cache(|c| c.draw_cover(shelf_bounds, 0.0, shelf_alpha + (1.0 - shelf_alpha) * alpha));
             }
             if frame.cover > 0.0 {
                 card.draw_cover(frame.artwork, frame.radius, frame.cover);

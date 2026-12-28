@@ -177,6 +177,9 @@ pub struct Expansion {
     pub radius: f32,
     pub incoming: bool,
     pub cover: f32,
+    /// Reveal the controls only after the cover is gone and the page is wide.
+    pub content: f32,
+    pub shelf_scale: f32,
 }
 
 // Finish just inside five nominal ticks. Five integer-ms ticks at 60 Hz
@@ -262,28 +265,30 @@ impl Transition for PageDip {
         let bounds = Rect::new(origin.x * (1.0 - t), origin.y * (1.0 - t),
             origin.w + (full.w - origin.w) * t, origin.h + (full.h - origin.h) * t);
         let radius = crate::theme::CARD_RING_RAD * (1.0 - dip_eased((t - 0.65) / 0.35));
+        let p = if incoming { self.t } else { 0.0 };
+        let content = dip_eased((p - 0.60) / 0.36);
+        let shelf_scale = 1.0 - 0.027 * dip_eased(u / 0.65);
         if origin.h > origin.w {
             // Lift in place, keeping the original tile underneath the poster.
             // From the swap onwards the page fills the growing outline at full
             // opacity. Its centre slice widens into the landscape, so neither
             // the grid nor a second set of titles dissolves through the page.
-            let lift = dip_eased(u / 0.55);
+            let lift = dip_eased(u / 0.48);
             let scale = (1.0 + 0.26 * lift).min(full.h / origin.h);
             let mut poster = origin.scaled(scale);
             poster.x = poster.x.clamp(0.0, (full.w - poster.w).max(0.0));
             poster.y = poster.y.clamp(0.0, (full.h - poster.h).max(0.0));
-            let p = if incoming { self.t } else { 0.0 };
             let spread = dip_eased(p + 0.60 * p * (1.0 - p));
             let spread = spread + (1.0 - spread) * dip_eased((p - 0.72) / 0.28);
             let bounds = Rect::new(poster.x * (1.0 - spread), poster.y * (1.0 - spread),
                 poster.w + (full.w - poster.w) * spread, poster.h + (full.h - poster.h) * spread);
             let artwork = bounds.contain(origin.w, origin.h);
-            return Some(Expansion { origin, bounds, artwork, radius, incoming,
+            return Some(Expansion { origin, bounds, artwork, radius, incoming, content, shelf_scale,
                 cover: 1.0 - dip_eased(p / 0.35) });
         }
         // Keep a wide crop opaque for 73 ms of warmup, then hand off in 44 ms.
         let cover = if incoming { 1.0 - dip_eased((self.t - 0.30) / 0.18) } else { 1.0 };
-        Some(Expansion { origin, bounds, artwork: bounds, radius, incoming, cover })
+        Some(Expansion { origin, bounds, artwork: bounds, radius, incoming, cover, content, shelf_scale })
     }
     fn phase_word(&self) -> &'static str {
         match self.phase {
@@ -742,7 +747,7 @@ pub trait PageSnapshot {
         }
     }
 
-    fn composite(&mut self, alpha: f32, _expansion: Option<Expansion>) {
+    fn composite(&mut self, alpha: f32, _expansion: Option<Expansion>, _art: crate::tex::ArtTex) {
         self.draw(alpha, true);
     }
     fn release(&mut self) {}
@@ -965,6 +970,31 @@ mod tests {
             assert!(d.expansion().is_none() && !d.in_flight());
             assert!(last.bounds.w > Rect::FULL.w - 1.0 && last.radius < 0.1);
             assert_eq!(last.cover, 0.0);
+        }
+    }
+
+    #[test]
+    fn page_content_never_overlaps_the_cover_or_enters_a_narrow_window() {
+        for origin in [Rect::new(95.0, 230.0, 248.0, 372.0), Rect::new(950.0, 700.0, 444.0, 250.0)] {
+            let mut d = PageDip::new();
+            d.request(false);
+            d.expand_from(origin);
+            for _ in 0..2 {
+                let mut clean_art = false;
+                let mut fade = false;
+                for _ in 0..30 {
+                    let Some(frame) = d.expansion() else { break };
+                    if frame.content > 0.0 {
+                        assert_eq!(frame.cover, 0.0);
+                        assert!(frame.bounds.w / frame.bounds.h > 1.64);
+                        fade |= frame.content < 1.0;
+                    }
+                    clean_art |= frame.content == 0.0 && frame.cover == 0.0;
+                    frames(&mut d, 1);
+                }
+                assert!(clean_art && fade && !d.in_flight());
+                if d.retains_card() { d.request_pop(false); }
+            }
         }
     }
 

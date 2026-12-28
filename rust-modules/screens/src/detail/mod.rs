@@ -2878,6 +2878,15 @@ impl DetailScreen {
 }
 
 impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Screen<H> for DetailScreen {
+    fn transition_art(&self, cx: &Cx<'_, H>) -> plx_ui::tex::ArtTex {
+        let meta = H::metadata(cx);
+        if self.failed(meta) || self.scroll.pos > 0.0 || self.full_trailer() {
+            return plx_ui::tex::ArtTex::default();
+        }
+        let (sid, path) = self.art_identity(self.detail(meta));
+        plx_ui::tex::resolve_art_on(sid.raw(), path, 1920, 1080, false, None)
+    }
+
     /// The Related / collection shelf card only; a season tab or an episode is not a catalog item.
     fn focused_card<'a>(&self, cx: &Cx<'a, H>, focus: Option<plx_machine::machine::FocusKey<u32>>, at: Option<At>) -> Option<plx_ui::screen::FocusedCard<'a>> {
         let item = self.focused_related(focus, <H as crate::registry::MetadataLike>::metadata(cx))?;

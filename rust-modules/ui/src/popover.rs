@@ -1098,11 +1098,9 @@ pub mod host {
             use crate::{Env, Painter, Rect, View};
             use crate::widgets::Spinner;
             let Some((card, origin)) = &self.card else { return };
-            let (bounds, radius, open) = self.handoff.window(*origin, frame, now);
-            let alpha = match self.handoff {
-                crate::containers::transition::CardHandoff::Backdrop { .. } => frame.map_or(0.0, |f| f.cover),
-                _ => self.handoff.opacity(now),
-            };
+            let (bounds, radius, open) = crate::containers::transition::CardHandoff::window(frame);
+            let cover = frame.map_or(0.0, |f| f.cover);
+            let fallback = self.handoff.opacity(now);
             let c = crate::theme::CLEAR_RGB;
             plx_gfx::gfx::frame_clear(c.0, c.1, c.2);
             if let Some(shelf) = &self.shelf {
@@ -1111,18 +1109,21 @@ pub mod host {
             }
             let was = plx_gfx::gfx::set_page_frozen(false);
             let p = Painter::root();
-            if alpha < 1.0 {
-                let content = self.handoff.content(now);
-                if art.id != 0 && content < 1.0 {
-                    let uv = bounds.cover_uv(art.w, art.h, crate::Crop::Centre);
-                    p.tex_uv(art.id, uv, bounds, radius, crate::theme::TINT_WHITE);
-                }
-                if content > 0.0 {
-                    cache(|c| c.draw_cover(bounds, radius, content));
-                }
+            // The same window expands on a hit and a miss. Let the shelf
+            // thumbnail fill it until the clean image can fade over it.
+            if fallback > 0.0 {
+                card.draw_cover(bounds, radius, 1.0 - 0.40 * open);
             }
-            if alpha > 0.0 {
-                card.draw_cover(bounds.contain(origin.w, origin.h), radius, alpha);
+            if art.id != 0 && fallback < 1.0 && cover < 1.0 {
+                let uv = bounds.cover_uv(art.w, art.h, crate::Crop::Centre);
+                p.alpha(1.0 - fallback).tex_uv(art.id, uv, bounds, radius, crate::theme::TINT_WHITE);
+            }
+            if cover > 0.0 && fallback < 1.0 {
+                card.draw_cover(bounds.contain(origin.w, origin.h), radius, cover * (1.0 - fallback));
+            }
+            let content = self.handoff.content(now);
+            if content > 0.0 {
+                cache(|c| c.draw_cover(bounds, radius, content));
             }
             plx_machine::motion::report::note_motion();
             if self.handoff.opaque() && frame.is_none() {

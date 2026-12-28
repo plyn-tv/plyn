@@ -1619,7 +1619,7 @@ fn playing_subscription(ps: &crate::route::PlaybackSession) -> plx_plex::plex::s
 fn with_refusal_cause(
     mut shape: ErrorShape,
     verdict: Option<&crate::route::PlayVerdict>,
-    video_remux_only: bool,
+    video_remux_only: Option<bool>,
 ) -> ErrorShape {
     if shape.kind != FailureKind::DecisionRefused {
         return shape;
@@ -1739,7 +1739,7 @@ fn cause_of(ps: &crate::route::PlaybackSession, diagnostic: Option<&str>) -> Err
         return server_stop_shape(reason);
     }
     let verdict = crate::route::play_verdict_typed(ps);
-    let video_remux_only = crate::route::cur_video_remux_only(ps);
+    let video_remux_only = crate::route::cur_video_remux_only_state(ps);
     let refusal_cause = match verdict {
         Some(crate::route::PlayVerdict::Server(_, codes)) => Some(codes.cause(video_remux_only)),
         _ => None,
@@ -1911,7 +1911,7 @@ fn failtest_arm(ps: &crate::route::PlaybackSession, diagnostic: Option<&str>) ->
                     transcode: None,
                 },
             );
-            with_refusal_cause(error_shape(false, true, sub, Some(&v), RuntimeFailure::Unknown), Some(&v), false)
+            with_refusal_cause(error_shape(false, true, sub, Some(&v), RuntimeFailure::Unknown), Some(&v), Some(false))
         }
         "limit_4010" => {
             let v = crate::route::PlayVerdict::Server(
@@ -1921,7 +1921,7 @@ fn failtest_arm(ps: &crate::route::PlaybackSession, diagnostic: Option<&str>) ->
                     transcode: Some(crate::route::DECISION_VIDEO_TRANSCODE_LIMIT),
                 },
             );
-            with_refusal_cause(error_shape(false, true, sub, Some(&v), RuntimeFailure::Unknown), Some(&v), false)
+            with_refusal_cause(error_shape(false, true, sub, Some(&v), RuntimeFailure::Unknown), Some(&v), Some(false))
         }
         "transcoding_off" => {
             let v = crate::route::PlayVerdict::Server(
@@ -1931,7 +1931,7 @@ fn failtest_arm(ps: &crate::route::PlaybackSession, diagnostic: Option<&str>) ->
                     transcode: Some(crate::route::DECISION_VIDEO_TRANSCODE_LIMIT),
                 },
             );
-            with_refusal_cause(error_shape(false, true, sub, Some(&v), RuntimeFailure::Unknown), Some(&v), true)
+            with_refusal_cause(error_shape(false, true, sub, Some(&v), RuntimeFailure::Unknown), Some(&v), Some(true))
         }
         // The app's own refusals, through the real resolver: Direct Play set to Disabled (the
         // viewer's setting) and a build that composed no backend for the item (on Tizen, every
@@ -3916,7 +3916,8 @@ mod tests {
             assert_eq!(shape.detail, "Playback stopped due to stream limit", "mode={mode:?}");
         }
 
-        // 4010 without remux-only: simultaneous video transcoding limit.
+        // 4010 while GET / is still pending/failed (unknown): stays generic DecisionRefused
+        // rather than mislabeling a disabled server as a simultaneous transcode limit.
         let mut ps = crate::route::PlaybackSession::IDLE;
         crate::route::refuse_for_test(
             &mut ps,
@@ -3925,6 +3926,18 @@ mod tests {
                 DecisionCodes { general: Some(2000), transcode: Some(4010) },
             ),
         );
+        let unknown_shape = cause_of(&ps, None);
+        assert_eq!(unknown_shape.kind, FailureKind::DecisionRefused);
+        assert_eq!(unknown_shape.caption, msg::widgets_failure_refused_c());
+        assert_eq!(unknown_shape.readout, msg::widgets_reason_refused());
+        assert_eq!(unknown_shape.panel, msg::widgets_panel_refused());
+        assert_eq!(
+            unknown_shape.detail,
+            "The server has reached its configured limit for maximum simultaneous video transcodes."
+        );
+
+        // 4010 with confirmed video_remux_only=false: simultaneous video transcoding limit.
+        crate::route::set_cur_video_remux_only_for_test(&mut ps, false);
         let shape = cause_of(&ps, None);
         assert_eq!(shape.kind, FailureKind::DecisionRefused);
         assert_eq!(shape.caption, msg::widgets_status_failed_c());

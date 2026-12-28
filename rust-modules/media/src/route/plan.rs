@@ -1321,14 +1321,14 @@ impl DecisionCodes {
         }
     }
 
-    pub fn cause(self, video_remux_only: bool) -> RefusalCause {
+    pub fn cause(self, video_remux_only: Option<bool>) -> RefusalCause {
         if self.general == Some(DECISION_STREAM_LIMIT) {
             RefusalCause::StreamLimit
         } else if self.transcode == Some(DECISION_VIDEO_TRANSCODE_LIMIT) {
-            if video_remux_only {
-                RefusalCause::VideoTranscodingOff
-            } else {
-                RefusalCause::VideoTranscodingLimit
+            match video_remux_only {
+                Some(true) => RefusalCause::VideoTranscodingOff,
+                Some(false) => RefusalCause::VideoTranscodingLimit,
+                None => RefusalCause::Unexplained,
             }
         } else {
             RefusalCause::Unexplained
@@ -1660,9 +1660,10 @@ pub struct ResolveEnv {
     /// `serverinfo::subscription_of(sid)` at the request — for the OFFERING of the enhancement only
     /// (I1/I8), never a flavour or profile input.
     pub pass: plx_plex::plex::serverinfo::Subscription,
-    /// `serverinfo::video_remux_only_of(sid)` at the request — visibility/UI wording only, never a
-    /// routing, flavour, or profile input.
-    pub video_remux_only: bool,
+    /// `serverinfo::video_remux_only_known_of(sid)` at the request (`None` while `GET /` is
+    /// pending or failed, `Some(bool)` once known) — visibility/UI wording only, never a routing,
+    /// flavour, or profile input.
+    pub video_remux_only: Option<bool>,
     /// **What this profile remembered on this server** (`track_memory`, the whole list for the
     /// profile and server: a play raised off a shelf does not know its show until the item is
     /// fetched, so the worker picks the entry by `playing.show_rk`). Captured on the main thread
@@ -1822,8 +1823,9 @@ pub struct Plan {
     /// resolve lands, which carries no URL either and so never starts an engine.
     pub sid: ServerId,
     /// Snapshot of `ResolveEnv::video_remux_only` carried alongside `sid` into `PlaybackSession`
-    /// by `apply_plan` — visibility/UI wording only, never routing.
-    pub video_remux_only: bool,
+    /// by `apply_plan` (`None` when the root fetch had not landed) — visibility/UI wording only,
+    /// never routing.
+    pub video_remux_only: Option<bool>,
     pub url: String,
     /// Source intent is shared by URI and Feed; effective Feed streams may differ.
     pub source_selection: Option<SourceSelection>,

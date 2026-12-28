@@ -437,7 +437,7 @@ pub struct PlaybackSession {
     /// (*Disable video stream transcoding*) at `request_play`. Follows [`Self::cur_sid`]'s write
     /// rule: captured once in `ResolveEnv::snapshot` → `Plan` → installed only by `apply_plan`
     /// (never cleared by `clear_track_selection` or `AppliedSubtitle`). Visibility/wording only.
-    cur_video_remux_only: bool,
+    cur_video_remux_only: Option<bool>,
     /// current audio track carried by any TRANSCODE of the current item, and — on the Original
     /// family — the direct-played/remuxed track's own facts (codec, channels, loudness capability,
     /// immersive), when known. `None` means "server default, facts unknown" and every reader fails
@@ -2179,7 +2179,7 @@ impl PlaybackSession {
         cur_rk: String::new(),
         cur_media_index: 0,
         cur_sid: ServerId::UNSET,
-        cur_video_remux_only: false,
+        cur_video_remux_only: None,
         cur_audio: None,
         source_selection: None,
         server_selection: None,
@@ -4067,7 +4067,7 @@ fn finish_route_action_inner(
             crate::player::log(&format!(
                 "route: refusal cause={} videoRemuxOnly={}",
                 cause.log_name(),
-                video_remux_only,
+                video_remux_only_log(video_remux_only),
             ));
         }
         ps.push_route_notice(kind);
@@ -8266,11 +8266,37 @@ pub fn cur_sid(ps: &PlaybackSession) -> ServerId {
 /// Whether the server the currently-playing item came from reported `transcoderVideoRemuxOnly`
 /// at `request_play`. Visibility/wording only, never routing.
 pub fn cur_video_remux_only(ps: &PlaybackSession) -> bool {
+    ps.cur_video_remux_only == Some(true)
+}
+
+/// Tristate snapshot of `transcoderVideoRemuxOnly` for refusal classification (`None` when the
+/// server's root fetch had not landed at resolve time, `Some(bool)` once known).
+pub(crate) fn cur_video_remux_only_state(ps: &PlaybackSession) -> Option<bool> {
     ps.cur_video_remux_only
 }
-/// Test-only: install the playing session's `cur_video_remux_only` snapshot directly.
+
+fn video_remux_only_log(v: Option<bool>) -> &'static str {
+    match v {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "unknown",
+    }
+}
+
+/// Test-only: install the playing session's `cur_video_remux_only` snapshot directly as a known
+/// boolean (`Some(video_remux_only)`).
 #[cfg(any(test, feature = "test-support"))]
 pub fn set_cur_video_remux_only_for_test(ps: &mut PlaybackSession, video_remux_only: bool) {
+    ps.cur_video_remux_only = Some(video_remux_only);
+}
+
+/// Test-only: install the playing session's tristate `cur_video_remux_only` snapshot directly
+/// (including `None` for an unfetched/failed `GET /`).
+#[cfg(any(test, feature = "test-support"))]
+pub fn set_cur_video_remux_only_state_for_test(
+    ps: &mut PlaybackSession,
+    video_remux_only: Option<bool>,
+) {
     ps.cur_video_remux_only = video_remux_only;
 }
 /// The server the current playback request is aimed at, if any. MAIN THREAD.
@@ -12492,7 +12518,7 @@ impl ResolveEnv {
             preview: false,
             audio_enhancements: crate::player::audio_enhancements(),
             pass: plx_plex::plex::serverinfo::subscription_of(sid),
-            video_remux_only: plx_plex::plex::serverinfo::video_remux_only_of(sid),
+            video_remux_only: plx_plex::plex::serverinfo::video_remux_only_known_of(sid),
             memory: recalled_track_memory(sid),
             // Set in exactly one place, `request_env`: nothing else may default it on.
             fresh_play: false,
@@ -14789,7 +14815,7 @@ fn apply_plan(ps: &mut PlaybackSession, meta: &mut plx_data::stores::metadata::M
             crate::player::log(&format!(
                 "route: refusal cause={} videoRemuxOnly={}",
                 cause.log_name(),
-                plan.video_remux_only,
+                video_remux_only_log(plan.video_remux_only),
             ));
         }
         *s = PlaybackSession {
@@ -15521,8 +15547,11 @@ pub enum RetranscodeRefusal {
     StreamLimit,
     /// PMS explicitly refused `/decision` with numeric decision codes (e.g. `2000`/`4007`/`2003`).
     Server(DecisionCodes),
-    /// PMS ignored or refused an audio-enhancement toggle (e.g. audio stayed `copy`).
-    Enhancement,
+    /// PMS ignored or refused an audio-enhancement toggle (e.g. audio stayed `copy`), optionally
+    /// carrying the numeric `/decision` codes when PMS sent an explicit refusal (`2000`/`4010`
+    /// etc.) so display wording can still name a video-transcoding cap or setting without altering
+    /// enhancement fallback/retry behavior.
+    Enhancement(Option<DecisionCodes>),
     /// Transport failure, stale route ticket, or local refusal without a server `/decision` code.
     Other,
 }
@@ -15536,11 +15565,18 @@ impl RetranscodeRefusal {
         }
     }
 
-    pub(super) fn cause(self, video_remux_only: bool) -> RefusalCause {
+    pub(super) fn cause(self, video_remux_only: Option<bool>) -> RefusalCause {
         match self {
             Self::StreamLimit => RefusalCause::StreamLimit,
             Self::Server(codes) => codes.cause(video_remux_only),
-            Self::Enhancement => RefusalCause::Enhancement,
+            Self::Enhancement(codes) => match codes.map(|c| c.cause(video_remux_only)) {
+                Some(
+                    c @ (RefusalCause::StreamLimit
+                    | RefusalCause::VideoTranscodingOff
+                    | RefusalCause::VideoTranscodingLimit),
+                ) => c,
+                _ => RefusalCause::Enhancement,
+            },
             Self::Other => RefusalCause::Unexplained,
         }
     }
@@ -15718,12 +15754,13 @@ pub(super) fn request_retranscode(
     // A live toggle the server refuses (or silently ignores — audio `copy` despite the params)
     // is a rejected action: the current stream is retained and the menu shows what plays.
     if enhancement_fallback(Some(&decision), audio) == Fallback::Retry {
-        if let Some(reason) = refusal(&decision) {
+        let codes = refusal(&decision).map(|reason| {
             log_decision_refusal("retranscode decision refused", &decision, &reason);
-        }
+            DecisionCodes::of(&decision)
+        });
         note_enhancement_refused("; current stream retained", audio);
         retire_own_session(&qsess);
-        return Err(RetranscodeRefusal::Enhancement);
+        return Err(RetranscodeRefusal::Enhancement(codes));
     }
     if let Some(reason) = refusal(&decision) {
         log_decision_refusal("retranscode decision refused", &decision, &reason);
@@ -17186,7 +17223,7 @@ pub fn enhancement_test_session(route: EnhTestFixture) -> (PlaybackSession, Serv
     restore_quality(route.quality);
     ps.original_declined = route.declined;
     ps.cur_sid = sid;
-    ps.cur_video_remux_only = route.video_remux_only;
+    ps.cur_video_remux_only = Some(route.video_remux_only);
     ps.cur_sub_sid = if route.subtitle_effect == SubtitleEffect::None { 0 } else { 999 };
     ps.cur_sub_sidecar = route.subtitle_effect == SubtitleEffect::Sidecar;
     ps.cur_sub_client_drawable = ps.cur_sub_sidecar;

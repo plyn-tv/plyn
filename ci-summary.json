@@ -337,7 +337,7 @@
    "test": "plxnative_modules::app::bridge::home_retention_tests::home_worker_results_cross_the_addressed_dispatcher_ingest_once"
   }
  ],
- "generated": "2026-12-28T21:25:43Z",
+ "generated": "2026-12-28T21:38:31Z",
  "metrics": [
   {
    "change30_pct": null,
@@ -382,19 +382,19 @@
    "unit": "s"
   },
   {
-   "change30_pct": 19.1,
-   "change7_pct": 3.9,
+   "change30_pct": 18.4,
+   "change7_pct": 2.2,
    "d30": 425,
-   "delta30": 81.0,
-   "delta7": 19.0,
+   "delta30": 78,
+   "delta7": 11.0,
    "group": "ci",
    "id": "pr_wait",
    "kind": "wait",
    "label": "PR CI wait",
-   "n_now": 122,
-   "n_prev": 101,
-   "now": 506.0,
-   "prev7": 487,
+   "n_now": 121,
+   "n_prev": 102,
+   "now": 503,
+   "prev7": 492.0,
    "shown": true,
    "state": "flat",
    "state30": "flat",
@@ -403,18 +403,18 @@
    "unit": "s"
   },
   {
-   "change30_pct": 15.8,
-   "change7_pct": 2.7,
+   "change30_pct": 15.4,
+   "change7_pct": 2.4,
    "d30": 421.5,
-   "delta30": 66.5,
-   "delta7": 13,
+   "delta30": 65.0,
+   "delta7": 11.5,
    "group": "ci",
    "id": "push_wait",
    "kind": "wait",
    "label": "Wait after merge",
-   "n_now": 37,
+   "n_now": 38,
    "n_prev": 33,
-   "now": 488,
+   "now": 486.5,
    "prev7": 475,
    "shown": true,
    "state": "flat",
@@ -529,18 +529,18 @@
    "unit": "s"
   },
   {
-   "change30_pct": 0.7,
-   "change7_pct": 4.1,
+   "change30_pct": 1.0,
+   "change7_pct": 4.4,
    "d30": 413.0,
-   "delta30": 3.0,
-   "delta7": 16.5,
+   "delta30": 4.0,
+   "delta7": 17.5,
    "group": "ci",
    "id": "ci|armv7 cross-build and artifact assertions",
    "kind": "job",
    "label": "CI: armv7 cross-build and artifact assertions",
-   "n_now": 51,
+   "n_now": 52,
    "n_prev": 38,
-   "now": 416,
+   "now": 417.0,
    "prev7": 399.5,
    "shown": true,
    "state": "flat",
@@ -550,18 +550,18 @@
    "unit": "s"
   },
   {
-   "change30_pct": 7.3,
-   "change7_pct": 0.1,
+   "change30_pct": 6.0,
+   "change7_pct": -1.1,
    "d30": 383.0,
-   "delta30": 28.0,
-   "delta7": 0.5,
+   "delta30": 23.0,
+   "delta7": -4.5,
    "group": "ci",
    "id": "ci|host unit tests (default features)",
    "kind": "job",
    "label": "CI: host unit tests (default features)",
-   "n_now": 51,
+   "n_now": 52,
    "n_prev": 38,
-   "now": 411,
+   "now": 406.0,
    "prev7": 410.5,
    "shown": true,
    "state": "flat",
@@ -592,18 +592,18 @@
    "unit": "s"
   },
   {
-   "change30_pct": 14.9,
-   "change7_pct": -8.5,
+   "change30_pct": 15.1,
+   "change7_pct": -8.4,
    "d30": 275.0,
-   "delta30": 41.0,
-   "delta7": -29.5,
+   "delta30": 41.5,
+   "delta7": -29.0,
    "group": "ci",
    "id": "ci|host python/shell/C gates",
    "kind": "job",
    "label": "CI: host python/shell/C gates",
-   "n_now": 51,
+   "n_now": 52,
    "n_prev": 38,
-   "now": 316,
+   "now": 316.5,
    "prev7": 345.5,
    "shown": true,
    "state": "flat",
@@ -622,9 +622,9 @@
    "id": "ci|host unit tests (hostsim)",
    "kind": "job",
    "label": "CI: host unit tests (hostsim)",
-   "n_now": 51,
+   "n_now": 52,
    "n_prev": 38,
-   "now": 276,
+   "now": 276.0,
    "prev7": 274.5,
    "shown": true,
    "state": "flat",
@@ -634,18 +634,18 @@
    "unit": "s"
   },
   {
-   "change30_pct": 9.4,
-   "change7_pct": 3.0,
+   "change30_pct": 9.6,
+   "change7_pct": 3.2,
    "d30": 238.5,
-   "delta30": 22.5,
-   "delta7": 7.5,
+   "delta30": 23.0,
+   "delta7": 8.0,
    "group": "ci",
    "id": "ci|host lint + type-checks",
    "kind": "job",
    "label": "CI: host lint + type-checks",
-   "n_now": 51,
+   "n_now": 52,
    "n_prev": 38,
-   "now": 261,
+   "now": 261.5,
    "prev7": 253.5,
    "shown": true,
    "state": "flat",
@@ -655,18 +655,18 @@
    "unit": "s"
   },
   {
-   "change30_pct": -3.5,
-   "change7_pct": 1.8,
+   "change30_pct": -3.7,
+   "change7_pct": 1.6,
    "d30": 269.5,
-   "delta30": -9.5,
-   "delta7": 4.5,
+   "delta30": -10.0,
+   "delta7": 4.0,
    "group": "ci",
    "id": "ci|host harness tests",
    "kind": "job",
    "label": "CI: host harness tests",
-   "n_now": 51,
+   "n_now": 52,
    "n_prev": 38,
-   "now": 260,
+   "now": 259.5,
    "prev7": 255.5,
    "shown": true,
    "state": "flat",
@@ -790,9 +790,9 @@
    "id": "ci|which gates apply",
    "kind": "job",
    "label": "CI: which gates apply",
-   "n_now": 51,
+   "n_now": 52,
    "n_prev": 38,
-   "now": 5,
+   "now": 5.0,
    "prev7": 5.0,
    "shown": false,
    "state": "flat",
@@ -832,9 +832,9 @@
    "id": "ci|host checks (NOT a device gate)",
    "kind": "job",
    "label": "CI: host checks (NOT a device gate)",
-   "n_now": 51,
+   "n_now": 52,
    "n_prev": 38,
-   "now": 4,
+   "now": 4.0,
    "prev7": 3.0,
    "shown": false,
    "state": "flat",
@@ -853,9 +853,9 @@
    "id": "ci|cross-build (armv7) + artifact assertions",
    "kind": "job",
    "label": "CI: cross-build (armv7) + artifact assertions",
-   "n_now": 51,
+   "n_now": 52,
    "n_prev": 38,
-   "now": 3,
+   "now": 3.0,
    "prev7": 3.0,
    "shown": false,
    "state": "flat",
@@ -891,11 +891,6 @@
    "change_pct": 60.1,
    "commits": [
     {
-     "pr": 1881,
-     "sha": "35f441502",
-     "title": "Player Info panel: use a vertical 2:3 poster slot for movies instead of blurred 16:9 pillarbox"
-    },
-    {
      "pr": 1883,
      "sha": "64c6490cf",
      "title": "tizen: report Samsung/Tizen Plex device identity and probed TV model"
@@ -939,6 +934,11 @@
      "pr": 1903,
      "sha": "7c099f144",
      "title": "Animate card-to-detail navigation and carry cast portraits into profiles"
+    },
+    {
+     "pr": 1905,
+     "sha": "35d2c595b",
+     "title": "Keep card returns moving on repeated Back and reverse delayed controls"
     }
    ],
    "from": 27.8,
@@ -952,11 +952,6 @@
    "change_pct": 45.5,
    "commits": [
     {
-     "pr": 1881,
-     "sha": "35f441502",
-     "title": "Player Info panel: use a vertical 2:3 poster slot for movies instead of blurred 16:9 pillarbox"
-    },
-    {
      "pr": 1883,
      "sha": "64c6490cf",
      "title": "tizen: report Samsung/Tizen Plex device identity and probed TV model"
@@ -1000,6 +995,11 @@
      "pr": 1903,
      "sha": "7c099f144",
      "title": "Animate card-to-detail navigation and carry cast portraits into profiles"
+    },
+    {
+     "pr": 1905,
+     "sha": "35d2c595b",
+     "title": "Keep card returns moving on repeated Back and reverse delayed controls"
     }
    ],
    "from": 53.8,
@@ -1028,13 +1028,13 @@
    "group": "ci",
    "id": "ci|armv7 cross-build and artifact assertions",
    "label": "CI: armv7 cross-build and artifact assertions",
-   "now": 416
+   "now": 417.0
   },
   {
    "group": "ci",
    "id": "ci|host unit tests (default features)",
    "label": "CI: host unit tests (default features)",
-   "now": 411
+   "now": 406.0
   },
   {
    "group": "ci",

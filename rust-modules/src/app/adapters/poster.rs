@@ -2145,22 +2145,8 @@ fn decode_owned_rgba(bytes: &[u8]) -> Option<(c_int, c_int, Box<[u8]>)> {
     Some((w, h, raw.into_boxed_slice()))
 }
 
-/// Lower a background artwork worker thread's scheduling priority on Linux so JPEG decoding and
-/// cache I/O never preempt the main UI render thread or compositor when all cores saturate.
-/// Raising niceness (`0 -> +10`) is permitted for unprivileged UIDs and affects only the calling
-/// Linux thread (`PRIO_PROCESS`, `who = 0`).
-#[cfg(target_os = "linux")]
-pub(super) fn lower_worker_priority() {
-    unsafe {
-        let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 10);
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-pub(super) fn lower_worker_priority() {}
-
 fn poster_worker() {
-    lower_worker_priority();
+    plx_base::task::lower_priority(10);
     loop {
         let (idx, key_s, srv, gen, cache_gen, token_gen, grant_epoch, derive) = {
             let mut g = store();

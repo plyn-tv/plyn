@@ -81,7 +81,7 @@ pub(super) fn shutdown() {
 }
 
 fn run() {
-    super::lower_worker_priority();
+    plx_base::task::lower_priority(15);
     loop {
         let job = {
             let mut guard = QUEUE.lock().unwrap_or_else(|e| e.into_inner());

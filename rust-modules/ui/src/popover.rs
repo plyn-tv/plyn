@@ -1123,6 +1123,11 @@ pub mod host {
             }
             if frame.is_none() {
                 plx_machine::motion::report::note_motion();
+                // Record the wait even before the delayed indicator appears.
+                // Its trailing fade runs over a loaded page and owes no fetch.
+                if self.handoff.opaque() {
+                    crate::placeholder::note(p, crate::placeholder::Reason::DetailSpinner, "");
+                }
                 let spinner = self.handoff.spinner(now);
                 if spinner > 0.0 {
                     Spinner::new(bounds.w * 0.5, bounds.h * 0.92, Spinner::R_PAGE)

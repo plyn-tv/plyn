@@ -14,7 +14,7 @@
 //!   sticky-false for the duration of a retargeted fade), same reversal on cancel. It reports
 //!   `Motion` from inside `tick`. The dispatcher uses [`PageImage`] to capture the outgoing page
 //!   once, reuses the same snapshot texture for the incoming page at the floor, and draws only
-//!   that image plus the optional card crop during Out/In. Captures render at full alpha; the dip belongs to the textured quad.
+//!   that image plus the opener and an optional reduced shelf backdrop during Out/In. Captures render at full alpha; the dip belongs to the textured quad.
 //!   On the two CAPTURE frames (the first, and the floor) a glass source walk has no image yet, so
 //!   it draws the page being captured live at full alpha; the dip alpha rides the glass composite.
 //!   Shared chrome remains a separate live layer. Existing snapshot fences pause the ramp while
@@ -276,13 +276,13 @@ impl Transition for PageDip {
                 .clamp(0.0, (full.h - artwork.h).max(0.0));
             let bounds = if incoming {
                 // Expand around the poster's relative position within the grid.
-                let margin = 0.52 * (1.0 - t);
+                let margin = 0.78 * (1.0 - t);
                 Rect::new(origin.cx() * margin, origin.cy() * margin,
                     full.w * (1.0 - margin), full.h * (1.0 - margin))
             } else { artwork };
-            let reveal = if incoming { dip_eased((self.t - 0.12) / 0.43) } else { 0.0 };
+            let reveal = if incoming { dip_eased((self.t - 0.10) / 0.43) } else { 0.0 };
             return Some(Expansion { origin, bounds, artwork, radius, incoming,
-                page_opacity: reveal, cover: 1.0 - dip_eased(reveal / 0.76) });
+                page_opacity: reveal, cover: 1.0 - dip_eased(reveal / 0.62) });
         }
         // Keep a wide crop opaque for 73 ms of warmup, then hand off in 44 ms.
         let cover = if incoming { 1.0 - dip_eased((self.t - 0.30) / 0.18) } else { 1.0 };
@@ -995,6 +995,25 @@ mod tests {
                 if d.retains_card() { d.request_pop(false); }
             }
         }
+    }
+
+    #[test]
+    fn poster_reverses_during_the_handoff_without_resetting_either_layer() {
+        let mut d = PageDip::new();
+        d.request(false);
+        d.expand_from(Rect::new(92.0, 250.0, 250.0, 375.0));
+        frames(&mut d, 9);
+        let before = d.expansion().unwrap();
+        assert!(before.cover > 0.0 && before.page_opacity > 0.0);
+        d.request_pop(false);
+        let after = d.expansion().unwrap();
+        assert_eq!((before.artwork, before.bounds), (after.artwork, after.bounds));
+        assert_eq!((before.cover, before.page_opacity), (after.cover, after.page_opacity));
+        frames(&mut d, 1);
+        let reverse = d.expansion().unwrap();
+        assert!(reverse.cover > before.cover && reverse.page_opacity < before.page_opacity);
+        assert!(d.cancel());
+        assert_eq!(d.expansion().unwrap().artwork, reverse.artwork);
     }
 
     #[test]

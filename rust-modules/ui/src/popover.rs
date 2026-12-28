@@ -1040,10 +1040,12 @@ impl Popover {
 /// The live-backdrop layer walk knows which z range the held image replaces. Sources below
 /// that replacement are occluded; a source above it sees the frozen image without invalidating it.
 pub mod host {
-    /// Borrow the shared page texture. Only the opening card survives its reuse at the floor.
+    /// Borrow the shared page texture. Retain the opener and, for portraits,
+    /// a quarter-resolution backdrop across the page swap and return.
     #[derive(Default)]
     pub struct TransitionSnapshot {
         card: Option<plx_gfx::gfx::FrameCache>,
+        shelf: Option<plx_gfx::gfx::FrameCache>,
         target: Option<plx_base::surface::PageTarget>,
     }
     static TRANSITION_OWNS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1059,6 +1061,7 @@ pub mod host {
         fn revision(&self) -> u64 { page_epoch() as u64 }
         fn resident_bytes(&self) -> usize {
             cache(|c| c.resident_bytes()) + self.card.as_ref().map_or(0, |c| c.resident_bytes())
+                + self.shelf.as_ref().map_or(0, |c| c.resident_bytes())
         }
         fn begin(&mut self) -> bool {
             if !self.available() || crate::frame::backdrop::source_walk() { return false; }
@@ -1084,6 +1087,7 @@ pub mod host {
         fn has_card(&self) -> bool { self.card.is_some() }
         fn discard_card(&mut self) {
             if let Some(mut card) = self.card.take() { card.release(); }
+            if let Some(mut shelf) = self.shelf.take() { shelf.release(); }
         }
         fn composite(&mut self, alpha: f32, expansion: Option<crate::containers::transition::Expansion>) {
             let Some(frame) = expansion else {
@@ -1098,19 +1102,39 @@ pub mod host {
                     cache(|c| c.draw_alpha(1.0));
                     card.finish_region(target);
                     self.card = Some(card);
+                    if frame.origin.h > frame.origin.w {
+                        // Only the dimmed grid needs to survive the page texture swap.
+                        // Downsample on the GPU, with no second layout or readback.
+                        let small = [0, 0, 480, 270];
+                        let mut shelf = plx_gfx::gfx::FrameCache::new();
+                        if let Some(target) = shelf.render_region(small) {
+                            let rect = crate::Rect::new(0.0, 0.0, small[2] as f32, small[3] as f32);
+                            cache(|c| c.draw_cover(rect, 0.0, 1.0));
+                            shelf.finish_region(target);
+                            self.shelf = Some(shelf);
+                        } else {
+                            shelf.release();
+                        }
+                    }
                 } else {
                     card.release();
                 }
             }
             let Some(card) = &self.card else { return self.draw(alpha, true) };
+            let shelf_alpha = if self.shelf.is_some() { 0.46 } else { 0.0 };
             if frame.incoming {
                 let c = crate::theme::CLEAR_RGB;
                 plx_gfx::gfx::frame_clear(c.0, c.1, c.2);
+                if let Some(shelf) = &self.shelf {
+                    if frame.page_opacity < 1.0 {
+                        shelf.draw_alpha(shelf_alpha * (1.0 - frame.page_opacity));
+                    }
+                }
                 if frame.page_opacity > 0.0 {
                     cache(|c| c.draw_cover(frame.bounds, frame.radius, frame.page_opacity));
                 }
             } else {
-                self.draw(alpha, true);
+                self.draw(shelf_alpha + (1.0 - shelf_alpha) * alpha, true);
             }
             if frame.cover > 0.0 {
                 card.draw_cover(frame.artwork, frame.radius, frame.cover);

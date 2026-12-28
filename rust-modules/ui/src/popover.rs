@@ -1259,8 +1259,11 @@ pub mod host {
                     } else if art.id == 0 && frame.content < 1.0 {
                         // A portrait has no wide backdrop. Fade the entire
                         // destination in as the window approaches full size.
-                        card.draw_cover(frame.bounds, frame.radius, 1.0 - 0.65 * frame.approach);
-                        frame.content
+                        let fade = crate::containers::transition::dip_eased(frame.approach / 0.80);
+                        if fade < 1.0 {
+                            card.draw_cover(frame.bounds, frame.radius, 1.0 - 0.65 * frame.approach);
+                        }
+                        fade
                     } else { 1.0 };
                     if content > 0.0 {
                         cache(|c| c.draw_cover(frame.bounds, frame.radius, content));

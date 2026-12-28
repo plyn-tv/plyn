@@ -2751,6 +2751,9 @@ where
                         stops.extend(page_stops.iter().cloned());
                     }
                     drop(capture_guard);
+                    if !source_pass && eligible && top_entry == Some(e.id) && retract {
+                        page_snapshot.restore_shelf(tick.ms, inst.screen.return_ready(&page_cx), true);
+                    }
                     if capture {
                         if paint == PagePaint::ReplacementCapture {
                             page_image.replacement_captured(e.id);
@@ -2792,9 +2795,8 @@ where
                     if waiting && top_entry == Some(e.id) && !visible_live {
                         page_snapshot.draw_waiting_card(expansion, tick.ms, art);
                     }
-                    if !source_pass && eligible && top_entry == Some(e.id) && (retract || restoring) {
-                        let ready = inst.screen.return_ready(&page_cx);
-                        page_snapshot.restore_shelf(tick.ms, ready, retract);
+                    if !source_pass && top_entry == Some(e.id) && restoring {
+                        page_snapshot.restore_shelf(tick.ms, inst.screen.return_ready(&page_cx), false);
                     }
                     set.pages += 1;
                     set.bytes += inst.screen.render_report().bytes;

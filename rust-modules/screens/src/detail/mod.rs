@@ -4137,7 +4137,14 @@ impl DetailScreen {
 
     fn return_waiting(&self, meta: plx_data::metadata::MetadataView<'_>) -> bool {
         self.return_pending && self.restore_intent.as_ref().is_some_and(|intent| {
-            self.refresh != DetailRefreshPhase::None || self.detail(meta).is_none()
+            // The store view can change before StoreChanged rebuilds the
+            // page's key map. An unprojected row is not a removed card.
+            let unprojected = self.local_by_key.is_empty() && self.detail(meta).is_some_and(|d| {
+                !d.seasons.is_empty() || d.episodes.iter_loaded().next().is_some()
+                    || !d.related.is_empty() || !d.extras.is_empty()
+                    || collection::len(d) > 0 || d.credits_len() > 0
+            });
+            self.refresh != DetailRefreshPhase::None || self.detail(meta).is_none() || unprojected
                 || season::restore_step(self.detail(meta), intent.spot.season,
                 intent.season_requested, meta.season_loading()) != season::RestoreStep::Ready
                 || self.restore_related_pending(meta)

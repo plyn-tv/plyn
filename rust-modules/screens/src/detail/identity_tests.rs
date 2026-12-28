@@ -395,7 +395,11 @@ fn returning_to_a_card_keeps_focus_before_the_restore_request_is_admitted() {
     d.request(MachineId::Nav, NavOp::Pop);
     frame(&mut d, &mut rig, 48);
     assert_eq!(d.focus(), Some(key));
-    land(&mut d, &mut rig, item("a", false), 64);
+    plx_data::metadata::set_current_for_test(test_store().state_mut(), Some(item("a", false)));
+    let cx = d.page_cx(tick(64), key.entry, (), &rig.measure);
+    assert_eq!(screen(&d).reconcile(key, &cx), key, "before StoreChanged projects the shelf");
+    d.store_changed(StoreId::Metadata.ord(), 64);
+    frame(&mut d, &mut rig, 64);
     assert_eq!(d.focus(), Some(key));
     test_store().run(MetadataCmd::Clear);
 }

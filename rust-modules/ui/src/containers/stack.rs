@@ -198,8 +198,13 @@ impl<H: Host> NavStack<H> {
         if let Some(top) = self.top_mut() {
             top.store_ret(ret);
         }
+        let pop = matches!(op, NavOp::Pop);
         self.pending = Some(Pending { op, from, staged: None });
-        self.transition.request(continuous);
+        if pop {
+            self.transition.request_pop(continuous);
+        } else {
+            self.transition.request(continuous);
+        }
         if self.transition.commit_point() == CommitPoint::Immediate {
             self.due = true;
         }

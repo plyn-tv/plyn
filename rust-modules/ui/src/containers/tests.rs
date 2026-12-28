@@ -2050,6 +2050,21 @@ fn a_page_dip_commits_at_its_floor_and_a_back_inside_the_window_withdraws_it() {
     assert_eq!(d.nav.tabs.stack.page_alpha(), 1.0);
 }
 
+#[test]
+fn card_back_before_commit_never_reaches_home_or_launches_detail() {
+    let (mut d, mut rig, _) = booted();
+    d.nav.tabs.stack.transition = Box::new(PageDip::new());
+    d.push_from_card(FixtureArg::Page(20), d.return_state(), crate::Rect::new(80.0, 620.0, 352.0, 198.0));
+    for i in 0..30 {
+        let t = tick(1000 + i * 16);
+        let keys = if i == 3 { vec![key(Key::Back, t)] } else { vec![] };
+        let report = d.frame(&mut rig, t, keys, vec![], &mut NoTap);
+        assert!(!report.back_at_root && report.mounted.is_empty(), "Back escaped at frame {i}");
+    }
+    assert_eq!(d.nav.tabs.stack.depth(), 1);
+    assert!(!d.nav.tabs.stack.transition.in_flight());
+}
+
 /// A pending destination is laid out through the text recorder while the old page is still the
 /// visible top. The host has no GL context, so `text`'s test backend records residency at the same
 /// cache boundary the device backend rasterises and uploads through.

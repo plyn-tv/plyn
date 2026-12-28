@@ -89,6 +89,7 @@ pub trait Transition {
     /// A single image can serve this transition (a dip never displays both levels).
     fn freezes_page(&self) -> bool { false }
     fn expand_from(&mut self, _origin: Rect) {}
+    fn request_pop(&mut self, continuous: bool) { self.request(continuous); }
     fn expansion(&self) -> Option<Expansion> { None }
     fn phase_word(&self) -> &'static str { "live" }
     /// Wait at the FLOOR before applying the pending op, for at most `max_ms` of frame time past
@@ -158,6 +159,7 @@ enum DipPhase {
     Idle,
     Out,
     Retract,
+    Rewind,
     Hold,
     In,
 }
@@ -231,7 +233,7 @@ impl Transition for PageDip {
 
     fn expansion(&self) -> Option<Expansion> {
         let origin = self.origin?;
-        let incoming = self.phase == DipPhase::In;
+        let incoming = matches!(self.phase, DipPhase::In | DipPhase::Rewind);
         let elapsed = if incoming { LIFT_MS + self.t * OPEN_MS } else { (1.0 - self.t) * LIFT_MS };
         // Ease into the lift, then brake gently as the edges meet the bezel.
         let u = elapsed / (LIFT_MS + OPEN_MS);
@@ -248,13 +250,23 @@ impl Transition for PageDip {
     fn phase_word(&self) -> &'static str {
         match self.phase {
             DipPhase::Idle => "live",
-            DipPhase::Out | DipPhase::Retract => "out",
+            DipPhase::Out | DipPhase::Retract | DipPhase::Rewind => "out",
             DipPhase::Hold => "hold",
             DipPhase::In => "in",
         }
     }
     fn commit_point(&self) -> CommitPoint {
         CommitPoint::Floor
+    }
+
+    fn request_pop(&mut self, continuous: bool) {
+        if self.phase == DipPhase::In && self.origin.is_some() {
+            // Detail already owns input. Rewind to the opaque crop, commit the
+            // pop there, then finish the same motion over the restored shelf.
+            self.phase = DipPhase::Rewind;
+        } else {
+            self.request(continuous);
+        }
     }
 
     fn request(&mut self, continuous: bool) {
@@ -287,6 +299,10 @@ impl Transition for PageDip {
     }
 
     fn cancel(&mut self) -> bool {
+        if self.phase == DipPhase::Rewind {
+            self.phase = DipPhase::In;
+            return true;
+        }
         // dark at the floor, waiting: the op is as good as applied
         if self.phase == DipPhase::Out && self.floor_since.is_none() {
             self.floor_hold_ms = None;
@@ -299,7 +315,7 @@ impl Transition for PageDip {
 
     fn tick(&mut self, t: Tick, present: &mut PresentHandle<'_>) -> bool {
         let dt = t.dt();
-        if matches!(self.phase, DipPhase::Out | DipPhase::Retract | DipPhase::In) {
+        if matches!(self.phase, DipPhase::Out | DipPhase::Retract | DipPhase::Rewind | DipPhase::In) {
             present.note(plx_machine::present::PresentEvent::Motion);
         }
         match self.phase {
@@ -307,6 +323,12 @@ impl Transition for PageDip {
                 self.t = 1.0;
                 self.floor_spent = false;
                 false
+            }
+            DipPhase::Rewind => {
+                self.t = (self.t - dt * 1000.0 / OPEN_MS).max(0.0);
+                if self.t > 0.0 { return false; }
+                self.phase = DipPhase::Retract;
+                true
             }
             DipPhase::Out => {
                 // Spelled as an assignment, not `-= dt`: `t` is already bounded to one ≤140ms
@@ -917,6 +939,23 @@ mod tests {
         let reversed = d.expansion().unwrap();
         assert!(!reversed.incoming && reversed.bounds.w < before.w);
         assert_eq!(frames(&mut d, 6).0, 0);
+        assert!(!d.in_flight());
+    }
+
+    #[test]
+    fn card_expansion_reverses_after_commit_without_a_cut() {
+        let mut d = PageDip::new();
+        d.request(false);
+        d.expand_from(Rect::new(80.0, 620.0, 352.0, 198.0));
+        assert_eq!(frames(&mut d, 14).0, 1);
+        let before = d.expansion().unwrap();
+        d.request_pop(false);
+        let after = d.expansion().unwrap();
+        assert_eq!(before.bounds, after.bounds);
+        assert_eq!(before.cover, after.cover);
+        assert_eq!(frames(&mut d, 1).0, 0);
+        assert!(d.expansion().unwrap().bounds.w < before.bounds.w);
+        assert_eq!(frames(&mut d, 30).0, 1);
         assert!(!d.in_flight());
     }
 

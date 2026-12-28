@@ -1782,6 +1782,14 @@ where
                     self.input.cancel_press();
                 }
                 InputKind::Key { key, edge, .. } => {
+                    // Back during the lift belongs to the pending push. Decide before
+                    // the stack ticks across its floor or Home can fold the shelf and
+                    // the next OK will activate Detail's Play button.
+                    if key == Key::Back && edge == Edge::Down && !keyboard
+                        && self.nav.tabs.stack.transition.expansion().is_some()
+                        && self.owner_entry().is_some_and(|id| self.nav.tabs.stack.cancel(id)) {
+                        continue;
+                    }
                     if matches!(key, Key::Up | Key::Down | Key::Left | Key::Right) && edge == Edge::Down {
                         self.input.hit.note_dpad();
                     }

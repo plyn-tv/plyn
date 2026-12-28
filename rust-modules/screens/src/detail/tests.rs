@@ -209,6 +209,7 @@ pub(super) fn bare_held(sid: ServerId, rk: &str) -> DetailScreen {
         ground: AmbientWash::flat(theme::SURFACE_APP),
         opener_art: String::new(),
         title_only: Default::default(),
+        backdrop_phase: Default::default(),
         selected: {
             let pms_state = plx_data::pms::PmsState::default();
             plx_data::pms::movie(&pms_state, plx_data::pms::index_of_rk(&pms_state, sid, rk).max(0) as usize)
@@ -6449,4 +6450,21 @@ fn the_episode_opener_uses_its_own_still_before_metadata() {
         ..Default::default()
     });
     assert_eq!(page.art_identity(None).1, "/ep/still");
+}
+
+#[test]
+fn covered_detail_dissolves_art_after_a_missing_capture() {
+    let guard = plx_base::testlock::serial();
+    let page = bare(&guard, ServerId::UNSET, "late");
+    plx_ui::card_motion::begin_frame(300);
+    assert_eq!(page.backdrop_arrival(true), 1.0);
+    assert_eq!(page.backdrop_arrival(false), 0.0);
+    // The snapshot is frozen until the page is painted live again.
+    plx_ui::card_motion::begin_frame(900);
+    assert_eq!(page.backdrop_arrival(true), 0.0);
+    plx_ui::card_motion::begin_frame(940);
+    let partial = page.backdrop_arrival(true);
+    assert!(partial > 0.0 && partial < 1.0);
+    plx_ui::card_motion::begin_frame(1300);
+    assert_eq!(page.backdrop_arrival(true), 1.0);
 }

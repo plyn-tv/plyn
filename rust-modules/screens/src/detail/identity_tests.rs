@@ -99,6 +99,7 @@ fn body(entry: EntryId, rk: &str) -> DetailScreen {
         season_metrics: season::Metrics::new(), about_rows: about::Rows::new(),
         opener_art: String::new(),
         title_only: Default::default(),
+        backdrop_phase: Default::default(),
         ground: AmbientWash::flat(theme::SURFACE_APP), selected: None, spin_ms: 0.0,
         spin_phase: plx_machine::motion::Phase::default(),
         layout: std::cell::Cell::new(None),

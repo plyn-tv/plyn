@@ -142,6 +142,7 @@ fn bare(sid: ServerId, rk: &str) -> DetailScreen {
         ground: AmbientWash::flat(theme::SURFACE_APP),
         opener_art: String::new(),
         title_only: Default::default(),
+        backdrop_phase: Default::default(),
         selected: {
             // No production `HubsStore`/`PmsState` is ever seeded in this file (fixtures come from
             // `plx_data::metadata::set_current_for_test`, not the hub catalog), so an empty owned

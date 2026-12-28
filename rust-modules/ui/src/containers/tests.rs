@@ -3487,3 +3487,28 @@ fn request_with_return_lands_a_ret_where_it_was_captured_not_where_the_owner_is_
     }
     assert_eq!(d.nav.entry(surface).unwrap().ret.focus, Some(spot), "neither landed on the surface");
 }
+
+#[test]
+fn covered_detail_rejects_ok_but_allows_back() {
+    let (mut d, mut rig, _) = booted();
+    d.nav.tabs.stack.transition = Box::new(PageDip::new());
+    d.push_from_card(FixtureArg::Page(20), d.return_state(), crate::Rect::new(80.0, 620.0, 352.0, 198.0));
+    for i in 0..30 {
+        d.frame(&mut rig, tick(1000 + i * 16), vec![], vec![], &mut NoTap);
+    }
+    assert_eq!(d.nav.tabs.stack.depth(), 2);
+    d.page_snapshot.handoff().unwrap().advance(1500, crate::containers::transition::CardReadiness::WaitingForArt, true, false);
+    let t = tick(1516);
+    let report = d.frame(&mut rig, t, vec![key(Key::Ok, t)], vec![], &mut NoTap);
+    assert!(report.mounted.is_empty());
+    for i in 1..25 {
+        d.frame(&mut rig, tick(1516 + i * 16), vec![], vec![], &mut NoTap);
+    }
+    assert_eq!(d.nav.tabs.stack.depth(), 2);
+    let t = tick(1920);
+    d.frame(&mut rig, t, vec![key(Key::Back, t)], vec![], &mut NoTap);
+    for i in 1..30 {
+        d.frame(&mut rig, tick(1920 + i * 16), vec![], vec![], &mut NoTap);
+    }
+    assert_eq!(d.nav.tabs.stack.depth(), 1);
+}

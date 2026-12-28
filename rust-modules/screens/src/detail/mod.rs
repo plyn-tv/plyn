@@ -361,6 +361,7 @@ pub struct DetailScreen {
     pub(crate) opener_art: String,
     /// Presentation only. Preserve the title shown at the reveal deadline until unmount.
     title_only: Cell<bool>,
+    backdrop_phase: Cell<plx_ui::card_motion::ArtPhase>,
     /// Skeleton spinner clock, in ms — cached each tick from [`spin_phase`](Self::spin_phase)'s
     /// `advance`. Render-only, never hashed.
     spin_ms: f32,
@@ -638,6 +639,7 @@ impl DetailScreen {
             ground,
             opener_art: String::new(),
             title_only: Cell::new(false),
+            backdrop_phase: Default::default(),
             selected,
             spin_ms: 0.0,
             spin_phase: plx_machine::motion::Phase::default(),
@@ -3013,7 +3015,7 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Screen<H> for 
             return;
         }
         let d = self.detail(meta);
-        self.draw_backdrop(p, d, f.measure, preview, meta);
+        self.draw_backdrop(p, d, f.measure, preview, meta, f.is_visible_pass());
         let hero_vis = hero_alpha(self.scroll.pos, HERO_FADE);
         if hero_vis > 0.01 {
             // A hero control a surface lifts (the `…` a menu grew out of, the disc a panel did) is
@@ -3278,6 +3280,12 @@ impl DetailScreen {
             .unwrap_or((self.sid, ""))
     }
 
+    fn backdrop_arrival(&self, resident: bool) -> f32 {
+        let (phase, alpha) = self.backdrop_phase.get().arrival(resident);
+        self.backdrop_phase.set(phase);
+        alpha
+    }
+
     fn draw_backdrop(
         &self,
         p: Painter,
@@ -3285,6 +3293,7 @@ impl DetailScreen {
         measure: &dyn plx_machine::machine::Measure,
         preview: plx_media::player::preview::View,
         meta: plx_data::metadata::MetadataView<'_>,
+        visible_pass: bool,
     ) {
         let sf = (self.scroll.pos / (self.content_top(measure, meta) - plx_ui::detail_layout::TOP_MARGIN))
             .clamp(0.0, 1.0);
@@ -3300,6 +3309,9 @@ impl DetailScreen {
         if backdrop_pending(art_alpha, texture, &path) {
             plx_ui::placeholder::note(p, plx_ui::placeholder::Reason::DetailBackdrop, path);
         }
+        let art_alpha = if visible_pass && art_alpha > 0.01 && !path.is_empty() {
+            art_alpha * self.backdrop_arrival(texture != 0)
+        } else { art_alpha };
         let ground_flat = self
             .ground
             .is_flat(theme::SURFACE_APP, AmbientWash::FLAT_EPS);

@@ -1671,6 +1671,19 @@ where
         let mut keyboard = self.input.keyboard;
         for mut ev in inputs {
             if let InputKind::SystemKeyboard(up) = ev.kind { keyboard = up; }
+            // A second OK or click must not start playback behind the opener.
+            // Back and the OK that reverses a pop still belong to navigation.
+            if !keyboard && matches!(ev.kind, InputKind::Click { .. }
+                | InputKind::Key { key: Key::Ok, edge: Edge::Down, .. })
+                && self.nav.top_page().is_some_and(|e| self.owner_entry() == Some(e.id)) {
+                let transition = self.nav.tabs.stack.transition.as_ref();
+                if transition.retains_card() && !transition.rewinding_card()
+                    && (transition.expansion().is_some_and(|f| f.incoming && f.content == 0.0)
+                        || self.page_snapshot.handoff().is_some_and(|h| h.active() && h.content(tick.ms) == 0.0)) {
+                    frame_tap(rig, tap).input(f, &ev);
+                    continue;
+                }
+            }
             // the Input machine's own half first (§3.4): keyboard ownership, the press edges,
             // dpad mode, the pointer resolved against the hit map
             let pointer = match ev.kind {

@@ -2931,12 +2931,22 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Screen<H> for 
         self.failed(meta) || (self.detail(meta).is_some() && !self.return_waiting(meta))
     }
 
-    fn transition_art(&self, cx: &Cx<'_, H>, expired: bool, keep_opener: bool) -> (plx_ui::tex::ArtTex, plx_ui::containers::transition::CardReadiness) {
+    fn card_readiness(&self, cx: &Cx<'_, H>) -> plx_ui::containers::transition::CardReadiness {
         use plx_ui::containers::transition::CardReadiness;
         let meta = H::metadata(cx);
         if self.failed(meta) || self.scroll.pos > 0.0 || self.full_trailer() {
-            return Default::default();
+            CardReadiness::Bypass
+        } else if self.detail(meta).is_some() {
+            CardReadiness::WaitingForArt
+        } else {
+            CardReadiness::Loading
         }
+    }
+
+    fn transition_art(&self, cx: &Cx<'_, H>, expired: bool, keep_opener: bool) -> (plx_ui::tex::ArtTex, plx_ui::containers::transition::CardReadiness) {
+        use plx_ui::containers::transition::CardReadiness;
+        let meta = H::metadata(cx);
+        if self.card_readiness(cx) == CardReadiness::Bypass { return Default::default(); }
         let d = self.detail(meta);
         let (sid, path) = self.art_identity(d);
         let art = plx_ui::tex::resolve_art_on(sid.raw(), path, 1920, 1080, false, None);

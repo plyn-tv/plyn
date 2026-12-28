@@ -1675,14 +1675,10 @@ where
             // Back and the OK that reverses a pop still belong to navigation.
             if !keyboard && matches!(ev.kind, InputKind::Click { .. }
                 | InputKind::Key { key: Key::Ok, edge: Edge::Down, .. })
-                && self.nav.top_page().is_some_and(|e| self.owner_entry() == Some(e.id)) {
-                let transition = self.nav.tabs.stack.transition.as_ref();
-                if transition.retains_card() && !transition.rewinding_card()
-                    && (transition.expansion().is_some_and(|f| f.incoming && f.content == 0.0)
-                        || self.page_snapshot.handoff().is_some_and(|h| h.active() && h.content(tick.ms) == 0.0)) {
-                    frame_tap(rig, tap).input(f, &ev);
-                    continue;
-                }
+                && self.nav.top_page().is_some_and(|e| self.owner_entry() == Some(e.id))
+                && self.nav.tabs.stack.transition.guards_activation() {
+                frame_tap(rig, tap).input(f, &ev);
+                continue;
             }
             // the Input machine's own half first (§3.4): keyboard ownership, the press edges,
             // dpad mode, the pointer resolved against the hit map
@@ -2021,6 +2017,15 @@ where
                     frame_authority(rig, |a| a.resolution_error("impossible final focus"));
                 }
             }
+        }
+        if self.nav.tabs.stack.transition.awaits_card_data() {
+            let readiness = self.nav.top_page().and_then(|entry| {
+                let inst = entry.inst.as_ref()?;
+                let Split { views, measure, .. } = rig.split();
+                let cx = self.page_cx(tick, entry.id, views, measure);
+                Some(inst.screen.card_readiness(&cx))
+            }).unwrap_or_default();
+            self.nav.tabs.stack.transition.card_data(tick.ms, readiness);
         }
         if !self.product_turn { frame_tap(rig, tap).focus(f, self.focus_record()); }
         let timers_fired = report.steps_pre > 0 && event_frame;

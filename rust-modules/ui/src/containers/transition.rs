@@ -94,6 +94,9 @@ pub trait Transition {
     fn request_pop(&mut self, continuous: bool) { self.request(continuous); }
     fn expansion(&self) -> Option<Expansion> { None }
     fn retains_card(&self) -> bool { false }
+    fn awaits_card_data(&self) -> bool { false }
+    fn card_data(&mut self, _now: u32, _readiness: CardReadiness) {}
+    fn guards_activation(&self) -> bool { false }
     fn lifting_card(&self) -> bool { false }
     fn rewinding_card(&self) -> bool { false }
     fn phase_word(&self) -> &'static str { "live" }
@@ -205,6 +208,9 @@ struct CardOrigin {
 pub struct PageDip {
     phase: DipPhase,
     origin: Option<CardOrigin>,
+    // The same handoff clock as the renderer, driven only by logical data.
+    // Whether the GPU could take a snapshot cannot change recorded input.
+    activation: CardHandoff,
     /// Linear 0..1 — 0 = at the floor, 1 = fully present.
     t: f32,
     continuous: bool,
@@ -230,6 +236,7 @@ impl PageDip {
         Self {
             phase: DipPhase::Idle,
             origin: None,
+            activation: CardHandoff::Start,
             t: 1.0,
             continuous: false,
             floor_hold_ms: None,
@@ -256,6 +263,18 @@ impl Transition for PageDip {
 
     fn retains_card(&self) -> bool {
         self.origin.is_some() && !(self.phase == DipPhase::Out && self.t == 1.0)
+    }
+    fn awaits_card_data(&self) -> bool {
+        self.origin.is_some() && matches!(self.phase, DipPhase::In | DipPhase::Idle)
+            && (self.activation.opaque() || (matches!(self.activation, CardHandoff::Start)
+                && self.expansion().is_some_and(|f| f.cover < 1.0 && f.content < 1.0)))
+    }
+    fn card_data(&mut self, now: u32, readiness: CardReadiness) {
+        self.activation.advance(now, readiness, self.phase == DipPhase::In, false);
+    }
+    fn guards_activation(&self) -> bool {
+        self.retains_card() && !self.rewinding_card()
+            && (self.activation.opaque() || self.expansion().is_some_and(|f| f.incoming && f.content == 0.0))
     }
     fn lifting_card(&self) -> bool {
         self.origin.is_some() && self.phase == DipPhase::Out
@@ -344,6 +363,7 @@ impl Transition for PageDip {
     fn restore_opener(&mut self, origin: Rect) {
         if self.phase == DipPhase::Idle {
             self.origin = Some(CardOrigin { rect: origin, portrait: None });
+            self.activation = CardHandoff::Done;
         }
     }
 
@@ -364,6 +384,7 @@ impl Transition for PageDip {
         self.continuous = if running { self.continuous && continuous } else { continuous };
         // fade out FROM WHEREVER the alpha is; a request parked at the floor commits next frame
         self.origin = None;
+        self.activation = CardHandoff::Start;
         self.phase = DipPhase::Out;
         // a new ask supersedes a wait that was armed for the old one
         self.floor_hold_ms = None;

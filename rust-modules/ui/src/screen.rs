@@ -140,6 +140,12 @@ impl Scrim {
 
 /// The screen (§6.1). `step` is the only entrance that mutates logical state after construction.
 pub trait Screen<H: Host>: Machine<H, Ev = ScreenEvent<H>> + Focusable<H> {
+    /// Logical readiness for activation. A destination that can wait on artwork
+    /// uses the bounded art window even when a particular renderer has it cached.
+    fn card_readiness(&self, _cx: &Cx<'_, H>) -> crate::containers::transition::CardReadiness {
+        Default::default()
+    }
+
     /// The current frame's clean backdrop for a card reveal. A texture is
     /// borrowed only for this composite, never retained across cache eviction.
     /// At the deadline the destination can commit its visible fallback.

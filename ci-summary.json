@@ -10,7 +10,7 @@
     "sha": "1744fedf6"
    },
    "last_seen": "2026-12-27T17:42:19Z",
-   "new": true,
+   "new": false,
    "status": "Active",
    "test": "plx_media::player::foreground_flight_tests::a_foreground_restore_after_a_suspend_inside_an_original_trial_flies_and_keeps_the_rollback"
   },
@@ -337,7 +337,7 @@
    "test": "plxnative_modules::app::bridge::home_retention_tests::home_worker_results_cross_the_addressed_dispatcher_ingest_once"
   }
  ],
- "generated": "2026-12-28T17:40:33Z",
+ "generated": "2026-12-28T17:44:46Z",
  "metrics": [
   {
    "change30_pct": null,

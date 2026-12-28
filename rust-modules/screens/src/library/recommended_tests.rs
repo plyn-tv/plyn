@@ -562,10 +562,9 @@ fn landscape_continue_watching_footer_fades_out_when_focus_leaves_the_row() {
     let modal_focus = Some(FocusKey { entry: EntryId(999), elem: 1 });
     let mut out = Vec::new();
     let mut present = plx_machine::present::Present::new();
-    for _ in 0..30 {
-        ms += 16;
+    for i in 1..=30u64 {
         page.step(
-            &ScreenEvent::Tick(Tick { ms, dt_us: 16_667 }),
+            &ScreenEvent::Tick(Tick { ms: 5_000 + i * 16, dt_us: 16_667 }),
             &fixture.cx(modal_focus),
             &mut Effects::new(&mut out, MachineId::Instance(InstanceId(19)), &mut present),
         );

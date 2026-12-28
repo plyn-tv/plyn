@@ -557,9 +557,19 @@ fn landscape_continue_watching_footer_fades_out_when_focus_leaves_the_row() {
     for _ in 0..90 { tick(&mut page, &mut engine); }
     assert_eq!(page.probe_deck_footer_alpha(0), Some(1.0), "footer settles back at 1.0 on row 0");
 
-    // Opening a modal (Cover) holds the footer at 1.0 while covered.
+    // Opening a modal (Cover) moves focus off Recommended; the covered page holds the footer at 1.0.
     deliver(&mut page, &mut engine, &fixture, ScreenEvent::Cover);
-    for _ in 0..30 { tick(&mut page, &mut engine); }
+    let modal_focus = Some(FocusKey { entry: EntryId(999), elem: 1 });
+    let mut out = Vec::new();
+    let mut present = plx_machine::present::Present::new();
+    for _ in 0..30 {
+        ms += 16;
+        page.step(
+            &ScreenEvent::Tick(Tick { ms, dt_us: 16_667 }),
+            &fixture.cx(modal_focus),
+            &mut Effects::new(&mut out, MachineId::Instance(InstanceId(19)), &mut present),
+        );
+    }
     assert_eq!(page.probe_deck_footer_alpha(0), Some(1.0), "covered page keeps footer visible");
     deliver(&mut page, &mut engine, &fixture, ScreenEvent::Uncover);
 

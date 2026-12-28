@@ -2017,7 +2017,7 @@ where
         if frame_authority(rig, |a| a.resolution_active()) && self.engine_page() {
             if let Some(key)=self.focus() {
                 let group=self.input.engine.current_group(InputOwner::Entry(key.entry));
-                if !self.valid_resolution_key(rig,&self.parts(tick),key,group,self.engine_page() && group.is_some()) {
+                if !self.valid_focus_key(rig,&self.parts(tick),key,group,self.engine_page() && group.is_some()) {
                     frame_authority(rig, |a| a.resolution_error("impossible final focus"));
                 }
             }
@@ -3774,6 +3774,24 @@ where
         fate
     }
 
+    /// A restored cursor can outlive the geometry of its shelf while the
+    /// parent reloads. Only the exact saved, still seated key can wait.
+    /// Hit testing always requires a real placement.
+    fn valid_focus_key(&self, rig: &mut dyn Rig<H>, parts: &CxParts<H::Elem>, key: FocusKey<H::Elem>,
+        group: Option<GroupId>, check_group: bool) -> bool {
+        if self.valid_resolution_key(rig, parts, key, group, check_group) { return true; }
+        if self.owner_entry() != Some(key.entry) || self.focus() != Some(key)
+            || self.input.engine.current_group(InputOwner::Entry(key.entry)) != group { return false; }
+        let Some(entry) = self.nav.top_page().filter(|e| e.id == key.entry && e.ret.focus == Some(key)) else {
+            return false;
+        };
+        let Some(inst) = entry.inst.as_ref() else { return false };
+        let Split { views, measure, .. } = rig.split();
+        let cx = parts.cx::<H>(views, measure);
+        !inst.screen.return_ready(&cx) && inst.screen.reconcile(key, &cx) == key
+            && inst.screen.place(&key.elem, &cx, At::SpringTarget).is_none()
+    }
+
     fn valid_resolution_key(&self, rig: &mut dyn Rig<H>, parts: &CxParts<H::Elem>, key: FocusKey<H::Elem>,
         group: Option<GroupId>, check_group: bool) -> bool {
         if self.owner_entry() != Some(key.entry) { return false; }
@@ -3829,7 +3847,7 @@ where
                     // that way; only a move to a different key must prove a geometric group.
                     let moved_to_new = matches!(answer.outcome,
                         Outcome::Moved { to, .. } if before != Some(to));
-                    self.valid_resolution_key(rig, parts, key, answer.group,
+                    self.valid_focus_key(rig, parts, key, answer.group,
                         moved_to_new || answer.group.is_some())
                 },
                 None => answer.group.is_none(),

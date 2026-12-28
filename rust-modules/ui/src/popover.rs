@@ -1271,7 +1271,10 @@ pub mod host {
                 }
             } else {
                 let opacity = shelf_alpha + (1.0 - shelf_alpha) * alpha;
-                if let Some(shelf) = self.shelf.as_ref().filter(|_| self.restoring.is_some()) {
+                // At the swap the parent has only just re-entered. Its first
+                // capture can still lack the hero texture. Continue the same
+                // dim shelf used on the preceding frame until it brightens.
+                if let Some(shelf) = self.shelf.as_ref().filter(|_| alpha == 0.0 || self.restoring.is_some()) {
                     shelf.draw_cover(shelf_bounds, 0.0, opacity);
                 } else {
                     cache(|c| c.draw_cover(shelf_bounds, 0.0, opacity));

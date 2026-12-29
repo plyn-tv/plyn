@@ -662,8 +662,6 @@ impl StoreSessionCapture {
 /// A turn-scoped capability over App's physical children and retained publications.
 /// Construction requires disjoint owner loans; this type owns no logical child machine.
 pub(crate) struct Bridge<'a> {
-    /// A foreground idle presentation covers the page for this turn only.
-    pub(super) page_covered: bool,
     pub(super) session: &'a mut plx_session::auth::SessionMachine,
     pub(super) session_adapter: &'a mut super::adapters::session::SessionAdapter,
     pub(super) consent: &'a mut ConsentMachine,
@@ -683,6 +681,8 @@ pub(crate) struct Bridge<'a> {
 type CatalogKey = (u64, String, String, Vec<plx_plex::plex::session::CachedServerCatalog>);
 
 pub(crate) struct BridgeRetained {
+    /// A foreground idle presentation covers the page for this turn only.
+    pub(super) page_covered: bool,
     #[cfg(feature = "devtriggers")]
     api_profile_correlation: u32,
     #[cfg(feature = "devtriggers")]
@@ -1147,6 +1147,7 @@ impl BridgeRetained {
         let mut runtime = super::runtime_owners::RuntimeOwners::new(
             init, session_adapter, consent, consent_adapter, stores, store_runner, companion, update);
         let mut retained = Self {
+            page_covered: false,
             session_cache_generation: plx_plex::plex::session::visible_generation(),
             plex_visual_inputs: Default::default(),
             cache_refresh_begun: None,
@@ -4192,7 +4193,7 @@ impl Rig<AppHost> for ExtensionRig<'_, '_, '_, '_> {
 }
 
 impl Rig<AppHost> for Bridge<'_> {
-    fn page_updates(&self) -> bool { !self.page_covered }
+    fn page_updates(&self) -> bool { !self.retained.page_covered }
     fn draw_chrome(&mut self, arg: &AppArg, _parts: &CxParts<u32>,
         nav: plx_ui::screen::NavPresentation,
         glass: Option<&mut plx_ui::frame::glass::GlassPlan>,
@@ -4828,7 +4829,7 @@ pub(crate) fn app_frame(app: &mut super::App, tick: Tick, inputs: Vec<InputEvent
 pub(crate) fn app_frame_with_tap(app: &mut super::App, tick: Tick, inputs: Vec<InputEvent<u32>>,
     tap: &mut dyn plx_ui::dispatch::Tap<AppHost>) -> (&'static str, FrameReport) {
     let mut bridge = app.runtime.bridge(&mut app.bridge);
-    bridge.page_covered = app.idle_art.covers_page();
+    bridge.retained.page_covered = app.idle_art.covers_page();
     frame_with_commands(&mut app.pages, &mut bridge, &mut super::content::CommandResources {
         player: &mut app.player, adapters: &mut app.adapters, menu_play_await: &mut app.menu_play_await,
         playback: &mut super::playback::LivePlaybackResources,

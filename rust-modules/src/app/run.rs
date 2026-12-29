@@ -269,7 +269,7 @@ impl plx_ui::dispatch::FrameRuntime<AppHost> for ProductFrameRuntime<'_> {
             extension.tick(fr.now, pending_ext_actions);
         }
         let mut bridge = runtime.bridge(retained);
-        bridge.page_covered = idle_art.covers_page();
+        bridge.retained.page_covered = idle_art.covers_page();
         let supplied = match rec.replay_results(|id| bridge.recorded_client(id)) {
             Ok(results) => results,
             Err(reason) => {
@@ -374,9 +374,8 @@ impl plx_ui::dispatch::FrameRuntime<AppHost> for ProductFrameRuntime<'_> {
         if !covered && !self.fr.underlay_moving && !self.fr.player {
             super::bridge::warm_detail(pages, &runtime.bridge(bridge));
         }
-        let mut rig = runtime.bridge(bridge);
-        rig.page_covered = covered;
-        pages.prepare(&mut rig);
+        bridge.page_covered = covered;
+        pages.prepare(&mut runtime.bridge(bridge));
         prepare_resources(self.app);
     }
     fn draw_and_swap(&mut self) -> bool {

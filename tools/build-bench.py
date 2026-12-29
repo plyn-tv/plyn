@@ -291,13 +291,12 @@ def sample_machine(env: dict[str, str]) -> dict:
             return subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=20).stdout
         except (OSError, subprocess.SubprocessError):
             return ""
-    if platform.system() == "Linux":
+    swap = parse_swap_pct(out("sysctl", "-n", "vm.swapusage"))
+    if swap is None and platform.system() == "Linux":
         try:
             swap = parse_proc_meminfo_swap_pct(Path("/proc/meminfo").read_text(errors="replace"))
         except OSError:
             swap = None
-    else:
-        swap = parse_swap_pct(out("sysctl", "-n", "vm.swapusage"))
     return {"load1": parse_load(out("uptime")), "swap_used_pct": swap}
 
 

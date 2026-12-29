@@ -267,6 +267,9 @@ pub struct PlaybackSession {
     cur_quality_auto: bool,
     /// Live Feed attempt awaiting retirement for an accepted `ViewerReconfigure`.
     feed_reconfigure_retire: Option<FeedReconfigureRetire>,
+    /// Snapshot of whether `OfferId::URI_ORIGINAL` was refused on `backend_policy` (carried across
+    /// `publication()`, which strips `backend_policy`).
+    uri_original_refused: bool,
     /// This playback was refused by the cached device sandbox preflight. No Engine exists.
     /// Cleared with the playback verdict on exit/reset, never a process-global error latch.
     pub jail_load_blocked: bool,
@@ -2264,6 +2267,7 @@ impl PlaybackSession {
         uri_edid_dts_unsupported: false,
         cur_quality_auto: false,
         feed_reconfigure_retire: None,
+        uri_original_refused: false,
         jail_load_blocked: false,
         native_start_refused: None,
         engine_failure: None,
@@ -2381,7 +2385,7 @@ impl PlaybackSession {
             attempt_view,
             readout,
             uri_recovery_pending,
-            backend_policy: _,
+            backend_policy,
             planned_feed_offer,
             planned_feed_purpose: _,
             admitted_feed_offer: _,
@@ -2404,6 +2408,7 @@ impl PlaybackSession {
             uri_edid_dts_unsupported,
             cur_quality_auto,
             feed_reconfigure_retire: _,
+            uri_original_refused,
             jail_load_blocked,
             native_start_refused,
             engine_failure,
@@ -2530,6 +2535,17 @@ impl PlaybackSession {
             uri_edid_dts_unsupported: *uri_edid_dts_unsupported,
             cur_quality_auto: *cur_quality_auto,
             feed_reconfigure_retire: None,
+            uri_original_refused: *uri_original_refused
+                || backend_policy.as_ref().is_some_and(|policy| {
+                    policy
+                        .offer(
+                            plx_playback_contract::BackendKind::Uri,
+                            super::backend_policy::OfferId::URI_ORIGINAL,
+                        )
+                        .is_some_and(|offer| {
+                            offer.qualification == super::backend_policy::Qualification::Refused
+                        })
+                }),
             jail_load_blocked: *jail_load_blocked,
             native_start_refused: *native_start_refused,
             engine_failure: *engine_failure,
@@ -3105,6 +3121,7 @@ pub(super) struct AppliedRouteProjection {
     contract: plx_plex::plex::EncodeContract,
     enhancement: EnhancementOutcome,
     auto_original_watched: bool,
+    cur_quality_auto: bool,
     auto_original: Option<AutoOriginalCandidate>,
     audio: Option<CarriedAudio>,
     subtitle: AppliedSubtitle,
@@ -3146,6 +3163,7 @@ fn route_projection(ps: &PlaybackSession) -> AppliedRouteProjection {
         contract: s.cur_contract,
         enhancement: s.cur_enhancement,
         auto_original_watched: s.cur_auto_original_watched,
+        cur_quality_auto: s.cur_quality_auto,
         auto_original: s.auto_original.clone(),
         audio: s.cur_audio.clone(),
         subtitle: AppliedSubtitle::of(s),
@@ -3168,6 +3186,7 @@ fn install_route_projection(ps: &mut PlaybackSession, projection: &AppliedRouteP
         s.cur_contract = projection.contract;
         s.cur_enhancement = projection.enhancement;
         s.cur_auto_original_watched = projection.auto_original_watched;
+        s.cur_quality_auto = projection.cur_quality_auto;
         s.auto_original = projection.auto_original.clone();
         s.cur_audio = projection.audio.clone();
         projection.subtitle.install(s);
@@ -11808,6 +11827,31 @@ pub fn audio_converted_by_server(ps: &PlaybackSession, codec: &str, channels: i6
     audio_converted_by_server_ext(ps, codec, channels, sample_rate, false)
 }
 
+fn uri_original_refused_for_active_track(
+    ps: &PlaybackSession,
+    codec: &str,
+    channels: i64,
+) -> bool {
+    let refused = ps.uri_original_refused
+        || ps.backend_policy.as_ref().is_some_and(|policy| {
+            policy
+                .offer(
+                    plx_playback_contract::BackendKind::Uri,
+                    super::backend_policy::OfferId::URI_ORIGINAL,
+                )
+                .is_some_and(|offer| {
+                    offer.qualification == super::backend_policy::Qualification::Refused
+                })
+        });
+    refused
+        && is_transcoding(ps)
+        && ps.cur_audio.as_ref().is_some_and(|active| {
+            plx_os::devcaps::audio_codec_id(&active.codec)
+                == plx_os::devcaps::audio_codec_id(codec)
+                && active.channels == channels
+        })
+}
+
 pub fn audio_converted_by_server_ext(
     ps: &PlaybackSession,
     codec: &str,
@@ -11817,7 +11861,8 @@ pub fn audio_converted_by_server_ext(
 ) -> bool {
     ps.direct_play_mode != DirectPlayMode::Forced
         && !audio_track_direct_plays_ext(ps, codec, channels, sample_rate, dts_extension)
-        && !uri_audio_direct_plays(ps, codec, channels)
+        && (!uri_audio_direct_plays(ps, codec, channels)
+            || uri_original_refused_for_active_track(ps, codec, channels))
 }
 
 /// **Does the app decode this track itself, to stereo?** The track menu's "played in stereo" mark: a
@@ -15350,6 +15395,7 @@ fn apply_plan(ps: &mut PlaybackSession, meta: &mut plx_data::stores::metadata::M
             uri_edid_dts_unsupported: plan.uri_edid_dts_unsupported,
             cur_quality_auto: plan.cur_quality_auto,
             feed_reconfigure_retire,
+            uri_original_refused: false,
             jail_load_blocked: false,
             native_start_refused: None,
             engine_failure: None,

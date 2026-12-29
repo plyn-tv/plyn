@@ -4029,6 +4029,7 @@ mod commit_track_pair_tests {
                         initial_sub_sid: i64,
                         commit: plx_appkit::track_menu::TrackCommit,
                         expected_pair: (i64, i64),
+                        expected_sub_mode: Option<plx_media::route::SubMode>,
                         label: &str| {
             let mut ps = plx_media::route::PlaybackSession::IDLE;
             plx_media::route::reset_player_control_for_test(&ps);
@@ -4154,6 +4155,17 @@ mod commit_track_pair_tests {
                 Some(plx_playback_contract::BackendKind::Uri),
                 "{label}: Feed attempt must be retired in favor of URI"
             );
+            if let Some(sub_mode) = expected_sub_mode {
+                assert_eq!(
+                    plx_media::route::cur_sub_mode(&ps),
+                    sub_mode,
+                    "{label}: URI-original landing must preserve sub_mode"
+                );
+            }
+            assert!(
+                !ps.readout().paused() && !ps.readout().seek_preroll(),
+                "{label}: Feed transport pause/preroll must be reset on Feed->URI retirement"
+            );
             plx_media::player::stop_playback(&mut ps, &mut pa);
             plx_media::route::reset_player_control_for_test(&ps);
         };
@@ -4178,6 +4190,7 @@ mod commit_track_pair_tests {
             0,
             truehd_pick(),
             (71, 0),
+            None,
             "forced TrueHD from Feed",
         );
         // 2. Auto Direct Play: picking TrueHD from Feed re-enters URI instead of Feed retranscode.
@@ -4186,9 +4199,10 @@ mod commit_track_pair_tests {
             0,
             truehd_pick(),
             (71, 0),
+            None,
             "auto TrueHD from Feed",
         );
-        // 3. Embedded PGS on Feed -> Subtitle Off re-enters URI.
+        // 3. Embedded PGS on Feed -> Subtitle Off re-enters URI and preserves SubMode::Off.
         run_case(
             plx_media::route::DirectPlayMode::Auto,
             81,
@@ -4200,7 +4214,23 @@ mod commit_track_pair_tests {
                 memo: None,
             },
             (72, 0),
+            Some(plx_media::route::SubMode::Off),
             "embedded PGS to Off from Feed",
+        );
+        // 4. Embedded PGS on Feed -> Forced Only (no forced match -> sid 0) re-enters URI and
+        // preserves SubMode::ForcedOnly.
+        run_case(
+            plx_media::route::DirectPlayMode::Auto,
+            81,
+            plx_appkit::track_menu::TrackCommit::SubtitleForcedOnly {
+                render_ordinal: -1,
+                stream_id: 0,
+                lang: "eng".into(),
+                changed: true,
+            },
+            (72, 0),
+            Some(plx_media::route::SubMode::ForcedOnly),
+            "embedded PGS to ForcedOnly from Feed",
         );
 
         plx_media::route::restore_uri_engine(prior_engine);

@@ -152,16 +152,13 @@ pub fn start_bufferfeed_tracked(ps: &mut crate::route::PlaybackSession, pa: &mut
             crate::route::LiveEngineStartRelation::Conflict(ticket)
                 if ps.feed_reconfigure_retires(existing) =>
             {
-                log("start_bufferfeed: retiring active Feed attempt for viewer reconfigure");
-                teardown(ps, pa, Teardown::Reload, plx_playback_contract::StopReason::Replace);
-                if pa.active_feed_attempt().is_some() {
+                if !teardown_feed_for_reconfigure(ps, pa) {
                     let _ = crate::route::abort_route_start(
                         ticket,
                         crate::route::RouteStartResult::StartFailed,
                     );
                     return BufferfeedStartOutcome::Failed;
                 }
-                ps.clear_feed_reconfigure_retire();
                 return start_bufferfeed_for(ps, pa, ticket);
             }
             crate::route::LiveEngineStartRelation::Conflict(ticket) => {
@@ -904,6 +901,27 @@ pub fn stop_for_replacement(ps: &mut crate::route::PlaybackSession, pa: &mut sup
     true
 }
 
+fn teardown_feed_for_reconfigure(
+    ps: &mut crate::route::PlaybackSession,
+    pa: &mut super::adapter::PlayerAdapter,
+) -> bool {
+    log("start_bufferfeed: retiring active Feed attempt for viewer reconfigure");
+    teardown(ps, pa, Teardown::Reload, plx_playback_contract::StopReason::Replace);
+    let retired = pa.active_feed_attempt().is_none();
+    if retired {
+        // `Teardown::Reload` skips `scrobble_stop` and preserves `play_verdict` /
+        // `reconfigure_pause_goal`, but intentionally preserves Feed's `paused` and
+        // `seek_preroll` flags. Reset Feed transport here so stale pause/preroll state cannot
+        // survive across a URI session or into a later Feed open (where `reconfigure_pause_goal`
+        // already owns the viewer's pause target).
+        pa.reset_session(ResetScope::Stop, &mut || SHARED.reset_session());
+        stop_transport(ps);
+        super::claim_hold::clear();
+        ps.clear_feed_reconfigure_retire();
+    }
+    retired
+}
+
 /// Retire an active Feed attempt when an accepted `ViewerReconfigure` has landed a replacement
 /// route (including after a declined/expired URI offer retried on Feed). Calling this before
 /// `begin_resume` keeps `ResetScope::Reload` from clearing `ArmOpen` or a transcode rebase when
@@ -931,13 +949,7 @@ pub fn retire_feed_for_reconfigure(
     if !ready {
         return false;
     }
-    log("start_bufferfeed: retiring active Feed attempt for viewer reconfigure");
-    teardown(ps, pa, Teardown::Reload, plx_playback_contract::StopReason::Replace);
-    let retired = pa.active_feed_attempt().is_none();
-    if retired {
-        ps.clear_feed_reconfigure_retire();
-    }
-    retired
+    teardown_feed_for_reconfigure(ps, pa)
 }
 
 /// The per-frame door of a server stop, for whichever backend plays: when the server has ended

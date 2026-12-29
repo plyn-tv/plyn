@@ -1902,6 +1902,10 @@ pub struct Plan {
     pub uri_link_blocked: bool,
     /// True when the resolved server link is non-Local on an adaptive-capable host (where Quality::Auto refuses URI original).
     pub uri_auto_blocked: bool,
+    /// True when the captured EDID DTS probe reported Unsupported (blocking URI DTS on webOS 8+).
+    pub uri_edid_dts_unsupported: bool,
+    /// True when this resolve ran under Quality::Auto.
+    pub cur_quality_auto: bool,
     /// The server this plan was resolved against — copied straight from [`ResolveEnv::sid`], so
     /// what `apply_plan` installs as `cur_sid` is the id the request captured and not a re-read of
     /// whatever became current while the worker ran. `UNSET` only on the default `Plan` a panicking
@@ -2190,6 +2194,8 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
             uri_auto_blocked: client.is_some()
                 && link != Some(plx_plex::plex::probe::Location::Local)
                 && adaptive_capable,
+            uri_edid_dts_unsupported: env.edid_dts == plx_os::devcaps::edid::EdidDts::Unsupported,
+            cur_quality_auto: env.quality == Quality::Auto,
             part_id: part_id_of(part),
             part: part.to_owned(),
             src_vcodec: vcodec.to_string(),

@@ -4592,6 +4592,62 @@ fn experimental_truehd_menu_and_feed_reentry() {
     ));
     set_uri_engine_for_test(&mut ps, UriEngine::On);
 
+    // Remote + Quality::Auto (even on progressive MKV without HLS): build_stream declines URI
+    // Original with AutoOnNonLocalLink, so TrueHD must stay marked converted and not trigger a
+    // doomed Feed->URI reconfigure.
+    let mut remote_ps = ps.publication();
+    remote_ps.uri_auto_blocked = true;
+    remote_ps.cur_quality_auto = true;
+    assert!(!uri_audio_direct_plays(&remote_ps, "truehd", 8));
+    assert!(audio_converted_by_server(&remote_ps, "truehd", 8, 48_000));
+    remote_ps.cur_quality_auto = false;
+    assert!(uri_audio_direct_plays(&remote_ps, "truehd", 8));
+    assert!(!audio_converted_by_server(&remote_ps, "truehd", 8, 48_000));
+
+    // Active audio that URI cannot carry (e.g. app-decoded FLAC or DTS dropped by EDID):
+    // clearing an embedded subtitle blocker must stay on Feed's in-place subtitle change instead
+    // of triggering a doomed Feed->URI reconfigure.
+    let mut flac_ps = ps.publication();
+    flac_ps.cur_sub_sid = 81;
+    flac_ps.cur_sub_sidecar = false;
+    flac_ps.cur_audio = Some(CarriedAudio {
+        sid: 3,
+        ordinal: 2,
+        codec: "flac".into(),
+        channels: 6,
+        can_normalize_loudness: false,
+        immersive: false,
+        sample_rate: 48_000,
+        bit_depth: 24,
+        dts_extension: false,
+    });
+    assert!(!feed_subtitle_pick_reenters_uri(&flac_ps, 0, None));
+    assert!(!feed_pair_pick_reenters_uri(
+        &flac_ps,
+        flac_ps.cur_audio.as_ref().unwrap(),
+        0,
+        None
+    ));
+    let mut dts_blocked_ps = ps.publication();
+    dts_blocked_ps.cur_sub_sid = 81;
+    dts_blocked_ps.cur_sub_sidecar = false;
+    dts_blocked_ps.uri_edid_dts_unsupported = true;
+    let mut no_dts_restore_caps = (*ps.attempt_caps()).clone();
+    no_dts_restore_caps.dts_restored = false;
+    dts_blocked_ps.begin_attempt(std::sync::Arc::new(no_dts_restore_caps));
+    dts_blocked_ps.cur_audio = Some(CarriedAudio {
+        sid: 4,
+        ordinal: 3,
+        codec: "dca".into(),
+        channels: 6,
+        can_normalize_loudness: false,
+        immersive: false,
+        sample_rate: 48_000,
+        bit_depth: 0,
+        dts_extension: false,
+    });
+    assert!(!feed_subtitle_pick_reenters_uri(&dts_blocked_ps, 0, None));
+
     assert!(
         request_viewer_reconfigure(
             &mut ps,

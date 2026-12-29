@@ -1537,6 +1537,8 @@ pub(crate) unsafe fn construct(
         home_one_poster,
         platform,
         last_input,
+        idle_art: Default::default(),
+        brand_tex: None,
         loop_t,
         iters_ct,
         loop_shown,

@@ -693,6 +693,7 @@ fn publish_resources(app: &mut App, fr: &mut Frame) {
     // settled screen. It was inert before phase 11: nothing in the product ever published a
     // queue to the budget, so `has_queued_work()` was permanently false and the upload had to
     // run BEFORE the decision (and invalidate) to happen at all.
+    super::idle_art::publish(app, fr.now);
     plx_ui::tex::note_queued(&mut app.pages.budget);
     // Lifecycle is a hard outer gate: even noidle, a bound plane or queued uploads must
     // not reach EGL/Mali while SDL's window is backgrounded.
@@ -731,6 +732,7 @@ fn admit_frame(app: &mut App, fr: &mut Frame, demand: bool) {
 }
 
 fn prepare_resources(app: &mut App) {
+    super::idle_art::prepare(app);
     // ---- step 9's UPLOAD, on the presenting side of the decision ---------------------
     //
     // The render cache's upload step under the frame budget (§3.3 step 9, §10: "a frame that
@@ -1393,6 +1395,7 @@ unsafe fn ingest_host_event(app: &mut App, fr: &mut Frame, event: HostEvent,
     // Attribute only the input repaint to its owner; lifecycle changes remain page damage.
     if event.is_input() { app.note_input_damage(); }
     else { app.note_presentation_damage(plx_machine::present::Provenance::Lifecycle); }
+    if app.idle_art.input(&event, fr.now) { return; }
     match event {
         HostEvent::Key(press) => ingest_key(app, press),
         HostEvent::Text(text) => ingest_text_commit(app, text),
@@ -4764,7 +4767,7 @@ pub(crate) unsafe fn draw(app: &mut App, fr: &mut Frame) -> (i32, i32, i32, i32)
             // read of loop state, so the closure only borrows; nothing is moved out of the loop.
             // An empty selected phase provides the profiler floor for this build; it
             // deliberately issues no GL commands between its two boundaries.
-            let App { runtime, bridge: retained, player, pages, glass, diagnostics, lab_toast, platform,
+            let App { runtime, bridge: retained, player, pages, glass, diagnostics, lab_toast, platform, idle_art, brand_tex,
                 #[cfg(feature = "threadcheck")] boot_initial,
                 #[cfg(feature = "devtools")] buffer_flip_count,
                 #[cfg(feature = "devtools")] fps_shown,
@@ -4773,7 +4776,9 @@ pub(crate) unsafe fn draw(app: &mut App, fr: &mut Frame) -> (i32, i32, i32, i32)
             plx_ui::profile::phase("profile.empty", || {});
             plx_ui::profile::phase("frame.ui", || {
                 plx_ui::guard(|| {
-                    if fr.player {
+                    if let Some(ms) = idle_art.elapsed(fr.now) {
+                        super::idle_art::draw(ms, brand_tex.unwrap_or(0), &bridge);
+                    } else if fr.player {
                         // `clear_opaque_region()` used to be called here. It is
                         // §3.3 step 10's privileged call and belongs at the container library's
                         // OWN draw entry, which `app.pages.draw` below reaches in this same frame:

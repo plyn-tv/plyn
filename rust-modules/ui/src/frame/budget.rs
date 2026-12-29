@@ -169,6 +169,18 @@ impl Budget {
         }
     }
 
+    /// Defer all texture uploads (both ordinary posters and solo residency backdrops/logos) for
+    /// this prepare window while layout motion is active on low-RAM sets. Queued decodes stay
+    /// pending (`has_queued_work()` remains true) and drain at full quota on the first settled
+    /// frame; the `plxnative-nobudget` relaxed control leg stays unchanged.
+    pub fn defer_uploads_for_motion(&mut self) {
+        debug_assert_eq!(self.window_admitted, 0);
+        if !self.relaxed {
+            self.poster_left = 0;
+            self.residency_left = 0;
+        }
+    }
+
     fn left(&mut self, class: Class) -> &mut u8 {
         match class {
             Class::Poster => &mut self.poster_left,
@@ -362,6 +374,28 @@ mod tests {
         b.limit_poster_jobs_for_motion();
         assert!(b.take_in(false, Class::Residency, 16_667));
         assert!(!b.take_in(false, Class::Poster, 16_667));
+    }
+
+    #[test]
+    fn defer_uploads_for_motion_blocks_poster_and_residency_until_next_frame() {
+        let mut b = Budget::new();
+        b.begin_frame(0);
+        b.defer_uploads_for_motion();
+        assert!(!b.take_in(false, Class::Poster, 0));
+        assert!(!b.take_in(false, Class::Residency, 0));
+
+        b.begin_frame(16_667);
+        assert!(b.take_in(false, Class::Residency, 16_667));
+        assert!(!b.take_in(false, Class::Poster, 16_667));
+
+        b.begin_frame(33_334);
+        assert!(b.take_in(false, Class::Poster, 33_334));
+
+        // The relaxed control leg (`plxnative-nobudget`) is never deferred.
+        let mut relaxed = Budget::pre_phase_11();
+        relaxed.begin_frame(0);
+        relaxed.defer_uploads_for_motion();
+        assert!(relaxed.take_in(false, Class::Poster, 0));
     }
 
     /// Deliverable 2's property, and the defect it replaces. **The red was SIMULATED**: the

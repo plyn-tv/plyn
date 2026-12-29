@@ -4483,6 +4483,87 @@ mod commit_track_pair_tests {
             ps.attempt_view().backend(),
             Some(plx_media::player::attempt_view::Backend::Feed)
         );
+        // Case 4: If a ViewerReconfigure from Feed lands an unplayable/refused plan (here Forced
+        // Direct Play with TrueHD where URI declines because the qualifier refuses it),
+        // `pump_play` returns `None` after `apply_plan` installs `play_verdict` and retires PMS
+        // resources; `retire_feed_for_reconfigure` must still tear down the live Feed attempt so
+        // it does not keep running behind the Error screen, while preserving `play_verdict`.
+        assert!(plx_media::route::settle_route_start(
+            &mut ps,
+            fallback_route,
+            plx_media::route::RouteStartResult::Started,
+        ));
+        assert!(ps.ingest_attempt_facts(
+            fallback_route,
+            plx_media::player::attempt_view::Backend::Feed,
+            plx_media::player::attempt_view::AttemptFacts {
+                position_ns: Some(500_000_000_000),
+                ..Default::default()
+            },
+        ));
+        plx_media::route::set_uri_engine_for_test(&mut ps, UriEngine::On);
+        plx_media::route::set_direct_play_mode_for_test(
+            &mut ps,
+            plx_media::route::DirectPlayMode::Forced,
+        );
+        // Replace URI port with a refusing qualifier so the reconfigure resolves to Forced refusal.
+        struct RefuseQualifier;
+        impl plx_media::route::uri_preflight::OriginalQualifier for RefuseQualifier {
+            fn qualify(
+                &self,
+                _: &plx_base::task::OffFrame,
+                _: plx_media::route::uri_preflight::OriginalRequest,
+            ) -> plx_media::route::uri_preflight::Verdict {
+                plx_media::route::uri_preflight::Verdict::Refused(
+                    plx_media::route::uri_preflight::UriDecline::NotOffered,
+                )
+            }
+        }
+        ps.install_uri_preflight_port(Some(ResolvePort::new(
+            ProductEvidence {
+                display: DisplayEvidence::ready("test"),
+                callable: caps,
+                certified: caps,
+            },
+            std::sync::Arc::new(RefuseQualifier),
+        )));
+        assert!(commit_track(
+            &mut ps,
+            &mut pa,
+            &mut meta,
+            plx_appkit::track_menu::TrackCommit::Audio {
+                carried: plx_media::route::CarriedAudio {
+                    sid: 71,
+                    ordinal: 0,
+                    codec: "truehd".into(),
+                    channels: 8,
+                    can_normalize_loudness: false,
+                    immersive: true,
+                    sample_rate: 48_000,
+                    bit_depth: 24,
+                    dts_extension: false,
+                },
+                memo: None,
+            },
+        ));
+        assert!(plx_media::route::wait_resolve_workers_for_test(Duration::from_secs(5)));
+        assert!(
+            plx_media::route::pump_play(&mut ps, &mut meta).is_none(),
+            "refused Forced reconfigure must land unplayable (pump_play -> None)"
+        );
+        assert!(plx_media::route::play_verdict(&ps).is_some(), "refusal verdict must be installed");
+        assert!(
+            plx_media::player::retire_feed_for_reconfigure(&mut ps, &mut pa),
+            "refused landing must tear down the still-live Feed attempt"
+        );
+        assert!(
+            plx_media::route::play_verdict(&ps).is_some(),
+            "Reload-scope Feed teardown must preserve play_verdict for the Error screen"
+        );
+        assert!(
+            !ps.feed_reconfigure_retires(fallback_route),
+            "retire marker must be cleared after teardown"
+        );
         plx_media::player::stop_playback(&mut ps, &mut pa);
         plx_media::route::restore_uri_engine(prior_engine);
         plx_media::route::reset_player_control_for_test(&ps);

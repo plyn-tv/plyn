@@ -4465,9 +4465,15 @@ pub(crate) unsafe fn update(app: &mut App, fr: &mut Frame) {
                     if let Some(offer) = r.uri_offer {
                         let offer_id = offer.offer_id();
                         if app.adapters.player.offer_qualified_uri(&mut app.player.session, offer).is_err() {
-                            if let Some(ticket) = r.route_start {
-                                let _ = plx_media::route::retry_declined_uri_source(
-                                    &mut app.player.session, app.runtime.metadata_mut(), ticket, offer_id);
+                            let retried = r.route_start.is_some_and(|ticket| {
+                                plx_media::route::retry_declined_uri_source(
+                                    &mut app.player.session, app.runtime.metadata_mut(), ticket, offer_id)
+                            });
+                            if !retried {
+                                let _ = plx_media::player::retire_feed_for_reconfigure(
+                                    &mut app.player.session,
+                                    &mut app.adapters.player,
+                                );
                             }
                             return;
                         }
@@ -4519,6 +4525,15 @@ pub(crate) unsafe fn update(app: &mut App, fr: &mut Frame) {
                             matches!(outcome, plx_media::player::ResumeOutcome::Prepared),
                         ),
                     }
+                } else {
+                    // If a ViewerReconfigure from Feed landed an unplayable/refused plan (or an
+                    // expired URI offer exhausted retries), `pump_play` returned `None` after
+                    // `apply_plan` retired the outgoing PMS resources; tear down the live Feed
+                    // engine so it does not keep running behind the Error screen.
+                    let _ = plx_media::player::retire_feed_for_reconfigure(
+                        &mut app.player.session,
+                        &mut app.adapters.player,
+                    );
                 }
             },
             // `pump_play` can install a refused `/decision` after the earlier report

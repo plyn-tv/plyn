@@ -4648,6 +4648,19 @@ fn experimental_truehd_menu_and_feed_reentry() {
     });
     assert!(!feed_subtitle_pick_reenters_uri(&dts_blocked_ps, 0, None));
 
+    // On Feed re-entry, SourceAudio must carry the active Feed subtitle (`cur_sub_sid == 0`)
+    // rather than a withheld embedded `source_selection.subtitle_sid`, and SourceSubtitle must
+    // carry the active Feed audio (`cur_audio.sid == 2` stand-in) rather than pre-stand-in
+    // `source_selection.audio_sid == 1`.
+    let test_sid = cur_sid(&ps);
+    ps.source_selection = Some(SourceSelection {
+        server: test_sid,
+        part_id: 36013,
+        audio_sid: 1,
+        subtitle_sid: 81,
+        audio_contract: plx_plex::plex::AudioEnhancements::NONE,
+    });
+    ps.cur_sub_sid = 0;
     assert!(
         request_viewer_reconfigure(
             &mut ps,
@@ -4657,6 +4670,51 @@ fn experimental_truehd_menu_and_feed_reentry() {
             Some(false),
         ),
         "switching back to TrueHD from Feed with Experimental on must accept SourceAudio reconfigure"
+    );
+    assert_eq!(
+        ps.carried_selection.map(|s| (s.audio_sid, s.sub_sid)),
+        Some((1, 0)),
+        "Feed->URI SourceAudio must carry cur_sub_sid (0), not withheld source_selection.subtitle_sid (81)"
+    );
+    assert!(wait_resolve_workers_for_test(std::time::Duration::from_secs(15)));
+    let _ = pump_play(&mut ps, &mut meta);
+
+    // Now test SourceSubtitle from Feed with smart-DP stand-in audio (cur_audio=2, source_selection=1).
+    let feed_attempt2 = claim_route_start_attempt(begin_route_start().expect("route start tx"))
+        .expect("claim route start");
+    assert!(settle_route_start(&mut ps, feed_attempt2, RouteStartResult::Started));
+    ps.begin_attempt_view(feed_attempt2, crate::player::attempt_view::Backend::Feed);
+    ps.source_selection = Some(SourceSelection {
+        server: test_sid,
+        part_id: 36013,
+        audio_sid: 1,
+        subtitle_sid: 81,
+        audio_contract: plx_plex::plex::AudioEnhancements::NONE,
+    });
+    ps.cur_audio = Some(CarriedAudio {
+        sid: 2,
+        ordinal: 1,
+        codec: "ac3".into(),
+        channels: 6,
+        can_normalize_loudness: false,
+        immersive: false,
+        sample_rate: 48_000,
+        bit_depth: 0,
+        dts_extension: false,
+    });
+    ps.cur_sub_sid = 81;
+    ps.sub_mode = SubMode::Track;
+    assert!(request_viewer_reconfigure(
+        &mut ps,
+        &mut meta,
+        ViewerReconfigure::SourceSubtitle { sid: 0, mode: SubMode::Off, forced_lang: None },
+        Some(831_000_000_000),
+        Some(false),
+    ));
+    assert_eq!(
+        ps.carried_selection.map(|s| (s.audio_sid, s.sub_sid)),
+        Some((2, 0)),
+        "Feed->URI SourceSubtitle must carry active cur_audio.sid (2), not pre-stand-in source_selection.audio_sid (1)"
     );
     assert!(wait_resolve_workers_for_test(std::time::Duration::from_secs(15)));
     let _ = pump_play(&mut ps, &mut meta);

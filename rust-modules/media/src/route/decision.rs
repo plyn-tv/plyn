@@ -1690,6 +1690,12 @@ impl PlaybackSession {
         self.feed_reconfigure_retire.is_some_and(|r| r.attempt == attempt)
     }
 
+    /// True once `apply_plan` has committed a replacement/refusal landing and retired the
+    /// outgoing Feed's server resources.
+    pub fn feed_reconfigure_resources_retired(&self) -> bool {
+        self.feed_reconfigure_retire.is_some_and(|r| r.resources_retired)
+    }
+
     /// Clear the pending Feed reconfigure retirement marker once the outgoing Feed attempt has
     /// been torn down.
     pub fn clear_feed_reconfigure_retire(&mut self) {
@@ -13981,9 +13987,10 @@ pub fn request_viewer_reconfigure(ps: &mut PlaybackSession,
                 || *sid <= 0 || (on_uri && *sid == source.audio_sid)
                 || !meta.view().playing().is_some_and(|item|
                     item.audio.iter().any(|track| track.id == *sid)) { return false; }
-            let sub_put = put_subtitle_for(ps, source.subtitle_sid);
+            let sub_sid = if on_uri { source.subtitle_sid } else { cur_sub_sid(ps) };
+            let sub_put = put_subtitle_for(ps, sub_sid);
             retry.selection = Some(HeldSelection {
-                part_id: source.part_id, audio_sid: *sid, sub_sid: source.subtitle_sid, sub_put });
+                part_id: source.part_id, audio_sid: *sid, sub_sid, sub_put });
         }
         ViewerReconfigure::SourceSubtitle { sid, mode, forced_lang } => {
             let Some(source) = ps.source_selection else { return false };
@@ -14004,8 +14011,17 @@ pub fn request_viewer_reconfigure(ps: &mut PlaybackSession,
                 SubMode::Off => plx_plex::plex::SubtitleSelection::Off,
                 SubMode::Track | SubMode::ForcedOnly => plx_plex::plex::SubtitleSelection::stream_or_unchanged(*sid),
             };
+            let audio_sid = if on_uri {
+                source.audio_sid
+            } else {
+                ps.cur_audio
+                    .as_ref()
+                    .map(|a| a.sid)
+                    .filter(|&id| id > 0)
+                    .unwrap_or(source.audio_sid)
+            };
             retry.selection = Some(HeldSelection {
-                part_id: source.part_id, audio_sid: source.audio_sid, sub_sid: *sid, sub_put });
+                part_id: source.part_id, audio_sid, sub_sid: *sid, sub_put });
             retry.sub_mode = *mode;
         }
         ViewerReconfigure::SourceTracks { audio_sid, subtitle_sid } => {

@@ -918,10 +918,17 @@ pub fn retire_feed_for_reconfigure(
     if !ps.feed_reconfigure_retires(existing) {
         return false;
     }
-    if !matches!(
-        crate::route::classify_live_engine_start(existing),
-        crate::route::LiveEngineStartRelation::Conflict(_)
-    ) {
+    let ready = match crate::route::classify_live_engine_start(existing) {
+        crate::route::LiveEngineStartRelation::Conflict(_) => true,
+        // An unplayable/refused landing (ControlPhase::Idle) or an exhausted declined-URI retry
+        // (ControlPhase::Failed) has already run `apply_plan` and retired PMS resources: tear
+        // down the dead Feed engine so it does not keep running behind the Error screen.
+        crate::route::LiveEngineStartRelation::NoPendingRoute => {
+            ps.feed_reconfigure_resources_retired() && !crate::route::play_pending()
+        }
+        crate::route::LiveEngineStartRelation::CurrentAttempt => false,
+    };
+    if !ready {
         return false;
     }
     log("start_bufferfeed: retiring active Feed attempt for viewer reconfigure");
@@ -1455,8 +1462,12 @@ pub(super) fn teardown(ps: &mut crate::route::PlaybackSession, pa: &mut PlayerAd
     let for_reload = how.is_reload();
     engine::clear_failed_engine_release_arm();
     pa.cancel_uri_recovery(ps);
-    // A stop that is not a park ends a restore owed to a parked URI original (a Back while it re-resolves).
-    if !for_reload { pa.clear_uri_restore(); }
+    // A stop that is not a park ends a restore owed to a parked URI original (a Back while it re-resolves)
+    // and clears any pending Feed reconfigure retirement marker.
+    if !for_reload {
+        pa.clear_uri_restore();
+        ps.clear_feed_reconfigure_retire();
+    }
     if let Some(route_attempt) = pa.active_uri_attempt() {
         let at = pa.backend_tick();
         let _ = pa.backend_send_at(ps, plx_playback_contract::Intent::Stop {

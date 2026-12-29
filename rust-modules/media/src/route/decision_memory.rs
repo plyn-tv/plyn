@@ -267,18 +267,18 @@ pub fn send_parked_write_back(ps: &mut PlaybackSession) {
         return;
     };
     let subtitle = match parked.subtitle {
-        Some(SubWrite::Id(id)) => Some(id),
-        Some(SubWrite::Off) => Some(0),
-        None => parked.keep_subtitle,
+        Some(SubWrite::Id(id)) => plx_plex::plex::SubtitleSelection::Stream(id),
+        Some(SubWrite::Off) => plx_plex::plex::SubtitleSelection::Off,
+        None => plx_plex::plex::SubtitleSelection::from_wire_id(parked.keep_subtitle),
     };
     crate::player::log(&format!(
         "track-memory: write-back part={} audio={} sub={}",
         parked.part_id,
         parked.audio.map_or_else(|| "-".to_string(), |a| a.to_string()),
-        subtitle.map_or_else(|| "-".to_string(), |s| s.to_string()),
+        subtitle.wire_id().map_or_else(|| "-".to_string(), |s| s.to_string()),
     ));
     if queue_selection(parked.sid, parked.part_id, parked.audio.unwrap_or(0), subtitle, true) {
-        note_queued_selection(ps, ServerSelection::put(parked.part_id, parked.audio.unwrap_or(0), subtitle));
+        note_queued_selection(ps, ServerSelection::put(parked.part_id, parked.audio.unwrap_or(0), subtitle.wire_id()));
     }
 }
 
@@ -465,6 +465,7 @@ pub fn confirm_uri_subtitle_pick(ps: &mut PlaybackSession, ordinal: i32, stream_
     }
     ps.sub_mode = SubMode::of_stream(stream_id);
     ps.cur_sub_sid = stream_id;
+    ps.cur_sub_put = plx_plex::plex::SubtitleSelection::explicit(stream_id);
     if let Some(source) = ps.source_selection.as_mut() {
         source.subtitle_sid = stream_id;
     }
@@ -495,6 +496,7 @@ pub fn confirm_uri_sidecar_pick(ps: &mut PlaybackSession, stream_id: i64, memo: 
     }
     ps.sub_mode = SubMode::Track;
     ps.cur_sub_sid = stream_id;
+    ps.cur_sub_put = plx_plex::plex::SubtitleSelection::Stream(stream_id);
     if let Some(source) = ps.source_selection.as_mut() {
         source.subtitle_sid = stream_id;
     }
@@ -819,26 +821,27 @@ impl<'a> PreplayItem<'a> {
 
 /// **A viewer's track pick made BEFORE playback starts: the in-player menu's user-pick door, with
 /// no session.** It writes what the in-player pick writes, and for the same reasons:
-/// * the selection PUT (`PUT /library/parts/{id}?audioStreamID=..&subtitleStreamID=..`, queued off
-///   the frame thread; Off is `subtitleStreamID=0`), carrying BOTH ids so a half-pick never
-///   erases the other half;
+/// * the selection PUT (`PUT /library/parts/{id}?audioStreamID=..`, adding `subtitleStreamID=0`
+///   for `SubtitleSelection::Off`, `subtitleStreamID=<id>` for `Stream(id)`, and omitting
+///   `subtitleStreamID` for `Unchanged` so an audio-only pick never synthesizes Off, #1908),
+///   queued off the frame thread;
 /// * the show's track memory for an episode (descriptors the plan's subtitle ladder ranks above
 ///   the server's selection, so the memory must carry the pick or the first start would plan the
 ///   old track). A movie has no show and writes no memory.
 ///
-/// `audio_sid` / `subtitle_sid` are the stream ids the start should land on (`0` = subtitles Off);
+/// `audio_sid` / `subtitle_sel` are the stream selections the start should land on;
 /// a memo is `Some` only for the half the viewer changed. Returns whether the PUT was queued.
 pub fn commit_preplay_pick(
     item: &PreplayItem<'_>,
     audio_sid: i64,
-    subtitle_sid: i64,
+    subtitle_sel: plx_plex::plex::SubtitleSelection,
     audio: Option<AudioMemo>,
     subtitle: Option<SubtitleMemo>,
 ) -> bool {
     if item.part_id <= 0 {
         return false;
     }
-    queue_put_selection(item.sid, item.part_id, audio_sid, subtitle_sid);
+    queue_put_selection(item.sid, item.part_id, audio_sid, subtitle_sel);
     if let Some(memo) = audio {
         remember_show_pick(item.sid, item.kind, item.show_rk, TrackPick::Audio(memo));
     }

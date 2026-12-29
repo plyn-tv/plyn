@@ -895,14 +895,14 @@ fn manual_pick_after_the_first_frame_lands_last() {
     // A slow server holds the worker in a first request; the write-back and then the viewer's own
     // pick queue behind it.
     w.pms.set_hold(true);
-    queue_put_selection(w.sid, PART, 36014, 55002);
+    queue_put_selection(w.sid, PART, 36014, plx_plex::plex::SubtitleSelection::Stream(55002));
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while w.pms.puts().is_empty() {
         assert!(std::time::Instant::now() < deadline, "the worker never reached the server");
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
     send_parked_write_back(&mut w.ps);
-    queue_put_selection(w.sid, PART, 36014, 55001);
+    queue_put_selection(w.sid, PART, 36014, plx_plex::plex::SubtitleSelection::Stream(55001));
     w.pms.set_hold(false);
     wait_idle();
     let puts = w.pms.puts();
@@ -925,13 +925,13 @@ fn queued_put_is_dropped_after_a_profile_switch() {
     let client = plx_plex::plex::client_for(w.sid).expect("the registered slot");
     // Hold the worker inside a first request so the second one sits queued.
     w.pms.set_hold(true);
-    queue_put_selection(w.sid, PART, 36014, 55002);
+    queue_put_selection(w.sid, PART, 36014, plx_plex::plex::SubtitleSelection::Stream(55002));
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while w.pms.puts().is_empty() {
         assert!(std::time::Instant::now() < deadline, "the worker never reached the server");
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
-    queue_put_selection(w.sid, PART, 36015, 55001);
+    queue_put_selection(w.sid, PART, 36015, plx_plex::plex::SubtitleSelection::Stream(55001));
 
     // The viewer switches profile while it waits: every token is blanked and the new profile's grant
     // re-tokens the same slot.
@@ -956,7 +956,7 @@ fn a_queued_write_back_is_dropped_after_a_profile_switch() {
     w.land(plan);
     let client = plx_plex::plex::client_for(w.sid).expect("the registered slot");
     w.pms.set_hold(true);
-    queue_put_selection(w.sid, PART, 36014, 55002);
+    queue_put_selection(w.sid, PART, 36014, plx_plex::plex::SubtitleSelection::Stream(55002));
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while w.pms.puts().is_empty() {
         assert!(std::time::Instant::now() < deadline, "the worker never reached the server");
@@ -977,13 +977,13 @@ fn a_queued_put_survives_a_token_refresh_for_the_same_user() {
     let w = world(part(55002));
     let client = plx_plex::plex::client_for(w.sid).expect("the registered slot");
     w.pms.set_hold(true);
-    queue_put_selection(w.sid, PART, 36014, 55002);
+    queue_put_selection(w.sid, PART, 36014, plx_plex::plex::SubtitleSelection::Stream(55002));
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while w.pms.puts().is_empty() {
         assert!(std::time::Instant::now() < deadline, "the worker never reached the server");
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
-    queue_put_selection(w.sid, PART, 36015, 55001);
+    queue_put_selection(w.sid, PART, 36015, plx_plex::plex::SubtitleSelection::Stream(55001));
     client.set_token("token-a-refreshed");
     w.pms.set_hold(false);
     wait_idle();
@@ -1001,13 +1001,13 @@ fn a_queued_put_is_dropped_when_the_slot_is_re_pointed_at_a_new_client() {
     let first = plx_plex::plex::client_for(w.sid).expect("the registered slot");
     let first_instance = first.instance_gen();
     w.pms.set_hold(true);
-    queue_put_selection(w.sid, PART, 36014, 55002);
+    queue_put_selection(w.sid, PART, 36014, plx_plex::plex::SubtitleSelection::Stream(55002));
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while w.pms.puts().is_empty() {
         assert!(std::time::Instant::now() < deadline, "the worker never reached the server");
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
-    queue_put_selection(w.sid, PART, 36015, 55001);
+    queue_put_selection(w.sid, PART, 36015, plx_plex::plex::SubtitleSelection::Stream(55001));
 
     let again = plx_plex::plex::register_for_test(MACHINE, "127.0.0.1", w.pms.port.wrapping_add(1), "token-a", "wb-client");
     assert_eq!(again, w.sid, "setup: the same server keeps its slot");
@@ -1028,7 +1028,7 @@ fn a_queued_put_is_dropped_when_the_slot_is_re_pointed_at_a_new_client() {
 fn a_preplay_pick_puts_both_ids_and_subtitles_off_is_zero() {
     let w = world(part(55002));
     let item = PreplayItem { sid: w.sid, kind: "movie", show_rk: "", part_id: PART };
-    assert!(commit_preplay_pick(&item, 36015, 0, None, Some(SubtitleMemo::Off)));
+    assert!(commit_preplay_pick(&item, 36015, plx_plex::plex::SubtitleSelection::Off, None, Some(SubtitleMemo::Off)));
     wait_idle();
     let puts = w.pms.puts();
     assert_eq!(puts.len(), 1, "{puts:?}");
@@ -1037,12 +1037,27 @@ fn a_preplay_pick_puts_both_ids_and_subtitles_off_is_zero() {
     assert_eq!(w.pms.selection(PART), (36015, 0));
 }
 
+/// Issue #1908: an audio-only preplay pick whose subtitle was never touched (`SubtitleSelection::Unchanged`)
+/// omits `subtitleStreamID` on the PUT instead of sending `subtitleStreamID=0`.
+#[test]
+fn a_preplay_audio_only_pick_omits_subtitle_stream_id() {
+    let w = world(part(55002));
+    let item = PreplayItem { sid: w.sid, kind: "movie", show_rk: "", part_id: PART };
+    assert!(commit_preplay_pick(&item, 36015, plx_plex::plex::SubtitleSelection::Unchanged, None, None));
+    wait_idle();
+    let puts = w.pms.puts();
+    assert_eq!(puts.len(), 1, "{puts:?}");
+    assert_eq!(param(&puts[0], "audioStreamID"), Some("36015"));
+    assert_eq!(param(&puts[0], "subtitleStreamID"), None, "audio-only pick must omit subtitleStreamID: {puts:?}");
+    assert_eq!(w.pms.selection(PART), (36015, 55002), "existing subtitle selection preserved");
+}
+
 /// A part the picker could not name has nothing to PUT on.
 #[test]
 fn a_preplay_pick_without_a_part_sends_nothing() {
     let w = world(part(55002));
     let item = PreplayItem { sid: w.sid, kind: "movie", show_rk: "", part_id: 0 };
-    assert!(!commit_preplay_pick(&item, 36015, 0, None, None));
+    assert!(!commit_preplay_pick(&item, 36015, plx_plex::plex::SubtitleSelection::Unchanged, None, None));
     wait_idle();
     assert!(w.pms.puts().is_empty());
 }
@@ -1070,7 +1085,7 @@ fn a_parked_write_is_dropped_while_the_memory_note_is_up() {
 fn a_preplay_subtitles_off_on_an_episode_puts_off_and_its_memory_rung_draws_none() {
     let w = world(part(55002));
     let item = PreplayItem { sid: w.sid, kind: "episode", show_rk: SHOW, part_id: PART };
-    assert!(commit_preplay_pick(&item, 36014, 0, None, Some(SubtitleMemo::Off)));
+    assert!(commit_preplay_pick(&item, 36014, plx_plex::plex::SubtitleSelection::Off, None, Some(SubtitleMemo::Off)));
     wait_idle();
     assert_eq!(w.pms.selection(PART), (36014, 0), "the server holds Off");
     let subs = vec![

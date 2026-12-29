@@ -337,7 +337,7 @@
    "test": "plxnative_modules::app::bridge::home_retention_tests::home_worker_results_cross_the_addressed_dispatcher_ingest_once"
   }
  ],
- "generated": "2026-12-29T15:34:15Z",
+ "generated": "2026-12-29T15:42:59Z",
  "metrics": [
   {
    "change30_pct": null,
@@ -403,18 +403,18 @@
    "unit": "s"
   },
   {
-   "change30_pct": 13.6,
-   "change7_pct": -0.1,
+   "change30_pct": 12.5,
+   "change7_pct": -1.0,
    "d30": 423.0,
-   "delta30": 57.5,
-   "delta7": -0.5,
+   "delta30": 53.0,
+   "delta7": -5,
    "group": "ci",
    "id": "push_wait",
    "kind": "wait",
    "label": "Wait after merge",
-   "n_now": 38,
+   "n_now": 39,
    "n_prev": 31,
-   "now": 480.5,
+   "now": 476,
    "prev7": 481,
    "shown": true,
    "state": "flat",
@@ -538,9 +538,9 @@
    "id": "ci|armv7 cross-build and artifact assertions",
    "kind": "job",
    "label": "CI: armv7 cross-build and artifact assertions",
-   "n_now": 55,
+   "n_now": 56,
    "n_prev": 36,
-   "now": 420,
+   "now": 420.0,
    "prev7": 399.5,
    "shown": true,
    "state": "flat",
@@ -550,18 +550,18 @@
    "unit": "s"
   },
   {
-   "change30_pct": 5.0,
-   "change7_pct": -3.0,
+   "change30_pct": 5.2,
+   "change7_pct": -2.8,
    "d30": 382.0,
-   "delta30": 19.0,
-   "delta7": -12.5,
+   "delta30": 20.0,
+   "delta7": -11.5,
    "group": "ci",
    "id": "ci|host unit tests (default features)",
    "kind": "job",
    "label": "CI: host unit tests (default features)",
-   "n_now": 55,
+   "n_now": 56,
    "n_prev": 36,
-   "now": 401,
+   "now": 402.0,
    "prev7": 413.5,
    "shown": true,
    "state": "flat",
@@ -592,18 +592,18 @@
    "unit": "s"
   },
   {
-   "change30_pct": 13.2,
-   "change7_pct": -11.4,
+   "change30_pct": 13.1,
+   "change7_pct": -11.5,
    "d30": 275.5,
-   "delta30": 36.5,
-   "delta7": -40.0,
+   "delta30": 36.0,
+   "delta7": -40.5,
    "group": "ci",
    "id": "ci|host python/shell/C gates",
    "kind": "job",
    "label": "CI: host python/shell/C gates",
-   "n_now": 55,
+   "n_now": 56,
    "n_prev": 36,
-   "now": 312,
+   "now": 311.5,
    "prev7": 352.0,
    "shown": true,
    "state": "flat",
@@ -622,9 +622,9 @@
    "id": "ci|host unit tests (hostsim)",
    "kind": "job",
    "label": "CI: host unit tests (hostsim)",
-   "n_now": 55,
+   "n_now": 56,
    "n_prev": 36,
-   "now": 277,
+   "now": 277.0,
    "prev7": 270.0,
    "shown": true,
    "state": "flat",
@@ -634,19 +634,19 @@
    "unit": "s"
   },
   {
-   "change30_pct": 8.3,
-   "change7_pct": 3.0,
-   "d30": 241.0,
-   "delta30": 20.0,
-   "delta7": 7.5,
+   "change30_pct": -3.0,
+   "change7_pct": 2.1,
+   "d30": 269.5,
+   "delta30": -8.0,
+   "delta7": 5.5,
    "group": "ci",
-   "id": "ci|host lint + type-checks",
+   "id": "ci|host harness tests",
    "kind": "job",
-   "label": "CI: host lint + type-checks",
-   "n_now": 55,
+   "label": "CI: host harness tests",
+   "n_now": 56,
    "n_prev": 36,
-   "now": 261,
-   "prev7": 253.5,
+   "now": 261.5,
+   "prev7": 256.0,
    "shown": true,
    "state": "flat",
    "state30": "flat",
@@ -655,19 +655,19 @@
    "unit": "s"
   },
   {
-   "change30_pct": -3.5,
-   "change7_pct": 1.6,
-   "d30": 269.5,
-   "delta30": -9.5,
-   "delta7": 4.0,
+   "change30_pct": 8.1,
+   "change7_pct": 2.8,
+   "d30": 241.0,
+   "delta30": 19.5,
+   "delta7": 7.0,
    "group": "ci",
-   "id": "ci|host harness tests",
+   "id": "ci|host lint + type-checks",
    "kind": "job",
-   "label": "CI: host harness tests",
-   "n_now": 55,
+   "label": "CI: host lint + type-checks",
+   "n_now": 56,
    "n_prev": 36,
-   "now": 260,
-   "prev7": 256.0,
+   "now": 260.5,
+   "prev7": 253.5,
    "shown": true,
    "state": "flat",
    "state30": "flat",
@@ -790,9 +790,9 @@
    "id": "ci|which gates apply",
    "kind": "job",
    "label": "CI: which gates apply",
-   "n_now": 55,
+   "n_now": 56,
    "n_prev": 36,
-   "now": 5,
+   "now": 5.0,
    "prev7": 5.0,
    "shown": false,
    "state": "flat",
@@ -832,9 +832,9 @@
    "id": "ci|host checks (NOT a device gate)",
    "kind": "job",
    "label": "CI: host checks (NOT a device gate)",
-   "n_now": 55,
+   "n_now": 56,
    "n_prev": 36,
-   "now": 4,
+   "now": 4.0,
    "prev7": 3.0,
    "shown": false,
    "state": "flat",
@@ -853,9 +853,9 @@
    "id": "ci|cross-build (armv7) + artifact assertions",
    "kind": "job",
    "label": "CI: cross-build (armv7) + artifact assertions",
-   "n_now": 55,
+   "n_now": 56,
    "n_prev": 36,
-   "now": 3,
+   "now": 3.0,
    "prev7": 3.0,
    "shown": false,
    "state": "flat",
@@ -891,11 +891,6 @@
    "change_pct": 60.1,
    "commits": [
     {
-     "pr": 1902,
-     "sha": "ab2112100",
-     "title": "Explain server video-transcoding refusals across player UX"
-    },
-    {
      "pr": 1903,
      "sha": "7c099f144",
      "title": "Animate card-to-detail navigation and carry cast portraits into profiles"
@@ -939,6 +934,11 @@
      "pr": 1916,
      "sha": "3678c39d4",
      "title": "Fail a route test whose mock server is told too few requests"
+    },
+    {
+     "pr": 1919,
+     "sha": "9022c2f8e",
+     "title": "route,plex: type subtitle PUT and transcode params; omit subtitleStreamID=0 unless explicit Off"
     }
    ],
    "from": 27.8,
@@ -952,11 +952,6 @@
    "change_pct": 45.5,
    "commits": [
     {
-     "pr": 1902,
-     "sha": "ab2112100",
-     "title": "Explain server video-transcoding refusals across player UX"
-    },
-    {
      "pr": 1903,
      "sha": "7c099f144",
      "title": "Animate card-to-detail navigation and carry cast portraits into profiles"
@@ -1000,6 +995,11 @@
      "pr": 1916,
      "sha": "3678c39d4",
      "title": "Fail a route test whose mock server is told too few requests"
+    },
+    {
+     "pr": 1919,
+     "sha": "9022c2f8e",
+     "title": "route,plex: type subtitle PUT and transcode params; omit subtitleStreamID=0 unless explicit Off"
     }
    ],
    "from": 53.8,
@@ -1028,13 +1028,13 @@
    "group": "ci",
    "id": "ci|armv7 cross-build and artifact assertions",
    "label": "CI: armv7 cross-build and artifact assertions",
-   "now": 420
+   "now": 420.0
   },
   {
    "group": "ci",
    "id": "ci|host unit tests (default features)",
    "label": "CI: host unit tests (default features)",
-   "now": 401
+   "now": 402.0
   },
   {
    "group": "ci",

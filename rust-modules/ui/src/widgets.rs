@@ -7324,7 +7324,7 @@ const _: () = {
     while i < TAB_KEYS.len() {
         let mut j = i + 1;
         while j < TAB_KEYS.len() {
-            assert!(TAB_KEYS[i] != TAB_KEYS[j], "duplicate strip control key");
+            assert!(TAB_KEYS[i] != TAB_KEYS[j]);
             j += 1;
         }
         i += 1;

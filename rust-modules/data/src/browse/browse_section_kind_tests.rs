@@ -108,7 +108,9 @@ fn other_videos_sections_round_trip_through_frame0_server_catalog() {
     state.sources[0].sections_done = true;
     state.append_sections_for_test(0, vec![(3, "Home Clips".into(), SecKind::Video)]);
 
-    let exported = state.export_server_catalog(|_| None);
+    let exported = state
+        .export_server_catalog(&[], &[])
+        .expect("definitive video-only server exports");
     assert_eq!(exported.len(), 1, "video-only server must not be dropped by normalize_server_catalog");
     assert_eq!(exported[0].sections.len(), 1);
     assert_eq!(

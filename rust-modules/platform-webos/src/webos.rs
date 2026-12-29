@@ -1691,19 +1691,19 @@ mod tests {
     #[test]
     fn launch_home_tries_default_app_then_stock_home_unless_sam_only() {
         let run = |sam_only: bool, default_ok: bool, stock_ok: bool| {
-            let mut calls = Vec::new();
+            let calls = std::cell::RefCell::new(Vec::new());
             let ok = launch_home_with(
                 sam_only,
                 || {
-                    calls.push("default");
+                    calls.borrow_mut().push("default");
                     default_ok
                 },
                 || {
-                    calls.push("stock");
+                    calls.borrow_mut().push("stock");
                     stock_ok
                 },
             );
-            (ok, calls)
+            (ok, calls.into_inner())
         };
         assert_eq!(run(false, true, true), (true, vec!["default"]));
         assert_eq!(run(false, false, true), (true, vec!["default", "stock"]));

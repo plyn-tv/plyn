@@ -15881,14 +15881,24 @@ pub(super) fn request_retranscode(
             // Streaming Resource.
             if inputs.client.transcode_stop_physical(&qsess) {
                 let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
-                while inputs.client.transcode_session_present(&qsess) == Some(true) {
+                loop {
                     if !is_worker_ticket_current(&inputs.expected) {
                         return Err(RetranscodeRefusal::Other);
                     }
                     if std::time::Instant::now() >= deadline {
                         break;
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(25));
+                    if inputs.client.transcode_session_present_until(&qsess, deadline) != Some(true) {
+                        break;
+                    }
+                    if !is_worker_ticket_current(&inputs.expected) {
+                        return Err(RetranscodeRefusal::Other);
+                    }
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    std::thread::sleep(remaining.min(std::time::Duration::from_millis(25)));
                 }
                 if !is_worker_ticket_current(&inputs.expected) {
                     return Err(RetranscodeRefusal::Other);

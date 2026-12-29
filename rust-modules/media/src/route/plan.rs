@@ -1904,6 +1904,9 @@ pub struct Plan {
     pub uri_auto_blocked: bool,
     /// True when the captured EDID DTS probe reported Unsupported (blocking URI DTS on webOS 8+).
     pub uri_edid_dts_unsupported: bool,
+    /// True when URI video preflight (`video_direct_plays && vp9_bit_depth_allowed`) rejected the
+    /// video (even if Feed's relaxed Forced Direct Play `video_feed_supported` accepted it).
+    pub uri_video_blocked: bool,
     /// True when this resolve ran under Quality::Auto.
     pub cur_quality_auto: bool,
     /// The server this plan was resolved against — copied straight from [`ResolveEnv::sid`], so
@@ -2501,6 +2504,7 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
                 let source_decodable = video_direct_plays(vcodec, width, height,
                     dv_decision.presentation, &env.caps)
                     && super::uri_preflight::vp9_bit_depth_allowed(vcodec, video_bit_depth, env.caps.vp9_bit_depth);
+                plan.uri_video_blocked = !source_decodable;
                 // The track the URI source would play is the intended one, with no sibling stand-in, and
                 // only the set's own decoder reaches it ([`uri_original_audio_plays`]).
                 let audio_plays = source_audio.as_ref().is_some_and(|(position, codec, _)| {
@@ -2607,7 +2611,11 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
                         plan.playing.as_ref().and_then(|p| consulted_memory(p, env.subtitle_override, memory_sub))
                     };
                     let uri_sub_mode = landed_sub_mode(source_sub_decision.as_ref(), uri_consulted_memo, env);
-                    plan.sub_mode = uri_sub_mode;
+                    if uri_sub_mode == SubMode::ForcedOnly
+                        || (env.subtitle_override.is_some() && env.sub_mode == SubMode::Off)
+                    {
+                        plan.sub_mode = uri_sub_mode;
+                    }
                     let uri_forced_only = uri_sub_mode == SubMode::ForcedOnly && env.subtitle_override.is_none();
                     let uri_preserve_external = uri_forced_only
                         && plan.playing.as_ref().is_some_and(|p| external_on_part(&p.subs));
@@ -2640,13 +2648,15 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
                             Some(plx_data::metadata::sub_render_ordinal(&item.subs, i)).filter(|ord| *ord >= 0)
                         });
                     }
-                    plan.track_ctx = plan.playing.as_ref().map(|p| {
-                        let mut ctx = TrackContext::of_landing(p, &source_audio_lang, uri_consulted_memo);
-                        if env.subtitle_override.is_some() && env.sub_mode == SubMode::ForcedOnly {
-                            ctx.keep_forced_lang(&env.forced_lang);
-                        }
-                        ctx
-                    });
+                    if uri_sub_mode == SubMode::ForcedOnly {
+                        plan.track_ctx = plan.playing.as_ref().map(|p| {
+                            let mut ctx = TrackContext::of_landing(p, &source_audio_lang, uri_consulted_memo);
+                            if env.subtitle_override.is_some() && env.sub_mode == SubMode::ForcedOnly {
+                                ctx.keep_forced_lang(&env.forced_lang);
+                            }
+                            ctx
+                        });
+                    }
                     plan.src_measure = (ceiling_source_kbps, width, height);
                     plan.transport_kbps = source_kbps;
                     plan.uri_original = Some(known);

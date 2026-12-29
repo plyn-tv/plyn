@@ -205,6 +205,17 @@ struct FeedReconfigureRetire {
     resources_retired: bool,
 }
 
+/// Snapshot of the outgoing Feed session's offer policy and source selection so cancelling an
+/// in-flight Feed `ViewerReconfigure` before it lands leaves the surviving Feed playback able to
+/// seek, reload, and reconfigure cleanly.
+struct FeedReconfigureRollback {
+    backend_policy: Option<super::backend_policy::BackendPolicy>,
+    planned_feed_offer: Option<super::backend_policy::OfferId>,
+    planned_feed_purpose: CandidatePurpose,
+    admitted_feed_offer: Option<super::backend_policy::OfferId>,
+    source_selection: Option<SourceSelection>,
+}
+
 pub struct PlaybackSession {
     /// Main-thread observation for the exact physical attempt currently shown by this session.
     attempt_view: crate::player::attempt_view::AttemptView<RouteStartAttempt>,
@@ -263,10 +274,14 @@ pub struct PlaybackSession {
     uri_auto_blocked: bool,
     /// True when the captured EDID DTS probe reported Unsupported (blocking URI DTS on webOS 8+).
     uri_edid_dts_unsupported: bool,
+    /// True when URI video preflight rejected the video (`!video_direct_plays || !vp9_bit_depth_allowed`).
+    uri_video_blocked: bool,
     /// True when the session's live quality setting is Quality::Auto.
     cur_quality_auto: bool,
     /// Live Feed attempt awaiting retirement for an accepted `ViewerReconfigure`.
     feed_reconfigure_retire: Option<FeedReconfigureRetire>,
+    /// Pre-reconfigure Feed policy/selection snapshot restored if the resolve is cancelled.
+    feed_reconfigure_rollback: Option<Box<FeedReconfigureRollback>>,
     /// Snapshot of whether `OfferId::URI_ORIGINAL` was refused on `backend_policy` (carried across
     /// `publication()`, which strips `backend_policy`).
     uri_original_refused: bool,
@@ -1683,6 +1698,7 @@ impl PlaybackSession {
         { self.uri_recovery_pending = None; }
         if self.feed_reconfigure_retire.is_some_and(|r| r.attempt != attempt) {
             self.feed_reconfigure_retire = None;
+            self.feed_reconfigure_rollback = None;
         }
     }
 
@@ -1703,6 +1719,7 @@ impl PlaybackSession {
     /// been torn down.
     pub fn clear_feed_reconfigure_retire(&mut self) {
         self.feed_reconfigure_retire = None;
+        self.feed_reconfigure_rollback = None;
     }
 
     pub fn mark_uri_recovery_pending(&mut self, attempt: RouteStartAttempt) -> bool {
@@ -2265,8 +2282,10 @@ impl PlaybackSession {
         uri_link_blocked: false,
         uri_auto_blocked: false,
         uri_edid_dts_unsupported: false,
+        uri_video_blocked: false,
         cur_quality_auto: false,
         feed_reconfigure_retire: None,
+        feed_reconfigure_rollback: None,
         uri_original_refused: false,
         jail_load_blocked: false,
         native_start_refused: None,
@@ -2406,8 +2425,10 @@ impl PlaybackSession {
             uri_link_blocked,
             uri_auto_blocked,
             uri_edid_dts_unsupported,
+            uri_video_blocked,
             cur_quality_auto,
             feed_reconfigure_retire: _,
+            feed_reconfigure_rollback: _,
             uri_original_refused,
             jail_load_blocked,
             native_start_refused,
@@ -2533,8 +2554,10 @@ impl PlaybackSession {
             uri_link_blocked: *uri_link_blocked,
             uri_auto_blocked: *uri_auto_blocked,
             uri_edid_dts_unsupported: *uri_edid_dts_unsupported,
+            uri_video_blocked: *uri_video_blocked,
             cur_quality_auto: *cur_quality_auto,
             feed_reconfigure_retire: None,
+            feed_reconfigure_rollback: None,
             uri_original_refused: *uri_original_refused
                 || backend_policy.as_ref().is_some_and(|policy| {
                     policy
@@ -3904,6 +3927,15 @@ fn cancel_playback_request(ps: &mut PlaybackSession, _playable: bool) {
     // request_play publishes the incoming item's track/reset projection before its worker runs.
     // Restore the retained route while Resolving still blocks workers; Stable must be the last
     // publication, never a window in front of a hybrid Session.
+    if let Some(rollback) = ps.feed_reconfigure_rollback.take() {
+        if fallback == ResolveFallback::Stable {
+            ps.backend_policy = rollback.backend_policy;
+            ps.planned_feed_offer = rollback.planned_feed_offer;
+            ps.planned_feed_purpose = rollback.planned_feed_purpose;
+            ps.admitted_feed_offer = rollback.admitted_feed_offer;
+            ps.source_selection = rollback.source_selection;
+        }
+    }
     if let Some(applied) = restore {
         install_route_projection(ps, &applied);
     }
@@ -11681,6 +11713,7 @@ fn uri_engine_active_for_original(ps: &PlaybackSession) -> bool {
         && ps.cur_live.is_none()
         && ps.direct_play_mode != DirectPlayMode::Disabled
         && ps.cur_source_decodable
+        && !ps.uri_video_blocked
         && dv_ok
         && quality_allows_original
         && container_allows_original
@@ -14032,7 +14065,24 @@ pub fn request_viewer_reconfigure(ps: &mut PlaybackSession,
                 || *sid <= 0 || (on_uri && *sid == source.audio_sid)
                 || !meta.view().playing().is_some_and(|item|
                     item.audio.iter().any(|track| track.id == *sid)) { return false; }
-            let sub_sid = if on_uri { source.subtitle_sid } else { cur_sub_sid(ps) };
+            let sub_sid = if on_uri {
+                source.subtitle_sid
+            } else if ps.sub_mode == SubMode::ForcedOnly && !ps.cur_memory_note {
+                ps.track_ctx
+                    .as_ref()
+                    .map(|ctx| {
+                        super::track_memory::forced_only_shown(
+                            &ctx.subs,
+                            ps.container_names(),
+                            ctx.audio_lang_of(*sid),
+                            &ctx.forced_lang,
+                        )
+                        .id
+                    })
+                    .unwrap_or_else(|| cur_sub_sid(ps))
+            } else {
+                cur_sub_sid(ps)
+            };
             let sub_put = put_subtitle_for(ps, sub_sid);
             retry.selection = Some(HeldSelection {
                 part_id: source.part_id, audio_sid: *sid, sub_sid, sub_put });
@@ -14100,6 +14150,17 @@ pub fn request_viewer_reconfigure(ps: &mut PlaybackSession,
         == Some(crate::player::attempt_view::Backend::Feed))
         .then(|| ps.attempt_view().attempt())
         .flatten();
+    let rollback = outgoing_feed_attempt
+        .filter(|_| ps.feed_reconfigure_rollback.is_none())
+        .map(|_| {
+            Box::new(FeedReconfigureRollback {
+                backend_policy: ps.backend_policy.take(),
+                planned_feed_offer: ps.planned_feed_offer,
+                planned_feed_purpose: ps.planned_feed_purpose,
+                admitted_feed_offer: ps.admitted_feed_offer,
+                source_selection: ps.source_selection,
+            })
+        });
     let caps = ps.attempt_caps();
     let accepted = request_play_with_queue(ps, meta, caps, request, Some(retry), None, false,
         crate::player::report::AttemptOrigin::ViewerReconfigure, None, false,
@@ -14112,7 +14173,16 @@ pub fn request_viewer_reconfigure(ps: &mut PlaybackSession,
                     resources_retired: false,
                 });
             }
+            if ps.feed_reconfigure_rollback.is_none() {
+                ps.feed_reconfigure_rollback = rollback;
+            }
         }
+    } else if let Some(rollback) = rollback {
+        ps.backend_policy = rollback.backend_policy;
+        ps.planned_feed_offer = rollback.planned_feed_offer;
+        ps.planned_feed_purpose = rollback.planned_feed_purpose;
+        ps.admitted_feed_offer = rollback.admitted_feed_offer;
+        ps.source_selection = rollback.source_selection;
     }
     accepted
 }
@@ -15393,8 +15463,10 @@ fn apply_plan(ps: &mut PlaybackSession, meta: &mut plx_data::stores::metadata::M
             uri_link_blocked: plan.uri_link_blocked,
             uri_auto_blocked: plan.uri_auto_blocked,
             uri_edid_dts_unsupported: plan.uri_edid_dts_unsupported,
+            uri_video_blocked: plan.uri_video_blocked,
             cur_quality_auto: plan.cur_quality_auto,
             feed_reconfigure_retire,
+            feed_reconfigure_rollback: None,
             uri_original_refused: false,
             jail_load_blocked: false,
             native_start_refused: None,

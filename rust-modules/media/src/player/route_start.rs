@@ -149,6 +149,20 @@ pub fn start_bufferfeed_tracked(ps: &mut crate::route::PlaybackSession, pa: &mut
                 log("start_bufferfeed: already running (no-op)");
                 return BufferfeedStartOutcome::AlreadyRunning;
             }
+            crate::route::LiveEngineStartRelation::Conflict(ticket)
+                if ps.attempt_origin() == super::attempt_metrics::Origin::ViewerReconfigure =>
+            {
+                log("start_bufferfeed: retiring active Feed attempt for viewer reconfigure");
+                teardown(ps, pa, Teardown::Reload, plx_playback_contract::StopReason::Replace);
+                if pa.active_feed_attempt().is_some() {
+                    let _ = crate::route::abort_route_start(
+                        ticket,
+                        crate::route::RouteStartResult::StartFailed,
+                    );
+                    return BufferfeedStartOutcome::Failed;
+                }
+                return start_bufferfeed_for(ps, pa, ticket);
+            }
             crate::route::LiveEngineStartRelation::Conflict(ticket) => {
                 log("start_bufferfeed: live Engine belongs to another Load attempt");
                 let _ = crate::route::abort_route_start(
@@ -887,6 +901,30 @@ pub fn stop_for_replacement(ps: &mut crate::route::PlaybackSession, pa: &mut sup
     }
     teardown(ps, pa, Teardown::Stop(StopKind::Replacement), plx_playback_contract::StopReason::Stop);
     true
+}
+
+/// Retire an active Feed attempt when an explicit viewer reconfiguration (`Origin::ViewerReconfigure`)
+/// has landed a replacement route. Calling this before `begin_resume` keeps `ResetScope::Reload`
+/// from clearing `ArmOpen` or a transcode rebase when the replacement also runs on Feed.
+pub fn retire_feed_for_reconfigure(
+    ps: &mut crate::route::PlaybackSession,
+    pa: &mut super::adapter::PlayerAdapter,
+) -> bool {
+    if ps.attempt_origin() != super::attempt_metrics::Origin::ViewerReconfigure {
+        return false;
+    }
+    let Some(existing) = pa.active_feed_attempt() else {
+        return false;
+    };
+    if !matches!(
+        crate::route::classify_live_engine_start(existing),
+        crate::route::LiveEngineStartRelation::Conflict(_)
+    ) {
+        return false;
+    }
+    log("start_bufferfeed: retiring active Feed attempt for viewer reconfigure");
+    teardown(ps, pa, Teardown::Reload, plx_playback_contract::StopReason::Replace);
+    pa.active_feed_attempt().is_none()
 }
 
 /// The per-frame door of a server stop, for whichever backend plays: when the server has ended

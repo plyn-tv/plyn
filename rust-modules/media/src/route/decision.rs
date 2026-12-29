@@ -120,6 +120,7 @@ struct RetryContext {
     selection: Option<HeldSelection>,
     sub_offset_ms: i64,
     direct_play_mode: DirectPlayMode,
+    uri_engine: plx_plex::plex::session::UriEngine,
     /// Issue #266: resolve this retry WITHOUT the audio enhancement. Set only by a start-failure
     /// rescue ([`retry_current_play`]) of a playback that was enhanced: an enhanced `start.mkv`
     /// that failed to open is the one failure a plain retry would repeat verbatim.
@@ -127,6 +128,37 @@ struct RetryContext {
     /// The subtitle MODE the session held ([`PlaybackSession::sub_mode`]), so a retry of Forced only
     /// is still Forced only: `selection` carries stream ids, which cannot say so.
     sub_mode: SubMode,
+}
+
+/// Pure, publication-safe summary of the installed [`super::uri_preflight::ResolvePort`] capabilities
+/// needed by screen-side menu marks (`audio_converted_by_server_ext`) and Feed-to-URI re-entry
+/// predicates without exposing the IO port itself across [`PlaybackSession::publication`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct UriOfferCaps {
+    original_ready: bool,
+    subtitle_off: bool,
+    carries_client_subtitle: bool,
+}
+
+impl UriOfferCaps {
+    const NONE: Self = Self {
+        original_ready: false,
+        subtitle_off: false,
+        carries_client_subtitle: false,
+    };
+
+    fn of_port(port: Option<&super::uri_preflight::ResolvePort>) -> Self {
+        let Some(port) = port else { return Self::NONE; };
+        let ev = port.evidence().opted_in();
+        Self {
+            original_ready: ev.display.is_ready()
+                && ev.callable.progressive_uri && ev.certified.progressive_uri
+                && ev.callable.pause && ev.certified.pause
+                && ev.callable.seek && ev.certified.seek,
+            subtitle_off: ev.callable.subtitle_off && ev.certified.subtitle_off,
+            carries_client_subtitle: port.carries_client_subtitle(),
+        }
+    }
 }
 
 /// Everything the main thread needs to resolve and render the playback in progress, in one struct.
@@ -210,6 +242,15 @@ pub struct PlaybackSession {
     reconfigure_pause_goal: Option<bool>,
     /// Frozen for one logical playback, including its retries and track changes.
     direct_play_mode: DirectPlayMode,
+    /// Frozen for one logical playback alongside `direct_play_mode`: whether Experimental (URI)
+    /// playback was enabled when this playback was requested.
+    uri_engine: plx_plex::plex::session::UriEngine,
+    /// Frozen for one logical playback alongside `uri_engine`: the Dolby Vision setting in force.
+    dolby_vision_mode: plx_plex::plex::session::DolbyVisionMode,
+    /// True when the resolved server link is a Plex Relay (never carries a URI original).
+    uri_link_blocked: bool,
+    /// True when the resolved server link is non-Local on an adaptive-capable host (Quality::Auto refuses URI original).
+    uri_auto_blocked: bool,
     /// This playback was refused by the cached device sandbox preflight. No Engine exists.
     /// Cleared with the playback verdict on exit/reset, never a process-global error latch.
     pub jail_load_blocked: bool,
@@ -476,6 +517,8 @@ pub struct PlaybackSession {
     feed_rate: plx_playback_contract::packet_sink::RateSupport,
     /// Captured IO composition for source qualification; it owns no route or native session.
     uri_preflight_port: Option<super::uri_preflight::ResolvePort>,
+    /// Snapshot-safe capability summary of `uri_preflight_port` (derived once on install).
+    uri_offer_caps: UriOfferCaps,
     /// current subtitle selection (0 = none) — the picked Plex stream id, regardless of how it
     /// renders: burned into any TRANSCODE (our client profile advertises no soft-sub support, so
     /// Plex's decision is burn), or client-rendered from the demuxer on direct play
@@ -1779,6 +1822,7 @@ impl PlaybackSession {
         port: impl Into<Option<super::uri_preflight::ResolvePort>>,
     ) {
         self.uri_preflight_port = port.into();
+        self.uri_offer_caps = UriOfferCaps::of_port(self.uri_preflight_port.as_ref());
     }
 
     /// Install the typed effect that measures a Part's throughput ([`super::link_probe`]). The
@@ -2173,7 +2217,12 @@ impl PlaybackSession {
             max_permille: 2000,
         },
         uri_preflight_port: None,
+        uri_offer_caps: UriOfferCaps::NONE,
         direct_play_mode: DirectPlayMode::Auto,
+        uri_engine: plx_plex::plex::session::UriEngine::Off,
+        dolby_vision_mode: plx_plex::plex::session::DolbyVisionMode::Auto,
+        uri_link_blocked: false,
+        uri_auto_blocked: false,
         jail_load_blocked: false,
         native_start_refused: None,
         engine_failure: None,
@@ -2305,7 +2354,12 @@ impl PlaybackSession {
             backends,
             feed_rate,
             uri_preflight_port: _,
+            uri_offer_caps,
             direct_play_mode,
+            uri_engine,
+            dolby_vision_mode,
+            uri_link_blocked,
+            uri_auto_blocked,
             jail_load_blocked,
             native_start_refused,
             engine_failure,
@@ -2422,8 +2476,13 @@ impl PlaybackSession {
             backends: *backends,
             feed_rate: *feed_rate,
             uri_preflight_port: None,
+            uri_offer_caps: *uri_offer_caps,
             side_link_port: None,
             direct_play_mode: *direct_play_mode,
+            uri_engine: *uri_engine,
+            dolby_vision_mode: *dolby_vision_mode,
+            uri_link_blocked: *uri_link_blocked,
+            uri_auto_blocked: *uri_auto_blocked,
             jail_load_blocked: *jail_load_blocked,
             native_start_refused: *native_start_refused,
             engine_failure: *engine_failure,
@@ -10205,6 +10264,31 @@ pub fn set_direct_play_mode_for_test(ps: &mut PlaybackSession, mode: DirectPlayM
     ps.direct_play_mode = mode;
 }
 
+/// Make `ps` a play requested under `engine`, so [`audio_converted_by_server`] and Feed-to-URI
+/// re-entry predicates read that engine setting (tests).
+#[cfg(any(test, feature = "test-support"))]
+pub fn set_uri_engine_for_test(
+    ps: &mut PlaybackSession,
+    engine: plx_plex::plex::session::UriEngine,
+) {
+    ps.uri_engine = engine;
+}
+
+/// Mark `ps`'s URI offer display/control readiness for crates (like `plx_appkit`) that cannot name
+/// `plx_playback_contract` to build a `ResolvePort` (tests).
+#[cfg(any(test, feature = "test-support"))]
+pub fn set_uri_offer_ready_for_test(ps: &mut PlaybackSession, ready: bool) {
+    ps.uri_offer_caps = if ready {
+        UriOfferCaps {
+            original_ready: true,
+            subtitle_off: true,
+            carries_client_subtitle: true,
+        }
+    } else {
+        UriOfferCaps::NONE
+    };
+}
+
 /// Carry `audio` as the playing track, so [`stream_pcm`] reads its facts (rate, depth, channels).
 #[cfg(any(test, feature = "test-support"))]
 pub fn set_carried_audio_for_test(ps: &mut PlaybackSession, audio: CarriedAudio) {
@@ -11501,15 +11585,146 @@ pub fn audio_track_direct_plays_ext(
     )
 }
 
+/// Whether this session's Experimental (URI) configuration and current playback constraints
+/// admit an original on the TV's own URI player (independent of the target audio/subtitle pick).
+fn uri_engine_active_for_original(ps: &PlaybackSession) -> bool {
+    let quality_allows_original = cur_ceiling(ps).is_none_or(|c| {
+        let (kbps, w, h) = ps.cur_src;
+        c.admits(kbps, w, h)
+    });
+    let container_allows_original = ps.cur_part.is_empty() || part_is_streamable(&ps.cur_part);
+    let caps = ps.attempt_caps();
+    let dv_ok = ps.src_dv_decision.presentation.refusal().is_none()
+        && !(ps.src_dovi.present
+            && ps.dolby_vision_mode == plx_plex::plex::session::DolbyVisionMode::Off)
+        && !(ps.src_dv_decision.presentation.declared().is_some()
+            && !super::uri_preflight::pipeline_carries_dolby_vision(
+                ps.src_dovi,
+                super::plan::part_file_name(&ps.cur_part).ends_with(".mkv"),
+                caps.dv_matroska,
+                caps.player_may_carry_dv_p7(),
+            ));
+    ps.uri_engine == plx_plex::plex::session::UriEngine::On
+        && ps.uri_offer_caps.original_ready
+        && !ps.uri_link_blocked
+        && !(ps.uri_auto_blocked && uses_hls_transport(ps))
+        && !ps.preview
+        && ps.cur_live.is_none()
+        && ps.direct_play_mode != DirectPlayMode::Disabled
+        && ps.cur_source_decodable
+        && dv_ok
+        && quality_allows_original
+        && container_allows_original
+        && ps.requested_rate_permille == plx_playback_contract::RATE_NORMAL
+        && !displayed_audio_enhancements(ps).any()
+}
+
+/// Whether the subtitle currently active on `ps` can be carried by the URI engine.
+fn uri_carries_current_subtitle(ps: &PlaybackSession) -> bool {
+    if ps.attempt_view().backend() == Some(crate::player::attempt_view::Backend::Uri) {
+        return true;
+    }
+    if ps.cur_sub_sid <= 0 {
+        return true;
+    }
+    sidecar_drawn_by_client(ps)
+        && ps.uri_offer_caps.carries_client_subtitle
+        && ps.uri_offer_caps.subtitle_off
+}
+
+/// Whether a target subtitle pick (`stream_id`, optional external `(key, codec)`) can be carried
+/// by the URI engine (Off or a client-drawable external text sidecar).
+fn uri_carries_target_subtitle(
+    ps: &PlaybackSession,
+    stream_id: i64,
+    sidecar_file: Option<(&str, &str)>,
+) -> bool {
+    if stream_id == 0 && sidecar_file.is_none() {
+        return ps.uri_offer_caps.subtitle_off;
+    }
+    if stream_id > 0 {
+        return sidecar_file.is_some_and(|(key, codec)| {
+            !key.is_empty()
+                && ps.uri_offer_caps.carries_client_subtitle
+                && ps.uri_offer_caps.subtitle_off
+                && super::uri_preflight::SIDECAR_TEXT_CODECS
+                    .contains(&codec.to_ascii_lowercase().as_str())
+        });
+    }
+    false
+}
+
+/// Whether this session's Experimental (URI) engine can direct-play an audio track that Feed
+/// cannot (`Caps::player_decodes_truehd`) under the current playback constraints and subtitle
+/// selection.
+pub fn uri_audio_direct_plays(ps: &PlaybackSession, codec: &str, channels: i64) -> bool {
+    uri_engine_active_for_original(ps)
+        && uri_carries_current_subtitle(ps)
+        && ps.attempt_caps().player_decodes_truehd(codec, channels)
+}
+
+/// Whether picking `audio` while playing on Feed should re-resolve through `ViewerReconfigure`
+/// to re-enter the Experimental (URI) engine rather than staying on Feed (where Feed would
+/// either refuse TrueHD under Forced Direct Play or ask the server to transcode it under Auto).
+pub fn feed_audio_pick_reenters_uri(ps: &PlaybackSession, audio: &CarriedAudio) -> bool {
+    ps.attempt_view().backend() == Some(crate::player::attempt_view::Backend::Feed)
+        && uri_audio_direct_plays(ps, &audio.codec, audio.channels)
+        && !audio_track_direct_plays_ext(
+            ps,
+            &audio.codec,
+            audio.channels,
+            audio.sample_rate,
+            audio.dts_extension,
+        )
+}
+
+/// Whether changing subtitles while playing on Feed clears a subtitle blocker (an embedded or
+/// picture subtitle that forced Feed) in favour of a URI-carried subtitle choice (Off or a
+/// client-drawable external text sidecar), so playback should re-resolve to re-enter URI.
+pub fn feed_subtitle_pick_reenters_uri(
+    ps: &PlaybackSession,
+    stream_id: i64,
+    sidecar_file: Option<(&str, &str)>,
+) -> bool {
+    ps.attempt_view().backend() == Some(crate::player::attempt_view::Backend::Feed)
+        && uri_engine_active_for_original(ps)
+        && !uri_carries_current_subtitle(ps)
+        && uri_carries_target_subtitle(ps, stream_id, sidecar_file)
+}
+
+/// Whether a simultaneous `(audio, subtitle)` pick while playing on Feed should re-resolve to
+/// re-enter URI in one atomic `ViewerReconfigure::SourceTracks`.
+pub fn feed_pair_pick_reenters_uri(
+    ps: &PlaybackSession,
+    audio: &CarriedAudio,
+    stream_id: i64,
+    sidecar_file: Option<(&str, &str)>,
+) -> bool {
+    ps.attempt_view().backend() == Some(crate::player::attempt_view::Backend::Feed)
+        && uri_engine_active_for_original(ps)
+        && uri_carries_target_subtitle(ps, stream_id, sidecar_file)
+        && ((ps.attempt_caps().player_decodes_truehd(&audio.codec, audio.channels)
+            && !audio_track_direct_plays_ext(
+                ps,
+                &audio.codec,
+                audio.channels,
+                audio.sample_rate,
+                audio.dts_extension,
+            ))
+            || !uri_carries_current_subtitle(ps))
+}
+
 /// **Would the server convert this track's audio if it played?** The track menu's "converted by
 /// your server" mark: a track the TV cannot decode or load (`audio_direct_plays_with`: codec,
 /// channel and sample-rate limits, the same capability answer the planner and the profile use)
-/// plays through the server's remux or re-encode with its audio converted. Not under Forced Direct
-/// Play, where an unplayable track is refused instead of converted, so nothing is converted there.
-/// Reads the ATTEMPT (`ps`): the mode and the capability value this playback was requested with,
-/// the ones `commit_audio_selection` uses, so a combination the install has learned the pipeline
-/// refuses reads as converted, as the attempt converts it. A setting changed mid-playback moves the
-/// mark at the next request, not before.
+/// plays through the server's remux or re-encode with its audio converted, unless the session's
+/// Experimental (URI) engine can direct-play it directly (`uri_audio_direct_plays`, e.g. TrueHD
+/// on a set with a patched `TRUEHD` table row and no incompatible subtitle active). Not under
+/// Forced Direct Play, where an unplayable track is refused instead of converted, so nothing is
+/// converted there. Reads the ATTEMPT (`ps`): the mode and the capability value this playback was
+/// requested with, the ones `commit_audio_selection` uses, so a combination the install has
+/// learned the pipeline refuses reads as converted, as the attempt converts it. A setting changed
+/// mid-playback moves the mark at the next request, not before.
 pub fn audio_converted_by_server(ps: &PlaybackSession, codec: &str, channels: i64, sample_rate: i64) -> bool {
     audio_converted_by_server_ext(ps, codec, channels, sample_rate, false)
 }
@@ -11523,6 +11738,7 @@ pub fn audio_converted_by_server_ext(
 ) -> bool {
     ps.direct_play_mode != DirectPlayMode::Forced
         && !audio_track_direct_plays_ext(ps, codec, channels, sample_rate, dts_extension)
+        && !uri_audio_direct_plays(ps, codec, channels)
 }
 
 /// **Does the app decode this track itself, to stereo?** The track menu's "played in stereo" mark: a
@@ -13615,11 +13831,15 @@ fn request_play_inner(
 pub enum ViewerReconfigure {
     Speed(i32),
     Audio(plx_plex::plex::AudioEnhancements),
-    /// The viewer selected a source stream that this URI output cannot switch to natively.
+    /// The viewer selected a source audio stream that needs a new physical executor: either a
+    /// stream the active URI output cannot switch to natively, or a URI-decodable track picked
+    /// while playing on Feed to re-enter Experimental (URI) playback.
     SourceAudio(i64),
-    /// Off and Forced only are source intent, not a fabricated URI native index.
+    /// Off and Forced only are source intent, not a fabricated URI native index. Also used on
+    /// Feed when clearing an embedded/picture subtitle blocker re-enters Experimental (URI) playback.
     SourceSubtitle { sid: i64, mode: SubMode, forced_lang: Option<String> },
-    /// Two independently queued native choices were refused in one poll. Resolve the pair once
+    /// Resolve an audio+subtitle pair once — whether two queued native URI choices were refused
+    /// in one poll, or a simultaneous paired pick from URI or Feed needs an atomic re-resolve —
     /// rather than letting the first replacement erase the viewer's other selected source track.
     SourceTracks { audio_sid: i64, subtitle_sid: i64 },
 }
@@ -13676,8 +13896,11 @@ pub fn request_viewer_reconfigure(ps: &mut PlaybackSession,
         }
         ViewerReconfigure::SourceAudio(sid) => {
             let Some(source) = ps.source_selection else { return false };
-            if ps.attempt_view().backend() != Some(crate::player::attempt_view::Backend::Uri)
-                || *sid <= 0 || *sid == source.audio_sid
+            let on_uri = ps.attempt_view().backend() == Some(crate::player::attempt_view::Backend::Uri);
+            let feed_reentry = ps.attempt_view().backend() == Some(crate::player::attempt_view::Backend::Feed)
+                && uri_engine_active_for_original(ps);
+            if !(on_uri || feed_reentry)
+                || *sid <= 0 || (on_uri && *sid == source.audio_sid)
                 || !meta.view().playing().is_some_and(|item|
                     item.audio.iter().any(|track| track.id == *sid)) { return false; }
             let sub_put = put_subtitle_for(ps, source.subtitle_sid);
@@ -13686,8 +13909,12 @@ pub fn request_viewer_reconfigure(ps: &mut PlaybackSession,
         }
         ViewerReconfigure::SourceSubtitle { sid, mode, forced_lang } => {
             let Some(source) = ps.source_selection else { return false };
-            if ps.attempt_view().backend() != Some(crate::player::attempt_view::Backend::Uri)
-                || *sid < 0 || (*sid == source.subtitle_sid && *mode == ps.sub_mode) {
+            let on_uri = ps.attempt_view().backend() == Some(crate::player::attempt_view::Backend::Uri);
+            let feed_reentry = ps.attempt_view().backend() == Some(crate::player::attempt_view::Backend::Feed)
+                && uri_engine_active_for_original(ps);
+            if !(on_uri || feed_reentry)
+                || *sid < 0
+                || (on_uri && *sid == source.subtitle_sid && *mode == ps.sub_mode) {
                 return false;
             }
             if *sid > 0 && !meta.view().playing().is_some_and(|item|
@@ -13706,9 +13933,13 @@ pub fn request_viewer_reconfigure(ps: &mut PlaybackSession,
         ViewerReconfigure::SourceTracks { audio_sid, subtitle_sid } => {
             let Some(source) = ps.source_selection else { return false };
             let target_sub_mode = if *subtitle_sid == 0 { SubMode::Off } else { SubMode::Track };
-            if ps.attempt_view().backend() != Some(crate::player::attempt_view::Backend::Uri)
+            let on_uri = ps.attempt_view().backend() == Some(crate::player::attempt_view::Backend::Uri);
+            let feed_reentry = ps.attempt_view().backend() == Some(crate::player::attempt_view::Backend::Feed)
+                && uri_engine_active_for_original(ps);
+            if !(on_uri || feed_reentry)
                 || *audio_sid <= 0 || *subtitle_sid < 0
-                || (*audio_sid == source.audio_sid
+                || (on_uri
+                    && *audio_sid == source.audio_sid
                     && *subtitle_sid == source.subtitle_sid
                     && target_sub_mode == ps.sub_mode)
                 || !meta.view().playing().is_some_and(|item|
@@ -14019,11 +14250,11 @@ fn request_play_with_queue(
         // spinner forever.
         let mut plan = std::panic::catch_unwind(|| {
             if !live_ready || !is_current_resolve_gen(gen) {
-                return Plan { direct_play_mode: env.direct_play_mode, ..Default::default() };
+                return Plan { direct_play_mode: env.direct_play_mode, uri_engine: env.uri_engine, ..Default::default() };
             }
             build_stream(off, &rk, &part, &vc, &ac, &env)
         })
-            .unwrap_or_else(|_| Plan { direct_play_mode: env.direct_play_mode, ..Default::default() });
+            .unwrap_or_else(|_| Plan { direct_play_mode: env.direct_play_mode, uri_engine: env.uri_engine, ..Default::default() });
         if env.live.is_none()
             && !is_preview
             && is_current_resolve_gen(gen)
@@ -14037,11 +14268,11 @@ fn request_play_with_queue(
             drain_scrobble();
             plan = std::panic::catch_unwind(|| {
                 if !is_current_resolve_gen(gen) {
-                    return Plan { direct_play_mode: env.direct_play_mode, ..Default::default() };
+                    return Plan { direct_play_mode: env.direct_play_mode, uri_engine: env.uri_engine, ..Default::default() };
                 }
                 build_stream(off, &rk, &part, &vc, &ac, &env)
             })
-                .unwrap_or_else(|_| Plan { direct_play_mode: env.direct_play_mode, ..Default::default() });
+                .unwrap_or_else(|_| Plan { direct_play_mode: env.direct_play_mode, uri_engine: env.uri_engine, ..Default::default() });
         }
         finalize_resolve_receiver_watch(
             gen,
@@ -14216,6 +14447,7 @@ fn current_retry_context(ps: &PlaybackSession, resume_ns: i64) -> RetryContext {
         selection: held_pick(ps).or_else(|| standing_selection(ps)),
         sub_offset_ms: crate::player::subtitle_offset_ms(),
         direct_play_mode: ps.direct_play_mode,
+        uri_engine: ps.uri_engine,
         suppress_enhancement: false,
         sub_mode: ps.sub_mode,
     }
@@ -14378,6 +14610,7 @@ fn rescue_retry_context(ps: &PlaybackSession, resume_ns: i64) -> RetryContext {
 fn apply_retry(env: &mut ResolveEnv, retry: RetryContext) {
     apply_retry_enhancement(env, retry);
     env.direct_play_mode = retry.direct_play_mode;
+    env.uri_engine = retry.uri_engine;
     // `request_play` resets the live selection because that is correct for a new item.  A
     // retry is the SAME item: override the fresh defaults with the selection captured before
     // that reset so a rescue does not silently turn subtitles/audio back to server default.
@@ -14960,8 +15193,13 @@ fn apply_plan(ps: &mut PlaybackSession, meta: &mut plx_data::stores::metadata::M
             backends: s.backends,
             feed_rate: s.feed_rate,
             uri_preflight_port: s.uri_preflight_port.clone(),
+            uri_offer_caps: s.uri_offer_caps,
             side_link_port: s.side_link_port.clone(),
             direct_play_mode: plan.direct_play_mode,
+            uri_engine: plan.uri_engine,
+            dolby_vision_mode: plan.dolby_vision_mode,
+            uri_link_blocked: plan.uri_link_blocked,
+            uri_auto_blocked: plan.uri_auto_blocked,
             jail_load_blocked: false,
             native_start_refused: None,
             engine_failure: None,

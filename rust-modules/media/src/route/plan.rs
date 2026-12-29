@@ -1894,6 +1894,14 @@ pub(super) fn resolve_src_kbps(
 #[derive(Default)]
 pub struct Plan {
     pub direct_play_mode: DirectPlayMode,
+    /// Snapshot of `ResolveEnv::uri_engine` frozen for this attempt alongside `direct_play_mode`.
+    pub uri_engine: plx_plex::plex::session::UriEngine,
+    /// Snapshot of `ResolveEnv::dolby_vision_mode` frozen for this attempt alongside `uri_engine`.
+    pub dolby_vision_mode: plx_plex::plex::session::DolbyVisionMode,
+    /// True when the resolved server link is a Plex Relay (which never carries a URI original).
+    pub uri_link_blocked: bool,
+    /// True when the resolved server link is non-Local on an adaptive-capable host (where Quality::Auto refuses URI original).
+    pub uri_auto_blocked: bool,
     /// The server this plan was resolved against — copied straight from [`ResolveEnv::sid`], so
     /// what `apply_plan` installs as `cur_sid` is the id the request captured and not a re-read of
     /// whatever became current while the worker ran. `UNSET` only on the default `Plan` a panicking
@@ -2165,12 +2173,23 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
         // PMS calls through it, and a server that is gone ends either one the same way.
         let client = plx_plex::plex::client_for(env.sid);
         let plan_token_hold = client.map(|c| c.hold_token_for_teardown());
+        let link = client.and_then(|c| c.link());
+        let adaptive_capable = env.backends.feed
+            || env.uri_preflight_port.as_ref().is_some_and(|port| {
+                port.evidence().callable.hls_uri && port.evidence().certified.hls_uri
+            });
         // The caller's Part and codecs are the default candidate. Replace all of them together
         // for a picked version, including the Part used for track selection requests.
         let base_plan = || Plan {
             sid: env.sid,
             video_remux_only: env.video_remux_only,
             direct_play_mode: env.direct_play_mode,
+            uri_engine: env.uri_engine,
+            dolby_vision_mode: env.dolby_vision_mode,
+            uri_link_blocked: link == Some(plx_plex::plex::probe::Location::Relay),
+            uri_auto_blocked: client.is_some()
+                && link != Some(plx_plex::plex::probe::Location::Local)
+                && adaptive_capable,
             part_id: part_id_of(part),
             part: part.to_owned(),
             src_vcodec: vcodec.to_string(),
@@ -5611,7 +5630,7 @@ pub(super) fn part_is_streamable(part_key: &str) -> bool {
 }
 
 /// The file name a Part key ends in, without its query.
-fn part_file_name(part_key: &str) -> &str {
+pub(super) fn part_file_name(part_key: &str) -> &str {
     let name = part_key.rsplit('/').next().unwrap_or(part_key);
     name.split('?').next().unwrap_or(name)
 }

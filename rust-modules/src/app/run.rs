@@ -4498,6 +4498,13 @@ pub(crate) unsafe fn update(app: &mut App, fr: &mut Frame) {
                         super::playback::retire_outgoing_ephemerals(prior, None);
                         return;
                     }
+                    // If a ViewerReconfigure from Feed fell back to a new Feed route, retire the
+                    // outgoing Feed attempt before `begin_resume` so `ResetScope::Reload` does not
+                    // clear the resume offset `ArmOpen` / transcode rebase just armed.
+                    let _ = plx_media::player::retire_feed_for_reconfigure(
+                        &mut app.player.session,
+                        &mut app.adapters.player,
+                    );
                     // A transcode with a saved position rebuilds at that offset on a worker (`begin_resume`):
                     // the play stays pending, the spinner stays up, and the drain at the top of this landing
                     // starts the Load when the flight lands.

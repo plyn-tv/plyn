@@ -541,18 +541,27 @@ const _: () = assert!(sentinel_alpha_is_one());
 /// washing out the 1px [`theme::CARD_SHEEN`] rim or corner marks.
 pub const SKELETON_BLUR_LUMA: f32 = theme::underlay::PANEL_LUMA_MAX;
 
+/// **Peak-channel ceiling for an UltraBlur-tinted card skeleton.** Rec.709 luminance gives pure
+/// blue only `0.0722` weight and pure red `0.2126`, so saturated primary-blue or primary-red
+/// posters pass [`SKELETON_BLUR_LUMA`] completely uncapped and read as electric neon blocks beside
+/// muted neighbours. Capping `max(r, g, b)` via the same scalar multiply keeps hue intact while
+/// bringing loud primaries into the same cinema-dark range as the rest of the grid.
+pub const SKELETON_BLUR_PEAK: f32 = 0.55;
+
 /// **How strongly a card skeleton leans from [`theme::SKELETON_TOP`]/[`theme::SKELETON_BOT`]
 /// toward an item's server-computed `UltraBlurColors`.** Stronger than the full-screen page wash
 /// (`AmbientWash::GROUND_W` = 0.26) because a poster slot carries no fine-print body text and needs
-/// per-title colour differentiation while fast-scrolling, yet well under 1.0 so the grid stays
-/// dark-coherent, retains top-to-bottom depth on flat artwork, and dissolves cleanly into the art.
-pub const SKELETON_BLUR_W: f32 = 0.45;
+/// per-title colour differentiation while fast-scrolling, yet restrained enough (tuned on-device)
+/// that fast-scrolling grids stay calm and cohesive rather than flashing bright colour blocks.
+pub const SKELETON_BLUR_W: f32 = 0.35;
 
 #[cfg(not(feature = "placeholder-sentinel"))]
 fn cap_skeleton_edge(c: [f32; 3]) -> [f32; 4] {
     let y = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
-    let scale = if y > SKELETON_BLUR_LUMA { SKELETON_BLUR_LUMA / y } else { 1.0 };
-    theme::dim([c[0], c[1], c[2], 1.0], scale)
+    let peak = c[0].max(c[1]).max(c[2]);
+    let scale_y = if y > SKELETON_BLUR_LUMA { SKELETON_BLUR_LUMA / y } else { 1.0 };
+    let scale_p = if peak > SKELETON_BLUR_PEAK { SKELETON_BLUR_PEAK / peak } else { 1.0 };
+    theme::dim([c[0], c[1], c[2], 1.0], scale_y.min(scale_p))
 }
 
 /// **The `(top, bot)` gradient stops a card skeleton paints with.** When `blur` holds a valid
@@ -947,16 +956,16 @@ mod tests {
     #[test]
     fn skeleton_colors_use_clockwise_ring_order_for_top_and_bottom_edges() {
         // Clockwise ring order: [TL, TR, BR, BL].
-        // Warm red across the top edge, cool blue across the bottom edge.
+        // Warm red across the top edge, cool blue across the bottom edge (both under luma & peak caps).
         let blur = [
-            [0.80, 0.10, 0.10], // TL
-            [0.60, 0.10, 0.10], // TR -> top avg = [0.70, 0.10, 0.10] (luma 0.228 < 0.42)
-            [0.10, 0.20, 0.90], // BR
-            [0.10, 0.20, 0.70], // BL -> bot avg = [0.10, 0.20, 0.80] (luma 0.222 < 0.42)
+            [0.50, 0.10, 0.10], // TL
+            [0.40, 0.10, 0.10], // TR -> top avg = [0.45, 0.10, 0.10] (luma 0.174, peak 0.45)
+            [0.10, 0.15, 0.50], // BR
+            [0.10, 0.15, 0.40], // BL -> bot avg = [0.10, 0.15, 0.45] (luma 0.161, peak 0.45)
         ];
         let (top, bot) = skeleton_colors(Some(blur));
-        let want_top = theme::mix(theme::SKELETON_TOP, [0.70, 0.10, 0.10, 1.0], SKELETON_BLUR_W);
-        let want_bot = theme::mix(theme::SKELETON_BOT, [0.10, 0.20, 0.80, 1.0], SKELETON_BLUR_W);
+        let want_top = theme::mix(theme::SKELETON_TOP, [0.45, 0.10, 0.10, 1.0], SKELETON_BLUR_W);
+        let want_bot = theme::mix(theme::SKELETON_BOT, [0.10, 0.15, 0.45, 1.0], SKELETON_BLUR_W);
         for ch in 0..4 {
             assert!((top[ch] - want_top[ch]).abs() < 1e-5, "top[{ch}]: {} vs {}", top[ch], want_top[ch]);
             assert!((bot[ch] - want_bot[ch]).abs() < 1e-5, "bot[{ch}]: {} vs {}", bot[ch], want_bot[ch]);
@@ -978,8 +987,8 @@ mod tests {
         assert!(y_top > y_bot, "even flat artwork keeps subtle vertical depth: {y_top:.3} vs {y_bot:.3}");
         assert_eq!((top_w[3], bot_w[3]), (1.0, 1.0));
 
-        // Saturated bright yellow-orange edge [0.9, 0.7, 0.2] has luma 0.706 > 0.42: scalar cap
-        // preserves exact channel ratios rather than desaturating via per-channel clamp.
+        // Saturated bright yellow-orange edge [0.9, 0.7, 0.2] has luma 0.706 > 0.42: luma cap
+        // binds tighter than peak cap (0.42/0.706 < 0.55/0.9) and preserves exact channel ratios.
         let bright = [0.9_f32, 0.7, 0.2];
         let capped = cap_skeleton_edge(bright);
         let capped_y = 0.2126 * capped[0] + 0.7152 * capped[1] + 0.0722 * capped[2];
@@ -988,6 +997,17 @@ mod tests {
         for ch in 0..3 {
             assert!((capped[ch] / bright[ch] - k).abs() < 1e-5, "channel {ch} ratio drifted");
         }
+
+        // Saturated electric blue [0.05, 0.20, 1.0] passes Rec.709 luma (0.226 < 0.42) untouched,
+        // so SKELETON_BLUR_PEAK binds via scalar multiply, preserving hue without neon glare.
+        let blue = [0.05_f32, 0.20, 1.0];
+        let capped_b = cap_skeleton_edge(blue);
+        assert!((capped_b[2] - SKELETON_BLUR_PEAK).abs() < 1e-5, "blue peak {} != {SKELETON_BLUR_PEAK}", capped_b[2]);
+        let kb = capped_b[2] / blue[2];
+        for ch in 0..3 {
+            assert!((capped_b[ch] / blue[ch] - kb).abs() < 1e-5, "blue channel {ch} ratio drifted");
+        }
+
         // Out-of-range finite channels clamp cleanly into 0..=1.
         let (top_clamped, bot_clamped) = skeleton_colors(Some([[-0.5, 2.0, 0.5]; 4]));
         for ch in 0..3 {

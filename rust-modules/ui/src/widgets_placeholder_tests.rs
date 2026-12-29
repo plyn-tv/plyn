@@ -213,115 +213,29 @@ fn the_placeholder_tokens_keep_their_default_values() {
     assert_eq!(theme::SKELETON_BOT, [20.0 / 255.0, 23.0 / 255.0, 28.0 / 255.0, 1.0]);
 }
 
-/// A Poster or Still with `TileFacts::blur` still counts as `Reason::CardSkeleton`, and in
-/// shipping builds forwards its tinted gradient into `Painter::rect_sheened` (observable through
-/// the backdrop discovery hash, which changes between neutral and tinted draws). In the sentinel
-/// build both paint the exact `PLACEHOLDER_SENTINEL`, so the hash stays identical.
+/// A Poster or Still with `TileFacts::blur` still counts as `Reason::CardSkeleton` while waiting,
+/// and counts nothing while dissolving (`t != 0 && shown < 1.0`). The end-to-end paint-pass check
+/// (confirming `blur` changes the `rect_sheened` stops in shipping builds and is ignored under
+/// `placeholder-sentinel`) lives in `frame::backdrop_tests` beside the other glass-discovery tests.
 #[test]
-fn card_skeleton_forwards_tile_ultrablur_to_the_paint_pass() {
-    use crate::frame::backdrop::{self, Sources, Z};
-    use std::{cell::RefCell, rc::Rc};
-
+fn card_skeleton_with_ultrablur_keeps_placeholder_accounting_while_waiting_and_dissolving() {
     let blur = [[0.85, 0.25, 0.15], [0.75, 0.30, 0.15], [0.10, 0.25, 0.70], [0.15, 0.20, 0.65]];
-    let plain = TileFacts { thumb: "/library/metadata/11/thumb/1", still: "/library/metadata/11/still/1", ..TileFacts::default() };
-    let tinted = TileFacts { blur: Some(blur), ..plain };
-
-    for (art_plain, art_tinted) in [
-        (Art::Poster(Some(plain)), Art::Poster(Some(tinted))),
-        (Art::Still(Some(plain)), Art::Still(Some(tinted))),
-    ] {
-        let f = drawn(art_tinted);
-        assert_eq!((f.count, f.of(Reason::CardSkeleton)), (1, 1), "{f:?}");
-
-        let sources = Rc::new(RefCell::new(Sources::default()));
-        let draw_over_glass = |art: Art| {
-            sources.borrow_mut().begin(vec![]);
-            {
-                let _walk = backdrop::discover(sources.clone());
-                let p = Painter::root();
-                card(p, frame_rect(), art, 8.0, false, 1.0, 0.0);
-                assert!(Glass::DYNAMIC_BACKDROP.backdrop(
-                    p,
-                    frame_rect(),
-                    0.0,
-                    8.0,
-                    [1.0; 4],
-                    plx_gfx::gfx::GlassRim::Standing,
-                    plx_gfx::gfx::GlassFace::NONE,
-                    theme::Material::UltraThin,
-                ));
-            }
-            sources.borrow_mut().resolve();
-            let valid = sources.borrow().entries[&Z(1)].valid;
-            backdrop::commit(&sources);
-            valid
-        };
-
-        // Frame 0 establishes the neutral skeleton signature; Frame 1 repeats it (valid).
-        assert!(!draw_over_glass(art_plain));
-        assert!(draw_over_glass(art_plain));
-        // Frame 2 swaps in UltraBlur colors: invalidates in normal builds, stays identical in sentinel.
-        let valid_with_blur = draw_over_glass(art_tinted);
-        #[cfg(not(feature = "placeholder-sentinel"))]
-        assert!(!valid_with_blur, "UltraBlur-tinted skeleton must paint different stops than the neutral fallback");
-        #[cfg(feature = "placeholder-sentinel")]
-        assert!(valid_with_blur, "placeholder-sentinel must ignore UltraBlur and paint flat PLACEHOLDER_SENTINEL");
-    }
-}
-
-/// While arriving art dissolves in (`t != 0 && shown < 1.0`), `skeleton_under` paints the same
-/// UltraBlur-tinted sheet beneath it (still uncounted), so there is no colour jump from waiting
-/// skeleton to dissolving poster.
-#[test]
-fn dissolving_card_skeleton_under_forwards_tile_ultrablur() {
-    use crate::frame::backdrop::{self, Sources, Z};
-    use std::{cell::RefCell, rc::Rc};
-
-    let blur = [[0.85, 0.25, 0.15], [0.75, 0.30, 0.15], [0.10, 0.25, 0.70], [0.15, 0.20, 0.65]];
-    let plain = TileFacts { thumb: "/library/metadata/12/thumb/1", still: "/library/metadata/12/still/1", ..TileFacts::default() };
-    let tinted = TileFacts { blur: Some(blur), ..plain };
+    let tinted = TileFacts {
+        thumb: "/library/metadata/11/thumb/1",
+        still: "/library/metadata/11/still/1",
+        blur: Some(blur),
+        ..TileFacts::default()
+    };
     let dissolving = ArtImage { tex: 77, w: 16.0, h: 24.0, backdrop: 0, ink: None, shown: 0.5 };
 
-    for (art_plain, art_tinted) in [
-        (Art::Poster(Some(plain)), Art::Poster(Some(tinted))),
-        (Art::Still(Some(plain)), Art::Still(Some(tinted))),
-    ] {
-        let f = placeholder::capture_declared(|| {
-            card_fitted(Painter::root(), frame_rect(), art_tinted, None, 8.0, false, 1.0, 0.0, Some(dissolving), ArtFit::Cover)
+    for art in [Art::Poster(Some(tinted)), Art::Still(Some(tinted))] {
+        let waiting = drawn(art);
+        assert_eq!((waiting.count, waiting.of(Reason::CardSkeleton)), (1, 1), "{waiting:?}");
+
+        let arriving = placeholder::capture_declared(|| {
+            card_fitted(Painter::root(), frame_rect(), art, None, 8.0, false, 1.0, 0.0, Some(dissolving), ArtFit::Cover)
         })
         .1;
-        assert_eq!(f.count, 0, "dissolving card must not count as a placeholder: {f:?}");
-
-        let sources = Rc::new(RefCell::new(Sources::default()));
-        let draw_over_glass = |art: Art| {
-            sources.borrow_mut().begin(vec![]);
-            {
-                let _walk = backdrop::discover(sources.clone());
-                let p = Painter::root();
-                card_fitted(p, frame_rect(), art, None, 8.0, false, 1.0, 0.0, Some(dissolving), ArtFit::Cover);
-                assert!(Glass::DYNAMIC_BACKDROP.backdrop(
-                    p,
-                    frame_rect(),
-                    0.0,
-                    8.0,
-                    [1.0; 4],
-                    plx_gfx::gfx::GlassRim::Standing,
-                    plx_gfx::gfx::GlassFace::NONE,
-                    theme::Material::UltraThin,
-                ));
-            }
-            sources.borrow_mut().resolve();
-            let valid = sources.borrow().entries[&Z(1)].valid;
-            backdrop::commit(&sources);
-            valid
-        };
-
-        assert!(!draw_over_glass(art_plain));
-        assert!(draw_over_glass(art_plain));
-        let valid_with_blur = draw_over_glass(art_tinted);
-        #[cfg(not(feature = "placeholder-sentinel"))]
-        assert!(!valid_with_blur, "skeleton_under must tint with TileFacts::blur during dissolve");
-        #[cfg(feature = "placeholder-sentinel")]
-        assert!(valid_with_blur, "placeholder-sentinel omits skeleton_under regardless of blur");
+        assert_eq!(arriving.count, 0, "dissolving card must not count as a placeholder: {arriving:?}");
     }
 }

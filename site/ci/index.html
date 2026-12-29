@@ -946,8 +946,8 @@ function renderSummary() {
     `<ul class="now">${head.map(nowRow).join("")}</ul>` +
     (rest.length ? `<details class="more"><summary>Show the other ${rest.length} (jobs under a minute, the parts of a whole, health checks)</summary><ul class="now">${rest.map(nowRow).join("")}</ul></details>` : "");
 
-  // CI jobs and the benchmark are two populations (the runner is a 3-core virtual machine, several times slower
-  // than a developer's Mac), so two lists, and a part never beside its whole
+  // CI jobs and the benchmark are two populations (the benchmark runs local edit/check loops on a
+  // shared GitHub Linux runner, slower than a developer's machine), so two lists, and a part never beside its whole
   const ci = (SUMMARY.slowest_ci || (SUMMARY.slowest_local ? [] : (SUMMARY.slowest || []))).slice(0, 5), local = (SUMMARY.slowest_local || []).slice(0, 5);
   slow.innerHTML = ci.length || local.length ? `<h2>Slowest right now</h2><div class="slowgrid">` +
     slowList("CI jobs", "the longest jobs of CI, Simulator CI and the nightly", ci) +

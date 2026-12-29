@@ -51,8 +51,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: simulator-ci-${{ github.ref }}
-  cancel-in-progress: true
+  # Pull requests cancel superseded pushes on the same ref; pushes to `main`/`release/v*` run in
+  # their own group without cancelling an in-flight push, because `macos-changes` filters each
+  # `main` push on its own diff and cancelling a macOS-gated push for a newer non-macOS push would
+  # silently drop its macOS verification and cache save.
+  group: simulator-ci-${{ github.event_name == 'push' && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'push' }}
 
 jobs:
   # Decides whether the `macos` job runs on pull requests and pushes to `main`. On `push` to

@@ -488,6 +488,14 @@ class MacosSimulatorGate(unittest.TestCase):
         self.assertIn('[ "$count" -lt 300 ]', body)
         self.assertIn('[ "$(jq -r \'.status\' compare.json)" = ahead ]', body)
 
+    def test_push_runs_do_not_cancel_in_flight_macos_gated_pushes(self):
+        sim = code("simulators.yml")
+        self.assertIn(
+            "group: simulator-ci-${{ github.event_name == 'push' && github.run_id || github.ref }}",
+            sim,
+        )
+        self.assertIn("cancel-in-progress: ${{ github.event_name != 'push' }}", sim)
+
     def test_only_macos_job_is_gated_by_macos_changes(self):
         macos = job_body("simulators.yml", "macos")
         self.assertRegex(macos, r"(?m)^    needs: macos-changes$")

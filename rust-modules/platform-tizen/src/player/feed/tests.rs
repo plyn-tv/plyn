@@ -1002,7 +1002,8 @@ fn drop_detaches_promptly_when_worker_blocked_in_ffi() {
     });
     let detached = done_rx.recv_timeout(Duration::from_secs(10)).is_ok();
     let elapsed = started.elapsed();
-    let still_blocked_in_ffi = ops.script.lock().unwrap().hold_submit_entered;
+    let still_blocked_in_ffi = ops.script.lock().unwrap().submit_calls == 0
+        && ops.destroy_calls.load(Ordering::Acquire) == 0;
     // Always release the blocked FFI call before asserting so a failure does not leak a stuck worker.
     ops.set_hold_submit(false);
     let _ = dropper.join();

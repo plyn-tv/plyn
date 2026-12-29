@@ -4,7 +4,7 @@
      and the charts behind those numbers. Three files on the `ci-metrics` branch feed it, kept current by
      .github/workflows/ci-metrics.yml (ci-history.json, tools/ci-history.py, and the derived ci-summary.json,
      tools/ci-summary.py) and .github/workflows/build-bench.yml (build-history.json, one daily measurement of the
-     local build loop on a GitHub macOS runner); this page only reads them. Deliberately not in sitemap.xml and
+     local build loop on a GitHub Linux runner); this page only reads them. Deliberately not in sitemap.xml and
      not linked from the landing page; it is for people working on the build.
 
      Nothing here names a job: every series is derived from the rows, so a job that appears or disappears
@@ -174,7 +174,7 @@ code { font-family: var(--font-mono); font-size: 0.92em; background: var(--chip)
 <div class="wrap">
   <header>
     <h1>Plyn build time</h1>
-    <p class="lede">What a developer waits for, what got slower, and what to fix next. CI numbers are GitHub's own timings of every finished run of CI and Simulator CI, on <code>main</code> and on pull requests; local numbers are measured every day on a GitHub macOS runner. <span id="asof"></span></p>
+    <p class="lede">What a developer waits for, what got slower, and what to fix next. CI numbers are GitHub's own timings of every finished run of CI and Simulator CI, on <code>main</code> and on pull requests; local numbers are measured every day on a GitHub Linux runner. <span id="asof"></span></p>
   </header>
 
   <p class="status" id="status" role="status">Loading build timings...</p>
@@ -205,7 +205,7 @@ code { font-family: var(--font-mono); font-size: 0.92em; background: var(--chip)
     </section>
 
     <div class="group" id="bench-wrap" hidden>
-      <p class="group-note"><b>Local builds, measured daily</b> on a GitHub macOS runner (<span id="bench-runner">a shared virtual machine</span>) at the tip of <code>main</code> (<code>make build-bench</code>): for the trend, not for the seconds on your Mac, which has more and faster cores. A point is the median of that day's runs and the band is fastest to slowest (a day with one run has no band). A day without a record breaks the line. The no-op build is a health check, not a wait: it is in the list at the top when it climbs above a few seconds. An orange ring round a point marks a row whose runs differed by more than half its median: the runner is shared, so read that point as a guess. A red cross marks a day a step failed on the runner.</p>
+      <p class="group-note"><b>Local builds, measured daily</b> on a GitHub Linux runner (<span id="bench-runner">a shared virtual machine</span>) at the tip of <code>main</code> (<code>make build-bench</code>): for the trend, not for the seconds on your own machine, which has more and faster cores. A point is the median of that day's runs and the band is fastest to slowest (a day with one run has no band). A day without a record breaks the line. The no-op build is a health check, not a wait: it is in the list at the top when it climbs above a few seconds. An orange ring round a point marks a row whose runs differed by more than half its median: the runner is shared, so read that point as a guess. A red cross marks a day a step failed on the runner.</p>
       <p class="status" id="bench-status" role="status" hidden></p>
       <section class="chart" id="b-edit" hidden>
         <div class="chart-head"><h2>Edit one file, then rebuild</h2></div>

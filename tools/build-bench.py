@@ -824,6 +824,12 @@ def host_info(cores: int) -> dict:
         with contextlib.suppress(OSError, subprocess.SubprocessError):
             cpu = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True,
                                  text=True, timeout=10).stdout.strip()
+    elif platform.system() == "Linux":
+        with contextlib.suppress(OSError):
+            for line in Path("/proc/cpuinfo").read_text(errors="replace").splitlines():
+                if line.startswith("model name") and ":" in line:
+                    cpu = line.split(":", 1)[1].strip()
+                    break
     return {"os": f"{platform.system()} {platform.release()}", "machine": cpu or platform.machine(),
             "cores": cores}
 

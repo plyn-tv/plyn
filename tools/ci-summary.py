@@ -23,8 +23,8 @@ The document is `{"schema": 2, "generated", "thresholds", "metrics", "slowest_ci
   slowest_ci   the five longest CI jobs by `now`. Waits, runner time and local rows are not jobs.
   slowest_local  the five longest local steps by `now`, a part never listed beside its whole, and the
                no-op build (a health check, not a wait) left out. CI jobs and the benchmark are two
-               populations: the benchmark runs on a 3-core GitHub macOS runner, several times slower than
-               a developer's Mac, so the two are never ranked against each other.
+               populations: the benchmark runs on a shared GitHub Linux runner, slower than a
+               developer's machine, so the two are never ranked against each other.
   regressions  every metric that is "worse", with the day it started and the commits since.
 
 Series (ids). Waits are per COMMIT, not per run:

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Turn `tools/build-bench.py --json` documents into ONE record per day of build-history.json.
 
-The daily job (.github/workflows/build-bench.yml) measures the tip of main on a GitHub macOS runner,
+The daily job (.github/workflows/build-bench.yml) measures the tip of main on a GitHub Linux runner,
 and this is the step that files the result on the `ci-metrics` branch, beside ci-history.json:
 
     python3 tools/build-history.py --bench bench.json [--bench check.json ...] \\

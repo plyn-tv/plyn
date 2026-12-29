@@ -95,8 +95,8 @@ const DECODE_BACKLOG_LOW_RAM_MAX: usize = 4 * 1024 * 1024;
 /// oversized backdrop requests (Detail's `1920×1080` = 8.29 MiB RGBA) down to `1280×720`
 /// (3.68 MiB) keeps single-image decodes inside [`DECODE_BACKLOG_LOW_RAM_MAX`], cuts VRAM and
 /// upload work by 2.25×, and shares the exact cache key with Home's `1280×720` hero backdrops.
-const LOW_RAM_ART_W_MAX: c_int = 1280;
-const LOW_RAM_ART_H_MAX: c_int = 720;
+const LOW_RAM_ART_W: c_int = 1280;
+const LOW_RAM_ART_H: c_int = 720;
 static LOW_RAM: AtomicBool = AtomicBool::new(false);
 static BACKLOG_PEAK: AtomicU64 = AtomicU64::new(0);
 
@@ -647,14 +647,14 @@ pub(crate) fn resident_art_survives_for_test(sid: ServerId, change: impl FnOnce(
 
 /// Normalize an artwork transcode request box for the active memory tier. On standard sets
 /// (`>= 1.5 GiB`) every box passes through untouched. On low-RAM sets (`< 1.5 GiB`) any box
-/// exceeding `LOW_RAM_ART_W_MAX × LOW_RAM_ART_H_MAX` (`1280×720`) scales down proportionally so
+/// exceeding `LOW_RAM_ART_W × LOW_RAM_ART_H` (`1280×720`) scales down proportionally so
 /// Detail (`1920×1080`) shares Home's `1280×720` cache key and fits [`DECODE_BACKLOG_LOW_RAM_MAX`].
 fn effective_art_box(w: c_int, h: c_int, low_ram: bool) -> (c_int, c_int) {
-    if !low_ram || w <= 0 || h <= 0 || (w <= LOW_RAM_ART_W_MAX && h <= LOW_RAM_ART_H_MAX) {
+    if !low_ram || w <= 0 || h <= 0 || (w <= LOW_RAM_ART_W && h <= LOW_RAM_ART_H) {
         return (w, h);
     }
     let (w64, h64) = (w as i64, h as i64);
-    let (mw, mh) = (LOW_RAM_ART_W_MAX as i64, LOW_RAM_ART_H_MAX as i64);
+    let (mw, mh) = (LOW_RAM_ART_W as i64, LOW_RAM_ART_H as i64);
     let (nw, nh) = if w64 * mh >= h64 * mw {
         (mw, ((h64 * mw + w64 / 2) / w64).max(1))
     } else {

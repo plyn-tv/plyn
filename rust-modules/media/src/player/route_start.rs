@@ -470,9 +470,11 @@ fn start_bufferfeed_prepared(
     // `ResumeInitial` that opens the feed gate and lets the Initial prime fire).
     let start_paused = feed_start_paused(ps);
     // The physical hold: the feed gate's state before this start (captured before the commit
-    // below mutates it). A claim landing paused the transport for its flight, so even a playing
-    // viewer's fresh stream is held here for its Initial prime, though its goal is to play.
-    let physical_hold = ps.readout().paused();
+    // below mutates it), or `start_paused` when a paused reconfigure/open starts after a
+    // transport reset. A claim landing paused the transport for its flight, so even a playing
+    // viewer's fresh stream is held here for its Initial prime, though its goal is to play; a
+    // paused reconfigure must also arm `user_held` so a subsequent Play queues `ResumeInitial`.
+    let physical_hold = ps.readout().paused() || start_paused;
     // Publish the session's offered rate and the pause goal to the native Load. A refused start
     // puts both back (the wrappers around this fn): a failed candidate cannot change the outgoing
     // attempt's offer or its Feed mailbox.

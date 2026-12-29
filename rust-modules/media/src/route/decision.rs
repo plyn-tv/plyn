@@ -11791,12 +11791,41 @@ pub fn uri_audio_direct_plays(ps: &PlaybackSession, codec: &str, channels: i64) 
         && ps.attempt_caps().player_decodes_truehd(codec, channels)
 }
 
+fn uri_carries_forced_only_subtitle_for_audio(
+    ps: &PlaybackSession,
+    audio_sid: i64,
+) -> Option<bool> {
+    if ps.sub_mode != SubMode::ForcedOnly || ps.cur_memory_note {
+        return None;
+    }
+    let ctx = ps.track_ctx.as_ref()?;
+    let shown = super::track_memory::forced_only_shown(
+        &ctx.subs,
+        ps.container_names(),
+        ctx.audio_lang_of(audio_sid),
+        &ctx.forced_lang,
+    );
+    if shown.id <= 0 {
+        return Some(ps.uri_offer_caps.subtitle_off);
+    }
+    let sidecar = ctx
+        .subs
+        .iter()
+        .find(|s| s.id == shown.id && s.external && !s.key.is_empty())
+        .map(|s| (s.key.as_str(), s.codec.as_str()));
+    Some(uri_carries_target_subtitle(ps, shown.id, sidecar))
+}
+
 /// Whether picking `audio` while playing on Feed should re-resolve through `ViewerReconfigure`
 /// to re-enter the Experimental (URI) engine rather than staying on Feed (where Feed would
 /// either refuse TrueHD under Forced Direct Play or ask the server to transcode it under Auto).
 pub fn feed_audio_pick_reenters_uri(ps: &PlaybackSession, audio: &CarriedAudio) -> bool {
+    let sub_ok = uri_carries_forced_only_subtitle_for_audio(ps, audio.sid)
+        .unwrap_or_else(|| uri_carries_current_subtitle(ps));
     ps.attempt_view().backend() == Some(crate::player::attempt_view::Backend::Feed)
-        && uri_audio_direct_plays(ps, &audio.codec, audio.channels)
+        && uri_engine_active_for_original(ps)
+        && sub_ok
+        && ps.attempt_caps().player_decodes_truehd(&audio.codec, audio.channels)
         && !audio_track_direct_plays_ext(
             ps,
             &audio.codec,

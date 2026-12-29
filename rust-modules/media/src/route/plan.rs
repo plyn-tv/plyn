@@ -3758,16 +3758,9 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
                 }
                 plan.acodec = session_carried_acodec(&env.caps, tracks, audio_sel.as_ref())
                     .unwrap_or_else(|| acodec.to_string());
-                let fallback_subtitles = if embed_sub_sid > 0 {
-                    plx_plex::plex::TranscodeSubtitles::Embedded(embed_sub_sid)
-                } else if client_draws {
-                    plx_plex::plex::TranscodeSubtitles::None
-                } else {
-                    // the audio enhancement was refused, not the burn rule 3 or a remembered pick chose:
-                    // keep that subtitle
-                    let sub = if automatic_forced || burn_for_audio || memory_burn.is_some() { burn_sub_sid } else { env.sub_sid };
-                    plx_plex::plex::TranscodeSubtitles::burn_or_none(sub)
-                };
+                // Only the audio enhancement was refused; keep `transcode_subtitles` so a
+                // forced burn, rule-3 burn, remembered pick, automatic forced track, or burned
+                // sidecar stays aligned with `plan.sub_sid` instead of turning into `subtitles=none`.
                 sp = transcode_spec_with_subtitles(
                     &env.caps,
                     rk,
@@ -3776,7 +3769,7 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
                     &session,
                     plx_plex::plex::TranscodeOffset::Fresh,
                     encode_audio,
-                    fallback_subtitles,
+                    transcode_subtitles,
                     plan.contract,
                 );
                 decision = client.transcode_decision(off, &sp);

@@ -1509,6 +1509,31 @@ fn q_top_b_a_refused_forced_burn_keeps_the_remembered_subtitle() {
     plx_plex::plex::reset_servers_for_test();
 }
 
+/// Issue #1908 (Greptile P1): a refused enhancement on a forced burn over a server-selected
+/// embedded SRT (no track memory, `env.sub_sid == 0`, cannot direct play) must keep `subtitles=burn`
+/// for that track on the rebuilt decision and `start.mkv` instead of degrading to `subtitles=none`
+/// while `plan.sub_sid` still names it.
+#[test]
+#[cfg(feature = "devtriggers")]
+fn refused_forced_burn_keeps_server_selected_subtitle() {
+    let mut ps = PlaybackSession::IDLE;
+    let _g = fresh_registry(&mut ps);
+    let r = resolve(&mut ps, MDE_TRANSCODE_COPY, EnhMode::Refuse, 0, MKV, "truehd",
+        |sid| fourk_item_with_subs(sid, vec![track(1, "truehd", 8, true)], vec![selected_sub(9, "srt")]),
+        |_, client| client.set_link(plx_plex::plex::probe::Location::Remote));
+    assert!(r.plan.url.contains("start.mkv"), "setup: the server still encodes: {}", r.plan.url);
+    assert_eq!(r.plan.enhancement, EnhancementOutcome::Refused);
+    assert!(!r.plan.contract.remux, "setup: the forced burn was a re-encode");
+    assert_eq!(r.plan.sub_sid, 9);
+    assert_eq!(query_param(&r.plan.url, "subtitleStreamID"), Some("9"), "{}", r.plan.url);
+    assert_eq!(query_param(&r.plan.url, "subtitles"), Some("burn"), "{}", r.plan.url);
+    let decs = transcode_decisions(&r.requests);
+    let fallback_dec = decs.last().expect("fallback transcode decision");
+    assert_eq!(query_param(fallback_dec, "subtitleStreamID"), Some("9"), "{decs:?}");
+    assert_eq!(query_param(fallback_dec, "subtitles"), Some("burn"), "{decs:?}");
+    plx_plex::plex::reset_servers_for_test();
+}
+
 /// **Both enhancement toggles off, the route is not forced into a burn.** `enhancement_route` says
 /// what the enhancement WOULD take where it is offered (Plex Pass, an analysed track, an embedded
 /// subtitle on screen: `Burn`), and says it whether or not the viewer turned anything on. The forced

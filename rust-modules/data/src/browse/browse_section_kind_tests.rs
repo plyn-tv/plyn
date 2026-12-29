@@ -104,6 +104,7 @@ fn other_videos_posters_do_not_fill_the_movie_preview_slot() {
 fn other_videos_sections_round_trip_through_frame0_server_catalog() {
     let _g = plx_base::testlock::serial();
     let mut state = BrowseState::default();
+    state.session_settled = true;
     state.sources = vec![a_source("own-video-only", "", true)];
     state.sources[0].sections_done = true;
     state.append_sections_for_test(0, vec![(3, "Home Clips".into(), SecKind::Video)]);

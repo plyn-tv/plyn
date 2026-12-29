@@ -337,7 +337,7 @@
    "test": "plxnative_modules::app::bridge::home_retention_tests::home_worker_results_cross_the_addressed_dispatcher_ingest_once"
   }
  ],
- "generated": "2026-12-29T11:30:36Z",
+ "generated": "2026-12-29T11:53:11Z",
  "metrics": [
   {
    "change30_pct": null,
@@ -382,10 +382,10 @@
    "unit": "s"
   },
   {
-   "change30_pct": 20.8,
+   "change30_pct": 20.5,
    "change7_pct": 10.9,
-   "d30": 426,
-   "delta30": 88.5,
+   "d30": 427.0,
+   "delta30": 87.5,
    "delta7": 50.5,
    "group": "ci",
    "id": "pr_wait",
@@ -891,11 +891,6 @@
    "change_pct": 60.1,
    "commits": [
     {
-     "pr": 1901,
-     "sha": "605f70bb7",
-     "title": "serverinfo: read transcoderVideoRemuxOnly"
-    },
-    {
      "pr": 1900,
      "sha": "ed887803c",
      "title": "Continue Watching: hide below-art footers when focus is off hero and off the deck"
@@ -939,6 +934,11 @@
      "pr": 1890,
      "sha": "5b1f0973a",
      "title": "Experimental engine on webOS: TrueHD, Dolby Vision Profile 7 MKVs and external text subtitles"
+    },
+    {
+     "pr": 1914,
+     "sha": "506f976c9",
+     "title": "i18n(cs): add the Search paragraph to the Plex privacy text"
     }
    ],
    "from": 27.8,
@@ -952,11 +952,6 @@
    "change_pct": 45.5,
    "commits": [
     {
-     "pr": 1901,
-     "sha": "605f70bb7",
-     "title": "serverinfo: read transcoderVideoRemuxOnly"
-    },
-    {
      "pr": 1900,
      "sha": "ed887803c",
      "title": "Continue Watching: hide below-art footers when focus is off hero and off the deck"
@@ -1000,6 +995,11 @@
      "pr": 1890,
      "sha": "5b1f0973a",
      "title": "Experimental engine on webOS: TrueHD, Dolby Vision Profile 7 MKVs and external text subtitles"
+    },
+    {
+     "pr": 1914,
+     "sha": "506f976c9",
+     "title": "i18n(cs): add the Search paragraph to the Plex privacy text"
     }
    ],
    "from": 53.8,

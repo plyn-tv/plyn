@@ -15874,10 +15874,26 @@ pub(super) fn request_retranscode(
         sp.source = plx_plex::plex::TranscodeSource::Live(&live.key);
         if inputs.live_transcoding {
             // A planned live conversion already opened a physical transcoder under `qsess` (e.g. a
-            // 4K H.264 live transcode refused with `num=601`). Stop that physical encoder before
-            // re-asking `/decision` on the same session id so PMS starts a fresh encoder under the
-            // lowered ceiling while preserving the DVR recording and Streaming Resource.
-            let _ = inputs.client.transcode_stop_physical(&qsess);
+            // 4K H.264 live transcode refused with `num=601`). Stop that physical encoder and wait
+            // briefly for PMS's asynchronous cleanup worker to remove `qsess` from its physical map
+            // (`/ping` -> 404) before re-asking `/decision` on the same session id, so PMS starts a
+            // fresh encoder under the lowered ceiling while preserving the DVR recording and
+            // Streaming Resource.
+            if inputs.client.transcode_stop_physical(&qsess) {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+                while inputs.client.transcode_session_present(&qsess) == Some(true) {
+                    if !is_worker_ticket_current(&inputs.expected) {
+                        return Err(RetranscodeRefusal::Other);
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                if !is_worker_ticket_current(&inputs.expected) {
+                    return Err(RetranscodeRefusal::Other);
+                }
+            }
         }
     }
     // The encoder session this attempt may have registered, as its owner's to retire — a channel's

@@ -131,6 +131,8 @@ pub trait Source {
     /// LOSS, even though both demote the same slot the same way) — see `app/adapters/poster.rs`'s
     /// `RESIDENCY_LOST`/`RESIDENCY_REFUSED` split.
     fn unresident(&self, key: PosterKey, refused: bool);
+    /// Protect active card-transition opener poster keys from slot recycling until released.
+    fn set_pinned(&self, _keys: &[PosterKey]) {}
     /// Nothing wanted, fetching or decoded-but-unaccepted — the prefetch gate.
     fn idle(&self) -> bool;
 }
@@ -180,6 +182,7 @@ struct ArtMemoEntry {
     start: u32,
     end: u32,
     next: u32,
+    key: Option<PosterKey>,
     value: ArtTex,
 }
 
@@ -203,6 +206,8 @@ struct FrameMemo {
     art_entries: Vec<ArtMemoEntry>,
     failed_buckets: Vec<u32>,
     failed_entries: Vec<FailedMemoEntry>,
+    focused_depth: u32,
+    focused_keys: Vec<PosterKey>,
 }
 
 impl FrameMemo {
@@ -219,6 +224,16 @@ impl FrameMemo {
         self.failed_buckets.fill(u32::MAX);
     }
 
+    fn note_focused(&mut self, key: Option<PosterKey>) {
+        if self.focused_depth > 0 {
+            if let Some(k) = key {
+                if !self.focused_keys.contains(&k) {
+                    self.focused_keys.push(k);
+                }
+            }
+        }
+    }
+
     fn ensure_frame(&mut self, frame: u64) {
         if self.frame != frame {
             self.reset(frame);
@@ -232,7 +247,7 @@ impl FrameMemo {
         (start, end)
     }
 
-    fn get_art(&mut self, frame: u64, srv: u16, path: &str, w: i32, h: i32, png: bool, derive: Option<Derive>) -> Option<ArtTex> {
+    fn get_art(&mut self, frame: u64, srv: u16, path: &str, w: i32, h: i32, png: bool, derive: Option<Derive>) -> Option<(Option<PosterKey>, ArtTex)> {
         self.ensure_frame(frame);
         if self.art_buckets.is_empty() {
             return None;
@@ -250,7 +265,7 @@ impl FrameMemo {
                 && e.derive == derive
                 && &self.arena[e.start as usize..e.end as usize] == path
             {
-                return Some(e.value);
+                return Some((e.key, e.value));
             }
             idx = e.next;
         }
@@ -258,7 +273,7 @@ impl FrameMemo {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn put_art(&mut self, frame: u64, srv: u16, path: &str, w: i32, h: i32, png: bool, derive: Option<Derive>, value: ArtTex) {
+    fn put_art(&mut self, frame: u64, srv: u16, path: &str, w: i32, h: i32, png: bool, derive: Option<Derive>, key: Option<PosterKey>, value: ArtTex) {
         self.ensure_frame(frame);
         if self.art_entries.len() * 4 >= self.art_buckets.len() * 3 {
             let new_cap = (self.art_buckets.len() * 2).max(256);
@@ -277,7 +292,7 @@ impl FrameMemo {
         let b = (hash as usize) & mask;
         let idx = self.art_entries.len() as u32;
         let next = self.art_buckets[b];
-        self.art_entries.push(ArtMemoEntry { hash, srv, w, h, png, derive, start, end, next, value });
+        self.art_entries.push(ArtMemoEntry { hash, srv, w, h, png, derive, start, end, next, key, value });
         self.art_buckets[b] = idx;
     }
 
@@ -493,25 +508,67 @@ pub struct ArtTex {
 /// [`resolve_wh_on`] with what the request asks derived (`derive`): the same ONE probe and
 /// ONE use stamp, so a tile that draws the picture and its backdrop asks the source once, as any
 /// tile does.
+/// Begin collecting the focused card's resolved [`PosterKey`]s for this live frame draw.
+pub fn begin_focused_capture() {
+    FRAME_MEMO.with(|m| m.borrow_mut().focused_keys.clear());
+}
+
+/// The focused card's resolved [`PosterKey`]s from the most recent live page draw.
+pub fn focused_keys() -> Vec<PosterKey> {
+    FRAME_MEMO.with(|m| m.borrow().focused_keys.clone())
+}
+
+/// RAII scope marking texture resolution as belonging to the focused card so card-to-detail
+/// transitions can pin its opener artwork against low-RAM eviction until return.
+pub struct FocusedScope(());
+
+impl FocusedScope {
+    pub fn enter() -> Self {
+        FRAME_MEMO.with(|m| {
+            let mut memo = m.borrow_mut();
+            memo.focused_depth = memo.focused_depth.saturating_add(1);
+        });
+        Self(())
+    }
+}
+
+impl Drop for FocusedScope {
+    fn drop(&mut self) {
+        FRAME_MEMO.with(|m| {
+            let mut memo = m.borrow_mut();
+            memo.focused_depth = memo.focused_depth.saturating_sub(1);
+        });
+    }
+}
+
+/// Pin active card-transition opener poster keys in both the GPU texture cache and the source store.
+pub fn set_pinned(keys: &[PosterKey]) {
+    CACHE.with(|c| c.borrow_mut().set_pinned(keys));
+    with_source(|s| s.set_pinned(keys), ());
+}
+
 pub fn resolve_art_on(srv: u16, path: &str, w: i32, h: i32, png: bool, derive: Option<Derive>) -> ArtTex {
     if path.is_empty() {
         return ArtTex::default();
     }
     let serial = crate::frame::backdrop::frame_serial();
     if serial != 0 {
-        if let Some(cached) = FRAME_MEMO.with(|m| m.borrow_mut().get_art(serial, srv, path, w, h, png, derive)) {
+        if let Some((key, cached)) = FRAME_MEMO.with(|m| m.borrow_mut().get_art(serial, srv, path, w, h, png, derive)) {
+            FRAME_MEMO.with(|m| m.borrow_mut().note_focused(key));
             return cached;
         }
     }
-    let res = match with_source(|s| s.probe(srv, path, w, h, png, derive), None) {
+    let key = with_source(|s| s.probe(srv, path, w, h, png, derive), None);
+    let res = match key {
         Some(key) => CACHE.with(|c| match c.borrow_mut().resolve_art(key) {
             Some(r) => ArtTex { id: r.tex.id, w: r.tex.w as f32, h: r.tex.h as f32, backdrop: r.backdrop.map_or(0, |b| b.id), ink: r.ink },
             None => ArtTex::default(),
         }),
         None => ArtTex::default(),
     };
+    FRAME_MEMO.with(|m| m.borrow_mut().note_focused(key));
     if serial != 0 && (res.id != 0 || !crate::card_motion::declines_current()) {
-        FRAME_MEMO.with(|m| m.borrow_mut().put_art(serial, srv, path, w, h, png, derive, res));
+        FRAME_MEMO.with(|m| m.borrow_mut().put_art(serial, srv, path, w, h, png, derive, key, res));
     }
     res
 }
@@ -819,6 +876,9 @@ pub struct TexCache<K> {
     /// call advances it to `1` before touching the pending queue, so `0` is never a real frame
     /// and stays free as [`Entry::drawn_frame`]'s "never drawn" sentinel.
     frame: u64,
+    /// Light poster keys pinned while an active card transition is open on top of their parent page,
+    /// preventing low-RAM eviction from blinking the returning tile.
+    pinned: Vec<K>,
 }
 
 impl<K: Copy + Eq + Hash> TexCache<K> {
@@ -839,7 +899,15 @@ impl<K: Copy + Eq + Hash> TexCache<K> {
             clock: 0,
             bytes: 0,
             frame: 0,
+            pinned: Vec::new(),
         }
+    }
+
+    /// Replace the active set of pinned poster keys. Heavy [`Class::Residency`] entries are never
+    /// pinned even if named.
+    pub fn set_pinned(&mut self, keys: &[K]) {
+        self.pinned.clear();
+        self.pinned.extend_from_slice(keys);
     }
 
     /// The result handler: moves pixels into the pending queue and touches no GL. A rejected
@@ -979,15 +1047,18 @@ impl<K: Copy + Eq + Hash> TexCache<K> {
         }
         self.pending.clear();
         self.unresident.clear();
+        self.pinned.clear();
         self.bytes = 0;
     }
 
     /// The only place victim eligibility is decided: `k` (currently `e`) may be evicted unless it
-    /// is `protect` (the key about to be re-uploaded in place) or was drawn in the current or the
-    /// last completed [`TexCache::frame`] (`drawn_frame == 0`, "never drawn since upload", is
-    /// deliberately NOT protected — an entry nothing has ever resolved is not what is on screen).
+    /// is `protect` (the key about to be re-uploaded in place), is a pinned non-residency opener
+    /// poster, or was drawn in the current or the last completed [`TexCache::frame`]
+    /// (`drawn_frame == 0`, "never drawn since upload", is deliberately NOT protected — an entry
+    /// nothing has ever resolved is not what is on screen).
     fn victim_ok(&self, k: K, e: &Entry, protect: Option<K>) -> bool {
-        Some(k) != protect && !(e.drawn_frame != 0 && e.drawn_frame + 1 >= self.frame)
+        let pinned = class_for(e.bytes) != Class::Residency && self.pinned.contains(&k);
+        Some(k) != protect && !pinned && !(e.drawn_frame != 0 && e.drawn_frame + 1 >= self.frame)
     }
 
     /// Make `room` more slots fit under `cap` and `incoming` more bytes fit under `bytes_max` by
@@ -2001,5 +2072,148 @@ mod tests {
         assert_eq!(up.freed, vec![1]);
         assert!(c.resolve(1).is_none());
         assert!(c.resolve(2).is_some());
+    }
+
+    #[test]
+    fn pinned_non_residency_entries_survive_byte_and_slot_pressure_until_unpinned() {
+        const LIGHT: usize = 300_000; // under RESIDENCY_BYTES
+        const HEAVY: usize = RESIDENCY_BYTES + 4; // Class::Residency
+
+        // Slot pressure: oldest pinned key 1 survives while newer unpinned key 2 is evicted.
+        let mut c: TexCache<u32> = TexCache::with_budget(2, usize::MAX);
+        let mut up = StubUp { next: 0, freed: vec![], warmed: vec![] };
+        c.accept(sized(1, LIGHT));
+        c.accept(sized(2, LIGHT));
+        land(&mut c, &mut up, 0);
+        c.set_pinned(&[1]);
+        c.accept(sized(3, LIGHT));
+        land(&mut c, &mut up, 20_000);
+        assert!(c.resolve(1).is_some(), "pinned oldest poster survives slot pressure");
+        assert!(c.resolve(2).is_none(), "unpinned newer poster is evicted instead");
+        assert!(c.resolve(3).is_some());
+
+        // Byte pressure: oldest pinned key 1 survives while newer unpinned key 2 is evicted.
+        let mut c: TexCache<u32> = TexCache::with_budget(8, 700_000);
+        let mut up = StubUp { next: 0, freed: vec![], warmed: vec![] };
+        c.accept(sized(1, LIGHT));
+        c.accept(sized(2, LIGHT));
+        land(&mut c, &mut up, 0);
+        c.set_pinned(&[1]);
+        c.accept(sized(3, LIGHT));
+        land(&mut c, &mut up, 20_000);
+        assert!(c.resolve(1).is_some(), "pinned oldest poster survives byte pressure");
+        assert!(c.resolve(2).is_none(), "unpinned newer poster is evicted under byte pressure");
+        assert!(c.resolve(3).is_some());
+
+        // When only pinned posters fill the budget, an incoming arrival is refused rather than evicting them.
+        let mut c: TexCache<u32> = TexCache::with_budget(1, 500_000);
+        let mut up = StubUp { next: 0, freed: vec![], warmed: vec![] };
+        c.accept(sized(1, LIGHT));
+        land(&mut c, &mut up, 0);
+        c.set_pinned(&[1]);
+        c.accept(sized(2, LIGHT));
+        land(&mut c, &mut up, 20_000);
+        assert!(c.resolve(1).is_some(), "sole pinned poster cannot be evicted");
+        assert!(c.resolve(2).is_none(), "arrival is refused when only pinned posters remain");
+        assert_eq!(c.take_unresident().collect::<Vec<_>>(), vec![(2, true)]);
+
+        // Unpinning restores normal eviction (advance past drawn_frame protection first).
+        c.set_pinned(&[]);
+        land(&mut c, &mut up, 40_000);
+        land(&mut c, &mut up, 60_000);
+        c.accept(sized(2, LIGHT));
+        land(&mut c, &mut up, 80_000);
+        assert!(c.resolve(1).is_none(), "unpinned poster is evicted normally");
+        assert!(c.resolve(2).is_some());
+        assert_eq!(c.take_unresident().collect::<Vec<_>>(), vec![(1, false)]);
+
+        // Residency-sized entries are never protected from eviction even if named in set_pinned.
+        let mut c: TexCache<u32> = TexCache::with_budget(8, HEAVY + LIGHT - 1);
+        let mut up = StubUp { next: 0, freed: vec![], warmed: vec![] };
+        c.accept(sized(10, HEAVY));
+        land(&mut c, &mut up, 0);
+        c.set_pinned(&[10]);
+        c.accept(sized(11, LIGHT));
+        land(&mut c, &mut up, 20_000);
+        assert!(c.resolve(10).is_none(), "Residency-sized entry is never protected by set_pinned");
+        assert!(c.resolve(11).is_some());
+        assert_eq!(c.take_unresident().collect::<Vec<_>>(), vec![(10, false)]);
+    }
+
+    #[test]
+    fn focused_scope_captures_keys_on_fresh_lookup_and_frame_memo_hits() {
+        use std::sync::atomic::AtomicUsize;
+        use std::rc::Rc;
+        use std::cell::RefCell;
+        use crate::frame::backdrop::{self, Sources, Z};
+
+        struct FocusedSource(AtomicUsize);
+        impl Source for FocusedSource {
+            fn probe(&self, _srv: u16, path: &str, _w: i32, _h: i32, _png: bool, _derive: Option<Derive>) -> Option<PosterKey> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                match path {
+                    "/memo" => Some(PosterKey(11)),
+                    "/fresh" => Some(PosterKey(22)),
+                    "/outside" => Some(PosterKey(33)),
+                    _ => None,
+                }
+            }
+            fn warm(&self, _srv: u16, _path: &str, _w: i32, _h: i32, _png: bool, _derive: Option<Derive>) -> Warm { Warm::Known }
+            fn logo(&self, _srv: u16, _logo: &str) -> Option<PosterKey> { None }
+            fn logo_warm(&self, _srv: u16, _logo: &str) -> Warm { Warm::Known }
+            fn unresident(&self, _key: PosterKey, _refused: bool) {}
+            fn idle(&self) -> bool { true }
+        }
+
+        let _guard = plx_base::testlock::serial();
+        static SRC: FocusedSource = FocusedSource(AtomicUsize::new(0));
+        SRC.0.store(0, Ordering::Relaxed);
+        reset_for_test(1 << 20);
+        let prev_src = SOURCE.with(|s| s.get());
+        install(&SRC);
+
+        let mut up = StubUp { next: 0, freed: vec![], warmed: vec![] };
+        let mut present = Present::new();
+        let mut budget = Budget::new();
+        budget.begin_frame(0);
+        for key in [11, 22, 33] {
+            accept(PosterReady {
+                key: PosterKey(key),
+                result: Ok(Decoded { w: 10, h: 15, rgba: vec![0; 10 * 15 * 4].into_boxed_slice(), backdrop: None, ink: None }),
+            });
+        }
+        assert_eq!(prepare(&mut budget, &mut up, &mut PresentHandle(&mut present), || 0), 3);
+
+        let sources = Rc::new(RefCell::new(Sources::default()));
+        sources.borrow_mut().begin(vec![]);
+        let _walk = backdrop::enter(sources, Z::ALL);
+
+        begin_focused_capture();
+        // Prime FRAME_MEMO for "/memo" outside FocusedScope.
+        assert_ne!(resolve_art_on(1, "/memo", 250, 375, false, None).id, 0);
+        assert!(focused_keys().is_empty(), "resolves outside FocusedScope are not captured");
+        assert_eq!(SRC.0.load(Ordering::Relaxed), 1);
+
+        {
+            let _scope = FocusedScope::enter();
+            // Fresh lookup inside FocusedScope.
+            assert_ne!(resolve_art_on(1, "/fresh", 250, 375, false, None).id, 0);
+            // FRAME_MEMO hit inside FocusedScope (must NOT probe again, must still capture key).
+            assert_ne!(resolve_art_on(1, "/memo", 250, 375, false, None).id, 0);
+            // Duplicate lookup must not duplicate the key.
+            assert_ne!(resolve_art_on(1, "/fresh", 250, 375, false, None).id, 0);
+        }
+        assert_eq!(SRC.0.load(Ordering::Relaxed), 2, "/memo hit FRAME_MEMO without re-probing");
+        assert_eq!(focused_keys(), vec![PosterKey(22), PosterKey(11)]);
+
+        // After dropping FocusedScope, further lookups are not captured.
+        assert_ne!(resolve_art_on(1, "/outside", 250, 375, false, None).id, 0);
+        assert_eq!(focused_keys(), vec![PosterKey(22), PosterKey(11)]);
+
+        begin_focused_capture();
+        assert!(focused_keys().is_empty(), "begin_focused_capture clears previous frame keys");
+
+        shutdown(&mut up);
+        SOURCE.with(|s| s.set(prev_src));
     }
 }

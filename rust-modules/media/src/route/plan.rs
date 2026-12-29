@@ -492,20 +492,22 @@ fn start_explicit_subtitle_off(
     sub_decision: Option<&SubDecision>,
     sub_mode: SubMode,
 ) -> bool {
-    let Some(item) = playing else { return false };
-    if item.subs.is_empty() || sub_mode != SubMode::Off {
+    if sub_mode != SubMode::Off {
         return false;
     }
     let viewer_explicit_off = match env.subtitle_override_explicit_off {
         Some(explicit) => explicit,
         None => {
             env.subtitle_override == Some(0)
-                || (env.subtitle_override.is_none() && item.sub_choice == plx_data::metadata::SubPick::Off)
+                || (env.subtitle_override.is_none()
+                    && playing.is_some_and(|item| item.sub_choice == plx_data::metadata::SubPick::Off))
         }
     };
-    let memory_explicit_off = sub_decision.is_some_and(|d| d.source == SubPickSource::Memory && d.pick.is_none())
-        && !external_on_part(&item.subs)
-        && item.subs.iter().any(|s| s.selected);
+    let memory_explicit_off = playing.is_some_and(|item| {
+        sub_decision.is_some_and(|d| d.source == SubPickSource::Memory && d.pick.is_none())
+            && !external_on_part(&item.subs)
+            && item.subs.iter().any(|s| s.selected)
+    });
     viewer_explicit_off || memory_explicit_off
 }
 
@@ -3314,7 +3316,7 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
             // that rides is the session's subtitle: the menu checkmark, the timeline and every later
             // rebuild (a seek, an ABR rung change, a track pick) read it back from the plan (N2: a carried
             // `env.sub_sid` and a remembered burn used to be forgotten by the first rebuild). A copy remux
-            // is excluded: `transcode_spec` rewrites a remux contract's id to `(0, client_subtitles)`, so
+            // is excluded: `transcode_spec` rewrites a remux contract's id to `0` (`subtitles=none`), so
             // reporting the id there would make the first rebuild switch the burn off while the menu still
             // named it. That route keeps main's plan; carrying a burn across a remux seek is a follow-up.
             let burn_rides_wire = burn_sub_sid > 0 && reencodes;
@@ -3538,9 +3540,10 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
                     &session,
                     plx_plex::plex::TranscodeOffset::Fresh,
                     encode_audio,
-                    // the audio enhancement was refused, not the burn rule 3 or a remembered pick chose:
-                    // keep that subtitle
-                    if client_draws { 0 } else if burn_for_audio || memory_burn.is_some() { burn_sub_sid } else { env.sub_sid },
+                    // Only the audio enhancement was refused; keep the burn id aligned with
+                    // `plan.sub_sid` (forced burn, rule-3 burn, remembered pick, or burned sidecar)
+                    // instead of turning into `subtitles=none` (#1908).
+                    if client_draws { 0 } else { burn_sub_sid },
                     plan.contract,
                 );
                 decision = client.transcode_decision(off, &sp);

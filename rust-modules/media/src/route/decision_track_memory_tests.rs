@@ -793,7 +793,7 @@ fn u10_a_retry_carrying_a_subtitle_on_a_re_encode_reports_it_in_the_plan() {
 
 /// N2 is scoped to a real re-encode. A retry carrying `env.sub_sid` onto a copy remux the app does
 /// not draw keeps main's plan (`sub_sid` 0): reporting the id would make every later rebuild
-/// (`transcode_spec` rewrites a remux contract's id to `(0, client_subtitles)`) switch the burn off
+/// (`transcode_spec` rewrites a remux contract's id to `0` / `subtitles=none`) switch the burn off
 /// while the checkmark and the timeline still named it. The remux-carried seek is a follow-up.
 #[test]
 #[cfg(feature = "devtriggers")]

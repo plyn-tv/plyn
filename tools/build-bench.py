@@ -272,14 +272,33 @@ def parse_swap_pct(swapusage: str) -> float | None:
     return round(100.0 * used / total, 1) if total > 0 else 0.0
 
 
+def parse_proc_meminfo_swap_pct(meminfo: str) -> float | None:
+    """`/proc/meminfo` (`SwapTotal:` / `SwapFree:` in kB) -> used / total in percent."""
+    tot = re.search(r"^SwapTotal:\s*(\d+)\s*kB", meminfo, re.M)
+    free = re.search(r"^SwapFree:\s*(\d+)\s*kB", meminfo, re.M)
+    if not tot or not free:
+        return None
+    total, avail = int(tot.group(1)), int(free.group(1))
+    if total <= 0:
+        return 0.0
+    used = max(0, total - avail)
+    return round(100.0 * used / total, 1)
+
+
 def sample_machine(env: dict[str, str]) -> dict:
     def out(*cmd: str) -> str:
         try:
             return subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=20).stdout
         except (OSError, subprocess.SubprocessError):
             return ""
-    return {"load1": parse_load(out("uptime")),
-            "swap_used_pct": parse_swap_pct(out("sysctl", "-n", "vm.swapusage"))}
+    if platform.system() == "Linux":
+        try:
+            swap = parse_proc_meminfo_swap_pct(Path("/proc/meminfo").read_text(errors="replace"))
+        except OSError:
+            swap = None
+    else:
+        swap = parse_swap_pct(out("sysctl", "-n", "vm.swapusage"))
+    return {"load1": parse_load(out("uptime")), "swap_used_pct": swap}
 
 
 def noise_warnings(state: dict, cores: int) -> list[str]:

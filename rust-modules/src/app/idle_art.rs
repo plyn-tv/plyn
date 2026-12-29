@@ -89,7 +89,7 @@ impl Idle {
         false
     }
 
-    pub(super) fn elapsed(&self, now: u32) -> Option<u32> {
+    pub(super) fn slide_time_ms(&self, now: u32) -> Option<u32> {
         match *self {
             Self::Showing(start) => Some(now.wrapping_sub(start).saturating_sub(START)),
             Self::Dark => Some(BLACK - START),

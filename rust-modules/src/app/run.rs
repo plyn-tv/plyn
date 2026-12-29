@@ -1395,7 +1395,8 @@ unsafe fn ingest_host_event(app: &mut App, fr: &mut Frame, event: HostEvent,
     // Attribute only the input repaint to its owner; lifecycle changes remain page damage.
     if event.is_input() { app.note_input_damage(); }
     else { app.note_presentation_damage(plx_machine::present::Provenance::Lifecycle); }
-    if app.idle_art.input(&event, fr.now) { return; }
+    // Ingest precedes results(), which stamps fr.now. The frame still carries zero here.
+    if app.idle_art.input(&event, clock::now()) { return; }
     match event {
         HostEvent::Key(press) => ingest_key(app, press),
         HostEvent::Text(text) => ingest_text_commit(app, text),
@@ -4776,7 +4777,7 @@ pub(crate) unsafe fn draw(app: &mut App, fr: &mut Frame) -> (i32, i32, i32, i32)
             plx_ui::profile::phase("profile.empty", || {});
             plx_ui::profile::phase("frame.ui", || {
                 plx_ui::guard(|| {
-                    if let Some(ms) = idle_art.elapsed(fr.now) {
+                    if let Some(ms) = idle_art.slide_time_ms(fr.now) {
                         super::idle_art::draw(ms, brand_tex.unwrap_or(0), &bridge);
                     } else if fr.player {
                         // `clear_opaque_region()` used to be called here. It is
@@ -6620,6 +6621,29 @@ pub(in crate::app) mod lifecycle_regression_tests {
             .map(|e| super::super::bootstrap::effects::input(&e).unwrap())
             .collect();
         (inputs, app.down_sym)
+    }
+
+    #[test]
+    fn idle_art_back_before_the_frame_clock_is_stamped_buys_a_full_new_wait() {
+        use plx_machine::machine::Edge;
+        use plx_ui::consts::Action;
+        use super::super::idle_art::{Idle, publish};
+        let _serial = plx_base::testlock::serial();
+        let mut app = home_app();
+        let mut fr = Frame::begin(&app.player.session, app.runtime.metadata_view());
+        assert_eq!(fr.now, 0);
+        app.idle_art = Idle::Showing(0);
+        clock::set_replay(139_000);
+        for edge in [Edge::Down, Edge::Repeat, Edge::Up] {
+            deliver_key(&mut app, &mut fr, true, Action::Back, edge);
+        }
+        assert!(app.inputs.is_empty());
+        publish(&mut app, 139_001);
+        assert!(matches!(app.idle_art, Idle::Waiting(139_000)));
+        publish(&mut app, 258_999);
+        assert!(app.idle_art.slide_time_ms(258_999).is_none());
+        publish(&mut app, 259_000);
+        assert_eq!(app.idle_art.slide_time_ms(259_000), Some(0));
     }
 
     /// **A hosted key is the key an SDL event is.** On a page that owns the keys (Settings), every

@@ -7303,6 +7303,33 @@ pub const TAB_KEY_WATCHLIST: u32 = crate::dispatch::STRIP_BASE + 5;
 /// after the library type pills (`app::chrome::strip_keys`).
 pub const TAB_KEY_LIVETV: u32 = crate::dispatch::STRIP_BASE + 6;
 pub const TAB_KEY_ROOM: u32 = crate::dispatch::STRIP_BASE + 7;
+/// The Videos (Other Videos) pill, `+8`: appended after the Watch Party room button's `+7`, so no
+/// existing key moves; drawn after TV Shows (`app::chrome::strip_keys`).
+pub const TAB_KEY_VIDEOS: u32 = crate::dispatch::STRIP_BASE + 8;
+/// Every strip control key — destinations, the profile chip and the Watch Party room button —
+/// checked pairwise distinct at compile time so two controls can never land on one key.
+pub const TAB_KEYS: &[u32] = &[
+    TAB_KEY_HOME,
+    TAB_KEY_MOVIES,
+    TAB_KEY_SHOWS,
+    TAB_KEY_VIDEOS,
+    TAB_KEY_LIVETV,
+    TAB_KEY_WATCHLIST,
+    TAB_KEY_SEARCH,
+    TAB_KEY_CHIP,
+    TAB_KEY_ROOM,
+];
+const _: () = {
+    let mut i = 0;
+    while i < TAB_KEYS.len() {
+        let mut j = i + 1;
+        while j < TAB_KEYS.len() {
+            assert!(TAB_KEYS[i] != TAB_KEYS[j], "duplicate strip control key");
+            j += 1;
+        }
+        i += 1;
+    }
+};
 /// The top chrome band's y — the chip and the pills sit on it (Home and Library alike).
 ///
 /// **Derived from the overscan safe area, not chosen.** It was a bare `44.0` until 2026-08-23, which

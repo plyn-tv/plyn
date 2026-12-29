@@ -264,11 +264,12 @@ impl plx_ui::dispatch::FrameRuntime<AppHost> for ProductFrameRuntime<'_> {
         // then the owned screens' inputs, ticks, timers and effects. `app/bridge.rs` is the seam.
         let App { runtime, bridge: retained, rec, player, adapters, menu_play_await,
             repause_at, refresh_hubs, ptr, boot_initial, theme_music, pages, inputs, running,
-            extension, pending_ext_actions, pending_extension_play, .. } = &mut *app;
+            idle_art, extension, pending_ext_actions, pending_extension_play, .. } = &mut *app;
         if boot_initial.is_none() {
             extension.tick(fr.now, pending_ext_actions);
         }
         let mut bridge = runtime.bridge(retained);
+        bridge.page_covered = idle_art.covers_page();
         let supplied = match rec.replay_results(|id| bridge.recorded_client(id)) {
             Ok(results) => results,
             Err(reason) => {
@@ -368,11 +369,14 @@ impl plx_ui::dispatch::FrameRuntime<AppHost> for ProductFrameRuntime<'_> {
     }
     fn prepare(&mut self) {
         self.app.window_activity.begin_present(self.fr.player);
-        let App { runtime, bridge, pages, .. } = &mut *self.app;
-        if !self.fr.underlay_moving && !self.fr.player {
+        let App { runtime, bridge, pages, idle_art, .. } = &mut *self.app;
+        let covered = idle_art.covers_page();
+        if !covered && !self.fr.underlay_moving && !self.fr.player {
             super::bridge::warm_detail(pages, &runtime.bridge(bridge));
         }
-        pages.prepare(&mut runtime.bridge(bridge));
+        let mut rig = runtime.bridge(bridge);
+        rig.page_covered = covered;
+        pages.prepare(&mut rig);
         prepare_resources(self.app);
     }
     fn draw_and_swap(&mut self) -> bool {
@@ -4325,7 +4329,7 @@ pub(crate) unsafe fn update(app: &mut App, fr: &mut Frame) {
         // published rects (read by pointer hit-testing and focus) go stale. Four arms spelled the
         // routes by name (Home, Library, Search|Watchlist) and left Collections and Recommended
         // out, which is how those two pages wore a bar nobody stepped.
-        if !super::bridge::host_frozen(&app.pages) && super::bridge::wears_tab_bar(&app.route()) {
+        if !app.idle_art.covers_page() && !super::bridge::host_frozen(&app.pages) && super::bridge::wears_tab_bar(&app.route()) {
             match app.route() {
                 AppArg::Home => {
                     crate::dev::scenarios::hero_osc_tick(app, fr.now);
@@ -4778,7 +4782,7 @@ pub(crate) unsafe fn draw(app: &mut App, fr: &mut Frame) -> (i32, i32, i32, i32)
             plx_ui::profile::phase("frame.ui", || {
                 plx_ui::guard(|| {
                     if let Some(ms) = idle_art.slide_time_ms(fr.now) {
-                        super::idle_art::draw(ms, brand_tex.unwrap_or(0), &bridge);
+                        super::idle_art::draw(idle_art, ms, brand_tex.unwrap_or(0), &bridge);
                     } else if fr.player {
                         // `clear_opaque_region()` used to be called here. It is
                         // §3.3 step 10's privileged call and belongs at the container library's
@@ -6624,6 +6628,21 @@ pub(in crate::app) mod lifecycle_regression_tests {
     }
 
     #[test]
+    fn idle_art_pauses_the_underlying_page_until_wake() {
+        use super::super::idle_art::Idle;
+        let _serial = plx_base::testlock::serial();
+        let mut app = home_app();
+        for (i, phase) in [Idle::Showing(0, Default::default()), Idle::Dark, Idle::Waiting(600_001)]
+            .into_iter().enumerate()
+        {
+            app.idle_art = phase;
+            let tick = plx_machine::machine::Tick { ms: 600_000 + i as u32, dt_us: 16_000 };
+            let (_, report) = super::super::bridge::app_frame(&mut app, tick, vec![]);
+            assert_eq!(report.ticked.is_empty(), i < 2);
+        }
+    }
+
+    #[test]
     fn idle_art_back_before_the_frame_clock_is_stamped_buys_a_full_new_wait() {
         use plx_machine::machine::Edge;
         use plx_ui::consts::Action;
@@ -6632,7 +6651,7 @@ pub(in crate::app) mod lifecycle_regression_tests {
         let mut app = home_app();
         let mut fr = Frame::begin(&app.player.session, app.runtime.metadata_view());
         assert_eq!(fr.now, 0);
-        app.idle_art = Idle::Showing(0);
+        app.idle_art = Idle::Showing(0, Default::default());
         clock::set_replay(139_000);
         for edge in [Edge::Down, Edge::Repeat, Edge::Up] {
             deliver_key(&mut app, &mut fr, true, Action::Back, edge);

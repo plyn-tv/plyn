@@ -662,6 +662,8 @@ impl StoreSessionCapture {
 /// A turn-scoped capability over App's physical children and retained publications.
 /// Construction requires disjoint owner loans; this type owns no logical child machine.
 pub(crate) struct Bridge<'a> {
+    /// A foreground idle presentation covers the page for this turn only.
+    pub(super) page_covered: bool,
     pub(super) session: &'a mut plx_session::auth::SessionMachine,
     pub(super) session_adapter: &'a mut super::adapters::session::SessionAdapter,
     pub(super) consent: &'a mut ConsentMachine,
@@ -3811,6 +3813,7 @@ struct CommandRig<'turn, 'owners, 'resources> {
 }
 
 impl Rig<AppHost> for CommandRig<'_, '_, '_> {
+    fn page_updates(&self) -> bool { self.bridge.page_updates() }
     fn dispatch_tap(&mut self) -> plx_ui::dispatch::FrameObservers<'_, AppHost> {
         if matches!(self.resources.rec, super::recorder::Recplay::Off) { plx_ui::dispatch::FrameObservers::Caller }
         else { plx_ui::dispatch::FrameObservers::Replay(self.resources.rec) }
@@ -4086,6 +4089,7 @@ impl Drop for ExtensionRig<'_, '_, '_, '_> {
 }
 
 impl Rig<AppHost> for ExtensionRig<'_, '_, '_, '_> {
+    fn page_updates(&self) -> bool { self.command_rig.page_updates() }
     fn dispatch_tap(&mut self) -> plx_ui::dispatch::FrameObservers<'_, AppHost> {
         self.command_rig.dispatch_tap()
     }
@@ -4188,6 +4192,7 @@ impl Rig<AppHost> for ExtensionRig<'_, '_, '_, '_> {
 }
 
 impl Rig<AppHost> for Bridge<'_> {
+    fn page_updates(&self) -> bool { !self.page_covered }
     fn draw_chrome(&mut self, arg: &AppArg, _parts: &CxParts<u32>,
         nav: plx_ui::screen::NavPresentation,
         glass: Option<&mut plx_ui::frame::glass::GlassPlan>,
@@ -4823,7 +4828,8 @@ pub(crate) fn app_frame(app: &mut super::App, tick: Tick, inputs: Vec<InputEvent
 pub(crate) fn app_frame_with_tap(app: &mut super::App, tick: Tick, inputs: Vec<InputEvent<u32>>,
     tap: &mut dyn plx_ui::dispatch::Tap<AppHost>) -> (&'static str, FrameReport) {
     let mut bridge = app.runtime.bridge(&mut app.bridge);
-        frame_with_commands(&mut app.pages, &mut bridge, &mut super::content::CommandResources {
+    bridge.page_covered = app.idle_art.covers_page();
+    frame_with_commands(&mut app.pages, &mut bridge, &mut super::content::CommandResources {
         player: &mut app.player, adapters: &mut app.adapters, menu_play_await: &mut app.menu_play_await,
         playback: &mut super::playback::LivePlaybackResources,
                 repause_at: &mut app.repause_at, refresh_hubs: &mut app.refresh_hubs, ptr: &mut app.ptr,

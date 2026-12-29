@@ -49,6 +49,9 @@ fn art(p: Painter, item: &PmsMovie, slot: u32, age: u32) -> bool {
 fn caption(p: Painter, item: &PmsMovie, age: u32, measure: &dyn Measure) {
     let enter = smooth((age as f32 - 760.0) / 1350.0);
     let leave = smooth((9650.0 - age as f32) / 800.0);
+    if enter * leave == 0.0 {
+        return;
+    }
     let band = Rect::new(
         116.0,
         740.0,
@@ -89,68 +92,187 @@ fn caption(p: Painter, item: &PmsMovie, age: u32, measure: &dyn Measure) {
     }
 }
 
-/// The runner supplies elapsed foreground time and clears the output to black.
-/// Re-resolve from the retained view each frame, never hold texture IDs across eviction.
-pub fn draw_idle_art(view: HubsView<'_>, measure: &dyn Measure, ms: u32, brand: u32, opacity: f32) {
-    let n = view.hero_count();
-    if n == 0 {
-        return;
+#[derive(Clone, Copy)]
+struct Slide {
+    index: usize,
+    since: u32,
+    slot: u32,
+    parked: bool,
+}
+
+/// Indices are only meaningful within a single catalog publication. Texture IDs
+/// never survive the draw that resolved them.
+#[derive(Default)]
+pub struct IdleSlides {
+    key: Option<super::HubsViewKey>,
+    current: Option<Slide>,
+    previous: Option<Slide>,
+    next: usize,
+    warmed: Option<usize>,
+}
+
+impl IdleSlides {
+    /// A landing or keepalive can retry a miss. A stalled slide needs no motion
+    /// frames once its camera has reached the end of the path.
+    pub fn moving(&self, view: HubsView<'_>, fading: bool) -> bool {
+        self.key != Some(view.view_key()) || self.current.is_some_and(|s| fading || !s.parked)
     }
-    let slot = ms / PERIOD;
-    let age = ms % PERIOD;
-    let at = |i: usize| {
-        view.hero(i % n)
-            .map(|h| h.item)
-            .filter(|m| !m.art.is_empty())
-    };
-    let index = slot as usize;
-    let p = Painter::root();
-    let mix = smooth(age as f32 / CROSS as f32);
-    let previous = at(index + n - 1);
-    let current = at(index);
-    let outgoing = slot > 0
-        && age < CROSS
-        && previous.is_some_and(|item| art(p, item, slot - 1, PERIOD + age));
-    let incoming =
-        current.is_some_and(|item| art(p.alpha(if outgoing { mix } else { 1.0 }), item, slot, age));
-    if let Some(next) = at(index + 1).filter(|_| n > 1 && age > CROSS) {
-        tex::warm_on(next.sid.raw(), &next.art, 1280, 720, false, None);
-        tex::logo_warm(next.sid.raw(), hero_logo_source(next));
+
+    pub fn prepare(&mut self, view: HubsView<'_>, measure: &dyn Measure) {
+        let key = view.view_key();
+        if self.key != Some(key) {
+            *self = Self {
+                key: Some(key),
+                ..Self::default()
+            };
+        }
+        let Some(hero) = view.hero(self.next) else {
+            return;
+        };
+        let item = hero.item;
+        if item.art.is_empty() || tex::failed_on(item.sid.raw(), &item.art, 1280, 720, false) {
+            self.warmed = None;
+            self.next = (self.next + 1) % view.hero_count();
+            return;
+        }
+        if self.warmed != Some(self.next) {
+            tex::logo_warm(item.sid.raw(), hero_logo_source(item));
+            plx_ui::rec::speculative(|| {
+                plx_ui::record_walk(|| {
+                    caption(Painter::recording(), item, PERIOD / 2, measure);
+                })
+            });
+            self.warmed = Some(self.next);
+        }
     }
-    let black = theme::scrim_black;
-    p.grad4(
-        Rect::new(0.0, 0.0, 1050.0, 400.0),
-        [black(0.66), black(0.0), black(0.0), black(0.0)],
-    );
-    p.grad4(
-        Rect::new(0.0, 310.0, 1500.0, SCR_H - 310.0),
-        [black(0.0), black(0.0), black(0.0), black(0.96)],
-    );
-    if brand != 0 {
-        p.tex(
-            brand,
-            Rect::new(106.0, 74.0, 168.0, 78.0),
-            0.0,
-            theme::TINT_WHITE,
+
+    fn advance(&mut self, ms: u32, count: usize, ready: bool) {
+        if let Some(current) = &mut self.current {
+            let age = ms.saturating_sub(current.since);
+            if age >= CROSS {
+                self.previous = None;
+            }
+            if age < PERIOD {
+                return;
+            }
+            // Always request the first frame across the deadline, even when
+            // two consecutive samples straddle it. Then wait for a landing.
+            current.parked = !ready;
+        }
+        if !ready {
+            return;
+        }
+        let slot = self.current.map_or(0, |s| s.slot + 1);
+        self.previous = self.current.replace(Slide {
+            index: self.next,
+            since: ms,
+            slot,
+            parked: false,
+        });
+        self.next = (self.next + 1) % count;
+        self.warmed = None;
+    }
+
+    pub fn draw(
+        &mut self,
+        view: HubsView<'_>,
+        measure: &dyn Measure,
+        ms: u32,
+        brand: u32,
+        opacity: f32,
+    ) {
+        let at = |i| view.hero(i).map(|h| h.item);
+        // A draw probe also reclaims an evicted slot. A speculative warm alone
+        // leaves that slot dormant until the picture is actually requested.
+        let ready = self.warmed == Some(self.next)
+            && at(self.next).is_some_and(|item| {
+                tex::resolve_on(item.sid.raw(), &item.art, 1280, 720, false) != 0
+            });
+        self.advance(ms, view.hero_count(), ready);
+        let Some(slide) = self.current else { return };
+        let age = ms.saturating_sub(slide.since).min(PERIOD);
+        let p = Painter::root();
+        let mix = smooth(age as f32 / CROSS as f32);
+        let previous = self
+            .previous
+            .and_then(|s| at(s.index).map(|item| (item, s.slot)));
+        let outgoing = previous.is_some_and(|(item, slot)| art(p, item, slot, PERIOD + age));
+        let current = at(slide.index);
+        let incoming = current.is_some_and(|item| {
+            art(
+                p.alpha(if outgoing { mix } else { 1.0 }),
+                item,
+                slide.slot,
+                age,
+            )
+        });
+        if !outgoing && !incoming {
+            return;
+        }
+        let black = theme::scrim_black;
+        p.grad4(
+            Rect::new(0.0, 0.0, 1050.0, 400.0),
+            [black(0.66), black(0.0), black(0.0), black(0.0)],
         );
-    }
-    if outgoing && age < CROSS / 2 {
-        if let Some(item) = previous {
-            caption(p, item, PERIOD + age, measure);
+        p.grad4(
+            Rect::new(0.0, 310.0, 1500.0, SCR_H - 310.0),
+            [black(0.0), black(0.0), black(0.0), black(0.96)],
+        );
+        if brand != 0 {
+            p.tex(
+                brand,
+                Rect::new(106.0, 74.0, 168.0, 78.0),
+                0.0,
+                theme::TINT_WHITE,
+            );
         }
-    } else if incoming {
-        if let Some(item) = current {
-            caption(p, item, age, measure);
+        if outgoing && age < CROSS / 2 {
+            if let Some((item, _)) = previous {
+                caption(p, item, PERIOD + age, measure);
+            }
+        } else if incoming {
+            if let Some(item) = current {
+                caption(p, item, age, measure);
+            }
         }
-    }
-    if opacity < 1.0 {
-        p.rrect(Rect::FULL, 0.0, 0.0, black(1.0 - opacity));
+        if opacity < 1.0 {
+            p.rrect(Rect::FULL, 0.0, 0.0, black(1.0 - opacity));
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn idle_art_late_slide_holds_then_gets_a_full_dissolve() {
+        let mut slides = IdleSlides::default();
+        slides.advance(0, 2, true);
+        slides.advance(PERIOD - 1, 2, true);
+        assert!(!slides.current.unwrap().parked);
+        slides.advance(PERIOD + CROSS + 500, 2, false);
+        assert!(slides.current.unwrap().parked);
+        assert_eq!(slides.current.unwrap().index, 0);
+        let ready = PERIOD + CROSS + 900;
+        slides.advance(ready, 2, true);
+        assert_eq!(slides.current.unwrap().since, ready);
+        assert_eq!(slides.current.unwrap().index, 1);
+        slides.advance(ready + CROSS - 1, 2, false);
+        assert_eq!(slides.previous.unwrap().index, 0);
+        slides.advance(ready + CROSS, 2, false);
+        assert!(slides.previous.is_none());
+    }
+
+    #[test]
+    fn idle_art_empty_catalog_sleeps_and_a_new_publication_wakes_it() {
+        let snapshot = plx_data::pms::HubsSnapshot::empty_for_test();
+        let view = snapshot.view();
+        let mut slides = IdleSlides::default();
+        slides.prepare(view, &plx_ui::fixture::FixtureMeasure);
+        assert!(!slides.moving(view, false));
+        assert!(slides.moving(view.with_shelf("test", "Test", &[], 1), false));
+    }
+
     #[test]
     fn idle_art_camera_covers_screen_even_at_wide_end() {
         for seed in [0, 1, 2, 3, u64::MAX, u64::MAX ^ 2, 0xff00_0000] {

@@ -137,6 +137,7 @@ impl RuntimeOwners {
     /// Disjoint mutable loans end with this turn; no owner is moved into the capability.
     pub(crate) fn bridge<'a>(&'a mut self, retained: &'a mut BridgeRetained) -> Bridge<'a> {
         Bridge {
+            page_covered: false,
             session: &mut self.session.machine,
             session_adapter: &mut self.session.adapter,
             consent: &mut self.consent.machine,

@@ -84,7 +84,7 @@ struct Run<'a> {
 /// The capsule's runs left to right (the first `len` of `list`; a fixed array, because a capsule is
 /// built every frame it is up) and the gap between them. Without a criterion: the name (BODY bold)
 /// and the count (CAPTION regular, secondary). With one, the board's four pieces: the name, the
-/// count, the dot and the criterion, all BODY regular, the count and the dot at 50% white.
+/// count, the dot and the criterion, all BODY regular. Only the count uses 50% white.
 #[derive(Clone, Copy)]
 struct Runs<'a> {
     list: [Run<'a>; PIECES],

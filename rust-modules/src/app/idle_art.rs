@@ -1,7 +1,8 @@
 //! Foreground-only browse inactivity. Nothing here opens a route, plays media or changes
 //! the platform's screen saver. The first gesture wakes the existing navigation stack.
 use super::{App, AppArg, HostEvent, PointerEdge};
-use plx_ui::consts::RawKey;
+use plx_screens::home::IdleSlides;
+use plx_ui::consts::{Action, RawKey};
 
 const START: u32 = 120_000;
 const BLACK: u32 = 600_000;
@@ -11,7 +12,7 @@ pub(super) enum Idle {
     #[default]
     Off,
     Waiting(u32),
-    Showing(u32),
+    Showing(u32, IdleSlides),
     Dark,
     // The remote can deliver repeats and an Up after the wake Down. Neither belongs
     // to the page. A new Down always wins, even after a lost release.
@@ -21,13 +22,25 @@ pub(super) enum Idle {
 
 impl Idle {
     pub(super) fn input(&mut self, event: &HostEvent, now: u32) -> bool {
-        let visible = matches!(self, Self::Showing(_) | Self::Dark);
+        let visible = self.covers_page();
         match event {
             HostEvent::Lifecycle(_) | HostEvent::Quit => {
                 *self = Self::Off;
                 false
             }
+            // The input ladder still needs the notification to stop edge scrolling.
+            HostEvent::Key(key) if key.action() == Some(Action::PointerHidden) => false,
             HostEvent::Key(key) => {
+                if let Self::Waking(at, held) = self {
+                    if *held != key.pair() {
+                        *at = now;
+                        return false;
+                    }
+                }
+                if let Self::Clicking(at) = self {
+                    *at = now;
+                    return false;
+                }
                 let held =
                     matches!(self, Self::Waking(_, k) if *k == key.pair() && key.state() != 1);
                 *self = if (visible || held) && key.state() != 0 {
@@ -56,15 +69,28 @@ impl Idle {
                 true
             }
             _ => {
-                *self = Self::Waiting(now);
+                match self {
+                    Self::Waking(at, _) | Self::Clicking(at) => *at = now,
+                    _ => *self = Self::Waiting(now),
+                }
                 visible
             }
         }
     }
 
+    pub(super) fn covers_page(&self) -> bool {
+        matches!(self, Self::Showing(..) | Self::Dark)
+    }
+
     fn tick(&mut self, now: u32, allowed: bool) -> bool {
         if !allowed {
-            let redraw = matches!(self, Self::Showing(_) | Self::Dark);
+            // A second input device can open a menu or depress a pointer
+            // while the first device still owns a swallowed wake gesture.
+            if let Self::Waking(at, _) | Self::Clicking(at) = self {
+                *at = now;
+                return false;
+            }
+            let redraw = self.covers_page();
             *self = Self::Off;
             return redraw;
         }
@@ -74,13 +100,13 @@ impl Idle {
             Self::Waiting(start)
             | Self::Waking(start, _)
             | Self::Clicking(start)
-            | Self::Showing(start) => {
+            | Self::Showing(start, _) => {
                 let age = now.wrapping_sub(start);
-                if age >= START {
+                if age >= START && (!self.covers_page() || age >= BLACK) {
                     *self = if age >= BLACK {
                         Self::Dark
                     } else {
-                        Self::Showing(start)
+                        Self::Showing(start, IdleSlides::default())
                     };
                     return true;
                 }
@@ -91,7 +117,7 @@ impl Idle {
 
     pub(super) fn slide_time_ms(&self, now: u32) -> Option<u32> {
         match *self {
-            Self::Showing(start) => Some(now.wrapping_sub(start).saturating_sub(START)),
+            Self::Showing(start, _) => Some(now.wrapping_sub(start).saturating_sub(START)),
             Self::Dark => Some(BLACK - START),
             _ => None,
         }
@@ -119,7 +145,16 @@ pub(super) fn publish(app: &mut App, now: u32) {
         && !app.ptr.button_down
         && !app.player.video_plane_bound
         && plx_media::player::state(&app.player.session) == plx_media::player::PlaybackState::Idle;
-    if app.idle_art.tick(now, allowed) {
+    let changed = app.idle_art.tick(now, allowed);
+    let moving = match &app.idle_art {
+        Idle::Showing(start, slides) => {
+            let age = now.wrapping_sub(*start);
+            let bridge = app.runtime.bridge(&mut app.bridge);
+            slides.moving(bridge.views().hubs, age >= BLACK - 2000)
+        }
+        _ => false,
+    };
+    if changed || moving {
         app.pages
             .present
             .note(plx_machine::present::PresentEvent::Wake);
@@ -128,7 +163,12 @@ pub(super) fn publish(app: &mut App, now: u32) {
 
 // Decode once in the admitted resource window. The texture lives with the GL context.
 pub(super) fn prepare(app: &mut App) {
-    if matches!(app.idle_art, Idle::Showing(_)) && app.brand_tex.is_none() {
+    let Idle::Showing(_, slides) = &mut app.idle_art else {
+        return;
+    };
+    let bridge = app.runtime.bridge(&mut app.bridge);
+    slides.prepare(bridge.views().hubs, bridge.measure());
+    if app.brand_tex.is_none() {
         let bytes = include_bytes!("../../../assets/plyn-wordmark.png");
         app.brand_tex = Some(
             plx_gfx::img::img_decode_owned(bytes).map_or(0, |(w, h, pixels)| {
@@ -138,12 +178,12 @@ pub(super) fn prepare(app: &mut App) {
     }
 }
 
-pub(super) fn draw(ms: u32, brand: u32, bridge: &super::bridge::Bridge<'_>) {
+pub(super) fn draw(idle: &mut Idle, ms: u32, brand: u32, bridge: &super::bridge::Bridge<'_>) {
     plx_gfx::gfx::frame_clear(0.0, 0.0, 0.0);
-    if ms < BLACK - START {
+    if let Idle::Showing(_, slides) = idle {
         let opacity = plx_ui::xfade::smooth(ms as f32 / 800.0)
             * plx_ui::xfade::smooth((BLACK - START - ms) as f32 / 2000.0);
-        plx_screens::home::draw_idle_art(bridge.views().hubs, bridge.measure(), ms, brand, opacity);
+        slides.draw(bridge.views().hubs, bridge.measure(), ms, brand, opacity);
     }
 }
 
@@ -154,11 +194,26 @@ mod tests {
     fn idle_art_eats_the_entire_wake_gesture_only() {
         use plx_machine::machine::Edge;
         use plx_ui::consts::Action;
-        let mut idle = Idle::Showing(0);
+        let mut idle = Idle::Showing(0, Default::default());
         let ok = |edge| {
             HostEvent::Key(super::super::KeyPress::new(Some(Action::Ok), edge, None).unwrap())
         };
+        let hidden = HostEvent::Key(
+            super::super::KeyPress::new(Some(Action::PointerHidden), Edge::Down, None).unwrap(),
+        );
+        assert!(!idle.input(&hidden, START));
+        assert!(matches!(idle, Idle::Showing(..)));
         assert!(idle.input(&ok(Edge::Down), START));
+        assert!(!idle.input(
+            &HostEvent::Pointer {
+                x: 1.0,
+                y: 1.0,
+                edge: PointerEdge::Move,
+            },
+            START + 20
+        ));
+        assert!(!idle.tick(START + 30, false));
+        assert!(!idle.input(&hidden, START + 40));
         assert!(idle.input(&ok(Edge::Repeat), START + 50));
         assert!(idle.input(&ok(Edge::Up), START + 60));
         assert!(!idle.input(&ok(Edge::Down), START + 200));

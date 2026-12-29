@@ -718,7 +718,7 @@ pub trait Rig<H: Host> {
     /// surface owns the member (the chrome pass leaves it out for all of them), so it must paint.
     fn lift_bar_member(&mut self, _elem: H::Elem, _presented: super::screen::NavPresentation,
         _material: Option<plx_gfx::gfx::GlassFace>, _ground: &super::underlay::UnderlayField) {}
-    /// Coexistence adapter for a legacy overlay which freezes an owned host (phase 10 retirement).
+    /// A covering presentation can pause page ticks and preparation while results still land.
     fn page_updates(&self) -> bool { true }
     /// The application lifts its legacy host-cache cull before drawing an owned surface.
     fn surface_scope(&mut self) -> Option<super::popover::host::Live> { None }
@@ -2272,8 +2272,9 @@ where
         let parts = self.parts(tick);
         {
             let Dispatcher { nav, input, budget, .. } = self;
+            let prepare_page = host_render == HostRender::Live && rig.page_updates();
             let Split { views, measure, .. } = rig.split();
-            if host_render == HostRender::Live {
+            if prepare_page {
                 let beneath = nav.tabs.stack.top().and_then(|e| nav.tabs.stack.beneath_id(e.id));
                 if let Some(e) = nav.tabs.stack.top_mut() {
                     let page_cx = parts.page_cx::<H>(views, measure, e.id,

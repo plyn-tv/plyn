@@ -395,12 +395,6 @@ const CACHE_CAP: usize = 64;
 /// than the side that ships a breach.
 pub const TEX_RESIDENT_BYTES_MAX: usize = 44 << 20;
 
-/// Resident texture ceiling on low-RAM sets (`MemTotal < 1.5 GiB`, e.g. 1 GiB webOS TV Lite
-/// chassis with `swappiness=100` `eswap`). Still holds 64 ordinary 250×375 posters (≈24 MiB)
-/// without extra poster eviction while trimming stale 3.7 MiB backdrops earlier so CMA/GPU memory
-/// does not push the app and compositor into swap during cold scrolling.
-pub const TEX_RESIDENT_BYTES_LOW_RAM_MAX: usize = 24 << 20;
-
 /// How many texels one authored pixel costs: 1 on a television, `n²` under the simulator's
 /// supersampled rendering (`surface::render_scale`), whose images are requested at `n`x per axis.
 /// Every byte ceiling derived from a 1080p frame scales by it, or an `n`x backdrop alone breaches.
@@ -436,26 +430,12 @@ pub fn install(src: &'static dyn Source) {
     clear_frame_memo();
 }
 
-/// Configure the render cache's residency ceiling (in 1× authored bytes; scaled by [`render_area`])
-/// at boot. Clamped to [`TEX_RESIDENT_BYTES_MAX`] so no caller can exceed `RenderSet`'s ceiling.
-pub fn set_residency_budget(bytes: usize) {
-    let clamped = bytes.min(TEX_RESIDENT_BYTES_MAX);
-    CACHE.with(|c| c.borrow_mut().bytes_max = clamped * render_area());
-    clear_frame_memo();
-}
-
-/// Active render-cache residency ceiling in 1× authored bytes (unscaled by [`render_area`]).
-pub fn residency_budget_bytes() -> usize {
-    CACHE.with(|c| c.borrow().bytes_max / render_area().max(1))
-}
-
 /// The eviction-reversal scene uses a smaller REAL residency ceiling so it can
-/// evict textures while their source slots still exist; ordinary runs keep the boot-selected
-/// ceiling (`TEX_RESIDENT_BYTES_MAX`, 44 MiB, or `TEX_RESIDENT_BYTES_LOW_RAM_MAX`, 24 MiB, on
-/// `< 1.5 GiB` sets).
+/// evict textures while their source slots still exist; ordinary runs keep 44 MiB.
 #[cfg(feature = "devtriggers")]
 pub fn scene_residency_budget(bytes: usize) {
-    set_residency_budget(bytes);
+    CACHE.with(|c| c.borrow_mut().bytes_max = bytes * render_area());
+    clear_frame_memo();
 }
 
 /// The product cache's LRU clock, for [`bytes_used_since`].
@@ -2021,22 +2001,5 @@ mod tests {
         assert_eq!(up.freed, vec![1]);
         assert!(c.resolve(1).is_none());
         assert!(c.resolve(2).is_some());
-    }
-
-    #[test]
-    fn set_residency_budget_tightens_and_clamps_to_max() {
-        let prev = CACHE.with(|c| c.borrow().bytes_max);
-        set_residency_budget(TEX_RESIDENT_BYTES_LOW_RAM_MAX);
-        assert_eq!(
-            CACHE.with(|c| c.borrow().bytes_max),
-            TEX_RESIDENT_BYTES_LOW_RAM_MAX * render_area()
-        );
-        set_residency_budget(TEX_RESIDENT_BYTES_MAX * 2);
-        assert_eq!(
-            CACHE.with(|c| c.borrow().bytes_max),
-            TEX_RESIDENT_BYTES_MAX * render_area(),
-            "caller cannot exceed TEX_RESIDENT_BYTES_MAX"
-        );
-        CACHE.with(|c| c.borrow_mut().bytes_max = prev);
     }
 }

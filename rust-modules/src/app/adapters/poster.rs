@@ -2324,14 +2324,15 @@ const fn decode_backlog_for(low_ram: bool) -> usize {
     if low_ram { DECODE_BACKLOG_LOW_RAM_MAX } else { DECODE_BACKLOG_MAX }
 }
 
-const fn tex_residency_for(low_ram: bool) -> usize {
-    if low_ram { tex::TEX_RESIDENT_BYTES_LOW_RAM_MAX } else { tex::TEX_RESIDENT_BYTES_MAX }
-}
-
-/// Whether `init()` classified this set as low-RAM (`MemTotal < 1.5 GiB`). Read once in `app::boot`
-/// to pace scrolling uploads without repeating `/proc/meminfo` I/O.
+/// Whether `init()` classified this set as low-RAM (`MemTotal < 1.5 GiB`). Read once at boot
+/// to pace scrolling poster work without repeating `/proc/meminfo` I/O.
 pub(crate) fn low_ram() -> bool {
     store().low_ram
+}
+
+/// Defer background stale-image revalidation while layout motion is active.
+pub(crate) fn note_motion(now_ms: u64) {
+    refresh::note_motion(now_ms);
 }
 
 /// `MemTotal` in KiB from the text of `/proc/meminfo`.
@@ -2350,8 +2351,6 @@ pub(crate) fn init() {
     let workers = workers_for(cores, mem);
     let low_ram = is_low_ram(mem);
     let backlog_max = decode_backlog_for(low_ram);
-    let tex_max = tex_residency_for(low_ram);
-    tex::set_residency_budget(tex_max);
     {
         let mut g = store();
         g.quit = false;
@@ -2361,9 +2360,8 @@ pub(crate) fn init() {
         g.workers.clear();
     }
     plx_base::eventlog::log(&format!(
-        "posters: workers={workers} cores={cores:?} mem_kib={mem:?} low_ram={low_ram} backlog_mib={} tex_mib={}",
-        backlog_max >> 20,
-        tex_max >> 20
+        "posters: workers={workers} cores={cores:?} mem_kib={mem:?} low_ram={low_ram} backlog_mib={}",
+        backlog_max >> 20
     ));
     // filter_map, not map: a refused worker is one fewer decoder, not a dead app. Artwork degrades
     // to whatever the survivors can fetch (and to nothing at all if every one is refused).
@@ -4462,8 +4460,6 @@ mod tests {
 
         assert_eq!(decode_backlog_for(true), DECODE_BACKLOG_LOW_RAM_MAX);
         assert_eq!(decode_backlog_for(false), DECODE_BACKLOG_MAX);
-        assert_eq!(tex_residency_for(true), tex::TEX_RESIDENT_BYTES_LOW_RAM_MAX);
-        assert_eq!(tex_residency_for(false), tex::TEX_RESIDENT_BYTES_MAX);
 
         let mut slots = [Pslot::ZERO; PT_CAP];
         slots[0].state = P_DECODED;

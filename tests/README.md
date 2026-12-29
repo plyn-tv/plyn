@@ -646,7 +646,7 @@ mock catalog gives repeatable coverage. Eviction and dive explicitly lower the r
 byte-LRU ceiling to 12 MiB so cached textures are lost before the source's 64 identities
 recycle; once warm, eviction tightens it further to 1.5x the working set its warm window
 measurably drew (`phase=ceiling`), so a shallow grid still evicts the rows its reversal
-crosses. Other scenes retain the boot-selected production ceiling (44 MiB on standard sets, 24 MiB on low-RAM sets with `MemTotal < 1.5 GiB`). A missing target, missing art,
+crosses. Other scenes retain the production 44 MiB ceiling. A missing target, missing art,
 incomplete phase sequence or unavailable telemetry fails the scene. The ordinary `library-scroll` scene remains the continuous-motion performance control.
 
 For a diagnosis rather than a regression gate, select exactly one reproducible scene and ask for

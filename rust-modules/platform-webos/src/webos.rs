@@ -493,12 +493,12 @@ pub fn go_home() {
     if !plx_base::task::spawn_small("platform home", move || {
         #[cfg(feature = "devtriggers")]
         if probe { ls2_probe(); }
-        else if !(launch_default_app() || launch_home()) {
+        else if !launch_home_step(sam_only) {
             if sam_only { plx_base::eventlog::log("gohome: no fallback — the trigger forced SAM only"); }
             else { HOME_MINIMIZE.store(true, std::sync::atomic::Ordering::Release); }
         }
         #[cfg(not(feature = "devtriggers"))]
-        if !(launch_default_app() || launch_home()) {
+        if !launch_home_step(sam_only) {
             if sam_only { plx_base::eventlog::log("gohome: no fallback — the trigger forced SAM only"); }
             else { HOME_MINIMIZE.store(true, std::sync::atomic::Ordering::Release); }
         }
@@ -525,7 +525,30 @@ pub fn poll_home() {
 /// minimize leg instead of leaving the user on a screen whose BACK did nothing.
 const HOME_APP_ID: &str = "com.webos.app.home";
 
-#[cfg(test)]
+#[cfg(any(test, not(feature = "hosted-entry")))]
+fn launch_home_with(
+    sam_only: bool,
+    launch_default: impl FnOnce() -> bool,
+    launch_stock: impl FnOnce() -> bool,
+) -> bool {
+    if sam_only {
+        launch_stock()
+    } else {
+        launch_default() || launch_stock()
+    }
+}
+
+#[cfg(not(feature = "hosted-entry"))]
+fn launch_home_step(sam_only: bool) -> bool {
+    launch_home_with(sam_only, launch_default_app, launch_home)
+}
+
+#[cfg(feature = "hosted-entry")]
+fn launch_home_step(_sam_only: bool) -> bool {
+    launch_home()
+}
+
+#[cfg(all(test, not(feature = "hosted-entry")))]
 fn launch_default_app() -> bool {
     plx_base::eventlog::log(
         "gohome: no LS2 bus off-device — the root press would call launchDefaultApp(idleApp) on a television",
@@ -708,7 +731,9 @@ pub fn sound_output() -> plx_os::tv::sound::Reply {
     plx_os::tv::sound::Reply::NoPlatform
 }
 
-#[cfg(not(test))]
+/// Non-Store builds only (`#[cfg(not(feature = "hosted-entry"))]`): `launchDefaultApp` is not a
+/// public/documented `applicationManager` API, so `STORE=1` compiles it out completely.
+#[cfg(all(not(test), not(feature = "hosted-entry")))]
 fn launch_default_app() -> bool {
     sam_call(
         "launchDefaultApp",
@@ -1661,5 +1686,29 @@ mod tests {
         assert!(should_destroy_exported_window(CrashPhase::Running));
         assert!(!should_destroy_exported_window(CrashPhase::Shutdown));
         assert!(!should_destroy_exported_window(CrashPhase::Exiting));
+    }
+
+    #[test]
+    fn launch_home_tries_default_app_then_stock_home_unless_sam_only() {
+        let run = |sam_only: bool, default_ok: bool, stock_ok: bool| {
+            let mut calls = Vec::new();
+            let ok = launch_home_with(
+                sam_only,
+                || {
+                    calls.push("default");
+                    default_ok
+                },
+                || {
+                    calls.push("stock");
+                    stock_ok
+                },
+            );
+            (ok, calls)
+        };
+        assert_eq!(run(false, true, true), (true, vec!["default"]));
+        assert_eq!(run(false, false, true), (true, vec!["default", "stock"]));
+        assert_eq!(run(false, false, false), (false, vec!["default", "stock"]));
+        assert_eq!(run(true, true, true), (true, vec!["stock"]));
+        assert_eq!(run(true, true, false), (false, vec!["stock"]));
     }
 }

@@ -146,6 +146,15 @@ const PLEX_PLATFORM: &str = "webOS";
 /// been shown.
 const PLEX_PLATFORM_VERSION_UNKNOWN: &str = "4.5";
 
+/// `X-Plex-Device` (and fallback `X-Plex-Model`) on LG webOS televisions.
+const PLEX_DEVICE: &str = "LG webOS TV";
+
+/// `X-Plex-Device-Vendor` on LG webOS televisions.
+const PLEX_VENDOR: &str = "LG";
+
+/// Fallback hardware label in `X-Plex-Device-Name` when nyx's model name is unavailable.
+const PLEX_DEVICE_FALLBACK_LABEL: &str = "LG TV";
+
 /// PURE: the platform webOS publishes to `tv::device` for a firmware `release`: the real release,
 /// or [`PLEX_PLATFORM_VERSION_UNKNOWN`] when the set did not name one. The values `plex::identity`
 /// reported before the platform published them, byte for byte.
@@ -153,6 +162,9 @@ fn plex_platform(release: &str) -> Platform {
     Platform {
         name: PLEX_PLATFORM,
         version: if release.is_empty() { PLEX_PLATFORM_VERSION_UNKNOWN.to_string() } else { release.to_string() },
+        device: PLEX_DEVICE,
+        vendor: PLEX_VENDOR,
+        device_fallback_label: PLEX_DEVICE_FALLBACK_LABEL,
     }
 }
 
@@ -613,7 +625,7 @@ pub fn system_locale() -> plx_os::tv::LocaleReply {
 
 /// What the settings service says about the active sound output; `tv::sound` owns the parse and the
 /// log line. The caller is the player's Load thread (never the frame thread), once per PCM Load, only on
-/// a stack whose lead follows the output (`liblxa`, `audiosink_new`; see `plx_play_feed::pcm_lead::pcm_lead_plan`);
+/// a stack whose lead follows the output (`liblxa`, `audiosink_new`; see `plx_feed_starfish::pcm_lead::pcm_lead_plan`);
 /// other stacks never ask. The Load waits for it.
 ///
 /// **What 300 ms bounds, and what it does not.** It bounds the call: a healthy round trip is tens of
@@ -763,14 +775,16 @@ pub fn bind_window(win: *mut std::os::raw::c_void) {
 #[cfg(test)]
 pub fn bind_window(_win: *mut std::os::raw::c_void) {}
 
-/// The URI media pipe the port installs (`tv::LegacyWebosMedia::uri_media`): the explicitly enabled bus
+/// The URI media pipe the port installs: the explicitly enabled bus
 /// worker on the television, or `NoUriMedia` in a feature-off build or a test.
 /// This does not select the URI playback route.
 #[cfg(all(feature = "uri-transport", not(test)))]
-pub const URI_MEDIA: &dyn plx_os::tv::uri::UriMedia = &ls2::uri::Transport;
+#[cfg_attr(not(feature = "play-uri"), allow(dead_code))]
+pub const URI_MEDIA: &dyn plx_acb::uri::UriMedia = &ls2::uri::Transport;
 
 #[cfg(not(all(feature = "uri-transport", not(test))))]
-pub const URI_MEDIA: &dyn plx_os::tv::uri::UriMedia = &plx_os::tv::uri::NoUriMedia;
+#[cfg_attr(not(feature = "play-uri"), allow(dead_code))]
+pub const URI_MEDIA: &dyn plx_acb::uri::UriMedia = &plx_acb::uri::NoUriMedia;
 
 /// One LS2 request/reply, on the calling thread.
 ///
@@ -1551,8 +1565,26 @@ mod tests {
     /// one and the old literal when it did not.
     #[test]
     fn the_published_platform_is_the_webos_the_headers_always_named() {
-        assert_eq!(plex_platform("6.5.2"), Platform { name: "webOS", version: "6.5.2".into() });
-        assert_eq!(plex_platform(""), Platform { name: "webOS", version: "4.5".into() });
+        assert_eq!(
+            plex_platform("6.5.2"),
+            Platform {
+                name: "webOS",
+                version: "6.5.2".into(),
+                device: "LG webOS TV",
+                vendor: "LG",
+                device_fallback_label: "LG TV",
+            }
+        );
+        assert_eq!(
+            plex_platform(""),
+            Platform {
+                name: "webOS",
+                version: "4.5".into(),
+                device: "LG webOS TV",
+                vendor: "LG",
+                device_fallback_label: "LG TV",
+            }
+        );
     }
 
     /// webOS's three answers on the neutral verdict, one per old one: a readable `/dev/rtkmem` on

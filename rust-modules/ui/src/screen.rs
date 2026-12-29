@@ -140,6 +140,26 @@ impl Scrim {
 
 /// The screen (§6.1). `step` is the only entrance that mutates logical state after construction.
 pub trait Screen<H: Host>: Machine<H, Ev = ScreenEvent<H>> + Focusable<H> {
+    /// Logical readiness for activation. A destination that can wait on artwork
+    /// uses the bounded art window even when a particular renderer has it cached.
+    fn card_readiness(&self, _cx: &Cx<'_, H>) -> crate::containers::transition::CardReadiness {
+        Default::default()
+    }
+
+    /// The current frame's clean backdrop for a card reveal. A texture is
+    /// borrowed only for this composite, never retained across cache eviction.
+    /// At the deadline the destination can commit its visible fallback.
+    /// Keep the opener as the base layer if it was exposed before metadata arrived.
+    fn transition_art(&self, _cx: &Cx<'_, H>, _expired: bool, _keep_opener: bool) -> (crate::tex::ArtTex, crate::containers::transition::CardReadiness) {
+        Default::default()
+    }
+
+    /// Destination of a round headshot shared with the opening card.
+    fn transition_portrait(&self) -> Option<Rect> { None }
+
+    /// Can the live shelf replace its saved image after a nested Back?
+    fn return_ready(&self, _cx: &Cx<'_, H>) -> bool { true }
+
     /// The heartbeat word — byte-identical to today's route word (§15.3).
     fn name(&self) -> &'static str;
     /// **The accessibility namespace** (`a11y::A11yPath`, the `<ns>` of an id `<ns>.<path>`): the
@@ -188,8 +208,9 @@ pub trait Screen<H: Host>: Machine<H, Ev = ScreenEvent<H>> + Focusable<H> {
     fn glides(&self) -> bool {
         false
     }
-    /// How fast a HELD direction key may step this page, in ms; `None` = the loop's default
-    /// (`RepeatGate::STEP_MS`, sized for rows of text). Card pages answer the faster card cadence.
+    /// How fast a HELD direction key steps this page, in ms, on the frame's clock; `None` = the
+    /// remote's own repeats, thinned to the loop's default (`RepeatGate::STEP_MS`, sized for rows of
+    /// text). Card pages answer the faster card cadence.
     fn held_step_ms(&self) -> Option<u32> {
         None
     }
@@ -504,6 +525,10 @@ impl Dir {
             _ => None,
         }
     }
+
+    pub fn is_vertical(self) -> bool {
+        matches!(self, Dir::Up | Dir::Down)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -531,7 +556,8 @@ pub enum Seat {
     RememberedFirst,
     /// The group's remembered element when it is within `rows` element-sizes of the key the move
     /// leaves, else the one projected under that key; `u8::MAX` is "remembered, else projected"
-    /// ([`crate::page_regions::CONTENT_HEAD_SEAT`]).
+    /// ([`crate::page_regions::CONTENT_HEAD_SEAT`]). A key nothing places any more is
+    /// reconciled first, except on an UP/DOWN press, which lands on the projected element.
     RememberedNear { rows: u8 },
     First,
     Projected,

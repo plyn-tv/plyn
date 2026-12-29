@@ -62,7 +62,7 @@ use plx_ui::containers::modal::{HostRender, HostUpdate, Phase, Style};
 use plx_ui::dispatch::{CxParts, Dispatcher, FrameReport, Rig, Split};
 #[cfg(test)]
 use plx_screens::registry::every_surface_arg;
-#[cfg(test)]
+#[cfg(any(test, all(feature = "test-support", feature = "sim")))]
 use plx_ui::dispatch::NoTap;
 use plx_ui::frame::Budget;
 use plx_machine::machine::{
@@ -623,6 +623,12 @@ struct StoreSessionCapture {
     household: Vec<i64>,
     controlled: bool,
     tape_active: bool,
+    /// The plex.tv identity the Search catalog lane asks as (`SearchInput::account`): what
+    /// [`Bridge::watchlist_input`] would build, read in the same fenced capture as the profile it
+    /// belongs to and kept until the session or the profile publication moves, so a Search pump
+    /// running every frame reads no credential. `None` in a controlled run (a recording or a replay
+    /// asks plex.tv nothing) and with no plex.tv credential seated.
+    account: Option<plx_data::watchlist::WatchlistAuth>,
 }
 
 impl StoreSessionCapture {
@@ -637,6 +643,8 @@ impl StoreSessionCapture {
         let visible_generation = session::visible_generation();
         let tenure = session::tenure();
         let profile = session::current_snapshot();
+        let credential = profile.user.as_ref().and_then(session::plex_tv_credential);
+        let client_id = session::peek().client_id.clone();
         if revision() != before { return false; }
         if !std::sync::Arc::ptr_eq(&self.observed, &observed) {
             self.household = observed.household_ids();
@@ -648,14 +656,18 @@ impl StoreSessionCapture {
         self.visible_generation = visible_generation;
         self.tenure = tenure;
         self.profile_generation = profile.generation;
+        self.account = plx_data::watchlist::WatchlistInput::new(profile, credential, &client_id).auth().cloned();
         self.revision = Some(before);
         true
     }
+    /// The account rides only while it belongs to the profile this capture publishes: a Bridge whose
+    /// session publisher is scoped can seat another profile than the global one it was read from.
     fn search_input<'a>(&'a self, keys: &'a plx_plex::plex::ClientKeys) -> plx_data::search::SearchInput<'a> {
         plx_data::search::SearchInput { keys, recents: plx_data::search::recents::Input {
             session: &self.observed, settled: self.session.is_some(),
             profile_generation: self.profile_generation, session_generation: self.visible_generation, tenure: self.tenure,
-            profile_key: &self.profile_key } }
+            profile_key: &self.profile_key },
+            account: self.account.as_ref().filter(|auth| !self.controlled && auth.generation == self.profile_generation) }
     }
 }
 
@@ -1022,14 +1034,15 @@ impl BridgeRetained {
     /// The same bridge over a measure that needs no fonts — the ONLY constructor a host test may
     /// use. See [`Bridge::measure`] for what happens to a test that reaches for `new` instead: it
     /// dies inside `text.rs` on a `debug_assert!`, several frames away from anything it asserted.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
+    #[cfg_attr(all(not(test), feature = "test-support"), allow(dead_code))]
     pub(crate) fn for_test(now_us: fn() -> u64) -> (super::runtime_owners::RuntimeOwners, Self) {
         Self::for_test_on(now_us, super::platform::Platform::HOST_TEST.shell)
     }
 
     /// [`Self::for_test`] on a given platform's shell, for a test that counts what the bridge's
     /// callers ask of the shell (the PLAY key's and Back's pointer hide).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn for_test_on(now_us: fn() -> u64, shell: &'static dyn Shell)
         -> (super::runtime_owners::RuntimeOwners, Self) {
         static FIXTURE: plx_ui::fixture::FixtureMeasure = plx_ui::fixture::FixtureMeasure;
@@ -1552,8 +1565,8 @@ impl Bridge<'_> {
 
     /// Restore a detail page that is about to mount to a `Spot` no `ReturnState` holds — see
     /// [`plx_screens::registry::DetailSeed`].
-    pub(crate) fn seed_detail(&mut self, sid: plx_plex::plex::ServerId, rk: &str, spot: plx_data::metadata::Spot) {
-        self.mounter.seed = Some(plx_screens::registry::DetailSeed { sid, rk: rk.to_string(), spot });
+    pub(crate) fn seed_detail(&mut self, sid: plx_plex::plex::ServerId, rk: &str, spot: plx_data::metadata::Spot, art: String) {
+        self.mounter.seed = Some(plx_screens::registry::DetailSeed { sid, rk: rk.to_string(), spot, art });
     }
 
     /// Where the next player instance returns to — see `AppMounter::player_origin`.
@@ -1731,6 +1744,11 @@ impl Bridge<'_> {
     /// so an open that has no anchor (or retargets a panel already up) never leaves one for a later mount.
     pub(crate) fn seed_player_menu_anchor(&mut self, anchor: Option<plx_ui::Rect>) {
         self.mounter.player_menu_anchor = anchor;
+    }
+
+    /// The HUD button the next player menu morphs from — see [`AppMounter::player_menu_opener`].
+    pub(crate) fn seed_player_menu_opener(&mut self, opener: Option<plx_screens::player::overlay::PlayerMenuOpener>) {
+        self.mounter.player_menu_opener = opener;
     }
 
     /// The folded rows the next More menu lists — see [`AppMounter::player_more_folds`]. Empty clears them, for the
@@ -2403,6 +2421,7 @@ impl Bridge<'_> {
             capture.profile_generation = profile.generation;
             if capture.profile_key != key { capture.profile_key.clear(); capture.profile_key.push_str(key); }
             capture.revision = None;
+            capture.account = None;
         } else {
             if !capture.refill_store_session(session::screen_input_revision) { return false; }
             if !self.session_adapter.publishes_globally() {
@@ -2822,7 +2841,8 @@ fn start_jobs(&mut self, jobs: Vec<plx_data::stores::StoreJob>) -> usize {
     /// backstop would start it a frame late), and a nonzero `late_store_jobs` is a sender the
     /// backstop has ALREADY rescued, which the job check alone cannot see once `update()` has run
     /// its pump.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
+    #[cfg_attr(all(not(test), feature = "test-support"), allow(dead_code))]
     pub(crate) fn assert_no_store_jobs_left_for_test(&self) {
         assert!(!self.stores.has_jobs(),
             "a store job sits on an outbox: its sender neither ran through its store's Bridge drain (metadata_run / metadata_pump_season / person_pump / collection_pump / livetv_run / livetv_pump / catalog_open / catalog_pump / subsearch_pump / search_run / search_pump / reconcile_pump / browse_run / browse_discover_pump / hubs_run / viewstate_run / viewstate_pump / notify_pump / start_store_jobs_in / start_store_jobs_of) nor drained with Bridge::start_store_jobs");
@@ -4807,12 +4827,12 @@ pub(crate) fn frame_with_tap(
 }
 
 /// App-backed hostsim frames borrow the same player/resources as the shipping loop.
-#[cfg(all(test, feature = "sim"))]
+#[cfg(all(any(test, feature = "test-support"), feature = "sim"))]
 pub(crate) fn app_frame(app: &mut super::App, tick: Tick, inputs: Vec<InputEvent<u32>>) -> (&'static str, FrameReport) {
     app_frame_with_tap(app, tick, inputs, &mut NoTap)
 }
 
-#[cfg(all(test, feature = "sim"))]
+#[cfg(all(any(test, feature = "test-support"), feature = "sim"))]
 pub(crate) fn app_frame_with_tap(app: &mut super::App, tick: Tick, inputs: Vec<InputEvent<u32>>,
     tap: &mut dyn plx_ui::dispatch::Tap<AppHost>) -> (&'static str, FrameReport) {
     let mut bridge = app.runtime.bridge(&mut app.bridge);
@@ -6317,6 +6337,31 @@ fn nav_peer(d: &mut Dispatcher<AppHost>, arg: AppArg, ret: Option<ReturnState<u3
     }
 }
 
+fn card_media(item: &dyn std::any::Any) -> Option<&plx_data::pms::PmsMovie> {
+    item.downcast_ref::<plx_data::pms::PmsMovie>().or_else(|| {
+        match item.downcast_ref::<plx_data::search::Item>()? {
+            plx_data::search::Item::Media(item) => Some(item),
+            _ => None,
+        }
+    })
+}
+
+/// One speculative image for the focused card. The ordinary poster queue owns
+/// admission, eviction and upload. No metadata or logo requests before OK.
+pub(crate) fn warm_detail(d: &Dispatcher<AppHost>, rig: &Bridge) {
+    let Some(focus) = d.focus() else { return };
+    let Some(page) = d.nav.top_page().filter(|e| e.id == focus.entry) else { return };
+    if d.nav.tabs.stack.transition.in_flight() || !plx_ui::tex::source_idle() { return; }
+    let cx = d.page_cx(Tick::default(), page.id, rig.views(), &rig.retained.measure);
+    let Some(item) = page.inst.as_ref()
+        .and_then(|i| i.screen.focused_card(&cx, Some(focus), None))
+        .and_then(|c| card_media(c.item)) else { return };
+    let path = plx_screens::detail::card_backdrop(item);
+    if !path.is_empty() {
+        plx_ui::widgets::warm_tex_on(item.sid.raw(), path, 1920, 1080, 0);
+    }
+}
+
 /// **Open a DETAIL page** — the one forward entry, so a new way in cannot push without seeding or
 /// seed without pushing (`app::nav::nav_open` + `to_detail` + `seed_node`, in one call).
 ///
@@ -6328,23 +6373,53 @@ pub(crate) fn open_detail(
     sid: plx_plex::plex::ServerId, rk: &str, season: Option<std::os::raw::c_int>,
     ret: Option<ReturnState<u32, PageMemory>>,
 ) {
-    use plx_ui::screen::ScreenArg;
-    let arg = AppArg::Content(ContentArg::Detail { sid, rk: rk.to_string() });
+    push_content(d, rig, ContentArg::Detail { sid, rk: rk.to_string() }, season,
+        ret.unwrap_or_else(|| d.return_state()));
+}
+
+pub(crate) fn push_content(
+    d: &mut Dispatcher<AppHost>, rig: &mut Bridge, target: ContentArg,
+    season: Option<std::os::raw::c_int>, ret: ReturnState<u32, PageMemory>,
+) {
     // The page is already on its way (a second press inside the push's dip-out): the pending push
     // is inert against its twin (`NavStack::is_inert`) and its prepared body has spent its seed,
     // so a seed written now would only linger for some later, unseeded mount of this item. The
     // player's `enter_player` answers the same question the same way.
-    if d.nav.tabs.stack.pending_dest().is_some_and(|pending| pending.same_instance(&arg)) {
+    if matches!(d.nav.tabs.stack.pending_dest(), Some(AppArg::Content(pending)) if pending.same_item(&target)) {
         return;
     }
     let spot = plx_data::metadata::Spot {
         season: season.map(|s| s as i64),
         ..Default::default()
     };
-    rig.seed_detail(sid, rk, spot);
-    match ret {
-        Some(ret) => nav_push_with_return(d, arg, ret),
-        None => nav_push(d, arg),
+    let card = d.nav.top_page().and_then(|page| {
+        if d.nav.input_owner() != Some(InputOwner::Entry(page.id)) || ret.focus != d.focus() {
+            return None;
+        }
+        let cx = d.page_cx(Tick::default(), page.id, rig.views(), &rig.retained.measure);
+        let screen = &page.inst.as_ref()?.screen;
+        if let Some(detail) = screen.as_any().and_then(|s| s.downcast_ref::<plx_screens::detail::DetailScreen>()) {
+            if let Some(opener) = detail.child_opener(ret.focus, &cx, &target) {
+                return Some(opener);
+            }
+        }
+        let ContentArg::Detail { sid, rk } = &target else { return None };
+        let card = screen.focused_card(&cx, ret.focus, Some(At::Drawn))?;
+        // A deep link can push Detail while an unrelated poster has focus.
+        let item = card_media(card.item)?;
+        let rect = card.rect.filter(|_| item.sid == *sid && (item.rk == *rk || (season.is_some() && item.show_rk == *rk)))?;
+        let art = plx_screens::detail::card_backdrop(item).to_owned();
+        Some((rect, art))
+    });
+    let (rect, art) = card.unzip();
+    if let ContentArg::Detail { sid, rk } = &target {
+        rig.seed_detail(*sid, rk, spot, art.unwrap_or_default());
+    }
+    let arg = AppArg::Content(target);
+    if let Some(rect) = rect {
+        d.push_from_card(arg, ret, rect);
+    } else {
+        nav_push_with_return(d, arg, ret);
     }
 }
 
@@ -7132,6 +7207,10 @@ mod search_owned_tests;
 #[cfg(test)]
 #[path = "search_fetch_pin_tests.rs"]
 mod search_fetch_pin_tests;
+
+#[cfg(test)]
+#[path = "search_catalog_bridge_tests.rs"]
+mod search_catalog_bridge_tests;
 
 #[cfg(test)]
 #[path = "detail_panel_tests.rs"]

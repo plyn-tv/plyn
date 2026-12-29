@@ -80,10 +80,14 @@ mod through_build_stream {
         /// The Part the resolve is asked to play, and the item's whole-stream bitrate in kbps.
         pub part: &'static str,
         pub bitrate: i64,
+        /// The item's frame size.
+        pub raster: (i64, i64),
         /// A known retry's own pick (`env.sub_sid` and `env.subtitle_override`); `0` is a cold start.
         pub sub_sid: i64,
         /// The subtitle mode that retry held (`env.sub_mode`); meaningful only beside `sub_sid`.
         pub sub_mode: SubMode,
+        /// Explicit pre-play picks from Detail (`env.picks`).
+        pub picks: Vec<plx_data::metadata::PreplayPick>,
     }
 
     impl Case {
@@ -105,8 +109,10 @@ mod through_build_stream {
                 link: None,
                 part: "/library/parts/36013/1/file.mkv",
                 bitrate: 48_000,
+                raster: (3840, 2160),
                 sub_sid: 0,
                 sub_mode: SubMode::Track,
+                picks: Vec::new(),
             }
         }
     }
@@ -183,14 +189,18 @@ mod through_build_stream {
             env.subtitle_override = Some(case.sub_sid);
             env.sub_mode = case.sub_mode;
         }
+        env.src_kbps = case.bitrate;
         env.memory = case.memory;
         env.fresh_play = case.fresh_play;
         env.automatic_forced_subtitles = case.automatic_forced_subtitles;
         env.account_subtitles = case.account;
+        env.picks = case.picks;
         env.cached_item = Some(plx_data::metadata::PlayingItem {
             kind: case.kind.into(),
             show_rk: case.show_rk.into(),
             bitrate: case.bitrate,
+            width: case.raster.0,
+            height: case.raster.1,
             ..fourk_item_with_subs(sid, case.audio, case.subs)
         });
         let plan = build_stream(&plx_base::task::OffFrame::for_test(), "rk-4k", case.part, "hevc", "eac3", &env);
@@ -673,7 +683,54 @@ fn a_remembered_subtitle_a_remux_does_not_show_sets_the_note() {
     let (plan, requests) = resolve(case);
     assert!(plan.url.contains("start.mkv"), "setup: a remux: {}", plan.url);
     assert!(plan.memory_note, "{requests:?}");
+    assert!(!plan.preselected_sub_note, "track memory is not a Detail pre-play pick");
     assert_eq!(plan.write_back, None);
+}
+
+/// Regression test (Discussion #1833): a viewer explicitly selected PGS subtitles on Detail before
+/// pressing Play on a high-bitrate 4K HEVC movie whose audio requires a copy remux (`start.mkv`).
+/// When the side reader cannot admit the duplicate read, playback starts with `sub=0`,
+/// `preselected_sub_note` is set (without setting `memory_note`), `cur_subtitle_withheld` reports
+/// `SubtitleWithheld::Preselected`, and `apply_plan` publishes `PreselectedSubtitleWithheld`.
+#[test]
+#[cfg(feature = "devtriggers")]
+fn a_preselected_subtitle_dropped_on_copy_remux_sets_preselected_note_without_memory_note() {
+    let pgs = plx_data::metadata::Stream {
+        id: 55010,
+        index: 3,
+        lang_code: "eng".into(),
+        codec: "pgs".into(),
+        ..Default::default()
+    };
+    let mut case = Case::episode(vec![pgs], Vec::new());
+    case.kind = "movie";
+    case.show_rk = "";
+    case.bitrate = 51_000;
+    case.mode = DirectPlayMode::Disabled;
+    case.mde = MDE_TRANSCODE_COPY;
+    case.extra = 1;
+    case.picks = vec![plx_data::metadata::PreplayPick {
+        part_id: 36013,
+        audio_sid: 36014,
+        sub: plx_data::metadata::SubPick::Track(55010),
+    }];
+    let mut ps = PlaybackSession::IDLE;
+    let _g = fresh_registry(&mut ps);
+    let (_, requests, _) = resolve_in(&mut ps, case, |ps, plan| {
+        assert!(plan.url.contains("start.mkv"), "setup: a copy remux: {}", plan.url);
+        assert!(plan.contract.remux, "setup: copy remux");
+        assert_eq!(plan.sub_sid, 0, "copy remux dropped the PGS pick");
+        assert!(!plan.memory_note, "must preserve track-memory note semantics");
+        assert!(plan.preselected_sub_note, "must flag the withheld Detail pre-selected subtitle");
+        apply_plan(ps, plan, "rk-4k");
+        assert!(!cur_memory_note(ps));
+        assert_eq!(cur_subtitle_withheld(ps), Some(SubtitleWithheld::Preselected));
+        assert_eq!(route_notice(ps).map(|n| n.kind), Some(RouteNoticeKind::PreselectedSubtitleWithheld));
+        let published = ps.publication();
+        assert_eq!(cur_subtitle_withheld(&published), Some(SubtitleWithheld::Preselected));
+        assert_eq!(route_notice(&published).map(|n| n.kind), Some(RouteNoticeKind::PreselectedSubtitleWithheld));
+    });
+    assert_eq!(puts(&requests), 1, "{requests:?}");
 }
 
 // ---- Q-TOP (b): a remembered subtitle burns only on a route that already re-encodes video ------
@@ -799,7 +856,7 @@ fn q_top_b_a_copy_remux_is_not_re_encoded_for_the_subtitle() {
 }
 
 /// Where the app draws the track (a local link, a Part the side reader admits, a container the server
-/// must remux), nothing is burned and nothing needs explaining: the wire says `subtitles=none`.
+/// must remux), nothing is burned and nothing needs explaining: the wire asks for it `embedded`.
 #[test]
 #[cfg(feature = "devtriggers")]
 fn q_top_b_a_side_reader_remux_draws_the_remembered_subtitle() {
@@ -811,8 +868,8 @@ fn q_top_b_a_side_reader_remux_draws_the_remembered_subtitle() {
     case.extra = 1;
     let (plan, requests, log) = resolve_logged(case);
     assert!(plan.contract.remux && plan.url.contains("start.mkv"), "setup: a remux: {}", plan.url);
-    assert_eq!(query_param(&plan.url, "subtitles"), Some("none"), "{}", plan.url);
-    assert_eq!(query_param(&plan.url, "subtitleStreamID"), Some("0"), "{}", plan.url);
+    assert_eq!(query_param(&plan.url, "subtitles"), Some("embedded"), "{}", plan.url);
+    assert_eq!(query_param(&plan.url, "subtitleStreamID"), Some("55001"), "{}", plan.url);
     assert_eq!((plan.sub_sid, plan.sub_render_ordinal), (55001, Some(0)));
     assert!(!plan.memory_note);
     assert!(requests.iter().all(|r| !r.contains("subtitles=burn")), "{requests:?}");
@@ -1652,11 +1709,10 @@ fn c5_a_different_language_sidecar_is_not_selected() {
 #[test]
 #[cfg(feature = "devtriggers")]
 fn c5_a_forced_sidecar_is_not_the_full_one() {
-    let forced_sidecar = plx_data::metadata::Stream { forced: true, ..sidecar_stream(55011, "eng") };
-    let subs = || vec![srt(55002, 4, "spa", false, true), forced_sidecar.clone()];
+    let subs = || vec![srt(55002, 4, "spa", false, true), forced_sidecar(55011, "eng")];
     let (full, _) = resolve(Case::episode(subs(), memory(None, Some(english_sidecar_memo()))));
     assert_eq!((full.memory_sidecar, full.sub_sid), (None, 55002), "the full memo declines the forced file");
-    let forced_memo = memo_of_subtitle(&plx_data::metadata::Stream { forced: true, ..sidecar_stream(41011, "eng") });
+    let forced_memo = memo_of_subtitle(&forced_sidecar(41011, "eng"));
     let (forced, _) = resolve(Case::episode(subs(), memory(None, Some(forced_memo))));
     assert_eq!(forced.memory_sidecar, Some(55011));
 }
@@ -1792,6 +1848,173 @@ fn land_with_context(
     };
     apply_plan(ps, plan, "rk-ep");
     sid
+}
+
+fn forced_sidecar(id: i64, lang: &str) -> plx_data::metadata::Stream {
+    plx_data::metadata::Stream { forced: true, ..sidecar_stream(id, lang) }
+}
+
+/// The two ways a resolve comes to Forced only over a file whose one forced English subtitle is a
+/// sidecar: the show's memory, and the automatic setting.
+#[cfg(feature = "devtriggers")]
+fn forced_sidecar_cases() -> [Case; 2] {
+    let subs = || vec![srt(55001, 3, "eng", false, false), sidecar_stream(55009, "eng"), forced_sidecar(55011, "eng")];
+    let mut automatic = Case::episode(subs(), Vec::new());
+    automatic.automatic_forced_subtitles = true;
+    [Case::episode(subs(), memory(None, Some(forced_only_memo()))), automatic]
+}
+
+#[cfg(feature = "devtriggers")]
+fn over_a_copy_remux(case: Case) -> Case {
+    Case {
+        link: Some(plx_plex::plex::probe::Location::Local),
+        mode: DirectPlayMode::Disabled,
+        mde: MDE_TRANSCODE_COPY,
+        extra: 1,
+        ..case
+    }
+}
+
+/// [`over_a_copy_remux`] under a fixed quality limit the file already fits: a copy, but not the
+/// Original's (no candidate stands, and the contract carries the ceiling).
+#[cfg(feature = "devtriggers")]
+fn over_a_capped_copy_remux(case: Case) -> Case {
+    Case { quality: Some(Quality::P1080), bitrate: 3_000, raster: (1280, 720), ..over_a_copy_remux(case) }
+}
+
+/// Resolve and land `case`, which must draw the sidecar `id`: the start URL, the requests the server
+/// saw and the mode it landed in.
+#[cfg(feature = "devtriggers")]
+fn land_drawn_sidecar(case: Case, id: i64) -> (String, Vec<String>, SubMode) {
+    let mut ps = PlaybackSession::IDLE;
+    let _g = fresh_registry(&mut ps);
+    crate::player::sidecar::reset();
+    let (url, requests, _) = resolve_in(&mut ps, case, |ps, plan| {
+        let url = plan.url.clone();
+        apply_plan(ps, plan, "rk-4k");
+        url
+    });
+    assert_eq!(cur_sub_sid(&ps), id, "{url}");
+    assert!(ps.cur_sub_sidecar && subtitle_presenter(&ps).client_draws(), "{url}");
+    assert!(crate::player::sidecar::selected(), "{url}");
+    let mode = cur_sub_mode(&ps);
+    crate::player::sidecar::reset();
+    tidy_write(&mut ps);
+    (url, requests, mode)
+}
+
+/// [`land_drawn_sidecar`] for the forced sidecar 55011, in Forced only.
+#[cfg(feature = "devtriggers")]
+fn land_forced_sidecar(case: Case) -> (String, Vec<String>) {
+    let (url, requests, mode) = land_drawn_sidecar(case, 55011);
+    assert_eq!(mode, SubMode::ForcedOnly, "{url}");
+    (url, requests)
+}
+
+/// **Forced only over a forced sidecar, landed.** On a direct play and over any copy remux the app
+/// fetches and draws the file, in Forced only.
+#[test]
+#[cfg(feature = "devtriggers")]
+fn forced_only_lands_a_forced_sidecar_the_app_draws() {
+    for case in forced_sidecar_cases() {
+        let (url, _) = land_forced_sidecar(case);
+        assert!(!url.contains("start.mkv"), "setup: a direct play: {url}");
+    }
+    for case in forced_sidecar_cases().map(over_a_copy_remux).into_iter().chain(forced_sidecar_cases().map(over_a_capped_copy_remux)) {
+        let (url, requests) = land_forced_sidecar(case);
+        assert!(url.contains("start.mkv"), "setup: a copy remux: {url}");
+        assert_eq!(query_param(&url, "subtitles"), Some("none"), "{url}");
+        assert_eq!(put_subtitle(&requests), Some("55011"), "{requests:?}");
+    }
+}
+
+/// The other two sidecars a copy remux under a quality limit starts with, the show's remembered one
+/// and the server's selection, are drawn there too.
+#[test]
+#[cfg(feature = "devtriggers")]
+fn a_capped_copy_remux_draws_a_remembered_or_selected_sidecar() {
+    let selected = plx_data::metadata::Stream { selected: true, ..sidecar_stream(55009, "eng") };
+    for case in [
+        Case::episode(vec![sidecar_stream(55009, "eng")], memory(None, Some(english_sidecar_memo()))),
+        Case::episode(vec![selected], Vec::new()),
+    ] {
+        let (url, ..) = land_drawn_sidecar(over_a_capped_copy_remux(case), 55009);
+        assert!(url.contains("start.mkv"), "setup: a copy remux: {url}");
+    }
+}
+
+/// Reopened with audio the forced sidecar does not match, although the server still selects it (the
+/// audio switch left that alone): nothing is drawn, the mode stays, and no PUT names a subtitle.
+#[test]
+#[cfg(feature = "devtriggers")]
+fn forced_only_leaves_its_selected_sidecar_for_another_audio() {
+    for (case, remux) in [false, true].into_iter().flat_map(|remux| forced_sidecar_cases().map(|case| (case, remux))) {
+        let mut case = if remux { over_a_copy_remux(case) } else { case };
+        case.audio = vec![plx_data::metadata::Stream { default: true, selected: true, ..stream(36015, 2, "jpn", "eac3", 6) }];
+        case.subs.iter_mut().for_each(|s| s.selected = s.id == 55011);
+        let mut ps = PlaybackSession::IDLE;
+        let _g = fresh_registry(&mut ps);
+        crate::player::sidecar::reset();
+        let (url, requests, _) = resolve_in(&mut ps, case, |ps, plan| {
+            let url = plan.url.clone();
+            apply_plan(ps, plan, "rk-4k");
+            url
+        });
+        assert_eq!(url.contains("start.mkv"), remux, "setup: {url}");
+        assert_eq!((cur_sub_sid(&ps), cur_sub_mode(&ps)), (0, SubMode::ForcedOnly), "{url}");
+        assert!(!crate::player::sidecar::selected(), "{url}");
+        assert_eq!(put_subtitle(&requests), None, "{requests:?}");
+        if remux {
+            assert_eq!(query_param(&url, "subtitles"), Some("none"), "the selected file is not burned: {url}");
+        }
+        tidy_write(&mut ps);
+    }
+}
+
+/// A route that re-encodes video burns the forced sidecar, as it burns an embedded forced track. One
+/// the server already selects is left selected, and a reply that does not list the burned stream turns
+/// nothing off: no other subtitle could be the one burned.
+#[test]
+#[cfg(feature = "devtriggers")]
+fn forced_only_burns_a_forced_sidecar_on_a_video_re_encode() {
+    for (mut case, selected) in [false, true].into_iter().flat_map(|on| forced_sidecar_cases().map(|case| (case, on))) {
+        case.subs.iter_mut().for_each(|s| s.selected = selected && s.id == 55011);
+        case.quality = Some(Quality::P720);
+        case.mde = MDE_TRANSCODE;
+        case.extra = 1;
+        let (plan, requests) = resolve(case);
+        assert_eq!((plan.sub_sid, plan.sub_mode), (55011, SubMode::ForcedOnly), "{}", plan.url);
+        assert_eq!(query_param(&plan.url, "subtitles"), Some("burn"), "{}", plan.url);
+        assert_eq!(put_subtitle(&requests), (!selected).then_some("55011"), "{requests:?}");
+    }
+}
+
+/// A retry of a playback whose Forced only drew a sidecar lands on that sidecar again, still in the mode.
+#[test]
+#[cfg(feature = "devtriggers")]
+fn a_retry_of_forced_only_restores_its_sidecar() {
+    let [mut case, _] = forced_sidecar_cases();
+    case.memory = Vec::new();
+    case.sub_sid = 55011;
+    case.sub_mode = SubMode::ForcedOnly;
+    land_forced_sidecar(case);
+}
+
+/// A direct-playable stand-in for the intended audio is heard in its own language, so the automatic
+/// rule follows it there, onto a sidecar as onto an embedded track.
+#[test]
+#[cfg(feature = "devtriggers")]
+fn the_automatic_rule_follows_a_stand_in_audio_onto_a_sidecar() {
+    let mut case = Case::episode(vec![srt(55003, 3, "eng", true, false), forced_sidecar(55012, "jpn")], Vec::new());
+    case.audio = vec![
+        plx_data::metadata::Stream { default: true, ..stream(36014, 1, "eng", "truehd", 8) },
+        stream(36015, 2, "jpn", "eac3", 6),
+    ];
+    case.automatic_forced_subtitles = true;
+    let (plan, _) = resolve(case);
+    assert!(is_direct_play(&plan), "{}", plan.url);
+    assert_eq!(plan.audio.as_ref().map(|a| a.sid), Some(36015), "setup: the stand-in plays");
+    assert_eq!((plan.memory_sidecar, plan.sub_render_ordinal, plan.sub_sid), (Some(55012), None, 0));
 }
 
 fn japanese_audio() -> CarriedAudio {
@@ -2048,6 +2271,46 @@ fn an_audio_switch_under_forced_only_re_points_the_subtitle_and_writes_no_memory
         Some(TrackMemoryEntry::new(MACHINE, SHOW, Some(japanese_eac3()), Some(forced_only_memo()))),
         "the viewer's audio pick is written; the subtitle half is still Forced only, not the Japanese track"
     );
+    tidy_write(&mut ps);
+}
+
+/// The audio follow onto a sidecar, off it onto an embedded track, and off it onto nothing: the
+/// drawn file goes with the subtitle, and no server selection is written over a Part with an
+/// external stream (W5).
+#[test]
+fn the_audio_follow_moves_to_and_from_a_forced_sidecar() {
+    let mut ps = PlaybackSession::IDLE;
+    let _g = fresh_registry(&mut ps);
+    crate::player::sidecar::reset();
+    let shown = |ps: &PlaybackSession| {
+        assert_eq!(ps.cur_sub_sidecar, crate::player::sidecar::selected(), "the file drawn is the subtitle shown");
+        assert_eq!(cur_sub_mode(ps), SubMode::ForcedOnly);
+        (cur_sub_sid(ps), ps.cur_sub_sidecar)
+    };
+    land_with_context(&mut ps, vec![srt(55003, 3, "eng", true, false), forced_sidecar(55012, "jpn")], Some(0), SubMode::ForcedOnly);
+    assert!(commit_audio_selection(&mut ps, japanese_audio()));
+    assert_eq!(shown(&ps), (55012, true));
+    assert!(ps.cur_sub_client_drawable);
+    assert!(commit_audio_selection(&mut ps, english_audio()));
+    assert_eq!(shown(&ps), (55003, false));
+
+    // The file is the server's selection, as a download is: no audio switch may move it off that.
+    let selected = plx_data::metadata::Stream { selected: true, ..forced_sidecar(55012, "jpn") };
+    land_with_context(&mut ps, vec![selected], None, SubMode::ForcedOnly);
+    ps.cur_part_id = 7;
+    ps.server_selection = Some(ServerSelection::put(7, 0, Some(55012)));
+    let server_subtitle = |ps: &PlaybackSession| ps.server_selection.and_then(|held| held.subtitle);
+    assert!(commit_audio_selection(&mut ps, japanese_audio()));
+    assert_eq!(shown(&ps), (55012, true));
+    assert!(commit_audio_selection(&mut ps, english_audio()));
+    assert_eq!(shown(&ps), (0, false));
+    assert!(commit_audio_selection(&mut ps, japanese_audio()));
+    assert_eq!(shown(&ps), (55012, true));
+    assert!(commit_audio_selection(&mut ps, english_audio()));
+    commit_forced_only_and_sidecar(&mut ps, -1, 0, "eng", false);
+    assert_eq!(shown(&ps), (0, false));
+    assert_eq!(server_subtitle(&ps), Some(55012), "the server still selects the file, so PMS keeps it");
+    crate::player::sidecar::reset();
     tidy_write(&mut ps);
 }
 

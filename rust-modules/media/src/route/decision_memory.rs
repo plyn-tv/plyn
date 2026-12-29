@@ -445,6 +445,9 @@ pub fn confirm_uri_audio_pick(ps: &mut PlaybackSession, audio: CarriedAudio, mem
     }
     ps.selection_known = true;
     ps.cur_memory_note = false;
+    ps.cur_preselected_sub_note = false;
+    ps.cur_sub_derived = false;
+    commit_in_place_route_projection(ps, false);
     queue_session_selection(ps);
     if let Some(memo) = memo { remember_track_pick(ps, TrackPick::Audio(memo)); }
 }
@@ -471,6 +474,9 @@ pub fn confirm_uri_subtitle_pick(ps: &mut PlaybackSession, ordinal: i32, stream_
     // (`UriDriver::delivers_captions`) has the app draw the embedded track at `ordinal`.
     ps.cur_sub_client_drawable = app_draws && stream_id > 0 && ordinal >= 0;
     ps.cur_memory_note = false;
+    ps.cur_preselected_sub_note = false;
+    ps.cur_sub_derived = false;
+    commit_in_place_route_projection(ps, false);
     queue_session_subtitle(ps);
     if let Some(memo) = memo.filter(|_| changed) {
         remember_track_pick(ps, TrackPick::Subtitle(memo));
@@ -496,6 +502,9 @@ pub fn confirm_uri_sidecar_pick(ps: &mut PlaybackSession, stream_id: i64, memo: 
     ps.cur_sub_sidecar = true;
     ps.cur_sub_client_drawable = true;
     ps.cur_memory_note = false;
+    ps.cur_preselected_sub_note = false;
+    ps.cur_sub_derived = false;
+    commit_in_place_route_projection(ps, false);
     queue_session_subtitle(ps);
     if let Some(memo) = memo.filter(|_| changed) {
         remember_track_pick(ps, TrackPick::Subtitle(memo));
@@ -559,8 +568,20 @@ pub fn commit_forced_only_pick(
     lang: &str,
     changed: bool,
 ) {
-    let rebuilds = commit_subtitle_selection_routed(ps, sub_idx, stream_id, client_renderable);
-    ps.sub_mode = SubMode::ForcedOnly;
+    // An OK on the checked row changes nothing, so it writes no selection over an external file (W5).
+    let put = changed || !session_part_has_external(ps);
+    // The same OK, on the subtitle of an audio pick still to be taken, records nothing either.
+    let applied = changed || (!audio_pick_outstanding(ps) && !queued_behind_a_claim());
+    let rebuilds = commit_subtitle_selection_inner(
+        ps,
+        sub_idx,
+        stream_id,
+        client_renderable,
+        SubMode::ForcedOnly,
+        put,
+        applied,
+        !changed,
+    );
     if changed {
         if let Some(ctx) = ps.track_ctx.as_mut() {
             ctx.forced_lang = lang.to_string();
@@ -589,7 +610,7 @@ pub fn commit_subtitle_and_sidecar(
     commit_subtitle_pick(ps, render_ordinal, stream_id, client_renderable, memo);
     // An EXTERNAL pick has no demuxer ordinal (`render_ordinal` is -1, so the embedded
     // renderer is off) — on direct play `player::sidecar` fetches and draws it instead.
-    // While transcoding the commit above already asked for a burn and the sidecar draw
+    // On a video re-encode the commit above already asked for a burn and the sidecar draw
     // is silenced for as long as that is true, so selecting here is harmless and means
     // the line survives the playback going BACK to direct play.
     match sidecar_key {
@@ -598,10 +619,36 @@ pub fn commit_subtitle_and_sidecar(
     }
 }
 
-/// **The track menu's Forced only pick, together with the sidecar it drops**: [`commit_forced_only_pick`]
-/// and then the deselect of any sidecar an earlier pick drew. The track is always an embedded one
-/// the demuxer draws (a forced track the client cannot demux is not matched), so a sidecar from an
-/// earlier pick is dropped as for Off.
+/// The sidecar `id` among the session's parked subtitles (`track_ctx`), when the app can draw it.
+fn parked_sidecar(ps: &PlaybackSession, id: i64) -> Option<&plx_data::metadata::Stream> {
+    ps.track_ctx.as_ref()?.subs.iter().find(|s| s.id == id && s.sidecar_renderable())
+}
+
+/// W5's test for the playing Part: does it carry an external stream, which a selection write could
+/// make PMS discard?
+pub(super) fn session_part_has_external(ps: &PlaybackSession) -> bool {
+    ps.track_ctx.as_ref().is_some_and(|ctx| external_on_part(&ctx.subs))
+}
+
+/// Draw the subtitle `id` when it is a parked sidecar, else drop the file drawn before.
+fn draw_parked_sidecar(ps: &PlaybackSession, id: i64) {
+    match parked_sidecar(ps, id) {
+        Some(s) => crate::player::sidecar::select(cur_sid(ps), id, s.key.clone(), s.codec.clone()),
+        None => crate::player::sidecar::deselect(),
+    }
+}
+
+/// A refused rebuild put the session's earlier subtitle back ([`finish_route_action`]): the app draws
+/// that one again, whichever way it was drawn, since the refused pick had already changed it.
+pub(super) fn draw_restored_subtitle(ps: &mut PlaybackSession) {
+    crate::player::request_subtitle(ps.cur_sub_ordinal);
+    draw_parked_sidecar(ps, cur_sub_sid(ps));
+    sync_side_reader(ps);
+}
+
+/// **The track menu's Forced only pick, together with the sidecar it draws or drops**:
+/// [`commit_forced_only_pick`] and then [`draw_parked_sidecar`]. The track is an embedded one or a
+/// sidecar the app fetches; a sidecar from an earlier pick is dropped as for Off.
 pub fn commit_forced_only_and_sidecar(
     ps: &mut PlaybackSession,
     render_ordinal: i32,
@@ -609,21 +656,31 @@ pub fn commit_forced_only_and_sidecar(
     lang: &str,
     changed: bool,
 ) {
-    commit_forced_only_pick(ps, render_ordinal, stream_id, render_ordinal >= 0, lang, changed);
-    crate::player::sidecar::deselect();
+    let client_renderable = render_ordinal >= 0 || parked_sidecar(ps, stream_id).is_some();
+    commit_forced_only_pick(ps, render_ordinal, stream_id, client_renderable, lang, changed);
+    draw_parked_sidecar(ps, stream_id);
 }
 
 /// A subtitle commit the PLAYBACK derives from the mode, not one the viewer made: the audio follow
 /// and the container-name re-match. It goes through the one commit every pick does (the burn
-/// refresh, the selection PUT, the side reader) and writes no memory; `forced_only` puts the mode
-/// back, which the ordinary commit settles from the stream alone. `put` is the commit's own
-/// direct-play selection PUT: the audio follow sends it, the re-match does not while a live
-/// write-back that carries its result is parked, nor over a Part with an external stream (W5).
-fn commit_derived_subtitle(ps: &mut PlaybackSession, picked: (i64, i32), forced_only: bool, put: bool) {
+/// refresh, the selection PUT, the side reader), draws or drops the sidecar that goes with it and
+/// writes no memory; `forced_only` keeps the mode, which an ordinary commit settles from the stream
+/// alone. `put` is the commit's own direct-play selection PUT: neither sends it over a Part with an
+/// external stream (W5), nor the re-match while a live write-back that carries its result is parked.
+/// `applied` is [`commit_subtitle_selection_inner`]'s.
+fn commit_derived_subtitle(ps: &mut PlaybackSession, picked: (i64, i32), forced_only: bool, put: bool, applied: bool) {
     let (id, ordinal) = picked;
-    commit_subtitle_selection_inner(ps, ordinal, id, ordinal >= 0, put);
-    if forced_only {
-        ps.sub_mode = SubMode::ForcedOnly;
+    let client_renderable = ordinal >= 0 || parked_sidecar(ps, id).is_some();
+    let mode = if forced_only { SubMode::ForcedOnly } else { SubMode::of_stream(id) };
+    commit_subtitle_selection_inner(ps, ordinal, id, client_renderable, mode, put, applied, true);
+    draw_parked_sidecar(ps, id);
+}
+
+/// **Keep the parked subtitles in step with the playing item**: one downloaded during playback joins
+/// the item after the landing parked its streams. Called before a track pick is committed.
+pub fn refresh_track_subs(ps: &mut PlaybackSession, meta: plx_data::metadata::MetadataView<'_>) {
+    if let (Some(ctx), Some(item)) = (ps.track_ctx.as_mut(), meta.playing()) {
+        ctx.subs = item.subs.clone();
     }
 }
 
@@ -641,7 +698,9 @@ pub(super) fn follow_audio_with_forced_only(ps: &mut PlaybackSession, audio_sid:
     let shown = forced_only_shown(&ctx.subs, ps.container_names(), ctx.audio_lang_of(audio_sid), &ctx.forced_lang);
     if shown.id != ps.cur_sub_sid {
         // Updating the Part's subtitle selection can discard a download on PMS.
-        commit_derived_subtitle(ps, (shown.id, shown.ordinal), true, !external_on_part(&ctx.subs));
+        let put = !external_on_part(&ctx.subs);
+        let applied = !audio_pick_outstanding(ps) && !queued_behind_a_claim();
+        commit_derived_subtitle(ps, (shown.id, shown.ordinal), true, put, applied);
     }
 }
 
@@ -695,7 +754,8 @@ pub fn rematch_subtitle_with_names(ps: &mut PlaybackSession) -> Option<i64> {
         let carried_by_write_back = repoint_parked_subtitle(ps, found.id);
         // W5, the Part's own streams: the landing's subtitle half is withheld over any external.
         let external = ps.track_ctx.as_ref().is_some_and(|c| external_on_part(&c.subs));
-        commit_derived_subtitle(ps, (found.id, found.ordinal), forced_only, !carried_by_write_back && !external);
+        let applied = !audio_pick_outstanding(ps);
+        commit_derived_subtitle(ps, (found.id, found.ordinal), forced_only, !carried_by_write_back && !external, applied);
     }
     rematched.map(|found| found.id)
 }

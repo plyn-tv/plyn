@@ -36,7 +36,7 @@ pub use memory::{remember_version_that_played, version_on_trial_pending};
 pub use memory::{attempt_media, attempt_version, begin_recovery, commit_preplay_pick, failed_pick, hold_pick_for_retry, PreplayItem};
 pub use memory::{
     commit_audio_pick,commit_forced_only_and_sidecar, commit_forced_only_pick, commit_subtitle_and_sidecar, commit_subtitle_pick,
-    on_decoded_frame, persist_subtitle_offset, rematch_subtitle_with_names, repoint_parked_subtitle, send_parked_write_back,
+    on_decoded_frame, persist_subtitle_offset, refresh_track_subs, rematch_subtitle_with_names, repoint_parked_subtitle, send_parked_write_back,
 };
 pub use memory::{confirm_uri_audio_pick, confirm_uri_sidecar_pick, confirm_uri_subtitle_pick,
     remember_accepted_source_audio, remember_accepted_source_subtitle};
@@ -433,6 +433,11 @@ pub struct PlaybackSession {
     /// first play and on a plan that never resolved, which resolves to no client at all rather than
     /// to slot 0.
     cur_sid: ServerId,
+    /// Whether the server the currently-playing item came from reported `transcoderVideoRemuxOnly`
+    /// (*Disable video stream transcoding*) at `request_play`. Follows [`Self::cur_sid`]'s write
+    /// rule: captured once in `ResolveEnv::snapshot` → `Plan` → installed only by `apply_plan`
+    /// (never cleared by `clear_track_selection` or `AppliedSubtitle`). Visibility/wording only.
+    cur_video_remux_only: Option<bool>,
     /// current audio track carried by any TRANSCODE of the current item, and — on the Original
     /// family — the direct-played/remuxed track's own facts (codec, channels, loudness capability,
     /// immersive), when known. `None` means "server default, facts unknown" and every reader fails
@@ -462,6 +467,9 @@ pub struct PlaybackSession {
     /// the set its drivers form (`install_backends`). Policy asks it which physical backend can be offered,
     /// never which drivers were compiled in.
     backends: plx_playback_contract::BackendSet,
+    /// Playback speed support advertised by the composed Feed sink (default 500..=2000 for tests
+    /// that do not publish composition).
+    feed_rate: plx_playback_contract::packet_sink::RateSupport,
     /// Captured IO composition for source qualification; it owns no route or native session.
     uri_preflight_port: Option<super::uri_preflight::ResolvePort>,
     /// current subtitle selection (0 = none) — the picked Plex stream id, regardless of how it
@@ -520,6 +528,11 @@ pub struct PlaybackSession {
     /// (`metadata::sub_render_ordinal`'s own value, the one direct play renders by); negative for a
     /// sidecar and while nothing is selected. What the side reader is told to decode.
     cur_sub_ordinal: i32,
+    /// The film's subtitle track (numbered as [`Self::cur_sub_ordinal`]) that the stream at [`Self::url`]
+    /// was asked to carry: its own `/decision` named that track after the server confirmed the selection
+    /// PUT. `None` for any other stream. Written with `url`, never with a pick, so it goes on naming the
+    /// stream's track when the viewer has picked another since.
+    asked_carried_ordinal: Option<i32>,
     /// The app's own drawing of a subtitle over a remux was refused or failed on this playback,
     /// so the server burn is the only route left for it. Session-scoped: cleared with the item.
     side_subs_refused: bool,
@@ -535,8 +548,21 @@ pub struct PlaybackSession {
     /// A remembered subtitle was chosen for this play but the route shows none of it
     /// ([`super::plan::Plan::memory_note`]): the Subtitles menu says why. Set by a landing; cleared
     /// by the first commit that changes the subtitle shown, because a pick the app draws in place
-    /// runs no landing to clear it.
+    /// runs no landing to clear it; put back with the subtitle when that commit is refused.
     cur_memory_note: bool,
+    /// A subtitle explicitly picked before playback (Detail) was dropped on a copy remux
+    /// ([`super::plan::Plan::preselected_sub_note`]). Tracked beside [`Self::cur_memory_note`] so
+    /// PR #1870's track-memory write-back and Forced-only rules keep their exact semantics.
+    cur_preselected_sub_note: bool,
+    /// `true` when the pending subtitle change was derived from an audio pick (e.g. `ForcedOnly`
+    /// audio follow) rather than an explicit viewer subtitle pick, so a refused audio rebuild
+    /// blames audio instead of subtitles.
+    cur_sub_derived: bool,
+    /// Latest one-shot user-visible route notice (live retranscode refusal or pre-selected subtitle
+    /// withheld on a copy remux), read by the player screen through `publication()`.
+    route_notice: Option<RouteNotice>,
+    /// Strictly monotonic counter for [`Self::route_notice`], preserved across `apply_plan`.
+    next_notice_serial: u64,
     /// **A remembered choice this landing applied that the server does not have yet** (W6),
     /// parked by [`apply_plan`] and sent by [`send_parked_write_back`] on the landing's first
     /// decoded frame. `take`n by the send, so a play writes at most once; every other landing
@@ -544,8 +570,8 @@ pub struct PlaybackSession {
     write_back: Option<ParkedWriteBack>,
     /// Which of the three subtitle states the playback is in ([`SubMode`]): `cur_sub_sid` alone
     /// cannot tell Forced only from a pick of the forced track it drew. Set by a landing from the
-    /// plan (or the retry that led to it), by every ordinary subtitle commit from the stream it
-    /// picked, and back to Forced only by the commits derived from it.
+    /// plan (or the retry that led to it) and by every subtitle commit with its track; a refused
+    /// rebuild restores both with the applied route.
     sub_mode: SubMode,
     /// What the audio follow and the first-frame names re-match need of the playing item (neither
     /// can read the metadata store); NOT published ([`Self::publication`]). `None` without an item.
@@ -553,6 +579,8 @@ pub struct PlaybackSession {
     /// the playing item's Part id (from the part key), so an audio switch can PUT the
     /// server-side stream selection — the transcoder encodes the part's SELECTED audio.
     cur_part_id: i64,
+    /// The playing Part's key as the plan resolved it. [`Self::request`] may name another version's.
+    cur_part: String,
     /// Opaque internal playback generation, regenerated on each play_movie/play_episode. It is
     /// also the first encoder's PMS session id. Adaptive replacements keep this app generation
     /// stable but use their own coupled PMS wire id; the active encoder mutex supplies timeline,
@@ -1760,6 +1788,15 @@ impl PlaybackSession {
 
     pub fn backends(&self) -> plx_playback_contract::BackendSet { self.backends }
 
+    /// Playback speed capability advertised by the composed Feed backend (`app::platform::publish_composition`).
+    pub fn install_feed_rate(&mut self, rate: plx_playback_contract::packet_sink::RateSupport) {
+        self.feed_rate = rate;
+    }
+
+    pub fn feed_rate(&self) -> plx_playback_contract::packet_sink::RateSupport {
+        self.feed_rate
+    }
+
     /// Whether some composed backend could carry a viewer's pick of a source track the playing URI attempt cannot
     /// switch to natively. A Feed always can (it re-plays the source with that selection); without one the URI
     /// resolver's provider must say it certifies such an output
@@ -1902,7 +1939,7 @@ impl PlaybackSession {
             if revisit { CandidatePurpose::Revisit } else { CandidatePurpose::NewCandidate })
     }
 
-    pub(crate) fn qualify_installed_feed_offer(&mut self, purpose: CandidatePurpose) -> bool {
+    pub fn qualify_installed_feed_offer(&mut self, purpose: CandidatePurpose) -> bool {
         let id = self.installed_feed_recipe();
         let still_current = purpose == CandidatePurpose::RollbackExisting
             && self.backend_policy.as_ref().is_some_and(|policy|
@@ -2114,6 +2151,10 @@ impl PlaybackSession {
         confirmed_pick_spends: Vec::new(),
         reconfigure_pause_goal: None,
         backends: plx_playback_contract::BackendSet::FEED,
+        feed_rate: plx_playback_contract::packet_sink::RateSupport::AtOpen {
+            min_permille: 500,
+            max_permille: 2000,
+        },
         uri_preflight_port: None,
         direct_play_mode: DirectPlayMode::Auto,
         jail_load_blocked: false,
@@ -2150,6 +2191,7 @@ impl PlaybackSession {
         cur_rk: String::new(),
         cur_media_index: 0,
         cur_sid: ServerId::UNSET,
+        cur_video_remux_only: None,
         cur_audio: None,
         source_selection: None,
         server_selection: None,
@@ -2162,15 +2204,21 @@ impl PlaybackSession {
         cur_sub_sidecar: false,
         cur_sub_client_drawable: false,
         cur_sub_ordinal: -1,
+        asked_carried_ordinal: None,
         side_subs_refused: false,
         cur_sub_pref_lang: None,
         cur_show_rk: String::new(),
         cur_kind: String::new(),
         cur_memory_note: false,
+        cur_preselected_sub_note: false,
+        cur_sub_derived: false,
+        route_notice: None,
+        next_notice_serial: 0,
         write_back: None,
         sub_mode: SubMode::Track,
         track_ctx: None,
         cur_part_id: 0,
+        cur_part: String::new(),
         sess: String::new(),
         machine_id: String::new(),
         machine_sid: ServerId::UNSET,
@@ -2237,6 +2285,7 @@ impl PlaybackSession {
             confirmed_pick_spends: _,
             reconfigure_pause_goal,
             backends,
+            feed_rate,
             uri_preflight_port: _,
             direct_play_mode,
             jail_load_blocked,
@@ -2275,6 +2324,7 @@ impl PlaybackSession {
             cur_rk,
             cur_media_index,
             cur_sid,
+            cur_video_remux_only,
             cur_audio,
             source_selection,
             server_selection,
@@ -2288,16 +2338,22 @@ impl PlaybackSession {
             cur_sub_sidecar,
             cur_sub_client_drawable,
             cur_sub_ordinal,
+            asked_carried_ordinal,
             side_subs_refused,
             cur_sub_pref_lang,
             cur_show_rk,
             cur_kind,
             cur_memory_note,
+            cur_preselected_sub_note,
+            cur_sub_derived,
+            route_notice,
+            next_notice_serial: _,
             // The parked write is the loop's to send, not a screen's to see.
             write_back: _,
             sub_mode,
             track_ctx: _,
             cur_part_id,
+            cur_part,
             sess,
             machine_id,
             machine_sid,
@@ -2345,6 +2401,7 @@ impl PlaybackSession {
             confirmed_pick_spends: Vec::new(),
             reconfigure_pause_goal: *reconfigure_pause_goal,
             backends: *backends,
+            feed_rate: *feed_rate,
             uri_preflight_port: None,
             side_link_port: None,
             direct_play_mode: *direct_play_mode,
@@ -2381,6 +2438,7 @@ impl PlaybackSession {
             cur_rk: cur_rk.clone(),
             cur_media_index: *cur_media_index,
             cur_sid: *cur_sid,
+            cur_video_remux_only: *cur_video_remux_only,
             cur_audio: cur_audio.clone(),
             source_selection: *source_selection,
             server_selection: *server_selection,
@@ -2393,15 +2451,21 @@ impl PlaybackSession {
             cur_sub_sidecar: *cur_sub_sidecar,
             cur_sub_client_drawable: *cur_sub_client_drawable,
             cur_sub_ordinal: *cur_sub_ordinal,
+            asked_carried_ordinal: *asked_carried_ordinal,
             side_subs_refused: *side_subs_refused,
             cur_sub_pref_lang: cur_sub_pref_lang.clone(),
             cur_show_rk: cur_show_rk.clone(),
             cur_kind: cur_kind.clone(),
             cur_memory_note: *cur_memory_note,
+            cur_preselected_sub_note: *cur_preselected_sub_note,
+            cur_sub_derived: *cur_sub_derived,
+            route_notice: *route_notice,
+            next_notice_serial: 0,
             write_back: None,
             sub_mode: *sub_mode,
             track_ctx: None,
             cur_part_id: *cur_part_id,
+            cur_part: cur_part.clone(),
             sess: sess.clone(),
             machine_id: machine_id.clone(),
             machine_sid: *machine_sid,
@@ -2541,7 +2605,8 @@ pub fn idle_session_for_test() -> &'static PlaybackSession {
 /// Widening teardown into a full reset would hand it an empty string. So the reset serves the case
 /// where a session really does end with nothing left to read: a test that installed a plan owes the
 /// next one an idle module, exactly as `fresh_registry` owes it an empty server table.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
+#[allow(dead_code)]
 fn reset_session(ps: &mut PlaybackSession) {
     *ps = PlaybackSession::IDLE;
 }
@@ -2578,10 +2643,12 @@ pub fn side_link_kbps(ps: &PlaybackSession) -> Option<i64> {
     ps.cur_side_link_kbps
 }
 pub fn set_url(ps: &mut PlaybackSession, s: &str) {
-    ps.url = s.to_owned()
+    ps.url = s.to_owned();
+    ps.asked_carried_ordinal = None;
 }
 pub fn clear_url(ps: &mut PlaybackSession) {
-    ps.url.clear()
+    ps.url.clear();
+    ps.asked_carried_ordinal = None;
 }
 /// Which stop is retiring the playback: the end of the player VISIT, or a REPLACEMENT inside the same
 /// one (a retry, a queue handoff). The teardown path carries it so that the stop itself decides what it
@@ -2609,6 +2676,8 @@ pub(crate) fn retire_stopped_playback(ps: &mut PlaybackSession, kind: StopKind) 
     ps.sess.clear();
     // an abandoned playback never spends: nothing will start under the plan that held the pick
     ps.pick_spend_on_start = None;
+    // a stopped playback's one-shot HUD notice must not flash on the next playback's loading screen
+    ps.route_notice = None;
     if kind == StopKind::Visit {
         ps.request = None;
         ps.held_pick = None;
@@ -2839,29 +2908,77 @@ pub enum RouteApplyResult {
     Cancelled,
 }
 
+/// The subtitle of the live route: the track, how it is drawn, and the mode that chose it. One value,
+/// so a rejected pick cannot leave the restored route with part of itself.
+#[derive(Clone, Copy)]
+struct AppliedSubtitle {
+    sid: i64,
+    sidecar: bool,
+    client_drawable: bool,
+    /// Which of the Part's subtitle streams the app reads and draws (`cur_sub_ordinal`).
+    ordinal: i32,
+    mode: SubMode,
+    /// Forced only does not follow the audio while this stands (`cur_memory_note`).
+    memory_note: bool,
+    /// Pre-selected Detail subtitle dropped on copy remux (`cur_preselected_sub_note`).
+    preselected_sub_note: bool,
+    /// Whether the staged subtitle was derived from an audio pick (`cur_sub_derived`).
+    derived: bool,
+    /// The `(audio, subtitle)` a retry asks for, with the mode above (`source_selection`). One value too: the
+    /// forced track goes with its audio.
+    source: Option<(i64, i64)>,
+}
+
+impl AppliedSubtitle {
+    fn of(ps: &PlaybackSession) -> Self {
+        Self {
+            sid: ps.cur_sub_sid,
+            sidecar: ps.cur_sub_sidecar,
+            client_drawable: ps.cur_sub_client_drawable,
+            ordinal: ps.cur_sub_ordinal,
+            mode: ps.sub_mode,
+            memory_note: ps.cur_memory_note,
+            preselected_sub_note: ps.cur_preselected_sub_note,
+            derived: ps.cur_sub_derived,
+            source: ps.source_selection.map(|source| (source.audio_sid, source.subtitle_sid)),
+        }
+    }
+
+    fn install(self, ps: &mut PlaybackSession) {
+        ps.cur_sub_sid = self.sid;
+        ps.cur_sub_sidecar = self.sidecar;
+        ps.cur_sub_client_drawable = self.client_drawable;
+        ps.cur_sub_ordinal = self.ordinal;
+        ps.sub_mode = self.mode;
+        ps.cur_memory_note = self.memory_note;
+        ps.cur_preselected_sub_note = self.preselected_sub_note;
+        ps.cur_sub_derived = self.derived;
+        if let (Some(source), Some(pair)) = (ps.source_selection.as_mut(), self.source) {
+            (source.audio_sid, source.subtitle_sid) = pair;
+        }
+    }
+}
+
 /// The part of [`Session`] which describes bytes already accepted as the live route.
 ///
 /// User controls are allowed to stage a different projection in `Session` while their PMS/native
 /// effect is being built, because `Session` is main-thread-confined.  They are not allowed to make
 /// that proposal look applied after the effect is refused.  `PlayerControl` therefore retains this
-/// complete value at every commit and restores it on `Rejected`/`Cancelled`; no individual setter
-/// has to remember which neighbouring fields form one decoder/server contract.
+/// value at a commit and restores it on `Rejected`/`Cancelled`. A subtitle applied in place while
+/// another change is queued, claimed or starting updates the subtitle alone
+/// ([`AppliedRouteProjection::take_subtitle`]).
 #[derive(Clone)]
 pub(super) struct AppliedRouteProjection {
     url: String,
+    /// What the stream at `url` was asked to carry ([`PlaybackSession::asked_carried_ordinal`]).
+    asked_carried_ordinal: Option<i32>,
     tsession: String,
     contract: plx_plex::plex::EncodeContract,
     enhancement: EnhancementOutcome,
     auto_original_watched: bool,
     auto_original: Option<AutoOriginalCandidate>,
     audio: Option<CarriedAudio>,
-    subtitle_sid: i64,
-    subtitle_sidecar: bool,
-    subtitle_client_drawable: bool,
-    /// Which of the Part's subtitle streams the app reads and draws (`cur_sub_ordinal`). It names
-    /// the track `subtitle_sid` selects, so it is restored with it: a rejected pick must not leave
-    /// the rolled-back route reading the rejected track.
-    subtitle_ordinal: i32,
+    subtitle: AppliedSubtitle,
     /// The app's own drawing is retired for this playback (`side_subs_refused`). Part of the route
     /// because it decides the stream's shape (a burn): a rebuild the server rejects restores the
     /// route it was raised against, and with it the drawing the rejected rebuild was to replace.
@@ -2877,20 +2994,32 @@ pub(super) struct AppliedRouteProjection {
     stream_immersive: bool,
 }
 
+impl AppliedRouteProjection {
+    /// Take a subtitle newer than the rest of this route, and point the Original it can return to at it. The
+    /// source audio stays this route's: the session's may be a pick still to be accepted.
+    fn take_subtitle(&mut self, mut subtitle: AppliedSubtitle) {
+        if let (Some(new), Some(own)) = (subtitle.source.as_mut(), self.subtitle.source) {
+            new.0 = own.0;
+        }
+        self.subtitle = subtitle;
+        if let Some(candidate) = self.auto_original.as_mut() {
+            candidate.retarget_subtitle(Some(subtitle.ordinal));
+        }
+    }
+}
+
 fn route_projection(ps: &PlaybackSession) -> AppliedRouteProjection {
     let s = &*ps;
     AppliedRouteProjection {
         url: s.url.clone(),
+        asked_carried_ordinal: s.asked_carried_ordinal,
         tsession: s.tsession.clone(),
         contract: s.cur_contract,
         enhancement: s.cur_enhancement,
         auto_original_watched: s.cur_auto_original_watched,
         auto_original: s.auto_original.clone(),
         audio: s.cur_audio.clone(),
-        subtitle_sid: s.cur_sub_sid,
-        subtitle_sidecar: s.cur_sub_sidecar,
-        subtitle_client_drawable: s.cur_sub_client_drawable,
-        subtitle_ordinal: s.cur_sub_ordinal,
+        subtitle: AppliedSubtitle::of(s),
         side_subs_refused: s.side_subs_refused,
         stream_vcodec: s.stream_vcodec.clone(),
         stream_acodec: s.stream_acodec.clone(),
@@ -2905,16 +3034,14 @@ fn route_projection(ps: &PlaybackSession) -> AppliedRouteProjection {
 fn install_route_projection(ps: &mut PlaybackSession, projection: &AppliedRouteProjection) {
     { let s = &mut *ps; {
         s.url = projection.url.clone();
+        s.asked_carried_ordinal = projection.asked_carried_ordinal;
         s.tsession = projection.tsession.clone();
         s.cur_contract = projection.contract;
         s.cur_enhancement = projection.enhancement;
         s.cur_auto_original_watched = projection.auto_original_watched;
         s.auto_original = projection.auto_original.clone();
         s.cur_audio = projection.audio.clone();
-        s.cur_sub_sid = projection.subtitle_sid;
-        s.cur_sub_sidecar = projection.subtitle_sidecar;
-        s.cur_sub_client_drawable = projection.subtitle_client_drawable;
-        s.cur_sub_ordinal = projection.subtitle_ordinal;
+        projection.subtitle.install(s);
         s.side_subs_refused = projection.side_subs_refused;
         s.stream_vcodec = projection.stream_vcodec.clone();
         s.stream_acodec = projection.stream_acodec.clone();
@@ -2943,10 +3070,12 @@ fn publish_applied_route_projection(ps: &PlaybackSession) {
 fn commit_in_place_route_projection(ps: &PlaybackSession, quality_contract: bool) {
     let projection = route_projection(ps);
     let audio_stream_id = projection.audio.as_ref().map_or(0, |a| a.sid);
-    let subtitle_stream_id = projection.subtitle_sid;
+    let subtitle_stream_id = projection.subtitle.sid;
     let mut control = PLAYER_CONTROL.lock().unwrap_or_else(|e| e.into_inner());
     match control.phase {
-        ControlPhase::Stable | ControlPhase::StagingUser(_) | ControlPhase::Completing(_) => {
+        ControlPhase::Stable | ControlPhase::StagingUser(_) | ControlPhase::Completing(_)
+            if quality_contract || control.pending_user.is_none() =>
+        {
             if quality_contract {
                 control.applied_revision = control.desired_revision;
                 control.applied_quality = control.desired_quality;
@@ -2954,11 +3083,28 @@ fn commit_in_place_route_projection(ps: &PlaybackSession, quality_contract: bool
             control.applied_projection = Some(projection);
         }
         ControlPhase::OriginalTrial(_) if !quality_contract => {
-            // A client-rendered subtitle edit belongs to the candidate being graded, not to the
-            // retained HLS rollback route. First-frame confirmation will publish this snapshot.
+            // A client-rendered subtitle edit belongs to the candidate being graded. First-frame
+            // confirmation will publish this snapshot; a rollback carries the subtitle back itself.
             if let Some(pending) = control.pending_original.as_mut() {
                 pending.candidate_projection = projection;
             }
+        }
+        ControlPhase::Stable | ControlPhase::StagingUser(_) | ControlPhase::Completing(_)
+        | ControlPhase::Applying(_) | ControlPhase::Preparing(_) | ControlPhase::Prepared(_)
+        | ControlPhase::Starting(..)
+            if !quality_contract =>
+        {
+            // The subtitle is newer than the change still queued, claimed or starting, so it outlives
+            // that change whether it is refused or accepted. The rest of the session may be a pick's
+            // the server has not agreed to.
+            control.claim_subtitle = Some(projection.subtitle);
+            if let Some(applied) = control.applied_projection.as_mut() {
+                applied.take_subtitle(projection.subtitle);
+            }
+            if let Some(timeline) = control.timeline.as_mut() {
+                timeline.subtitle_stream_id = subtitle_stream_id;
+            }
+            return;
         }
         _ => return,
     }
@@ -3182,6 +3328,9 @@ pub(super) struct PlayerControl {
     /// the intent back in `pending_user` for the foreground restore's Engine to claim. Only read
     /// under a matching `Applying(serial)`; a settled claim's record is dead weight, never consulted.
     claimed_user: Option<(u64, UserRouteIntent, bool, PickMemos)>,
+    /// The subtitle applied in place while a change was queued, claimed or starting. Cleared at each claim:
+    /// one set after that is newer than the claim's snapshot, and [`finish_route_action`] lays it over it.
+    claim_subtitle: Option<AppliedSubtitle>,
     /// Issue #266: the pending user intent stands in for a track pick's reload (see
     /// [`reconcile_enhancement`]). Lives and dies with `pending_user`: cleared at every site that
     /// clears it, taken with it at claim, so it can never outlive the pick it describes.
@@ -3304,6 +3453,7 @@ static PLAYER_CONTROL: std::sync::Mutex<PlayerControl> = std::sync::Mutex::new(P
     next_action: 0,
     pending_user: None,
     claimed_user: None,
+    claim_subtitle: None,
     displaced_pick: false,
     pending_memos: PickMemos::NONE,
     pending_auto: None,
@@ -3810,6 +3960,7 @@ pub fn claim_route_action() -> Option<ClaimedRouteAction> {
         RouteIntent::User(user) => Some((serial, user, displaced_pick, memos)),
         RouteIntent::Automatic(_) => None,
     };
+    control.claim_subtitle = None;
     Some(ClaimedRouteAction {
         serial,
         ticket,
@@ -3831,6 +3982,30 @@ pub fn claim_route_action() -> Option<ClaimedRouteAction> {
 /// callers whose next step is a reload (`retranscode_tail`/`native_audio_tail`) must skip it rather
 /// than reload onto an action nobody owns any more.
 pub fn finish_route_action(ps: &mut PlaybackSession, action: &ClaimedRouteAction, result: RouteApplyResult) -> bool {
+    finish_route_action_inner(
+        ps,
+        action,
+        result,
+        (result == RouteApplyResult::Rejected).then_some(RetranscodeRefusal::Other),
+    )
+}
+
+/// Settle a rejected route action with the typed refusal reason reported by PMS/flight, so the
+/// player UI can explain why the viewer's live change could not be applied.
+pub fn finish_rejected_route_action(
+    ps: &mut PlaybackSession,
+    action: &ClaimedRouteAction,
+    refusal: RetranscodeRefusal,
+) -> bool {
+    finish_route_action_inner(ps, action, RouteApplyResult::Rejected, Some(refusal))
+}
+
+fn finish_route_action_inner(
+    ps: &mut PlaybackSession,
+    action: &ClaimedRouteAction,
+    result: RouteApplyResult,
+    refusal: Option<RetranscodeRefusal>,
+) -> bool {
     // Phase ownership is checked FIRST, before anything reads `ps`: a superseded action's `ps` may
     // already belong to a different playback (see `take_ready_flight`'s own doc), and
     // `route_projection` must never run against it.
@@ -3844,10 +4019,15 @@ pub fn finish_route_action(ps: &mut PlaybackSession, action: &ClaimedRouteAction
         // `execute_retranscode_claim`'s capture of `ClaimSnapshot`). Every other claim settles
         // within the same frame it was claimed in, so nothing else could have advanced
         // `desired_revision`/`ps` in between and reading them live is exactly correct.
-        let (revision, quality, projection) = match &action.claim_snapshot {
+        let (revision, quality, mut projection) = match &action.claim_snapshot {
             Some(snapshot) => (snapshot.revision, snapshot.quality, snapshot.projection.clone()),
             None => (control.desired_revision, control.desired_quality, route_projection(ps)),
         };
+        // A subtitle set in place mid-flight was applied, not queued, and the snapshot misses it.
+        // (Under a claim that burns, the picture has the older one until the next rebuild.)
+        if let Some(subtitle) = control.claim_subtitle {
+            projection.take_subtitle(subtitle);
+        }
         if matches!(action.intent, RouteIntent::User(_)) {
             control.applied_revision = revision;
             control.applied_quality = quality;
@@ -3872,9 +4052,37 @@ pub fn finish_route_action(ps: &mut PlaybackSession, action: &ClaimedRouteAction
         }
     }
     let restore = control.applied_projection.clone();
+    let quality_mismatch = control.desired_quality != control.applied_quality;
     drop(control);
+    let video_remux_only = ps.cur_video_remux_only;
+    let user_notice = if result == RouteApplyResult::Rejected {
+        match action.intent {
+            RouteIntent::User(intent) => {
+                let refusal = refusal.unwrap_or(RetranscodeRefusal::Other);
+                let cause = refusal.cause(video_remux_only);
+                Some(classify_user_refusal_notice(ps, restore.as_ref(), intent, quality_mismatch, cause))
+            }
+            RouteIntent::Automatic(_) => None,
+        }
+    } else {
+        None
+    };
     if let Some(applied) = restore {
+        let refused_sub = cur_sub_sid(ps);
         install_route_projection(ps, &applied);
+        if cur_sub_sid(ps) != refused_sub {
+            memory::draw_restored_subtitle(ps);
+        }
+    }
+    if let Some(kind) = user_notice {
+        if let Some(cause) = kind.refusal_cause() {
+            crate::player::log(&format!(
+                "route: refusal cause={} videoRemuxOnly={}",
+                cause.log_name(),
+                video_remux_only_log(video_remux_only),
+            ));
+        }
+        ps.push_route_notice(kind);
     }
     // Refused or cancelled: the picks this claim carried are not the viewer's choice any more than
     // the route is, and nothing of them was written.
@@ -3884,6 +4092,42 @@ pub fn finish_route_action(ps: &mut PlaybackSession, action: &ClaimedRouteAction
         control.phase = ControlPhase::Stable;
     }
     true
+}
+
+fn classify_user_refusal_notice(
+    ps: &PlaybackSession,
+    applied: Option<&AppliedRouteProjection>,
+    intent: UserRouteIntent,
+    quality_mismatch: bool,
+    cause: RefusalCause,
+) -> RouteNoticeKind {
+    if cause == RefusalCause::Enhancement {
+        return RouteNoticeKind::EnhancementRefused(cause);
+    }
+    let sub_changed = applied.is_some_and(|a| ps.cur_sub_sid != a.subtitle.sid);
+    let audio_changed = applied.is_some_and(|a| {
+        ps.cur_audio.as_ref().map(|t| t.sid) != a.audio.as_ref().map(|t| t.sid)
+    });
+    if sub_changed && (!ps.cur_sub_derived || !audio_changed) {
+        return RouteNoticeKind::SubtitleRefused(cause);
+    }
+    if audio_changed {
+        return RouteNoticeKind::AudioRefused(cause);
+    }
+    let quality_changed = matches!(
+        intent,
+        UserRouteIntent::AdaptiveReload | UserRouteIntent::RecoverOriginal(RecoveryCause::ManualOriginal)
+    ) || quality_mismatch
+        || applied.is_some_and(|a| ps.cur_contract.ceiling != a.contract.ceiling);
+    if quality_changed {
+        return RouteNoticeKind::QualityRefused(cause);
+    }
+    let enh_changed = matches!(intent, UserRouteIntent::RecoverOriginal(RecoveryCause::EnhancementReleased))
+        || applied.is_some_and(|a| ps.cur_contract.audio != a.contract.audio);
+    if enh_changed {
+        return RouteNoticeKind::EnhancementRefused(cause);
+    }
+    RouteNoticeKind::ChangeRefused(cause)
 }
 
 /// Return the pending route-start transaction while the reducer is between preparation and a
@@ -4600,6 +4844,7 @@ pub fn reset_player_control_for_test(ps: &PlaybackSession) {
     control.pending_user = None;
     control.claimed_user = None;
     control.displaced_pick = false;
+    control.claim_subtitle = None;
     control.pending_memos = PickMemos::NONE;
     control.pending_auto = None;
     control.pending_seek_ns = None;
@@ -5100,6 +5345,7 @@ fn sync_active_hls_to_session(ps: &mut PlaybackSession) -> Option<(WorkerTicket,
             .clone()
             .unwrap_or_else(|| route_projection(ps));
         applied.url = hls.url.clone();
+        applied.asked_carried_ordinal = None;
         applied.tsession = ticket.encoder().to_owned();
         applied.contract.ceiling = Some(hls.rung.ceiling());
         applied.contract.remux = false;
@@ -5108,6 +5354,7 @@ fn sync_active_hls_to_session(ps: &mut PlaybackSession) -> Option<(WorkerTicket,
     };
     { let s = &mut *ps; {
         s.url = active.1.url.clone();
+        s.asked_carried_ordinal = None;
         s.tsession = active.0.encoder().to_owned();
         // An adaptive commit changes the encoder, URL and requested rung, not the delivery
         // contract. Preserve the route's negotiated segment duration instead of fabricating one
@@ -5498,6 +5745,7 @@ impl HlsAbrControl {
             plx_plex::plex::TranscodeOffset::from_micros(offset_micros),
             self.audio_stream_id,
             self.subtitle_stream_id,
+            false, // an encoded rendition, never a remux
             plx_plex::plex::EncodeContract {
                 remux: false,
                 no_video_copy: true,
@@ -5947,6 +6195,7 @@ pub fn arm_auto_fixture(
 ) -> Option<String> {
     { let s = &mut *ps; {
         s.url = original_url.to_owned();
+        s.asked_carried_ordinal = None;
         s.cur_rk = "__auto_fixture__".into();
         s.sess = "auto-fixture".into();
         s.cur_contract.delivery = plx_plex::plex::TranscodeDelivery::ProgressiveMkv;
@@ -6021,6 +6270,7 @@ pub fn arm_auto_fixture(
         };
         s.cur_contract.ceiling = Some(rung.ceiling());
         s.url = url.clone();
+        s.asked_carried_ordinal = None;
         s.tsession = encoder.clone();
         s.stream_vcodec = "h264".into();
         s.stream_acodec = "aac".into();
@@ -6553,7 +6803,7 @@ pub(super) fn run_auto_hls(
         },
         AutoHlsRoute::Encode { inputs, contract } => {
             puts.note(select_streams_for_encode(off, inputs));
-            request_retranscode(off, inputs, *contract)
+            request_retranscode(off, inputs, puts, *contract)
                 .ok()
                 .map_or(AutoHlsOutcome::Refused, AutoHlsOutcome::Prepared)
         }
@@ -6593,6 +6843,7 @@ impl AutoHlsInstalled {
             LandedAutoHls::Fixture { encoder, url } => {
                 p.tsession = encoder.clone();
                 p.url = url.clone();
+                p.asked_carried_ordinal = None;
             }
             LandedAutoHls::Encoded(applied) => apply_retranscode_outcome_to_projection(p, applied),
         }
@@ -6791,7 +7042,7 @@ pub fn recover_auto_to_original_for(
     cause: RecoveryCause,
 ) -> Option<AutoOriginalReload> {
     let plan = plan_original_recovery(ps, expected, offset_secs, cause)?;
-    let net = run_original_recovery(&plx_base::task::OffFrame::for_test(), &plan, &mut PutTrail::default())?;
+    let net = run_original_recovery(&plx_base::task::OffFrame::for_test(), &plan, &mut PutTrail::default()).ok()?;
     install_original_recovery(ps, plan, net)
 }
 
@@ -6821,6 +7072,8 @@ pub(super) struct OriginalRecoveryPlan {
     media_index: usize,
     part_id: i64,
     subtitle_sid: i64,
+    /// The number of `subtitle_sid` when it is a track inside the film's own file ([`embedded_subtitle_ordinal`]).
+    embedded_ordinal: Option<i32>,
     /// What the server held of this Part when the recovery was planned, the same capture a claim's
     /// [`RetranscodeClaimInputs::server_before`] holds: a recovery claim with no encode to fly with
     /// carries no inputs, and its candidate PUT can still end refused.
@@ -6944,6 +7197,7 @@ fn plan_original_recovery(
         media_index: cur_media_index(ps),
         part_id: cur_part_id(ps),
             subtitle_sid: cur_sub_sid(ps),
+        embedded_ordinal: embedded_subtitle_ordinal(ps),
         server_before: ps.server_selection,
         namespace,
         direct_session,
@@ -6971,6 +7225,7 @@ pub(super) enum OriginalRecoveryNet {
 pub(super) struct PreparedOriginalRemux {
     pub(super) replacement: String,
     url: String,
+    asked_carried_ordinal: Option<i32>,
     audio: plx_plex::plex::AudioEnhancements,
     force_burn: bool,
     vcodec: String,
@@ -6994,7 +7249,7 @@ pub(super) fn run_original_recovery(
     off: &plx_base::task::OffFrame,
     plan: &OriginalRecoveryPlan,
     puts: &mut PutTrail,
-) -> Option<OriginalRecoveryNet> {
+) -> Result<OriginalRecoveryNet, RetranscodeRefusal> {
     // A direct trial is only worth starting on a Part the server will actually serve this
     // identity. One the server refuses is reached as its codec-copy remux instead — the shape the
     // resolve builds whenever the server will not direct-play — rather than opened, failed and
@@ -7009,7 +7264,7 @@ pub(super) fn run_original_recovery(
         remux => remux,
     };
     let RecoveryFlavour::Remux(audio) = flavour else {
-        return Some(OriginalRecoveryNet::Direct(EnhancementOutcome::Off));
+        return Ok(OriginalRecoveryNet::Direct(EnhancementOutcome::Off));
     };
     // `/decision` only registers the replacement. Just like a raw Part open, it does not prove
     // that Starfish can read and decode the resulting MKV. The install publishes the remux without
@@ -7017,19 +7272,19 @@ pub(super) fn run_original_recovery(
     // frames retire HLS, while a failed open restores its client-side route snapshot and retires
     // this unproven remux. Only the next HLS response establishes PMS-side cursor continuity.
     match prepare_original_remux(off, plan, audio, plan.force_burn_for(audio), false, puts)? {
-        OriginalRemux::Prepared(prepared) => Some(OriginalRecoveryNet::Remux(prepared)),
+        OriginalRemux::Prepared(prepared) => Ok(OriginalRecoveryNet::Remux(prepared)),
         // The server will not apply the params and the candidate direct-plays: the plain
         // Original IS that direct play, exactly as the resolve's own fallback returns to it —
         // when the server will serve its Part; otherwise the plain remux of the same Original.
         OriginalRemux::RefusedToDirect => match admit_or_plain_remux(plan) {
             AdmitOrPlainRemux::Admitted => {
-                Some(OriginalRecoveryNet::Direct(EnhancementOutcome::Refused))
+                Ok(OriginalRecoveryNet::Direct(EnhancementOutcome::Refused))
             }
             AdmitOrPlainRemux::PlainRemux => {
                 let none = plx_plex::plex::AudioEnhancements::NONE;
                 match prepare_original_remux(off, plan, none, plan.subtitle_burn, true, puts)? {
-                    OriginalRemux::Prepared(prepared) => Some(OriginalRecoveryNet::Remux(prepared)),
-                    OriginalRemux::RefusedToDirect => None,
+                    OriginalRemux::Prepared(prepared) => Ok(OriginalRecoveryNet::Remux(prepared)),
+                    OriginalRemux::RefusedToDirect => Err(RetranscodeRefusal::Other),
                 }
             }
         },
@@ -7238,6 +7493,7 @@ fn recover_original_direct(
     // encoder; the empty marker tells rollback there is nothing new to retire.
     { let s = &mut *ps; {
         s.url = source_url;
+        s.asked_carried_ordinal = None;
         s.tsession.clear();
         s.cur_contract = plx_plex::plex::EncodeContract::original(false, plx_plex::plex::AudioEnhancements::NONE);
         s.cur_enhancement = outcome;
@@ -7345,10 +7601,11 @@ struct PendingOriginal {
     /// by the time the failure is detected the playhead no longer remembers where the film was.
     offset_secs: i64,
     /// The route as it stood the instant before this recovery overwrote it. Restored verbatim
-    /// through [`install_route_projection`] on rollback, except `subtitle_sid`/`auto_original`:
+    /// through [`install_route_projection`] on rollback, except `subtitle`, `side_subs_refused` and
+    /// `auto_original`:
     /// a client-side edit made while the trial owned the route is not part of what rollback
     /// undoes (it travels with `candidate_projection` instead — see
-    /// `commit_in_place_route_projection`), so the restore site puts those two fields back the
+    /// `commit_in_place_route_projection`), so the restore site puts those fields back the
     /// way it found them.
     previous: AppliedRouteProjection,
     /// The exact previously admitted Feed recipe. The Original trial replaces `planned_feed_offer`
@@ -7581,12 +7838,9 @@ pub fn rollback_original_recovery(ps: &mut PlaybackSession) -> Option<OriginalRo
         (plx_plex::plex::TranscodeDelivery::FixedHls { .. }, Some(rung)) => Some(rung),
         _ => None,
     };
-    // `subtitle_sid`/`auto_original` are not part of what a rollback undoes (see the doc comment
-    // on `PendingOriginal::previous`): put back whatever the trial left there.
-    let kept_subtitle_sid = ps.cur_sub_sid;
-    let kept_subtitle_sidecar = ps.cur_sub_sidecar;
-    let kept_subtitle_drawable = ps.cur_sub_client_drawable;
-    let kept_subtitle_ordinal = ps.cur_sub_ordinal;
+    // `subtitle`, `side_subs_refused` and `auto_original` are not part of what a rollback undoes (see
+    // the doc comment on `PendingOriginal::previous`): put back whatever the trial left there.
+    let kept_subtitle = AppliedSubtitle::of(ps);
     let kept_side_refused = ps.side_subs_refused;
     let kept_auto_original = ps.auto_original.clone();
     install_route_projection(ps, &pending.previous);
@@ -7595,10 +7849,7 @@ pub fn rollback_original_recovery(ps: &mut PlaybackSession) -> Option<OriginalRo
     // Rollback has yet to obtain its new physical Start. The policy will spend its one
     // rollback allowance only at admission, never by inheriting the old admitted marker.
     ps.admitted_feed_offer = None;
-    ps.cur_sub_sid = kept_subtitle_sid;
-    ps.cur_sub_sidecar = kept_subtitle_sidecar;
-    ps.cur_sub_client_drawable = kept_subtitle_drawable;
-    ps.cur_sub_ordinal = kept_subtitle_ordinal;
+    kept_subtitle.install(ps);
     ps.side_subs_refused = kept_side_refused;
     ps.auto_original = kept_auto_original;
     if let Some(rung) = restored_hls {
@@ -7621,6 +7872,9 @@ pub fn rollback_original_recovery(ps: &mut PlaybackSession) -> Option<OriginalRo
         control.applied_revision = pending.previous_applied_revision;
         control.applied_quality = pending.previous_applied_quality;
         control.applied_projection = pending.previous_applied_projection.clone();
+        if let Some(applied) = control.applied_projection.as_mut() {
+            applied.take_subtitle(kept_subtitle);
+        }
         // Session + active route + applied contract are now one restored *candidate*. The held
         // HLS cursor still has to be rebased and Loaded; keep every worker blocked across that
         // preparation and let the matching physical Load attempt publish Stable only on success.
@@ -7960,10 +8214,84 @@ pub fn cur_show_rk(ps: &PlaybackSession) -> &str {
 pub fn cur_kind(ps: &PlaybackSession) -> &str {
     &ps.cur_kind
 }
+/// Why a subtitle chosen ahead of playback is not shown on the active copy remux.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubtitleWithheld {
+    /// The show's remembered subtitle (`track_memory`) could not be shown without re-encoding.
+    Remembered,
+    /// The subtitle the viewer explicitly picked on Detail before pressing Play could not be shown
+    /// without re-encoding.
+    Preselected,
+}
+
+/// What kind of live user action was refused or withheld by the route/server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RouteNoticeKind {
+    /// A live subtitle switch (e.g. burn-in retranscode) was refused.
+    SubtitleRefused(RefusalCause),
+    /// A live audio track switch was refused.
+    AudioRefused(RefusalCause),
+    /// A live quality change or manual Original pick was refused.
+    QualityRefused(RefusalCause),
+    /// A live audio-enhancement toggle was refused.
+    EnhancementRefused(RefusalCause),
+    /// Any other live user route change was refused.
+    ChangeRefused(RefusalCause),
+    /// The subtitle explicitly picked on Detail before playback was dropped on a copy remux.
+    PreselectedSubtitleWithheld,
+}
+
+impl RouteNoticeKind {
+    pub(super) fn refusal_cause(self) -> Option<RefusalCause> {
+        match self {
+            Self::SubtitleRefused(c)
+            | Self::AudioRefused(c)
+            | Self::QualityRefused(c)
+            | Self::EnhancementRefused(c)
+            | Self::ChangeRefused(c) => Some(c),
+            Self::PreselectedSubtitleWithheld => None,
+        }
+    }
+}
+
+/// One-shot route notice published on [`PlaybackSession`] for the player HUD to display.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RouteNotice {
+    pub serial: u64,
+    pub kind: RouteNoticeKind,
+}
+
+impl PlaybackSession {
+    pub(super) fn push_route_notice(&mut self, kind: RouteNoticeKind) {
+        self.next_notice_serial = self.next_notice_serial.saturating_add(1).max(1);
+        self.route_notice = Some(RouteNotice { serial: self.next_notice_serial, kind });
+    }
+}
+
 /// A remembered subtitle was chosen for this play but the route shows none of it, so the
 /// Subtitles menu says why.
 pub fn cur_memory_note(ps: &PlaybackSession) -> bool {
     ps.cur_memory_note
+}
+/// Whether a subtitle chosen ahead of playback (track memory or Detail pre-play pick) is withheld
+/// on the active copy remux.
+pub fn cur_subtitle_withheld(ps: &PlaybackSession) -> Option<SubtitleWithheld> {
+    if ps.cur_memory_note {
+        Some(SubtitleWithheld::Remembered)
+    } else if ps.cur_preselected_sub_note {
+        Some(SubtitleWithheld::Preselected)
+    } else {
+        None
+    }
+}
+/// Latest user-visible route notice for the player HUD, if any.
+pub fn route_notice(ps: &PlaybackSession) -> Option<RouteNotice> {
+    ps.route_notice
+}
+/// Test-only: publish a route notice on `ps` so UI/screen tests can drive the HUD notice path.
+#[cfg(any(test, feature = "test-support"))]
+pub fn set_route_notice_for_test(ps: &mut PlaybackSession, kind: RouteNoticeKind) {
+    ps.push_route_notice(kind);
 }
 /// ratingKey of the currently-playing item (for /:/timeline progress reports).
 pub fn cur_rk(ps: &PlaybackSession) -> String {
@@ -7979,6 +8307,42 @@ fn cur_media_index(ps: &PlaybackSession) -> usize {
 /// "whatever is playing now", which is the very race capturing the id was meant to end.
 pub fn cur_sid(ps: &PlaybackSession) -> ServerId {
     ps.cur_sid
+}
+/// Whether the server the currently-playing item came from reported `transcoderVideoRemuxOnly`
+/// at `request_play`. Visibility/wording only, never routing.
+pub fn cur_video_remux_only(ps: &PlaybackSession) -> bool {
+    ps.cur_video_remux_only == Some(true)
+}
+
+/// Tristate snapshot of `transcoderVideoRemuxOnly` for refusal classification (`None` when the
+/// server's root fetch had not landed at resolve time, `Some(bool)` once known).
+pub(crate) fn cur_video_remux_only_state(ps: &PlaybackSession) -> Option<bool> {
+    ps.cur_video_remux_only
+}
+
+fn video_remux_only_log(v: Option<bool>) -> &'static str {
+    match v {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "unknown",
+    }
+}
+
+/// Test-only: install the playing session's `cur_video_remux_only` snapshot directly as a known
+/// boolean (`Some(video_remux_only)`).
+#[cfg(any(test, feature = "test-support"))]
+pub fn set_cur_video_remux_only_for_test(ps: &mut PlaybackSession, video_remux_only: bool) {
+    ps.cur_video_remux_only = Some(video_remux_only);
+}
+
+/// Test-only: install the playing session's tristate `cur_video_remux_only` snapshot directly
+/// (including `None` for an unfetched/failed `GET /`).
+#[cfg(any(test, feature = "test-support"))]
+pub fn set_cur_video_remux_only_state_for_test(
+    ps: &mut PlaybackSession,
+    video_remux_only: Option<bool>,
+) {
+    ps.cur_video_remux_only = video_remux_only;
 }
 /// The server the current playback request is aimed at, if any. MAIN THREAD.
 ///
@@ -8061,7 +8425,7 @@ pub fn sess(ps: &PlaybackSession) -> String {
     playback_session_id(ps).to_owned()
 }
 
-pub(crate) fn playback_session_id(ps: &PlaybackSession) -> &str {
+pub fn playback_session_id(ps: &PlaybackSession) -> &str {
     &ps.sess
 }
 pub fn pq_id(ps: &PlaybackSession) -> String {
@@ -9213,7 +9577,7 @@ pub fn set_receiver_state_for_test(ps: &mut PlaybackSession, state: super::recei
 /// table's top is the rate the app RESAMPLES it to, with `source_rate` the track's own and `bits` 32
 /// (the resampled value is not on the 16-bit grid, a 16-bit source included). Only a rate that is not
 /// positive, or below the top and not in the table, is refused.
-pub(crate) fn pcm_format_of(audio: Option<&CarriedAudio>, codec: &str) -> Result<PcmFormat, String> {
+pub fn pcm_format_of(audio: Option<&CarriedAudio>, codec: &str) -> Result<PcmFormat, String> {
     let Some(a) = audio else {
         return Err(format!("{codec}: the playing track's facts are unknown"));
     };
@@ -10648,6 +11012,13 @@ pub(super) struct RebasePlan {
     offset_secs: i64,
     audio_sid: i64,
     subtitle_sid: i64,
+    sid: ServerId,
+    part_id: i64,
+    /// The number of `subtitle_sid` when it is a track inside the film's own file
+    /// ([`embedded_subtitle_ordinal`]) and [`PlaybackSession::server_selection`] records it as the
+    /// server's: a rebuild sends no selection PUT of its own. That record also counts a queued PUT,
+    /// so [`run_rebase`] asks the queue as well.
+    embedded_ordinal: Option<i32>,
     contract: plx_plex::plex::EncodeContract,
     /// The live HLS rung the route is on, when it is on one: the replacement keeps it.
     hls_rung: Option<crate::abr::Rung>,
@@ -10661,17 +11032,19 @@ pub(super) enum RebaseOutcome {
     /// commit is a mutex operation on the frame thread's own reducer, not a server round trip.
     Prepared(PreparedRebase),
     /// PMS refused (or never answered); the replacement it may have registered is already stopped.
-    Refused,
+    Refused(RetranscodeRefusal),
 }
 
 pub(super) struct PreparedRebase {
     pub(super) replacement: String,
     url: String,
+    asked_carried_ordinal: Option<i32>,
 }
 
 /// What a landed rebuild changed, for the caller that has to describe it.
 pub(super) struct RebaseInstalled {
     pub(super) url: String,
+    asked_carried_ordinal: Option<i32>,
     replacement: String,
     hls_rung: Option<crate::abr::Rung>,
 }
@@ -10682,6 +11055,7 @@ impl RebaseInstalled {
     pub(super) fn apply_to_projection(&self, p: &mut AppliedRouteProjection) {
         p.tsession = self.replacement.clone();
         p.url = self.url.clone();
+        p.asked_carried_ordinal = self.asked_carried_ordinal;
         if let Some(rung) = self.hls_rung {
             p.contract.ceiling = Some(rung.ceiling());
         }
@@ -10824,6 +11198,10 @@ pub(super) fn plan_rebase(
         offset_secs,
         audio_sid: cur_audio_sid(ps),
         subtitle_sid: cur_sub_sid(ps),
+        sid: cur_sid(ps),
+        part_id: cur_part_id(ps),
+        embedded_ordinal: embedded_subtitle_ordinal(ps)
+            .filter(|_| ps.server_selection.is_some_and(|s| s.holds_subtitle(cur_part_id(ps), cur_sub_sid(ps)))),
         contract: ps.cur_contract,
         hls_rung: live_hls.as_ref().map(|(_, hls)| hls.rung),
         route_start,
@@ -10837,6 +11215,7 @@ pub(super) fn plan_rebase(
 /// may have registered: a lost response can still have created the key, and the old route is still
 /// published, so only the uncommitted replacement is cleaned up.
 pub(super) fn run_rebase(off: &plx_base::task::OffFrame, plan: &RebasePlan) -> RebaseOutcome {
+    let embedded_ordinal = plan.embedded_ordinal.filter(|_| !subtitle_put_unproven(plan.sid, plan.part_id));
     let sp = transcode_spec(
         &plan.caps,
         &plan.rk,
@@ -10846,20 +11225,23 @@ pub(super) fn run_rebase(off: &plx_base::task::OffFrame, plan: &RebasePlan) -> R
         plx_plex::plex::TranscodeOffset::from_seconds(plan.offset_secs.max(0)),
         plan.audio_sid,
         plan.subtitle_sid,
+        embedded_ordinal.is_some(),
         plan.contract,
     );
     let c = plan.client;
     let Some(decision) = c.transcode_decision(off, &sp) else {
         let _ = c.transcode_stop(&plan.replacement);
-        return RebaseOutcome::Refused;
+        return RebaseOutcome::Refused(RetranscodeRefusal::Other);
     };
-    if refusal(&decision).is_some() {
+    if let Some(reason) = refusal(&decision) {
+        log_decision_refusal("rebase decision refused", &decision, &reason);
         let _ = c.transcode_stop(&plan.replacement);
-        return RebaseOutcome::Refused;
+        return RebaseOutcome::Refused(RetranscodeRefusal::of_decision(DecisionCodes::of(&decision)));
     }
     RebaseOutcome::Prepared(PreparedRebase {
         replacement: plan.replacement.clone(),
         url: c.transcode_start_url(&sp).to_url(),
+        asked_carried_ordinal: asked_carried(&sp, embedded_ordinal),
     })
 }
 
@@ -10877,7 +11259,7 @@ pub(super) fn install_rebase(
         plan.release_start();
         return None;
     };
-    let PreparedRebase { replacement, url } = prepared;
+    let PreparedRebase { replacement, url, asked_carried_ordinal } = prepared;
     let published = if let Some(rung) = plan.hls_rung {
         // This is a NEW PMS response. Carrying the old decoded raster would turn the previous
         // session's observation into a claim about bytes nobody has opened yet; the new demux
@@ -10895,12 +11277,13 @@ pub(super) fn install_rebase(
         let s = &mut *ps;
         s.tsession = replacement.clone();
         s.url = url.clone();
+        s.asked_carried_ordinal = asked_carried_ordinal;
         if let Some(rung) = plan.hls_rung {
             s.cur_contract.ceiling = Some(rung.ceiling());
         }
     }
     replan_receiver_for_current_track(ps);
-    let installed = RebaseInstalled { url, replacement, hls_rung: plan.hls_rung };
+    let installed = RebaseInstalled { url, asked_carried_ordinal, replacement, hls_rung: plan.hls_rung };
     // A claim's snapshot is what `finish_route_action` publishes; every other owner publishes the
     // session as it now stands — except inside an Original trial, whose applied projection is the
     // retained route the rollback restores and which the candidate rebuilt here is not yet.
@@ -11798,13 +12181,25 @@ fn run_queued_selection(_off: &plx_base::task::OffFrame, req: &QueuedSelection) 
 struct SelectionQueue {
     pending: std::collections::VecDeque<QueuedSelection>,
     worker_running: bool,
+    /// The Part whose newest sent PUT naming a subtitle has not been answered with success: still on
+    /// the wire, or failed. [`PlaybackSession::server_selection`] counts a PUT when it is queued, so
+    /// this is the only word that the server may hold another subtitle ([`subtitle_put_unproven`]).
+    unproven: Option<(ServerId, i64)>,
 }
 
 static SELECTION_QUEUE: std::sync::Mutex<SelectionQueue> =
-    std::sync::Mutex::new(SelectionQueue { pending: std::collections::VecDeque::new(), worker_running: false });
+    std::sync::Mutex::new(SelectionQueue { pending: std::collections::VecDeque::new(), worker_running: false, unproven: None });
 
 fn selection_queue() -> std::sync::MutexGuard<'static, SelectionQueue> {
     SELECTION_QUEUE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// May `part` hold another subtitle than [`PlaybackSession::server_selection`] says: is a PUT that names
+/// one still queued or on the wire, or did the newest one fail?
+fn subtitle_put_unproven(sid: ServerId, part: i64) -> bool {
+    let queue = selection_queue();
+    queue.unproven == Some((sid, part))
+        || queue.pending.iter().any(|req| req.sub.is_some() && (req.sid, req.part) == (sid, part))
 }
 
 /// Test-only: every queued PUT has been sent and no worker is still draining.
@@ -11834,10 +12229,15 @@ pub(super) fn queue_put_selection(sid: ServerId, part: i64, aud: i64, sub: i64) 
 /// ([`PlaybackSession::server_selection`]). The serial worker has no result path back to the
 /// session, so a queued PUT counts as sent: the owner writes the value where it queues, in the order
 /// the FIFO will send.
+///
+/// While Forced only derives the subtitle over a Part with an external stream, the PUT names the audio
+/// alone (W5): moving the server's selection off a download would discard it.
 pub(super) fn queue_session_selection(ps: &mut PlaybackSession) {
-    let (part, aud, sub) = (cur_part_id(ps), cur_audio_sid(ps), cur_sub_sid(ps));
-    if queue_put_selection(cur_sid(ps), part, aud, sub) {
-        note_queued_selection(ps, ServerSelection::put(part, aud, Some(sub)));
+    let (part, aud) = (cur_part_id(ps), cur_audio_sid(ps));
+    let derived = ps.sub_mode == SubMode::ForcedOnly && memory::session_part_has_external(ps);
+    let sub = (!derived).then_some(cur_sub_sid(ps));
+    if queue_selection(cur_sid(ps), part, aud, sub, false) {
+        note_queued_selection(ps, ServerSelection::put(part, aud, sub));
     }
 }
 
@@ -11944,9 +12344,15 @@ fn drain_selection_queue(off: &plx_base::task::OffFrame, run: SelectionRunner) {
                 queue.worker_running = false;
                 return;
             };
+            if req.sub.is_some() {
+                queue.unproven = Some((req.sid, req.part));
+            }
             req
         };
         let sent = run(off, &req);
+        if sent && req.sub.is_some() {
+            selection_queue().unproven = None;
+        }
         if let Some(answer) = &req.answer {
             let _ = answer.send(sent);
         }
@@ -12158,6 +12564,7 @@ impl ResolveEnv {
             preview: false,
             audio_enhancements: crate::player::audio_enhancements(),
             pass: plx_plex::plex::serverinfo::subscription_of(sid),
+            video_remux_only: plx_plex::plex::serverinfo::video_remux_only_known_of(sid),
             memory: recalled_track_memory(sid),
             // Set in exactly one place, `request_env`: nothing else may default it on.
             fresh_play: false,
@@ -12342,6 +12749,9 @@ fn is_stream_limit_refusal(plan: &Plan) -> bool {
 /// blocked resolve cannot clean up before it is released", 1 run in 300 alone, 1 in 15 under
 /// load). [`wait_resolve_workers_for_test`] is how a test waits its own workers out.
 static RESOLVE_WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Stack for the route resolve worker: its planning path is deeper than the short network
+/// workers' `SMALL_STACK` (256 KB), which overflowed under the bumped toolchain.
+const RESOLVE_STACK: usize = 1024 * 1024;
 
 /// Counts one resolve worker from before it is spawned until its closure returns, panics, or is
 /// dropped unspawned.
@@ -13477,7 +13887,10 @@ fn request_play_with_queue(
     }
     let (rk, part, vc, ac) = (request.rk, request.part, request.vcodec, request.acodec);
     let worker = ResolveWorker::enter();
-    let spawned = plx_base::task::spawn_off_frame("resolve", move |off| {
+    // Route planning builds the whole stream plan on this worker's stack; it is deeper than the
+    // short network workers `spawn_off_frame` sizes for, and the bumped toolchain's frames
+    // overflowed 256 KB.
+    let spawned = plx_base::task::spawn_off_frame_sized("resolve", RESOLVE_STACK, move |off| {
         let _worker = worker;
         let live_ready = env.live.is_none()
             || _worker.wait_for_previous(gen, std::time::Duration::from_secs(30));
@@ -13618,6 +14031,9 @@ fn clear_track_selection(s: &mut PlaybackSession) {
     s.cur_sub_client_drawable = false;
     s.cur_sub_ordinal = -1;
     s.side_subs_refused = false;
+    s.cur_preselected_sub_note = false;
+    s.cur_sub_derived = false;
+    s.route_notice = None;
 }
 
 /// What a play request does to the live track selection: clear it, and keep the pair a RETRY
@@ -14440,6 +14856,14 @@ fn apply_plan(ps: &mut PlaybackSession, meta: &mut plx_data::stores::metadata::M
                 plx_os::tv::sound::stop_watch(old_token);
             }
         }
+        if let Some(PlayVerdict::Server(_, codes)) = &plan.verdict {
+            let cause = codes.cause(plan.video_remux_only);
+            crate::player::log(&format!(
+                "route: refusal cause={} videoRemuxOnly={}",
+                cause.log_name(),
+                video_remux_only_log(plan.video_remux_only),
+            ));
+        }
         *s = PlaybackSession {
             attempt_view: crate::player::attempt_view::AttemptView::EMPTY,
             // A new plan is not a new item or a torn-down engine: the readout's members live
@@ -14457,6 +14881,7 @@ fn apply_plan(ps: &mut PlaybackSession, meta: &mut plx_data::stores::metadata::M
             confirmed_pick_spends,
             reconfigure_pause_goal,
             backends: s.backends,
+            feed_rate: s.feed_rate,
             uri_preflight_port: s.uri_preflight_port.clone(),
             side_link_port: s.side_link_port.clone(),
             direct_play_mode: plan.direct_play_mode,
@@ -14508,6 +14933,7 @@ fn apply_plan(ps: &mut PlaybackSession, meta: &mut plx_data::stores::metadata::M
             cur_rk: rk.to_string(),
             cur_media_index: plan.media_index,
             cur_sid: plan.sid,
+            cur_video_remux_only: plan.video_remux_only,
             // The carried track, as `build_stream` froze it from the fetched stream. `None` = the
             // plan names the server default, or its track list was never fetched.
             cur_audio: plan.audio,
@@ -14530,15 +14956,28 @@ fn apply_plan(ps: &mut PlaybackSession, meta: &mut plx_data::stores::metadata::M
             // Any ordinal the plan carries is something the app's renderer draws.
             cur_sub_client_drawable: plan.sub_render_ordinal.is_some(),
             cur_sub_ordinal: plan.sub_render_ordinal.unwrap_or(-1),
+            asked_carried_ordinal: plan.asked_carried_ordinal,
             side_subs_refused: false,
             cur_sub_pref_lang: plan.sub_pref_lang,
             cur_show_rk,
             cur_kind,
             cur_memory_note: plan.memory_note,
+            cur_preselected_sub_note: plan.preselected_sub_note,
+            cur_sub_derived: false,
+            next_notice_serial: if plan.preselected_sub_note {
+                s.next_notice_serial.saturating_add(1).max(1)
+            } else {
+                s.next_notice_serial
+            },
+            route_notice: plan.preselected_sub_note.then(|| RouteNotice {
+                serial: s.next_notice_serial.saturating_add(1).max(1),
+                kind: RouteNoticeKind::PreselectedSubtitleWithheld,
+            }),
             write_back,
             sub_mode,
             track_ctx: plan.track_ctx,
             cur_part_id: plan.part_id,
+            cur_part: plan.part,
             sess: plan.sess,
             machine_id,
             machine_sid,
@@ -14594,18 +15033,20 @@ fn apply_plan(ps: &mut PlaybackSession, meta: &mut plx_data::stores::metadata::M
     // start contract, so timeline reports and later audio/quality transcodes keep this pick.
     // The sidecar is the server's own selection, else the one the profile's memory chose for this
     // episode (`plan.memory_sidecar`, its key and codec read from the playing item: one restore, one
-    // selection list). Also over a plain remux: the server carries no subtitle there, so the app
-    // draws the sidecar (`side_subs_allowed`). Every other transcode keeps the server's burn and no
-    // client sidecar.
+    // selection list); Forced only draws the plan's alone. Also over any copy remux: the server
+    // carries no subtitle there, so the app draws the sidecar (`side_subs_allowed`). Every other
+    // transcode keeps the server's burn and no client sidecar.
     if source_ready && plan.sub_render_ordinal.is_none() {
         let restored = if plan.uri_source_ready {
             (plan.sub_sid > 0)
                 .then(|| crate::player::sidecar::restore_stream(cur_sid(ps), meta.view(), plan.sub_sid))
                 .flatten()
-        } else if ps.sub_mode != SubMode::ForcedOnly
-            && (!is_transcoding(ps) || (ps.cur_contract.remux && original_remux_shape(ps)))
-        {
-            crate::player::sidecar::restore_selection(cur_sid(ps), meta.view(), plan.memory_sidecar)
+        } else if live_family(ps) != RouteFamily::Other {
+            if ps.sub_mode == SubMode::ForcedOnly {
+                crate::player::sidecar::restore_stream(cur_sid(ps), meta.view(), plan.memory_sidecar.unwrap_or(0))
+            } else {
+                crate::player::sidecar::restore_selection(cur_sid(ps), meta.view(), plan.memory_sidecar)
+            }
         } else {
             None
         };
@@ -14670,18 +15111,21 @@ fn prepare_original_remux(
     force_burn: bool,
     known_refused: bool,
     puts: &mut PutTrail,
-) -> Option<OriginalRemux> {
-    let c = plan.client?;
+) -> Result<OriginalRemux, RetranscodeRefusal> {
+    let Some(c) = plan.client else {
+        return Err(RetranscodeRefusal::Other);
+    };
     let rk = plan.rk.as_str();
     let expected = &plan.expected;
     let candidate = &plan.candidate;
     if rk.is_empty() || expected.encoder().is_empty() {
-        return None;
+        return Err(RetranscodeRefusal::Other);
     }
     let replacement = next_encoder_session(&plan.namespace);
     let subtitle = plan.subtitle_sid;
     let candidate_audio_sid = candidate.audio.as_ref().map_or(0, |a| a.sid);
     puts.note(put_selection(off, plan.sid, plan.part_id, candidate_audio_sid, subtitle));
+    let embedded_ordinal = plan.embedded_ordinal.filter(|_| puts.holds_subtitle(plan.part_id, subtitle));
     let spec_for = |audio, force_burn| {
         transcode_spec(
             &plan.caps,
@@ -14692,6 +15136,7 @@ fn prepare_original_remux(
             plx_plex::plex::TranscodeOffset::from_seconds(plan.offset_secs.max(0)),
             candidate_audio_sid,
             subtitle,
+            embedded_ordinal.is_some(),
             enhanced_remux_contract(audio, force_burn),
         )
     };
@@ -14706,10 +15151,13 @@ fn prepare_original_remux(
     // again this playback. Nothing enhanced was fetched, so re-deciding on the same replacement
     // session replaces its registration; a direct candidate needs no remux at all.
     if enhancement_fallback(decision.as_ref(), audio) == Fallback::Retry {
+        if let Some((mc, reason)) = decision.as_ref().and_then(|mc| refusal(mc).map(|r| (mc, r))) {
+            log_decision_refusal("abr: Original remux decision refused", mc, &reason);
+        }
         note_enhancement_refused(" in Original recovery; fell back", audio);
         if candidate.feeds_part() && !plan.subtitle_burn {
             let _ = c.transcode_stop(&replacement);
-            return Some(OriginalRemux::RefusedToDirect);
+            return Ok(OriginalRemux::RefusedToDirect);
         }
         enhancement_refused = true;
         audio = plx_plex::plex::AudioEnhancements::NONE;
@@ -14717,17 +15165,10 @@ fn prepare_original_remux(
         spec = spec_for(audio, force_burn);
         decision = c.transcode_decision(off, &spec);
     }
-    if let Some(reason) = decision.as_ref().and_then(refusal) {
-        crate::player::log(&format!(
-            "abr: Original remux decision refused{}",
-            if reason.is_empty() {
-                ""
-            } else {
-                ": server supplied a reason"
-            },
-        ));
+    if let Some((mc, reason)) = decision.as_ref().and_then(|mc| refusal(mc).map(|r| (mc, r))) {
+        log_decision_refusal("abr: Original remux decision refused", mc, &reason);
         let _ = c.transcode_stop(&replacement);
-        return None;
+        return Err(RetranscodeRefusal::of_decision(DecisionCodes::of(mc)));
     }
     // A server that did not answer follows the contract: a remux copies, a forced burn re-encodes.
     let (dovi, dv_decision) = copied_video_dv(
@@ -14748,13 +15189,15 @@ fn prepare_original_remux(
         classify_outcome(&plan.caps, decision.as_ref(), candidate.audio.as_ref(), audio)
     };
     let url = c.transcode_start_url(&spec).to_url();
+    let asked_carried_ordinal = asked_carried(&spec, embedded_ordinal);
     let Some(ticket) = replace_active_encoder_for(expected, &replacement) else {
         let _ = c.transcode_stop(&replacement);
-        return None;
+        return Err(RetranscodeRefusal::Other);
     };
-    Some(OriginalRemux::Prepared(PreparedOriginalRemux {
+    Ok(OriginalRemux::Prepared(PreparedOriginalRemux {
         replacement,
         url,
+        asked_carried_ordinal,
         audio,
         force_burn,
         vcodec,
@@ -14776,6 +15219,7 @@ fn install_original_remux(
 ) {
     { let s = &mut *ps; {
         s.url = prepared.url.clone();
+        s.asked_carried_ordinal = prepared.asked_carried_ordinal;
         s.tsession = prepared.replacement.clone();
         s.cur_contract = enhanced_remux_contract(prepared.audio, prepared.force_burn);
         s.cur_enhancement = prepared.enhancement;
@@ -14807,8 +15251,9 @@ fn retranscode_for(ps: &mut PlaybackSession, expected: &WorkerTicket, offset_sec
     let contract = plain_rebuild_precheck(ps, expected)?;
     let inputs = prepare_retranscode_inputs(ps, expected, offset_secs)?;
     let off = plx_base::task::OffFrame::for_test();
-    let _ = select_streams_for_encode(&off, &inputs);
-    match try_retranscode(&off, &inputs, contract) {
+    let mut puts = PutTrail::default();
+    puts.note(select_streams_for_encode(&off, &inputs));
+    match try_retranscode(&off, &inputs, &puts, contract) {
         RetranscodeWorkerOutcome::Applied(applied) => {
             install_retranscode_outcome(ps, &applied);
             stop_encoder_session(applied.client, applied.superseded);
@@ -14950,6 +15395,22 @@ fn original_remux_shape(ps: &PlaybackSession) -> bool {
         && !is_no_video_copy(ps)
 }
 
+/// The track (`ordinal`) a stream built from `sp` was asked to carry, `None` when `sp` asks for none.
+fn asked_carried(sp: &plx_plex::plex::TranscodeSpec, ordinal: Option<i32>) -> Option<i32> {
+    ordinal.filter(|_| sp.embed_subtitle_id > 0)
+}
+
+/// [`PlaybackSession::asked_carried_ordinal`], for the open.
+pub(crate) fn asked_carried_ordinal(ps: &PlaybackSession) -> Option<i32> {
+    ps.asked_carried_ordinal
+}
+
+/// The committed subtitle's number among the film's own subtitle tracks, `None` for a sidecar or Off.
+/// Only such a track can ride a remux ([`plx_plex::plex::TranscodeSpec::embed_subtitle_id`]).
+fn embedded_subtitle_ordinal(ps: &PlaybackSession) -> Option<i32> {
+    (ps.cur_sub_sid != 0 && !ps.cur_sub_sidecar && ps.cur_sub_ordinal >= 0).then_some(ps.cur_sub_ordinal)
+}
+
 /// The Part bitrate the reader is admitted at when NOBODY HAS MEASURED the link: a path that cannot
 /// probe (the detail page's preview), a build whose bounded client is absent, or a probe that failed
 /// or was refused. A conservative fallback, never the policy — a part with a MEASURED link is judged
@@ -14975,7 +15436,7 @@ const SIDE_LINK_NEED_PCT: i64 = 240;
 fn side_reader_admitted(ps: &PlaybackSession) -> bool {
     side_reader_inputs_admit(
         cur_client(ps).is_some_and(|c| c.link() == Some(plx_plex::plex::probe::Location::Local)),
-        ps.auto_original.as_ref().map_or("", |c| c.probe_part.as_str()),
+        &ps.cur_part,
         ps.cur_transport_kbps,
         ps.cur_side_link_kbps,
     )
@@ -15011,13 +15472,15 @@ pub(super) fn side_link_need_kbps(part_kbps: i64) -> i64 {
 
 /// [`side_subs_allowed`] for a prospective pick: a subtitle is chosen, the app can draw it, no
 /// failure has retired the app's drawing for this playback, the route is the Original remux's
-/// shape, and nothing but the app has to read the track (a sidecar, or an admitted reader).
+/// shape, and nothing but the app has to read the track (a sidecar, or an admitted reader). A sidecar
+/// is drawn over any other live remux too ([`live_family`], e.g. one under a fixed quality the file
+/// fits), as the plan (`client_draws`) and the landing assume.
 fn side_subs_allowed_for(ps: &PlaybackSession, sid: i64, drawable: bool, sidecar: bool) -> bool {
     sid != 0
         && drawable
         && !ps.side_subs_refused
-        && original_remux_shape(ps)
-        && (sidecar || side_reader_admitted(ps))
+        && (sidecar && live_family(ps) == RouteFamily::Remux
+            || original_remux_shape(ps) && (sidecar || side_reader_admitted(ps)))
 }
 
 /// **May the app draw the selected subtitle over a remux** instead of the server burning it?
@@ -15068,6 +15531,8 @@ pub(super) struct RetranscodeClaimInputs {
     part_id: i64,
     audio_sid: i64,
     subtitle_sid: i64,
+    /// The number of `subtitle_sid` when it is a track inside the film's own file ([`embedded_subtitle_ordinal`]).
+    embedded_ordinal: Option<i32>,
     /// What the server held of this Part when the claim was made ([`PlaybackSession::server_selection`],
     /// read on the main thread beside the other inputs): the value a refusal of this claim writes
     /// back over the claim's own selection PUT. Settled at the landing ([`FlightSelection::settle`](super::server_selection::FlightSelection::settle)).
@@ -15098,6 +15563,8 @@ pub(super) struct AppliedRetranscode {
     pub(super) recovery_offer: Option<super::backend_policy::OfferId>,
     pub(super) qsess: String,
     url: String,
+    /// [`PreparedEncode::asked_carried_ordinal`].
+    asked_carried_ordinal: Option<i32>,
     vcodec: String,
     acodec: String,
     dovi: plx_data::metadata::Dovi,
@@ -15128,9 +15595,60 @@ pub(super) struct AppliedRetranscode {
 
 /// Why a `/decision` retranscode claim was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum RetranscodeRefusal {
+pub enum RetranscodeRefusal {
+    /// PMS returned `generalDecisionCode == 2007` (simultaneous stream limit reached).
     StreamLimit,
+    /// PMS explicitly refused `/decision` with numeric decision codes (e.g. `2000`/`4007`/`2003`).
+    Server(DecisionCodes),
+    /// PMS ignored or refused an audio-enhancement toggle (e.g. audio stayed `copy`), optionally
+    /// carrying the numeric `/decision` codes when PMS sent an explicit refusal (`2000`/`4010`
+    /// etc.) so display wording can still name a video-transcoding cap or setting without altering
+    /// enhancement fallback/retry behavior.
+    Enhancement(Option<DecisionCodes>),
+    /// Transport failure, stale route ticket, or local refusal without a server `/decision` code.
     Other,
+}
+
+impl RetranscodeRefusal {
+    pub(super) fn of_decision(codes: DecisionCodes) -> Self {
+        if codes.general == Some(DECISION_STREAM_LIMIT) {
+            Self::StreamLimit
+        } else {
+            Self::Server(codes)
+        }
+    }
+
+    pub(super) fn cause(self, video_remux_only: Option<bool>) -> RefusalCause {
+        match self {
+            Self::StreamLimit => RefusalCause::StreamLimit,
+            Self::Server(codes) => codes.cause(video_remux_only),
+            Self::Enhancement(codes) => match codes.map(|c| c.cause(video_remux_only)) {
+                Some(
+                    c @ (RefusalCause::StreamLimit
+                    | RefusalCause::VideoTranscodingOff
+                    | RefusalCause::VideoTranscodingLimit),
+                ) => c,
+                _ => RefusalCause::Enhancement,
+            },
+            Self::Other => RefusalCause::Unexplained,
+        }
+    }
+}
+
+/// Log numeric PMS `/decision` refusal codes and their safe telemetry classes without logging raw
+/// server prose (which may contain file paths, hostnames, or user details).
+fn log_decision_refusal(prefix: &str, decision: &plx_plex::plex::MediaContainer, reason: &str) {
+    let codes = DecisionCodes::of(decision);
+    crate::player::log(&format!(
+        "{prefix}: general={:?} dp={:?} mde={:?} transcode={:?} class={}/{} ({})",
+        decision.general_decision_code,
+        decision.direct_play_decision_code,
+        decision.mde_decision_code,
+        decision.transcode_decision_code,
+        plx_telemetry::telemetry::classes::DecisionCodeClass::from_code(codes.general).code(),
+        plx_telemetry::telemetry::classes::DecisionCodeClass::from_code(codes.transcode).code(),
+        if reason.is_empty() { "no server reason" } else { "server supplied a reason" },
+    ));
 }
 
 /// What one `/decision` attempt produced.
@@ -15213,6 +15731,8 @@ pub(super) fn select_streams_for_encode(
 pub(super) struct PreparedEncode {
     pub(super) qsess: String,
     url: String,
+    /// The film's subtitle track this very `/decision` asked the stream to carry ([`asked_carried`]).
+    asked_carried_ordinal: Option<i32>,
     vcodec: String,
     acodec: String,
     dovi: plx_data::metadata::Dovi,
@@ -15226,6 +15746,7 @@ pub(super) struct PreparedEncode {
 /// One `/decision` attempt, gated on `inputs.expected` throughout — the network body of a
 /// retranscode, run on a flight worker (`route::flight`) rather than the frame thread, less the
 /// selection PUT ([`select_streams_for_encode`]) and less the commit ([`commit_retranscode`]).
+/// `puts` is what that PUT, and any before it on this flight, left the server holding.
 /// Pure with respect
 /// to `PlaybackSession` (never sees one) and to the route: everything it needs is in
 /// `inputs`/`contract`, and everything it decides is returned rather than written. A refusal has
@@ -15233,6 +15754,7 @@ pub(super) struct PreparedEncode {
 pub(super) fn request_retranscode(
     off: &plx_base::task::OffFrame,
     inputs: &RetranscodeClaimInputs,
+    puts: &PutTrail,
     contract: plx_plex::plex::EncodeContract,
 ) -> Result<PreparedEncode, RetranscodeRefusal> {
     if !is_worker_ticket_current(&inputs.expected) {
@@ -15251,6 +15773,7 @@ pub(super) fn request_retranscode(
         None => next_encoder_session(&inputs.namespace),
     };
     let source_name = qsess.clone();
+    let embedded_ordinal = inputs.embedded_ordinal.filter(|_| puts.holds_subtitle(inputs.part_id, inputs.subtitle_sid));
     let mut sp = transcode_spec(
         &inputs.caps,
         &inputs.rk,
@@ -15265,6 +15788,7 @@ pub(super) fn request_retranscode(
         },
         inputs.audio_sid,
         inputs.subtitle_sid,
+        embedded_ordinal.is_some(),
         contract,
     );
     if let Some(live) = &inputs.live {
@@ -15291,27 +15815,18 @@ pub(super) fn request_retranscode(
     // A live toggle the server refuses (or silently ignores — audio `copy` despite the params)
     // is a rejected action: the current stream is retained and the menu shows what plays.
     if enhancement_fallback(Some(&decision), audio) == Fallback::Retry {
+        let codes = refusal(&decision).map(|reason| {
+            log_decision_refusal("retranscode decision refused", &decision, &reason);
+            DecisionCodes::of(&decision)
+        });
         note_enhancement_refused("; current stream retained", audio);
         retire_own_session(&qsess);
-        return Err(RetranscodeRefusal::Other);
+        return Err(RetranscodeRefusal::Enhancement(codes));
     }
     if let Some(reason) = refusal(&decision) {
-        crate::player::log(&format!(
-            "retranscode decision refused{}",
-            if reason.is_empty() {
-                ""
-            } else {
-                ": server supplied a reason"
-            },
-        ));
+        log_decision_refusal("retranscode decision refused", &decision, &reason);
         retire_own_session(&qsess);
-        return Err(
-            if decision.general_decision_code == Some(DECISION_STREAM_LIMIT) {
-                RetranscodeRefusal::StreamLimit
-            } else {
-                RetranscodeRefusal::Other
-            },
-        );
+        return Err(RetranscodeRefusal::of_decision(DecisionCodes::of(&decision)));
     }
     let (output_codecs, live_raster) = if inputs.live.is_some() {
         (
@@ -15334,6 +15849,7 @@ pub(super) fn request_retranscode(
     );
     Ok(PreparedEncode {
         url: inputs.client.transcode_start_url(&sp).to_url(),
+        asked_carried_ordinal: asked_carried(&sp, embedded_ordinal),
         vcodec: output_codecs.0,
         acodec: output_codecs.1,
         dovi,
@@ -15385,11 +15901,12 @@ pub(super) fn commit_retranscode(
         "retranscode rk={} audio={} sub={} offset={} -> transcode start",
         inputs.rk, inputs.audio_sid, inputs.subtitle_sid, inputs.offset_secs,
     ));
-    let PreparedEncode { qsess, url, vcodec, acodec, dovi, dv_decision, contract, enhancement, lanes, live_raster } = prepared;
+    let PreparedEncode { qsess, url, asked_carried_ordinal, vcodec, acodec, dovi, dv_decision, contract, enhancement, lanes, live_raster } = prepared;
     Ok(AppliedRetranscode {
         recovery_offer: None,
         qsess,
         url,
+        asked_carried_ordinal,
         vcodec,
         acodec,
         dovi,
@@ -15409,9 +15926,10 @@ pub(super) fn commit_retranscode(
 pub(super) fn try_retranscode(
     off: &plx_base::task::OffFrame,
     inputs: &RetranscodeClaimInputs,
+    puts: &PutTrail,
     contract: plx_plex::plex::EncodeContract,
 ) -> RetranscodeWorkerOutcome {
-    let prepared = match request_retranscode(off, inputs, contract) {
+    let prepared = match request_retranscode(off, inputs, puts, contract) {
         Ok(prepared) => prepared,
         Err(why) => return RetranscodeWorkerOutcome::Refused(why),
     };
@@ -15457,6 +15975,7 @@ fn prepare_retranscode_inputs(
         part_id: cur_part_id(ps),
         audio_sid: cur_audio_sid(ps),
         subtitle_sid: cur_sub_sid(ps),
+        embedded_ordinal: embedded_subtitle_ordinal(ps),
         server_before: ps.server_selection,
         namespace,
         offset_secs,
@@ -15482,6 +16001,7 @@ pub(super) fn apply_retranscode_outcome_to_projection(p: &mut AppliedRouteProjec
     p.enhancement = applied.enhancement;
     p.tsession = applied.qsess.clone();
     p.url = applied.url.clone();
+    p.asked_carried_ordinal = applied.asked_carried_ordinal;
     p.stream_vcodec = applied.vcodec.clone();
     p.stream_acodec = applied.acodec.clone();
     p.stream_fps = video_copy_fps(&applied.contract, p.src_fps);
@@ -15810,8 +16330,23 @@ fn retranscode_outstanding() -> bool {
             .is_some_and(|(_, intent, _, _)| *intent == UserRouteIntent::Retranscode)
 }
 
+/// Whether the session's audio is a pick the route has not taken yet: a refusal of its reload or
+/// rebuild restores the audio before it.
+fn audio_pick_outstanding(ps: &PlaybackSession) -> bool {
+    let control = PLAYER_CONTROL.lock().unwrap_or_else(|e| e.into_inner());
+    let applied = control.applied_projection.as_ref().and_then(|p| p.audio.as_ref());
+    applied.map_or(0, |a| a.sid) != cur_audio_sid(ps)
+}
+
+/// Whether a change waits behind a claim in flight. An audio picked there is not the route's even when it
+/// is the applied one: the claim may bring another.
+fn queued_behind_a_claim() -> bool {
+    let control = PLAYER_CONTROL.lock().unwrap_or_else(|e| e.into_inner());
+    matches!(control.phase, ControlPhase::Applying(_)) && control.pending_user.is_some()
+}
+
 /// The live route is a server remux and the side reader is up when the stream dies. An embedded
-/// subtitle has no other route over a remux (PMS cannot carry it, and `/library/streams` answers
+/// subtitle the remux does not carry has no other route over it (`/library/streams` answers
 /// 501 for embedded ASS), so the failure is [`side_subtitles_failed`]: the refusal sticks for the
 /// item and the stream is rebuilt as the server burn at the current position. Returns whether
 /// that rebuild is the answer, queued or in flight. A second failure — the burn already refused,
@@ -15929,13 +16464,12 @@ pub fn side_reader_target(ps: &PlaybackSession) -> Option<SideReaderTarget> {
     } else {
         return None;
     };
-    let request = ps.request.as_ref()?;
-    if request.part.is_empty() || ps.tsession.is_empty() {
+    if ps.cur_part.is_empty() || ps.tsession.is_empty() {
         return None;
     }
     Some(SideReaderTarget {
         sid: ps.cur_sid,
-        part: request.part.clone(),
+        part: ps.cur_part.clone(),
         session: ps.tsession.clone(),
         part_kbps: u32::try_from(ps.cur_transport_kbps).unwrap_or(0),
         ordinal,
@@ -16214,8 +16748,8 @@ pub enum ClaimTail {
     NativeAudio,
     /// An Original trial was staged; its own PendingOriginal owns commit/rollback.
     Original(AutoOriginalReload),
-    /// Refused: settle Rejected with this log line.
-    Rejected(&'static str),
+    /// Refused: settle Rejected with this log line and typed refusal reason.
+    Rejected(&'static str, RetranscodeRefusal),
 }
 
 /// Run the legacy reload a displaced pick is owed, inside the still-claimed action. No new intent
@@ -16251,8 +16785,8 @@ pub(super) const RETRANSCODE_WORKER_PANICKED: &str =
 
 fn claim_fallback(ps: &mut PlaybackSession, fallback: ClaimFallback, reject: &'static str) -> ClaimTail {
     match fallback {
-        ClaimFallback::Legacy => run_legacy(ps).unwrap_or(ClaimTail::Rejected(LEGACY_REJECTED)),
-        ClaimFallback::Reject => ClaimTail::Rejected(reject),
+        ClaimFallback::Legacy => run_legacy(ps).unwrap_or(ClaimTail::Rejected(LEGACY_REJECTED, RetranscodeRefusal::Other)),
+        ClaimFallback::Reject => ClaimTail::Rejected(reject, RetranscodeRefusal::Other),
     }
 }
 
@@ -16349,7 +16883,7 @@ fn plan_claim_flight(
             dispatch = match dispatch.on_failure {
                 ClaimFallback::Legacy => Dispatch { primary: ClaimPrimary::Legacy, on_failure: ClaimFallback::Reject },
                 ClaimFallback::Reject => {
-                    return RetranscodeClaimDispatch::Sync(ClaimTail::Rejected(original.rejected));
+                    return RetranscodeClaimDispatch::Sync(ClaimTail::Rejected(original.rejected, RetranscodeRefusal::Other));
                 }
             };
         }
@@ -16360,25 +16894,25 @@ fn plan_claim_flight(
     let work = match dispatch.primary {
         ClaimPrimary::ReleaseToDirect => match recovery.take() {
             Some(plan) => ClaimWork::RecoverOriginal(Box::new(plan)),
-            None => return RetranscodeClaimDispatch::Sync(ClaimTail::Rejected(original.rejected)),
+            None => return RetranscodeClaimDispatch::Sync(ClaimTail::Rejected(original.rejected, RetranscodeRefusal::Other)),
         },
         ClaimPrimary::Legacy => match legacy_action(ps) {
             LegacyAction::Native { ordinal, codec } => {
                 if !ps.backends.feed {
-                    return RetranscodeClaimDispatch::Sync(ClaimTail::Rejected(LEGACY_REJECTED));
+                    return RetranscodeClaimDispatch::Sync(ClaimTail::Rejected(LEGACY_REJECTED, RetranscodeRefusal::Other));
                 }
                 crate::player::route_fx::stage_native_audio(ps, ordinal, &codec);
                 return RetranscodeClaimDispatch::Sync(ClaimTail::NativeAudio);
             }
             LegacyAction::Retranscode => match plain_rebuild_precheck(ps, &expected) {
                 Some(contract) => ClaimWork::Encode(contract),
-                None => return RetranscodeClaimDispatch::Sync(ClaimTail::Rejected(LEGACY_REJECTED)),
+                None => return RetranscodeClaimDispatch::Sync(ClaimTail::Rejected(LEGACY_REJECTED, RetranscodeRefusal::Other)),
             },
         },
         ClaimPrimary::Remux(contract) => ClaimWork::Encode(contract),
         ClaimPrimary::Retranscode => match plain_rebuild_precheck(ps, &expected) {
             Some(contract) => ClaimWork::Encode(contract),
-            None => return RetranscodeClaimDispatch::Sync(ClaimTail::Rejected(RETRANSCODE_REJECTED)),
+            None => return RetranscodeClaimDispatch::Sync(ClaimTail::Rejected(RETRANSCODE_REJECTED, RetranscodeRefusal::Other)),
         },
     };
     let primary_reject = match dispatch.primary {
@@ -16425,7 +16959,7 @@ fn plan_claim_flight(
         // `Rejected` arm calls `finish_route_action`, which returns `ControlPhase` to `Stable` —
         // there is no stuck `Applying` the way an unspawned resolve needed `settle_failed_resolve_spawn`
         // to unstick, because `claim_route_action` already reserved this exact serial for us.
-        RetranscodeClaimDispatch::Sync(ClaimTail::Rejected(primary_reject))
+        RetranscodeClaimDispatch::Sync(ClaimTail::Rejected(primary_reject, RetranscodeRefusal::Other))
     }
 }
 
@@ -16433,7 +16967,8 @@ fn plan_claim_flight(
 /// stands right now. A second edit that queues while the worker runs advances
 /// `desired_revision`/`desired_quality`/`ps` right away (nothing stops it — the frame thread is
 /// free), so `finish_route_action` must publish THIS snapshot rather than whatever those happen to
-/// hold when the worker lands.
+/// hold when the worker lands. Only a subtitle applied in place meanwhile is laid over it
+/// (`PlayerControl::claim_subtitle`).
 fn snapshotted_claim(ps: &PlaybackSession, action: &ClaimedRouteAction) -> ClaimedRouteAction {
     let (revision, quality) = {
         let control = PLAYER_CONTROL.lock().unwrap_or_else(|e| e.into_inner());
@@ -16471,7 +17006,7 @@ pub fn execute_auto_hls_claim(
     user_target: i64,
 ) -> RetranscodeClaimDispatch {
     let Some(plan) = plan_auto_hls(ps, &action.ticket, conservative_kbps, offset_secs) else {
-        return RetranscodeClaimDispatch::Sync(ClaimTail::Rejected(AUTO_HLS_REJECTED));
+        return RetranscodeClaimDispatch::Sync(ClaimTail::Rejected(AUTO_HLS_REJECTED, RetranscodeRefusal::Other));
     };
     let owner = begin_claim_flight(ps, action);
     if spawn_flight(
@@ -16484,7 +17019,7 @@ pub fn execute_auto_hls_claim(
     ) {
         RetranscodeClaimDispatch::PendingNoHold
     } else {
-        RetranscodeClaimDispatch::Sync(ClaimTail::Rejected(AUTO_HLS_REJECTED))
+        RetranscodeClaimDispatch::Sync(ClaimTail::Rejected(AUTO_HLS_REJECTED, RetranscodeRefusal::Other))
     }
 }
 
@@ -16504,7 +17039,7 @@ pub fn execute_adaptive_reload_claim(
     user_target: i64,
 ) -> RetranscodeClaimDispatch {
     let Ok(plan) = plan_rebase(ps, offset_secs, RebaseFor::Claim(action.serial())) else {
-        return RetranscodeClaimDispatch::Sync(ClaimTail::Rejected(ADAPTIVE_REJECTED));
+        return RetranscodeClaimDispatch::Sync(ClaimTail::Rejected(ADAPTIVE_REJECTED, RetranscodeRefusal::Other));
     };
     // Captured AFTER the plan, which mirrors a live HLS rung into the session: the snapshot is the
     // reducer's restore point and must describe the route the plan started from.
@@ -16519,7 +17054,7 @@ pub fn execute_adaptive_reload_claim(
     ) {
         RetranscodeClaimDispatch::Pending
     } else {
-        RetranscodeClaimDispatch::Sync(ClaimTail::Rejected(ADAPTIVE_REJECTED))
+        RetranscodeClaimDispatch::Sync(ClaimTail::Rejected(ADAPTIVE_REJECTED, RetranscodeRefusal::Other))
     }
 }
 
@@ -16690,6 +17225,8 @@ pub struct EnhTestFixture {
     /// A remembered subtitle was chosen for this play but the route shows none of it
     /// ([`cur_memory_note`]): the Subtitles tab says why.
     pub memory_note: bool,
+    /// A subtitle explicitly picked before playback (Detail) was dropped on a copy remux.
+    pub preselected_sub_note: bool,
     /// The quality the HUD's Quality row reads (the picker). Defaults to Original: the shape
     /// whose "only at Original quality" note contradicted the row.
     pub quality: Quality,
@@ -16697,6 +17234,8 @@ pub struct EnhTestFixture {
     pub declined: Option<OriginalDeclined>,
     /// The ladder rung an Auto stream is converting to (`cur_contract.ceiling`).
     pub rung: Option<crate::abr::Rung>,
+    /// Server reported `transcoderVideoRemuxOnly` (*Disable video stream transcoding*).
+    pub video_remux_only: bool,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -16717,9 +17256,11 @@ impl Default for EnhTestFixture {
             in_flight: false,
             side_reader: false,
             memory_note: false,
+            preselected_sub_note: false,
             quality: Quality::Original,
             declined: None,
             rung: None,
+            video_remux_only: false,
         }
     }
 }
@@ -16753,16 +17294,18 @@ fn test_original_candidate(subtitle_ordinal: Option<i32>) -> AutoOriginalCandida
 #[cfg(any(test, feature = "test-support"))]
 pub fn enhancement_test_session(route: EnhTestFixture) -> (PlaybackSession, ServerId) {
     let sid = plx_plex::plex::register_for_test("enh-menu-test", "127.0.0.1", 1, "token", "enh-menu-client");
-    plx_plex::plex::serverinfo::store_for_test(sid, route.pass, "1.43.4");
+    plx_plex::plex::serverinfo::store_facts_for_test(sid, route.pass, "1.43.4", false, route.video_remux_only);
 
     let mut ps = PlaybackSession::IDLE;
     restore_quality(route.quality);
     ps.original_declined = route.declined;
     ps.cur_sid = sid;
+    ps.cur_video_remux_only = Some(route.video_remux_only);
     ps.cur_sub_sid = if route.subtitle_effect == SubtitleEffect::None { 0 } else { 999 };
     ps.cur_sub_sidecar = route.subtitle_effect == SubtitleEffect::Sidecar;
     ps.cur_sub_client_drawable = ps.cur_sub_sidecar;
     ps.cur_memory_note = route.memory_note;
+    ps.cur_preselected_sub_note = route.preselected_sub_note;
     ps.cur_enhancement = if route.refused {
         EnhancementOutcome::Refused
     } else if route.unverified {
@@ -16820,8 +17363,9 @@ pub fn enhancement_test_session(route: EnhTestFixture) -> (PlaybackSession, Serv
         ps.cur_sub_client_drawable = true;
         ps.cur_sub_ordinal = 0;
         ps.cur_transport_kbps = 7_400;
+        ps.cur_part = "/library/parts/1/1/file.mkv".into();
         if let Some(candidate) = ps.auto_original.as_mut() {
-            candidate.probe_part = "/library/parts/1/1/file.mkv".into();
+            candidate.probe_part = ps.cur_part.clone();
         }
         if let Some(client) = plx_plex::plex::client_for(sid) {
             client.set_link(plx_plex::plex::probe::Location::Local);
@@ -16855,8 +17399,8 @@ pub fn enhancement_test_session(route: EnhTestFixture) -> (PlaybackSession, Serv
 ///
 /// **While the subtitle mode is Forced only the pick also re-points it** (FO): the forced
 /// track in the language of the audio just chosen is committed as a derived selection
-/// ([`follow_audio_with_forced_only`]), which PUTs like any in-playback subtitle change and writes
-/// NO memory: the memo stays Forced only.
+/// ([`follow_audio_with_forced_only`]), which PUTs like any in-playback subtitle change except over
+/// a Part with an external stream (W5), and writes NO memory: the memo stays Forced only.
 pub fn commit_audio_selection(ps: &mut PlaybackSession, audio: CarriedAudio) -> bool {
     commit_audio_selection_routed(ps, audio) != PickRoute::Refused
 }
@@ -17054,40 +17598,48 @@ pub(super) fn commit_subtitle_selection_routed(
     stream_id: i64,
     client_renderable: bool,
 ) -> bool {
-    commit_subtitle_selection_inner(ps, sub_idx, stream_id, client_renderable, true)
+    let mode = SubMode::of_stream(stream_id);
+    commit_subtitle_selection_inner(ps, sub_idx, stream_id, client_renderable, mode, true, true, false)
 }
 
 /// [`commit_subtitle_selection`] with the direct-play selection PUT optional. `put == false` is for
 /// the commit whose server write is accounted for or must not happen: the first frame's
 /// container-name re-match while a live write-back is parked, which carries the re-matched subtitle
-/// itself ([`repoint_parked_subtitle`]), and that re-match over a Part that carries an external
-/// stream, where W5 forbids any subtitle write. Everything else a commit does (the burn refresh, the
-/// side reader, the route projection) is unchanged.
+/// itself ([`repoint_parked_subtitle`]), and a commit the viewer did not change (that
+/// re-match, the audio follow, an OK on the checked Forced only row) over a Part that carries an
+/// external stream, where W5 forbids any subtitle write. Everything else a commit does (the burn refresh, the
+/// side reader, the route projection) is unchanged. `applied == false` is for a subtitle derived from an
+/// audio pick the route has not taken yet: what a refusal restores is the route before both. `mode` is
+/// [`SubMode::of_stream`] for an ordinary pick, and Forced only for one that mode made.
 fn commit_subtitle_selection_inner(
     ps: &mut PlaybackSession,
     sub_idx: i32,
     stream_id: i64,
     client_renderable: bool,
+    mode: SubMode,
     put: bool,
+    applied: bool,
+    derived: bool,
 ) -> bool {
-    // An ORDINARY commit settles the mode from the stream it picks (Forced only is put back by the
-    // commits derived from it), and a viewer's pick ends any owed container-name re-match: the
-    // viewer has decided what is on screen.
-    ps.sub_mode = SubMode::of_stream(stream_id);
+    // The mode is written with the pick, so the projection published below records both. A viewer's
+    // pick ends any owed container-name re-match: the viewer has decided what is on screen.
+    ps.sub_mode = mode;
+    ps.cur_sub_derived = derived;
     if let Some(ctx) = ps.track_ctx.as_mut() {
         ctx.rematch = None;
     }
     let transcoding = is_transcoding(ps);
-    // A live plain remux whose new pick is Off or a subtitle the app draws over it (a sidecar, or
-    // an embedded track the side reader is admitted for) keeps its stream: the server never carried
-    // the subtitle, so nothing about the encode changes; only the side reader follows the pick
-    // (`sync_side_reader`). An embedded pick the reader is not admitted for (a burn), or leaving a
-    // burned one, changes the route's shape and rebuilds.
+    // A live plain remux whose new pick is Off, a sidecar, or the embedded track it already shows
+    // keeps its stream; only the side reader follows (`sync_side_reader`). ANOTHER embedded track
+    // rebuilds the remux so the server carries it inside the stream: reading it from the original
+    // file instead would load the film a second time, which a busy scene does not leave room for.
+    // A burned pick, or leaving a burned one, changes the route's shape and rebuilds as well.
     // Decided before the selection is written, from the pick itself.
     let in_place = transcoding
         && live_family(ps) == RouteFamily::Remux
         && (stream_id == 0
-            || side_subs_allowed_for(ps, stream_id, client_renderable, sub_idx < 0));
+            || ((sub_idx < 0 || stream_id == ps.cur_sub_sid)
+                && side_subs_allowed_for(ps, stream_id, client_renderable, sub_idx < 0)));
     // Burned subtitles are part of the server/decoder contract, so revoke old worker evidence
     // before changing them. A direct-play subtitle is client-rendered and needs no reload; fencing
     // there would kill the valid Original watchdog while leaving the physical route untouched.
@@ -17134,6 +17686,7 @@ fn commit_subtitle_selection_inner(
         // is already shown (Off, while the note is up) is not such a commit: the memory still holds
         // a track the route still cannot show.
         ps.cur_memory_note = false;
+        ps.cur_preselected_sub_note = false;
     }
     crate::player::request_subtitle(sub_idx);
     set_subtitle(ps, stream_id);
@@ -17152,8 +17705,11 @@ fn commit_subtitle_selection_inner(
     if !transcoding || in_place {
         // This is an immediate client-rendered change: unlike a burn/audio rebuild it is already
         // part of the applied stream contract. Publish projection + reporter tracks as one reducer
-        // event so a later rejected action cannot restore the pre-subtitle snapshot.
-        commit_in_place_route_projection(ps, false);
+        // event so a later rejected action cannot restore the pre-subtitle snapshot. A subtitle that
+        // follows an audio pick still to be taken is not: refused, both go back.
+        if applied {
+            commit_in_place_route_projection(ps, false);
+        }
         // persist the pick server-side (and subs Off PUTs subtitleStreamID=0, clearing a
         // stale server-side selection that would otherwise burn on the next transcode). Reached
         // from `app/playback.rs::commit_track` inside the run-loop's `FrameScope`, so this PUT runs
@@ -17486,7 +18042,7 @@ pub fn report_timeline(
 }
 
 // ---------------------------------------------------------------------------------------
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[path = "decision_test_support.rs"]
 mod test_support;
 
@@ -17553,9 +18109,9 @@ mod encoder_mark_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[path = "decision_flight_rig.rs"]
-pub(crate) mod flight_rig;
+pub mod flight_rig;
 
 #[cfg(test)]
 #[path = "decision_trial_flight_tests.rs"]

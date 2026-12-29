@@ -786,7 +786,8 @@ pub enum StillFooter {
     /// the art above it is clean, four rounded corners, no scrim) and carries no show name: a deck
     /// card ([`TileFacts::deck`]) has its title in its cover, its composite or, with neither, in type
     /// ([`crate::card_art::needs_type_title`], drawn by [`still_overlay`]), and the footer never repeats it.
-    Continue { cue: crate::still_footer::Cue, pop: f32 },
+    /// `alpha` fades the below-art footer in place (0..1) without touching the art or its in-art title.
+    Continue { cue: crate::still_footer::Cue, pop: f32, alpha: f32 },
 }
 
 /// A landscape still's labels and resume bar. [`Art::Still`] supplies their ground as part of the
@@ -862,7 +863,11 @@ pub fn still_overlay(
                 crate::card_row::resume_bar(p, card, frac, rad);
             }
         }
-        StillFooter::Continue { cue, pop } => {
+        StillFooter::Continue { cue, pop, alpha } => {
+            let alpha = alpha.clamp(0.0, 1.0);
+            if alpha <= crate::still_footer::FOOTER_ALPHA_EPS {
+                return;
+            }
             // In progress: the episode tag and the time left, with the bar on the right. A finished
             // episode keeps the address and the tick. Anything else on a deck card (an on-deck
             // episode nobody has started) has no time to tell: it wears the SAME tag a started one
@@ -887,7 +892,7 @@ pub fn still_overlay(
                 }
             };
             crate::still_footer::draw_footer(
-                p,
+                p.alpha(alpha),
                 card,
                 label,
                 &crate::still_footer::Footer { tag: &tag, status: &status, right, cue: Some(cue), focus: pop, place: crate::still_footer::Place::Below },
@@ -1945,15 +1950,16 @@ pub fn progress_bar(p: Painter, card: Rect, rad: f32, h: f32, frac: f32) {
     let split = (card.x + card.w * frac.clamp(0.0, 1.0))
         .round()
         .clamp(card.x, right);
+    // A `ClipScope`, not the bare `p.clip` / `p.clip_clear`: the bar is also drawn inside a clip of
+    // its page (a held card's footer bar is), which the bare pair would end for everything drawn after.
     if split > card.x {
-        p.clip(Rect::new(card.x, top, split - card.x, bottom - top));
+        let _fill = crate::screen::ClipScope::open_in(p, Rect::new(card.x, top, split - card.x, bottom - top));
         p.rrect(card, rad, rad, theme::RESUME_FILL);
     }
     if split < right {
-        p.clip(Rect::new(split, top, right - split, bottom - top));
+        let _track = crate::screen::ClipScope::open_in(p, Rect::new(split, top, right - split, bottom - top));
         p.rrect(card, rad, rad, theme::RESUME_TRACK);
     }
-    p.clip_clear();
 }
 
 /// The corner radius of the Person bio and Collection summary `ui::text_lift` blocks.
@@ -2398,17 +2404,30 @@ impl<'a> KeyHint<'a> {
         Self { pre: pre.into(), key: CapFace::Glyph(key), post: post.into(), fragment_gap: 0.0 }
     }
 
-    /// Total width of the assembled line.
+    /// Total width of the assembled line (under [`CapMetrics::ALERT`]).
     pub fn width(&self, measure: &dyn plx_machine::machine::Measure) -> f32 {
-        self.layout(measure).width
+        self.width_with(CapMetrics::ALERT, measure)
+    }
+
+    /// Total width of the assembled line under named [`CapMetrics`].
+    pub fn width_with(
+        &self,
+        metrics: CapMetrics,
+        measure: &dyn plx_machine::machine::Measure,
+    ) -> f32 {
+        self.layout_with(metrics, measure).width
     }
 
     /// One set of advances for measuring and painting, including the catalog's own spaces.
     fn layout(&self, measure: &dyn plx_machine::machine::Measure) -> KeyHintLayout {
+        self.layout_with(CapMetrics::ALERT, measure)
+    }
+
+    fn layout_with(&self, metrics: CapMetrics, measure: &dyn plx_machine::machine::Measure) -> KeyHintLayout {
         let sz = theme::size::CAPTION;
         let key_x = measure.width(&self.pre, sz, false)
             + if self.pre.is_empty() { 0.0 } else { self.fragment_gap };
-        let post_x = key_x + key_cap_w(self.key, measure)
+        let post_x = key_x + key_cap_w_with(self.key, metrics, measure)
             + if self.post.is_empty() { 0.0 } else { self.fragment_gap };
         KeyHintLayout { key_x, post_x, width: post_x + measure.width(&self.post, sz, false) }
     }
@@ -2448,17 +2467,31 @@ impl<'a> KeyHint<'a> {
         cy: f32,
         measure: &dyn plx_machine::machine::Measure,
     ) {
+        self.draw_with(p, x, cy, theme::TEXT_TERTIARY, CapLook::plain(theme::TEXT_SECONDARY), measure);
+    }
+
+    /// [`Self::draw`] with explicit prose ink and [`CapLook`] — for surfaces over live video where
+    /// the alert panels' tertiary/secondary ink washes out.
+    pub fn draw_with(
+        &self,
+        p: Painter,
+        x: f32,
+        cy: f32,
+        prose: [f32; 4],
+        cap: CapLook,
+        measure: &dyn plx_machine::machine::Measure,
+    ) {
         let sz = theme::size::CAPTION;
         let ty = plx_gfx::text::text_vcenter_y(sz, 0, cy);
-        let layout = self.layout(measure);
-        p.text(self.pre.as_ptr(), x, ty, sz, theme::TEXT_TERTIARY, 0, 0);
-        key_cap(p, x + layout.key_x, cy, self.key, theme::TEXT_SECONDARY, measure);
+        let layout = self.layout_with(cap.metrics, measure);
+        p.text(self.pre.as_ptr(), x, ty, sz, prose, 0, 0);
+        key_cap_with(p, x + layout.key_x, cy, self.key, cap, measure);
         p.text(
             self.post.as_ptr(),
             x + layout.post_x,
             ty,
             sz,
-            theme::TEXT_TERTIARY,
+            prose,
             0,
             0,
         );
@@ -10225,6 +10258,10 @@ mod tab_capsule_motion_tests;
 #[cfg(test)]
 #[path = "widgets_poster_mark_tests.rs"]
 mod poster_mark_tests;
+
+#[cfg(test)]
+#[path = "widgets_progress_bar_tests.rs"]
+mod progress_bar_tests;
 
 #[cfg(test)]
 #[path = "widgets_placeholder_tests.rs"]

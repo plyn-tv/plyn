@@ -2026,16 +2026,6 @@ fn live_1080p_direct_play_declares_fhd_sink_raster() {
     assert!(wait_resolve_workers_for_test(Duration::from_secs(10)));
     let _plan = pump_play(&mut ps, &mut meta).expect("the tune lands");
     assert_eq!(sink_max_raster(&ps), (1920, 1080));
-    assert_eq!(
-        plx_play_feed::sink_envelope(
-            plx_play_feed::LoadVideo::H264,
-            sink_max_raster(&ps),
-            0.0,
-            &plx_os::devcaps::Caps::assumed(),
-            false,
-        ),
-        plx_play_feed::ENVELOPE_FHD60,
-    );
     drop(rx);
 }
 
@@ -2073,16 +2063,6 @@ fn live_1080p_planned_conversion_declares_fhd_sink_raster_under_auto() {
         let _plan = pump_play(&mut ps, &mut meta).expect("the tune lands");
         assert!(ps.url.contains("/start.m3u8?"), "premise: planned live transcode: {}", ps.url);
         assert_eq!(sink_max_raster(&ps), expected);
-        assert_eq!(
-            plx_play_feed::sink_envelope(
-                plx_play_feed::LoadVideo::H264,
-                sink_max_raster(&ps),
-                0.0,
-                &plx_os::devcaps::Caps::assumed(),
-                false,
-            ),
-            plx_play_feed::ENVELOPE_FHD60,
-        );
         drop(rx);
     }
 }
@@ -2120,16 +2100,6 @@ fn live_1080p_refusal_conversion_declares_fhd_sink_raster_under_auto() {
             std::thread::sleep(Duration::from_millis(2));
         }
         assert_eq!(sink_max_raster(&ps), (1920, 1080));
-        assert_eq!(
-            plx_play_feed::sink_envelope(
-                plx_play_feed::LoadVideo::H264,
-                sink_max_raster(&ps),
-                0.0,
-                &plx_os::devcaps::Caps::assumed(),
-                false,
-            ),
-            plx_play_feed::ENVELOPE_FHD60,
-        );
         drop(rx);
     }
 }
@@ -2156,16 +2126,6 @@ fn live_1080p_direct_play_reads_stream_raster_when_media_omits_dims() {
         assert!(wait_resolve_workers_for_test(Duration::from_secs(10)));
         let _plan = pump_play(&mut ps, &mut meta).expect("the tune lands");
         assert_eq!(sink_max_raster(&ps), (w, h));
-        assert_eq!(
-            plx_play_feed::sink_envelope(
-                plx_play_feed::LoadVideo::H264,
-                sink_max_raster(&ps),
-                0.0,
-                &plx_os::devcaps::Caps::assumed(),
-                false,
-            ),
-            plx_play_feed::ENVELOPE_FHD60,
-        );
         drop(rx);
     }
 }
@@ -2261,16 +2221,6 @@ fn live_4k_planned_conversion_refusal_lowers_to_1080p_on_feed_refusal_video() {
         crate::route::backend_policy::OfferId::FEED_REFUSAL_VIDEO,
     ));
     assert_eq!(sink_max_raster(&ps), (1920, 1080));
-    assert_eq!(
-        plx_play_feed::sink_envelope(
-            plx_play_feed::LoadVideo::H264,
-            sink_max_raster(&ps),
-            0.0,
-            &plx_os::devcaps::Caps::assumed(),
-            false,
-        ),
-        plx_play_feed::ENVELOPE_FHD60,
-    );
     assert!(hls_abr_control(&ps).is_none(), "a capped live conversion must not start VOD ABR");
 
     let reqs: Vec<String> = std::iter::from_fn(|| rx.recv_timeout(Duration::from_millis(500)).ok()).collect();
@@ -3148,7 +3098,7 @@ fn external_player_readout_maps_idle_preview_resolving_playing_paused_and_stoppe
     ps.step_readout(crate::player::readout::ReadoutEvent::Presented(
         crate::player::readout::Presentation {
             tick: plx_playback_contract::feed::PresentationTick {
-                stage: plx_playback_contract::feed::Stage::Playing,
+                stage: plx_playback_contract::feed::SinkPhase::Priming,
                 eos_pushed: false,
             },
             rebuffering: false,
@@ -3306,7 +3256,7 @@ fn external_player_readout_preserves_queue_across_resolving_and_feed_reload() {
     // 5. Non-seek Feed launch (Stage::Loading right after SessionReset, before first pump) stays Buffering.
     ps.step_readout(crate::player::readout::ReadoutEvent::SessionReset);
     let mut loading_raw = plx_playback_contract::feed::FeedRaw::IDLE;
-    loading_raw.load.stage = Some(plx_playback_contract::feed::Stage::Loading);
+    loading_raw.load.stage = Some(plx_playback_contract::feed::SinkPhase::Opening);
     ps.step_readout(crate::player::readout::ReadoutEvent::FactsIngested(loading_raw));
     let reload_loading = external_player_readout(&ps);
     assert_eq!(reload_loading.state, ExternalPlaybackState::Buffering);

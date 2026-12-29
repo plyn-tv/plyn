@@ -216,8 +216,10 @@ impl Budget {
     ///    and this take is the drain of newly DECODED images, which empties each frame, so the
     ///    frame after a slow one opens with an elapsed of microseconds and admits. TV session 7
     ///    is where that argument gets a measurement rather than a derivation.
-    /// 3. **Forward progress** for the classes that fit: the FIRST take of a frame is always
-    ///    admitted, so a queue cannot stall behind a ceiling it can never satisfy.
+    /// 3. **Forward progress** for the classes that fit: as long as the class still has quota left
+    ///    (i.e. not zeroed for the frame by [`defer_uploads_for_motion`](Self::defer_uploads_for_motion)),
+    ///    the FIRST take of a frame is always admitted regardless of elapsed time, so a queue cannot
+    ///    stall behind a time ceiling it can never satisfy.
     pub fn take(&mut self, class: Class, now_us: u64) -> bool {
         self.take_in(plx_gfx::dump::armed(), class, now_us)
     }

@@ -89,6 +89,10 @@ struct HeldSelection {
     part_id: i64,
     audio_sid: i64,
     sub_sid: i64,
+    /// Server-side PUT intent for `sub_sid` (`Off` vs `Unchanged` when `sub_sid == 0`) so a retry
+    /// or reconfigure preserves an untouched subtitle without fabricating `subtitleStreamID=0`
+    /// (#1908), and preserves an explicit `Off` across refused retries.
+    sub_put: plx_plex::plex::SubtitleSelection,
 }
 
 /// The pick the viewer made on a failure screen ([`PlaybackSession::held_pick`]), with the item whose
@@ -1083,7 +1087,10 @@ mod backend_offer_session_tests {
         });
         session.cur_sub_sid = 81;
         let retry = current_retry_context(&session, 5_000_000_000);
-        assert_eq!(retry.selection, Some(HeldSelection { part_id: 7, audio_sid: 71, sub_sid: 81 }),
+        assert_eq!(retry.selection, Some(HeldSelection {
+            part_id: 7, audio_sid: 71, sub_sid: 81,
+            sub_put: plx_plex::plex::SubtitleSelection::Stream(81),
+        }),
             "the next executor must receive the source-selected track, not Feed's substitution");
         assert_eq!(retry.resume_ns, 5_000_000_000);
     }
@@ -1249,7 +1256,10 @@ mod backend_offer_session_tests {
             Some(false),
         ));
         assert_eq!(session.sub_mode, SubMode::Off);
-        assert_eq!(session.carried_selection, Some(HeldSelection { part_id: 7, audio_sid: 72, sub_sid: 0 }));
+        assert_eq!(session.carried_selection, Some(HeldSelection {
+            part_id: 7, audio_sid: 72, sub_sid: 0,
+            sub_put: plx_plex::plex::SubtitleSelection::Off,
+        }));
         assert!(wait_resolve_workers_for_test(std::time::Duration::from_secs(15)));
         let _ = pump_play(&mut session, &mut meta);
 
@@ -1270,7 +1280,10 @@ mod backend_offer_session_tests {
             Some(false),
         ));
         assert_eq!(session.sub_mode, SubMode::Off);
-        assert_eq!(session.carried_selection, Some(HeldSelection { part_id: 7, audio_sid: 71, sub_sid: 0 }));
+        assert_eq!(session.carried_selection, Some(HeldSelection {
+            part_id: 7, audio_sid: 71, sub_sid: 0,
+            sub_put: plx_plex::plex::SubtitleSelection::Off,
+        }));
         assert!(wait_resolve_workers_for_test(std::time::Duration::from_secs(15)));
         let _ = pump_play(&mut session, &mut meta);
 
@@ -12559,6 +12572,7 @@ impl ResolveEnv {
                 && (ps.cur_sub_sidecar || side_reader_admitted(ps)))
                 .then_some(ps.cur_sub_ordinal),
             subtitle_override: None,
+            subtitle_override_put: None,
             automatic_forced_subtitles: super::automatic_forced_subtitles(),
             sub_mode: SubMode::Track,
             forced_lang: forced_only_lang(ps).to_string(),
@@ -13653,8 +13667,17 @@ pub fn request_viewer_reconfigure(ps: &mut PlaybackSession,
                 || *sid <= 0 || *sid == source.audio_sid
                 || !meta.view().playing().is_some_and(|item|
                     item.audio.iter().any(|track| track.id == *sid)) { return false; }
+            let sub_put = if ps.sub_mode == SubMode::ForcedOnly && ps.cur_sub_sidecar {
+                plx_plex::plex::SubtitleSelection::Unchanged
+            } else if source.subtitle_sid > 0 {
+                plx_plex::plex::SubtitleSelection::Stream(source.subtitle_sid)
+            } else if ps.cur_sub_put == plx_plex::plex::SubtitleSelection::Off {
+                plx_plex::plex::SubtitleSelection::Off
+            } else {
+                plx_plex::plex::SubtitleSelection::Unchanged
+            };
             retry.selection = Some(HeldSelection {
-                part_id: source.part_id, audio_sid: *sid, sub_sid: source.subtitle_sid });
+                part_id: source.part_id, audio_sid: *sid, sub_sid: source.subtitle_sid, sub_put });
         }
         ViewerReconfigure::SourceSubtitle { sid, mode, forced_lang } => {
             let Some(source) = ps.source_selection else { return false };
@@ -13667,8 +13690,12 @@ pub fn request_viewer_reconfigure(ps: &mut PlaybackSession,
             if (*mode == SubMode::Off && *sid != 0)
                 || (*mode == SubMode::Track && *sid == 0)
                 || (*mode == SubMode::ForcedOnly) != forced_lang.is_some() { return false; }
+            let sub_put = match *mode {
+                SubMode::Off => plx_plex::plex::SubtitleSelection::Off,
+                SubMode::Track | SubMode::ForcedOnly => plx_plex::plex::SubtitleSelection::stream_or_unchanged(*sid),
+            };
             retry.selection = Some(HeldSelection {
-                part_id: source.part_id, audio_sid: source.audio_sid, sub_sid: *sid });
+                part_id: source.part_id, audio_sid: source.audio_sid, sub_sid: *sid, sub_put });
             retry.sub_mode = *mode;
         }
         ViewerReconfigure::SourceTracks { audio_sid, subtitle_sid } => {
@@ -13685,7 +13712,11 @@ pub fn request_viewer_reconfigure(ps: &mut PlaybackSession,
                 return false;
             }
             retry.selection = Some(HeldSelection {
-                part_id: source.part_id, audio_sid: *audio_sid, sub_sid: *subtitle_sid });
+                part_id: source.part_id,
+                audio_sid: *audio_sid,
+                sub_sid: *subtitle_sid,
+                sub_put: plx_plex::plex::SubtitleSelection::explicit(*subtitle_sid),
+            });
             retry.sub_mode = target_sub_mode;
         }
     }
@@ -14076,9 +14107,12 @@ fn begin_track_selection(s: &mut PlaybackSession, retry: Option<RetryContext>) {
     clear_track_selection(s);
     s.source_selection = source_selection;
     s.carried_selection = retry.and_then(|r| r.selection);
-    // The mode rides the retry the same way the pair does: kept while no playable plan has landed,
-    // so a second retry built before this one lands still finds Forced only.
+    // The mode and PUT intent ride the retry the same way the pair does: kept while no playable
+    // plan has landed, so a second retry (or refused landing) still remembers Forced only / Off.
     s.sub_mode = retry.map_or(SubMode::Track, |r| r.sub_mode);
+    s.cur_sub_put = retry
+        .and_then(|r| r.selection)
+        .map_or(plx_plex::plex::SubtitleSelection::Unchanged, |held| held.sub_put);
 }
 
 /// Clear the outgoing item's live track selection for a play request. A retry is the SAME item
@@ -14137,13 +14171,33 @@ pub fn confirm_resume_presented(ps: &mut PlaybackSession) {
 
 /// The track pair the CURRENT attempt stands on, as a retry would carry it (`None` before any is known).
 fn standing_selection(ps: &PlaybackSession) -> Option<HeldSelection> {
-    ps.source_selection.map(|selection| HeldSelection {
-        part_id: selection.part_id, audio_sid: selection.audio_sid, sub_sid: selection.subtitle_sid,
+    ps.source_selection.map(|selection| {
+        let sub_put = if ps.sub_mode == SubMode::ForcedOnly && ps.cur_sub_sidecar {
+            plx_plex::plex::SubtitleSelection::Unchanged
+        } else if selection.subtitle_sid > 0 {
+            plx_plex::plex::SubtitleSelection::Stream(selection.subtitle_sid)
+        } else if ps.cur_sub_put == plx_plex::plex::SubtitleSelection::Off {
+            plx_plex::plex::SubtitleSelection::Off
+        } else {
+            plx_plex::plex::SubtitleSelection::Unchanged
+        };
+        HeldSelection {
+            part_id: selection.part_id,
+            audio_sid: selection.audio_sid,
+            sub_sid: selection.subtitle_sid,
+            sub_put,
+        }
     }).or_else(|| {
         if ps.selection_known {
-            Some(HeldSelection { part_id: cur_part_id(ps), audio_sid: cur_audio_sid(ps), sub_sid: cur_sub_sid(ps) })
+            Some(HeldSelection {
+                part_id: cur_part_id(ps),
+                audio_sid: cur_audio_sid(ps),
+                sub_sid: cur_sub_sid(ps),
+                sub_put: session_put_subtitle(ps),
+            })
+        } else {
+            ps.carried_selection
         }
-        else { ps.carried_selection }
     })
 }
 
@@ -14341,12 +14395,14 @@ fn apply_retry(env: &mut ResolveEnv, retry: RetryContext) {
             audio_sid: env.audio_sid,
             sub_sid: env.sub_sid,
             subtitle_override: env.subtitle_override,
+            subtitle_override_put: env.subtitle_override_put,
             sub_mode: env.sub_mode,
             memory: env.memory.clone(),
         });
         env.audio_sid = held.audio_sid;
         env.sub_sid = held.sub_sid;
         env.subtitle_override = Some(held.sub_sid);
+        env.subtitle_override_put = Some(held.sub_put);
         env.sub_mode = retry.sub_mode;
         // That selection is the viewer's own pick of THIS playback and outranks anything the
         // profile remembered for the show.

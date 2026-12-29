@@ -1877,3 +1877,165 @@ fn live_retranscode_with_untouched_subtitles_omits_subtitle_stream_id_and_sends_
     }
     plx_plex::plex::reset_servers_for_test();
 }
+
+/// Issue #1908 (retry/reconfigure): when an item with unselected subtitles lands with no subtitle
+/// chosen (`cur_sub_put == Unchanged`), a subsequent retry (`current_retry_context` + `apply_retry`)
+/// must still omit `subtitleStreamID` on the PUT and carry `subtitles=none` on `/decision` and
+/// `start.mkv` instead of mistaking `subtitle_override == Some(0)` for an explicit viewer Off.
+#[test]
+fn retry_after_untouched_landing_omits_subtitle_stream_id_and_sends_subtitles_none() {
+    let mut ps = PlaybackSession::IDLE;
+    let _g = fresh_registry(&mut ps);
+    let (port, done, server) = enhancement_pms(MDE_TRANSCODE, EnhMode::Honor("ac3"), 0);
+    let sid = plx_plex::plex::register_for_test("retry-pms", "127.0.0.1", port, "token", "retry-client");
+    let client = plx_plex::plex::client_for(sid).unwrap();
+    client.set_link(plx_plex::plex::probe::Location::Local);
+    let item = || {
+        let mut sub = selected_sub(11, "srt");
+        sub.selected = false;
+        fourk_item_with_subs(sid, vec![track(1, "ac3", 2, true)], vec![sub])
+    };
+    let meta = plx_data::stores::metadata::MetadataStore::default();
+    let mut env = ResolveEnv::snapshot(&ps, meta.view(), sid, "rk-retry");
+    env.quality = Quality::P720;
+    env.audio_enhancements = plx_plex::plex::AudioEnhancements::NONE;
+    env.cached_item = Some(item());
+    let plan = build_stream(&plx_base::task::OffFrame::for_test(), "rk-retry", MKV, "hevc", "ac3", &env);
+    assert_eq!(plan.put_subtitle, plx_plex::plex::SubtitleSelection::Unchanged);
+    apply_plan(&mut ps, plan, "rk-retry");
+    assert_eq!(ps.cur_sub_put, plx_plex::plex::SubtitleSelection::Unchanged);
+
+    let retry = current_retry_context(&ps, 0);
+    assert_eq!(
+        retry.selection.map(|h| h.sub_put),
+        Some(plx_plex::plex::SubtitleSelection::Unchanged),
+        "untouched landing carries Unchanged across retry"
+    );
+    let mut retry_env = ResolveEnv::snapshot(&ps, meta.view(), sid, "rk-retry");
+    retry_env.quality = Quality::P720;
+    retry_env.audio_enhancements = plx_plex::plex::AudioEnhancements::NONE;
+    retry_env.cached_item = Some(item());
+    apply_retry(&mut retry_env, retry);
+    let retry_plan = build_stream(&plx_base::task::OffFrame::for_test(), "rk-retry", MKV, "hevc", "ac3", &retry_env);
+    assert_eq!(retry_plan.put_subtitle, plx_plex::plex::SubtitleSelection::Unchanged);
+    assert_eq!(query_param(&retry_plan.url, "subtitles"), Some("none"), "{}", retry_plan.url);
+
+    done.send(()).unwrap();
+    let requests = server.join().unwrap();
+    let puts: Vec<&String> = requests.iter().filter(|req| req.starts_with("PUT /library/parts/")).collect();
+    assert_eq!(puts.len(), 2, "cold start PUT + retry PUT: {puts:?}");
+    for put in &puts {
+        assert_eq!(query_param(put, "subtitleStreamID"), None, "retry must not synthesize subtitleStreamID=0: {puts:?}");
+    }
+    let decs = transcode_decisions(&requests);
+    assert_eq!(decs.len(), 2, "{decs:?}");
+    for dec in &decs {
+        assert_eq!(query_param(dec, "subtitles"), Some("none"), "{decs:?}");
+    }
+    plx_plex::plex::reset_servers_for_test();
+}
+
+/// Issue #1908 (retry after explicit Off): an explicit viewer Off (`SubPick::Off`) survives both a
+/// normal retry and a refused retry (`begin_track_selection` + refused `apply_plan`), so the next
+/// retry still PUTs `subtitleStreamID=0`.
+#[test]
+fn retry_after_explicit_off_preserves_subtitle_stream_id_zero_even_after_refusal() {
+    let mut ps = PlaybackSession::IDLE;
+    let _g = fresh_registry(&mut ps);
+    let (port, done, server) = enhancement_pms(MDE_TRANSCODE, EnhMode::Honor("ac3"), 0);
+    let sid = plx_plex::plex::register_for_test("off-retry-pms", "127.0.0.1", port, "token", "off-retry");
+    let client = plx_plex::plex::client_for(sid).unwrap();
+    client.set_link(plx_plex::plex::probe::Location::Local);
+    let item_with_off = || {
+        let mut item = fourk_item_with_subs(sid, vec![track(1, "ac3", 2, true)], vec![selected_sub(11, "srt")]);
+        item.sub_choice = plx_data::metadata::SubPick::Off;
+        item
+    };
+    let meta = plx_data::stores::metadata::MetadataStore::default();
+    let mut env = ResolveEnv::snapshot(&ps, meta.view(), sid, "rk-off");
+    env.quality = Quality::P720;
+    env.audio_enhancements = plx_plex::plex::AudioEnhancements::NONE;
+    env.cached_item = Some(item_with_off());
+    let plan = build_stream(&plx_base::task::OffFrame::for_test(), "rk-off", MKV, "hevc", "ac3", &env);
+    assert_eq!(plan.put_subtitle, plx_plex::plex::SubtitleSelection::Off);
+    apply_plan(&mut ps, plan, "rk-off");
+    assert_eq!(ps.cur_sub_put, plx_plex::plex::SubtitleSelection::Off);
+
+    // First retry is refused before landing — Off must survive on the session and carried_selection.
+    let retry1 = current_retry_context(&ps, 0);
+    begin_track_selection(&mut ps, Some(retry1));
+    assert_eq!(ps.cur_sub_put, plx_plex::plex::SubtitleSelection::Off);
+    apply_plan(
+        &mut ps,
+        Plan {
+            verdict: Some(PlayVerdict::Server("temporary refusal".into(), DecisionCodes::default())),
+            ..Default::default()
+        },
+        "rk-off",
+    );
+    assert_eq!(ps.cur_sub_put, plx_plex::plex::SubtitleSelection::Off);
+
+    // Second retry resolves against a fresh item (without preplay SubPick::Off) and still PUTs 0.
+    let retry2 = current_retry_context(&ps, 0);
+    assert_eq!(retry2.selection.map(|h| h.sub_put), Some(plx_plex::plex::SubtitleSelection::Off));
+    let mut retry_env = ResolveEnv::snapshot(&ps, meta.view(), sid, "rk-off");
+    retry_env.quality = Quality::P720;
+    retry_env.audio_enhancements = plx_plex::plex::AudioEnhancements::NONE;
+    retry_env.cached_item = Some(fourk_item_with_subs(sid, vec![track(1, "ac3", 2, true)], vec![selected_sub(11, "srt")]));
+    apply_retry(&mut retry_env, retry2);
+    let retry_plan = build_stream(&plx_base::task::OffFrame::for_test(), "rk-off", MKV, "hevc", "ac3", &retry_env);
+    assert_eq!(retry_plan.put_subtitle, plx_plex::plex::SubtitleSelection::Off);
+
+    done.send(()).unwrap();
+    let requests = server.join().unwrap();
+    let puts: Vec<&String> = requests.iter().filter(|req| req.starts_with("PUT /library/parts/")).collect();
+    assert_eq!(puts.len(), 2, "{puts:?}");
+    for put in &puts {
+        assert_eq!(query_param(put, "subtitleStreamID"), Some("0"), "explicit Off must survive retry: {puts:?}");
+    }
+    plx_plex::plex::reset_servers_for_test();
+}
+
+/// Issue #1908: a stale `PlayingItem::sub_choice == SubPick::Off` on a cached item must NOT trigger
+/// `subtitleStreamID=0` when a retry is in `SubMode::ForcedOnly` (e.g. viewer picked Off on Detail,
+/// switched to Forced only during playback with no matching forced track, and then retried).
+#[test]
+fn retry_under_forced_only_with_stale_preplay_off_omits_subtitle_stream_id() {
+    let mut ps = PlaybackSession::IDLE;
+    let _g = fresh_registry(&mut ps);
+    let r = resolve(
+        &mut ps,
+        MDE_TRANSCODE,
+        EnhMode::Honor("ac3"),
+        0,
+        MKV,
+        "ac3",
+        |sid| {
+            let ext = plx_data::metadata::Stream {
+                id: 77,
+                codec: "srt".into(),
+                key: "/library/streams/77".into(),
+                external: true,
+                selected: false,
+                ..Default::default()
+            };
+            let mut item = fourk_item_with_subs(sid, vec![track(1, "ac3", 2, true)], vec![ext]);
+            item.sub_choice = plx_data::metadata::SubPick::Off;
+            item
+        },
+        |env, _| {
+            env.quality = Quality::P720;
+            env.audio_enhancements = plx_plex::plex::AudioEnhancements::NONE;
+            env.subtitle_override = Some(0);
+            env.subtitle_override_put = Some(plx_plex::plex::SubtitleSelection::Unchanged);
+            env.sub_mode = SubMode::ForcedOnly;
+        },
+    );
+    let puts: Vec<&String> = r.requests.iter().filter(|req| req.starts_with("PUT /library/parts/")).collect();
+    assert_eq!(puts.len(), 1, "{puts:?}");
+    assert_eq!(query_param(puts[0], "subtitleStreamID"), None, "ForcedOnly retry must ignore stale SubPick::Off: {puts:?}");
+    assert_eq!(r.plan.put_subtitle, plx_plex::plex::SubtitleSelection::Unchanged);
+    let decs = transcode_decisions(&r.requests);
+    assert_eq!(query_param(decs[0], "subtitles"), Some("none"), "{decs:?}");
+    plx_plex::plex::reset_servers_for_test();
+}

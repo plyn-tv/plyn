@@ -1599,6 +1599,11 @@ pub struct ResolveEnv {
     /// hold while the resolve stays on the Part that selection came from
     /// ([`ResolveEnv::with_selection_for_part`]).
     pub subtitle_override: Option<i64>,
+    /// Wire-level subtitle PUT intent carried alongside [`Self::subtitle_override`] on a retry or
+    /// reconfigure (`apply_retry`), distinguishing an explicit Off (`Some(SubtitleSelection::Off)`)
+    /// from an untouched/unselected landing (`Some(SubtitleSelection::Unchanged)`) so a retry never
+    /// fabricates `subtitleStreamID=0` (#1908). `None` on a fresh play (or direct test override).
+    pub subtitle_override_put: Option<plx_plex::plex::SubtitleSelection>,
     /// Local profile preference captured with the request.
     pub automatic_forced_subtitles: bool,
     /// The subtitle MODE the retry's selection was in ([`SubMode`]), so a re-resolve of Forced only
@@ -1737,6 +1742,7 @@ pub struct SelectionBeforeRetry {
     pub audio_sid: i64,
     pub sub_sid: i64,
     pub subtitle_override: Option<i64>,
+    pub subtitle_override_put: Option<plx_plex::plex::SubtitleSelection>,
     pub sub_mode: SubMode,
     pub memory: Vec<TrackMemoryEntry>,
 }
@@ -1772,6 +1778,7 @@ impl ResolveEnv {
             audio_sid: before.audio_sid,
             sub_sid: before.sub_sid,
             subtitle_override: before.subtitle_override,
+            subtitle_override_put: before.subtitle_override_put,
             sub_mode: before.sub_mode,
             memory: before.memory.clone(),
             selection_before_retry: None,
@@ -2541,6 +2548,21 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
                     plan.fps = plan.src_fps;
                     plan.audio = plan_track(tracks, source_selection.audio_sid, -1, true);
                     plan.sub_sid = source_selection.subtitle_sid;
+                    let uri_viewer_off = match env.subtitle_override_put {
+                        Some(put) => put == plx_plex::plex::SubtitleSelection::Off,
+                        None => {
+                            env.subtitle_override == Some(0)
+                                || (env.subtitle_override.is_none()
+                                    && plan.playing.as_ref().is_some_and(|p| p.sub_choice == plx_data::metadata::SubPick::Off))
+                        }
+                    };
+                    plan.put_subtitle = if source_selection.subtitle_sid > 0 {
+                        plx_plex::plex::SubtitleSelection::Stream(source_selection.subtitle_sid)
+                    } else if uri_viewer_off {
+                        plx_plex::plex::SubtitleSelection::Off
+                    } else {
+                        plx_plex::plex::SubtitleSelection::Unchanged
+                    };
                     if let Some((id, _)) = source_sub_pick
                         .filter(|&(id, ord)| ord < 0 && id == source_selection.subtitle_sid)
                     {
@@ -2795,8 +2817,15 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
             let part_has_subs = plan.playing.as_ref().is_some_and(|p| !p.subs.is_empty());
             let part_has_selected_sub = plan.playing.as_ref().is_some_and(|p| p.subs.iter().any(|s| s.selected));
             let part_has_external = plan.playing.as_ref().is_some_and(|p| external_on_part(&p.subs));
-            let viewer_explicit_off = (env.subtitle_override == Some(0) && plan.sub_mode == SubMode::Off)
-                || plan.playing.as_ref().is_some_and(|p| p.sub_choice == plx_data::metadata::SubPick::Off);
+            let viewer_explicit_off = match env.subtitle_override_put {
+                Some(put) => put == plx_plex::plex::SubtitleSelection::Off && plan.sub_mode == SubMode::Off,
+                None => {
+                    (env.subtitle_override == Some(0) && plan.sub_mode == SubMode::Off)
+                        || (env.subtitle_override.is_none()
+                            && plan.sub_mode == SubMode::Off
+                            && plan.playing.as_ref().is_some_and(|p| p.sub_choice == plx_data::metadata::SubPick::Off))
+                }
+            };
             let memory_explicit_off = sub_decision.as_ref().is_some_and(|d| {
                 d.source == SubPickSource::Memory && d.pick.is_none()
             }) && plan.sub_mode == SubMode::Off

@@ -871,16 +871,16 @@ pub fn hold_pick_for_retry(ps: &mut PlaybackSession, pick: &plx_data::metadata::
     if pick.part_id <= 0 {
         return;
     }
-    let sub_sid = match pick.sub {
-        SubPick::Off => 0,
-        SubPick::Track(id) => id,
+    let (sub_sid, sub_put) = match pick.sub {
+        SubPick::Off => (0, plx_plex::plex::SubtitleSelection::Off),
+        SubPick::Track(id) => (id, plx_plex::plex::SubtitleSelection::Stream(id)),
         // The attempt's subtitle belongs to the attempt's FILE: a pick on another file of the item
-        // inherits none of it (no subtitle override).
+        // inherits none of it (no subtitle override, untouched subtitle).
         SubPick::Server => super::standing_selection(ps)
             .filter(|held| held.part_id == pick.part_id)
-            .map_or(0, |held| held.sub_sid),
+            .map_or((0, plx_plex::plex::SubtitleSelection::Unchanged), |held| (held.sub_sid, held.sub_put)),
     };
-    let selection = super::HeldSelection { part_id: pick.part_id, audio_sid: pick.audio_sid, sub_sid };
+    let selection = super::HeldSelection { part_id: pick.part_id, audio_sid: pick.audio_sid, sub_sid, sub_put };
     ps.held_pick = Some(super::HeldPick { item, selection });
 }
 

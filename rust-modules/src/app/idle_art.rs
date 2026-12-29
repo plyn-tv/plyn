@@ -129,7 +129,7 @@ pub(super) fn publish(app: &mut App, now: u32) {
 // Decode once in the admitted resource window. The texture lives with the GL context.
 pub(super) fn prepare(app: &mut App) {
     if matches!(app.idle_art, Idle::Showing(_)) && app.brand_tex.is_none() {
-        let bytes = include_bytes!("../../../site/icons/plyn-wordmark.png");
+        let bytes = include_bytes!("../../../assets/plyn-wordmark.png");
         app.brand_tex = Some(
             plx_gfx::img::img_decode_owned(bytes).map_or(0, |(w, h, pixels)| {
                 plx_gfx::img::img_upload_rgba(pixels.as_ptr(), w as i32, h as i32)

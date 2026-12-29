@@ -12240,20 +12240,33 @@ fn selection_queue_idle() -> bool {
 /// dropped, not sent, if either moved before the worker runs it (W11; it logs `select streams:
 /// dropped (credential changed since queued)`), so a request queued behind a slow server never goes
 /// out under the next profile's token.
-/// The subtitle selection a live-session PUT should send: `Unchanged` when Forced only derives
-/// over a Part with an external stream (W5), `Stream(id)` when a subtitle is active, `Off` ONLY
-/// when an explicit Off was chosen/remembered, and `Unchanged` otherwise (#1908).
-fn session_put_subtitle(ps: &PlaybackSession) -> plx_plex::plex::SubtitleSelection {
-    if ps.sub_mode == SubMode::ForcedOnly && memory::session_part_has_external(ps) {
-        plx_plex::plex::SubtitleSelection::Unchanged
-    } else if ps.cur_sub_sid > 0 {
-        plx_plex::plex::SubtitleSelection::Stream(ps.cur_sub_sid)
-    } else {
-        match ps.cur_sub_put {
-            plx_plex::plex::SubtitleSelection::Off => plx_plex::plex::SubtitleSelection::Off,
-            _ => plx_plex::plex::SubtitleSelection::Unchanged,
+/// The subtitle selection a live-session PUT (or held retry selection) should send for `subtitle_sid`:
+/// an explicit `cur_sub_put` (`Stream(id)` matching `subtitle_sid`, or `Off` matching `0`) always
+/// stands — including a live Forced-only pick (`changed = true`) during a transcode over a Part with
+/// an external stream — while a derived/untouched `Unchanged` keeps W5 external-file protection
+/// under Forced only and otherwise omits `subtitleStreamID` when `subtitle_sid == 0` (#1908).
+fn put_subtitle_for(ps: &PlaybackSession, subtitle_sid: i64) -> plx_plex::plex::SubtitleSelection {
+    match ps.cur_sub_put {
+        plx_plex::plex::SubtitleSelection::Stream(id) if id == subtitle_sid && id > 0 => {
+            plx_plex::plex::SubtitleSelection::Stream(id)
+        }
+        plx_plex::plex::SubtitleSelection::Off if subtitle_sid == 0 => {
+            plx_plex::plex::SubtitleSelection::Off
+        }
+        _ => {
+            if ps.sub_mode == SubMode::ForcedOnly && memory::session_part_has_external(ps) {
+                plx_plex::plex::SubtitleSelection::Unchanged
+            } else if subtitle_sid > 0 {
+                plx_plex::plex::SubtitleSelection::Stream(subtitle_sid)
+            } else {
+                plx_plex::plex::SubtitleSelection::Unchanged
+            }
         }
     }
+}
+
+fn session_put_subtitle(ps: &PlaybackSession) -> plx_plex::plex::SubtitleSelection {
+    put_subtitle_for(ps, ps.cur_sub_sid)
 }
 
 pub(super) fn queue_put_selection(
@@ -13667,15 +13680,7 @@ pub fn request_viewer_reconfigure(ps: &mut PlaybackSession,
                 || *sid <= 0 || *sid == source.audio_sid
                 || !meta.view().playing().is_some_and(|item|
                     item.audio.iter().any(|track| track.id == *sid)) { return false; }
-            let sub_put = if ps.sub_mode == SubMode::ForcedOnly && ps.cur_sub_sidecar {
-                plx_plex::plex::SubtitleSelection::Unchanged
-            } else if source.subtitle_sid > 0 {
-                plx_plex::plex::SubtitleSelection::Stream(source.subtitle_sid)
-            } else if ps.cur_sub_put == plx_plex::plex::SubtitleSelection::Off {
-                plx_plex::plex::SubtitleSelection::Off
-            } else {
-                plx_plex::plex::SubtitleSelection::Unchanged
-            };
+            let sub_put = put_subtitle_for(ps, source.subtitle_sid);
             retry.selection = Some(HeldSelection {
                 part_id: source.part_id, audio_sid: *sid, sub_sid: source.subtitle_sid, sub_put });
         }
@@ -14171,22 +14176,11 @@ pub fn confirm_resume_presented(ps: &mut PlaybackSession) {
 
 /// The track pair the CURRENT attempt stands on, as a retry would carry it (`None` before any is known).
 fn standing_selection(ps: &PlaybackSession) -> Option<HeldSelection> {
-    ps.source_selection.map(|selection| {
-        let sub_put = if ps.sub_mode == SubMode::ForcedOnly && ps.cur_sub_sidecar {
-            plx_plex::plex::SubtitleSelection::Unchanged
-        } else if selection.subtitle_sid > 0 {
-            plx_plex::plex::SubtitleSelection::Stream(selection.subtitle_sid)
-        } else if ps.cur_sub_put == plx_plex::plex::SubtitleSelection::Off {
-            plx_plex::plex::SubtitleSelection::Off
-        } else {
-            plx_plex::plex::SubtitleSelection::Unchanged
-        };
-        HeldSelection {
-            part_id: selection.part_id,
-            audio_sid: selection.audio_sid,
-            sub_sid: selection.subtitle_sid,
-            sub_put,
-        }
+    ps.source_selection.map(|selection| HeldSelection {
+        part_id: selection.part_id,
+        audio_sid: selection.audio_sid,
+        sub_sid: selection.subtitle_sid,
+        sub_put: put_subtitle_for(ps, selection.subtitle_sid),
     }).or_else(|| {
         if ps.selection_known {
             Some(HeldSelection {

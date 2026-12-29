@@ -3967,6 +3967,7 @@ fn uri_only_external_sidecar_qualifies_and_restores_on_landing_while_refused_pla
         assert!(ps.cur_sub_sidecar && ps.cur_sub_client_drawable, "{label}");
         assert_eq!(ps.cur_sub_ordinal, -1, "{label}");
         reset_player_control_for_test(&ps);
+        crate::player::sidecar::wait_download_for_test();
         crate::player::sidecar::reset();
     }
 
@@ -4042,6 +4043,7 @@ fn uri_only_external_sidecar_qualifies_and_restores_on_landing_while_refused_pla
         let retry = current_retry_context(&ps, 12_000_000_000);
         assert_eq!(retry.selection.map(|s| s.sub_sid), Some(11_782_920));
         clear_track_selection(&mut ps);
+        crate::player::sidecar::wait_download_for_test();
         crate::player::sidecar::reset();
 
         let (restored_plan, _) = cold_part_resolve_held(
@@ -4083,6 +4085,7 @@ fn uri_only_external_sidecar_qualifies_and_restores_on_landing_while_refused_pla
         assert!(crate::player::sidecar::selected(), "sidecar is restored after foreground resume");
         assert_eq!(cur_sub_sid(&ps), 11_782_920);
         reset_player_control_for_test(&ps);
+        crate::player::sidecar::wait_download_for_test();
         crate::player::sidecar::reset();
 
         // Control: an active burned embedded subtitle (or unrenderable external PGS) still refuses as SubtitleBurn.

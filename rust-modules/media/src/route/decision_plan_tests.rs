@@ -1687,7 +1687,9 @@ fn an_undecodable_dts_only_file_does_not_direct_play_when_mde_says_it_may() {
         let mut ps = crate::route::PlaybackSession::IDLE;
         let _g = fresh_registry(&mut ps);
         assert!(plx_net::net::global_init());
-        let (port, rx, server) = plan_pms(4, MDE_DIRECTPLAY);
+        // When tracks are loaded, the remux PUT selects audioStreamID=29381 (4 requests);
+        // with no tracks loaded and subtitles untouched, the no-op PUT is omitted (3 requests, #1908).
+        let (port, rx, server) = plan_pms(if with_tracks { 4 } else { 3 }, MDE_DIRECTPLAY);
         let sid = plx_plex::plex::register_for_test("dts-only", "127.0.0.1", port, "token", "dts-only-client");
         let mut env = ResolveEnv::snapshot(&ps, plx_data::stores::metadata::MetadataStore::default().view(), sid, "rk-4k");
         let tracks = if with_tracks {

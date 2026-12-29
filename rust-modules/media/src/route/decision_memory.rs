@@ -944,10 +944,18 @@ pub fn attempt_media(ps: &PlaybackSession, versions: &[plx_data::pms::MediaVersi
 
 /// **What the failure screen's picker starts from**: the held pick, else the attempt's standing
 /// selection ([`standing_selection`]), as the same [`plx_data::metadata::PreplayPick`] a pre-play pick
-/// is, so the panel reads one shape from either source. A `0` subtitle reads as Off.
+/// is, so the panel reads one shape from either source. Only an explicit Off (`SubtitleSelection::Off`)
+/// maps to [`SubPick::Off`]; an untouched zero stays [`SubPick::Server`] so an audio-only recovery
+/// pick omits `subtitleStreamID` instead of synthesizing `subtitleStreamID=0` (#1908).
 pub fn failed_pick(ps: &PlaybackSession) -> Option<plx_data::metadata::PreplayPick> {
     use plx_data::metadata::{PreplayPick, SubPick};
+    use plx_plex::plex::SubtitleSelection;
     let held = super::held_pick(ps).or_else(|| super::standing_selection(ps))?;
-    let sub = if held.sub_sid == 0 { SubPick::Off } else { SubPick::Track(held.sub_sid) };
+    let sub = match held.sub_put {
+        SubtitleSelection::Off => SubPick::Off,
+        SubtitleSelection::Stream(id) if id > 0 => SubPick::Track(id),
+        _ if held.sub_sid > 0 => SubPick::Track(held.sub_sid),
+        _ => SubPick::Server,
+    };
     Some(PreplayPick { part_id: held.part_id, audio_sid: held.audio_sid, sub })
 }

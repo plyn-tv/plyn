@@ -493,6 +493,33 @@ pub(super) fn transcode_spec_with_subtitles<'a>(
     }
 }
 
+/// Did an actual explicit Off decide this landing (viewer's preplay/retry Off, or an applied
+/// remembered `SubtitleMemo::Off` clearing a server-selected subtitle on a Part with no external
+/// streams — W5/W7)? Shared by both the URI Original landing and the Feed/transcode branch so a
+/// URI-to-Feed retry or native audio pick never drops a remembered Off (#1908).
+fn start_explicit_subtitle_off(
+    playing: Option<&plx_data::metadata::PlayingItem>,
+    env: &ResolveEnv,
+    sub_decision: Option<&SubDecision>,
+    sub_mode: SubMode,
+) -> bool {
+    let Some(item) = playing else { return false };
+    if item.subs.is_empty() || sub_mode != SubMode::Off {
+        return false;
+    }
+    let viewer_explicit_off = match env.subtitle_override_put {
+        Some(put) => put == plx_plex::plex::SubtitleSelection::Off,
+        None => {
+            env.subtitle_override == Some(0)
+                || (env.subtitle_override.is_none() && item.sub_choice == plx_data::metadata::SubPick::Off)
+        }
+    };
+    let memory_explicit_off = sub_decision.is_some_and(|d| d.source == SubPickSource::Memory && d.pick.is_none())
+        && !external_on_part(&item.subs)
+        && item.subs.iter().any(|s| s.selected);
+    viewer_explicit_off || memory_explicit_off
+}
+
 /// What subtitle selection a cold transcode / remux start PUT (and the landed session's
 /// `cur_sub_put`) should carry.
 ///
@@ -2548,21 +2575,27 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
                     plan.fps = plan.src_fps;
                     plan.audio = plan_track(tracks, source_selection.audio_sid, -1, true);
                     plan.sub_sid = source_selection.subtitle_sid;
-                    let uri_viewer_off = match env.subtitle_override_put {
-                        Some(put) => put == plx_plex::plex::SubtitleSelection::Off,
-                        None => {
-                            env.subtitle_override == Some(0)
-                                || (env.subtitle_override.is_none()
-                                    && plan.playing.as_ref().is_some_and(|p| p.sub_choice == plx_data::metadata::SubPick::Off))
-                        }
-                    };
-                    plan.put_subtitle = if source_selection.subtitle_sid > 0 {
-                        plx_plex::plex::SubtitleSelection::Stream(source_selection.subtitle_sid)
-                    } else if uri_viewer_off {
-                        plx_plex::plex::SubtitleSelection::Off
+                    let uri_automatic_forced = source_sub_decision.is_some_and(|d| d.source == SubPickSource::AutomaticForced);
+                    let uri_consulted_memo = if uri_automatic_forced {
+                        Some(&forced_memo)
                     } else {
-                        plx_plex::plex::SubtitleSelection::Unchanged
+                        plan.playing.as_ref().and_then(|p| consulted_memory(p, env.subtitle_override, memory_sub))
                     };
+                    let uri_sub_mode = landed_sub_mode(source_sub_decision.as_ref(), uri_consulted_memo, env);
+                    let uri_forced_only = uri_sub_mode == SubMode::ForcedOnly && env.subtitle_override.is_none();
+                    let uri_preserve_external = uri_forced_only
+                        && plan.playing.as_ref().is_some_and(|p| external_on_part(&p.subs));
+                    let uri_explicit_off = start_explicit_subtitle_off(
+                        plan.playing.as_ref(),
+                        env,
+                        source_sub_decision.as_ref(),
+                        uri_sub_mode,
+                    );
+                    plan.put_subtitle = encode_start_subtitle_selection(
+                        source_selection.subtitle_sid,
+                        uri_preserve_external,
+                        uri_explicit_off,
+                    );
                     if let Some((id, _)) = source_sub_pick
                         .filter(|&(id, ord)| ord < 0 && id == source_selection.subtitle_sid)
                     {
@@ -2814,24 +2847,13 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
             // Did an actual explicit Off decide this landing (viewer's preplay/retry Off, or an
             // applied remembered Off clearing a server-selected subtitle without touching external
             // streams — W5/W7)? Only then may a start PUT send `subtitleStreamID=0` (#1908).
-            let part_has_subs = plan.playing.as_ref().is_some_and(|p| !p.subs.is_empty());
-            let part_has_selected_sub = plan.playing.as_ref().is_some_and(|p| p.subs.iter().any(|s| s.selected));
             let part_has_external = plan.playing.as_ref().is_some_and(|p| external_on_part(&p.subs));
-            let viewer_explicit_off = match env.subtitle_override_put {
-                Some(put) => put == plx_plex::plex::SubtitleSelection::Off && plan.sub_mode == SubMode::Off,
-                None => {
-                    (env.subtitle_override == Some(0) && plan.sub_mode == SubMode::Off)
-                        || (env.subtitle_override.is_none()
-                            && plan.sub_mode == SubMode::Off
-                            && plan.playing.as_ref().is_some_and(|p| p.sub_choice == plx_data::metadata::SubPick::Off))
-                }
-            };
-            let memory_explicit_off = sub_decision.as_ref().is_some_and(|d| {
-                d.source == SubPickSource::Memory && d.pick.is_none()
-            }) && plan.sub_mode == SubMode::Off
-                && !part_has_external
-                && part_has_selected_sub;
-            let explicit_off = part_has_subs && (viewer_explicit_off || memory_explicit_off);
+            let explicit_off = start_explicit_subtitle_off(
+                plan.playing.as_ref(),
+                env,
+                sub_decision.as_ref(),
+                plan.sub_mode,
+            );
             plan.track_ctx = plan.playing.as_ref().map(|p| {
                 let mut ctx = TrackContext::of_landing(p, &audio_lang, consulted_memo);
                 if env.subtitle_override.is_some() && env.sub_mode == SubMode::ForcedOnly {
@@ -3550,7 +3572,7 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
                 fill_direct_plan(&mut plan, client, part, &session, vcodec, acodec, audio_sel.as_ref(), dovi, dv_decision, sub_pick);
                 plan.put_subtitle = encode_start_subtitle_selection(
                     plan.sub_sid.max(sidecar_id.unwrap_or(0)),
-                    preserve_external,
+                    preserve_external || (forced_only && part_has_external),
                     explicit_off,
                 );
                 plan.memory_sidecar = plan.memory_sidecar.or(stand_in_sidecar);

@@ -985,4 +985,19 @@ mod tests {
         let keep_server_sub = select(selected_set, None, Pick::Audio(1)).unwrap();
         assert_eq!(keep_server_sub.put_subtitle(), SubtitleSelection::Stream(202));
     }
+
+    /// Issue #1908 (Greptile P1): full picker-to-retry failure recovery path. When a failed attempt
+    /// landed with untouched subtitles (`SubPick::Server` from `route::failed_pick`), changing ONLY
+    /// audio in the failure-screen picker keeps `SubPick::Server` and emits `SubtitleSelection::Unchanged`
+    /// (never `subtitleStreamID=0`).
+    #[test]
+    fn failure_screen_audio_only_recovery_after_untouched_landing_omits_subtitle_stream_id() {
+        use plx_plex::plex::SubtitleSelection;
+        let (audio, subs) = item();
+        let set = TrackSet { part_id: 9001, audio: &audio, subs: &subs };
+        let standing = PreplayPick { part_id: 9001, audio_sid: 101, sub: SubPick::Server };
+        let sel = select(set, Some(&standing), Pick::Audio(1)).unwrap();
+        assert_eq!(sel.pick.sub, SubPick::Server, "audio-only recovery keeps untouched subtitle");
+        assert_eq!(sel.put_subtitle(), SubtitleSelection::Unchanged, "must omit subtitleStreamID");
+    }
 }

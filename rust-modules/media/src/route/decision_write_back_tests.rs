@@ -1172,3 +1172,48 @@ fn a_pick_held_on_the_failure_screen_is_the_selection_the_retry_carries() {
     assert!(ps.held_pick.is_some(), "the request does not clear it: only the landing that consumes it does");
     assert_eq!(held(ps.carried_selection), Some((PART, 22, 12)), "into the pair the new attempt carries");
 }
+
+/// Issue #1908 (Greptile P1): after an untouched landing (`cur_sub_sid == 0`, `cur_sub_put == Unchanged`),
+/// `failed_pick` must report `SubPick::Server` (NOT `SubPick::Off`) so an audio-only recovery pick
+/// keeps `SubtitleSelection::Unchanged` on the retry instead of synthesizing `subtitleStreamID=0`.
+/// After an explicit Off landing (`cur_sub_put == Off`), `failed_pick` still reports `SubPick::Off`.
+#[test]
+fn failure_screen_audio_recovery_preserves_untouched_vs_explicit_off_on_retry() {
+    use plx_data::metadata::{PreplayPick, SubPick};
+    use plx_plex::plex::SubtitleSelection;
+
+    let mut ps = PlaybackSession::default();
+    ps.request = Some(PlaybackRequest {
+        sid: ServerId::UNSET, rk: RK.into(), part: String::new(), vcodec: "h264".into(), acodec: "ac3".into(),
+        title: "Film".into(), ctx: String::new(), preview: false, live: None, version: None, show_rk: String::new(), adopted_play_queue: None,
+    });
+    ps.source_selection = Some(SourceSelection {
+        server: ServerId::UNSET, part_id: PART, audio_sid: 11, subtitle_sid: 0, audio_contract: Default::default(),
+    });
+    ps.cur_sub_put = SubtitleSelection::Unchanged;
+
+    assert_eq!(
+        memory::failed_pick(&ps),
+        Some(PreplayPick { part_id: PART, audio_sid: 11, sub: SubPick::Server }),
+        "untouched landing must seed SubPick::Server, not SubPick::Off"
+    );
+    memory::hold_pick_for_retry(&mut ps, &PreplayPick { part_id: PART, audio_sid: 22, sub: SubPick::Server });
+    assert_eq!(
+        current_retry_context(&ps, 0).selection.map(|h| (h.audio_sid, h.sub_sid, h.sub_put)),
+        Some((22, 0, SubtitleSelection::Unchanged)),
+        "audio-only recovery after untouched landing must stay Unchanged"
+    );
+
+    // Explicit Off landing still seeds SubPick::Off and preserves Off across audio-only recovery.
+    ps.held_pick = None;
+    ps.cur_sub_put = SubtitleSelection::Off;
+    assert_eq!(
+        memory::failed_pick(&ps),
+        Some(PreplayPick { part_id: PART, audio_sid: 11, sub: SubPick::Off }),
+    );
+    memory::hold_pick_for_retry(&mut ps, &PreplayPick { part_id: PART, audio_sid: 22, sub: SubPick::Off });
+    assert_eq!(
+        current_retry_context(&ps, 0).selection.map(|h| (h.audio_sid, h.sub_sid, h.sub_put)),
+        Some((22, 0, SubtitleSelection::Off)),
+    );
+}

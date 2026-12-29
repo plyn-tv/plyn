@@ -7267,13 +7267,13 @@ impl Drop for InkClipScope {
 }
 
 // ---- The shared top tab row: profile chip leads at the margin, the global destinations
-// (Home | Movies | TV Shows | Search) sit CENTERED — the tvOS tab-bar idiom. Drawn by BOTH the Home screen and the
+// (Home | Movies | TV Shows | Videos | Live TV | Watchlist | Search) sit CENTERED — the tvOS tab-bar idiom. Drawn by BOTH the Home screen and the
 // Library screen so they read as one global tab bar; the pill rects live here so both
 // screens' pointer paths share [`tab_pill_at`]. ----
-/// The global destinations: **Home, then a pill per type that HAS a favourite library, then
-/// Search** — two to four of them.
+/// The global destinations: **Home, a pill per library type that HAS a favourite library (Movies,
+/// TV Shows, Videos), Live TV when available and pinned, the Watchlist bookmark, then Search**.
 ///
-/// Movies and TV Shows are still TYPE pills rather than discovered Plex sections, so discovery,
+/// Movies, TV Shows and Videos are TYPE pills rather than discovered Plex sections, so discovery,
 /// failure and roster changes never REORDER navigation and a friend's tenth film library never adds
 /// a stop. **What changed on 2026-09-05 is that they can be REMOVED**: the Favorite libraries
 /// switch governs the strip, so a type left with no favourite draws no pill at all

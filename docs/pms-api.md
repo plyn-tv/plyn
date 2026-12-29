@@ -655,8 +655,8 @@ family differently at the two endpoints (§3 vs §3a):
 | Home | `home.ondeck` / `home.onDeck` | "On Deck" | `browse.home.hub.on_deck` |
 | Home | `home.playlists` | "Recent Playlists" | `browse.home.hub.recent_playlists` |
 | Home | `home.movies.recent` / `.television.recent` / `.music.recent` / `.videos.recent` / `.photos.recent`, when the identifier names the household's ONLY hub of that type in the response | "Recently Added Movies" / "…TV" / "…Music" / "…Videos" / "…Photos" | `browse.home.hub.recently_added_movies` / `_tv` / `_music` / `_videos` / `_photos` |
-| Home | the same 5 `home.*.recent` identifiers when PMS mints MORE THAN ONE hub under the same identifier (two same-type libraries), and any `movie.recentlyadded.<id>` / `show.recentlyadded.<id>` / `tv.recentlyadded.<id>` | "Recently Added in {library}" (library = the hub's own `librarySectionTitle`) | `browse.home.hub.recently_added_in` |
-| Section (`/hubs/sections/{id}`) | `movie.recentlyadded.<id>` / `show.recentlyadded.<id>` / `tv.recentlyadded.<id>` | "Recently Added" (no library name — the section page already is that library, and PMS itself drops the qualifier here) | `browse.library.hub.recently_added` |
+| Home | the same 5 `home.*.recent` identifiers when PMS mints MORE THAN ONE hub under the same identifier (two same-type libraries), and any per-library prefix in `hub_title::PER_LIBRARY_PREFIXES` (`movie.recentlyadded.<id>` / `show.recentlyadded.<id>` / `tv.recentlyadded.<id>` / `video.recent.<id>`) | "Recently Added in {library}" (library = the hub's own `librarySectionTitle`) | `browse.home.hub.recently_added_in` |
+| Section (`/hubs/sections/{id}`) | any per-library prefix in `hub_title::PER_LIBRARY_PREFIXES` (`movie.recentlyadded.<id>` / `show.recentlyadded.<id>` / `tv.recentlyadded.<id>` / `video.recent.<id>`) | "Recently Added" (no library name — the section page already is that library, and PMS itself drops the qualifier here) | `browse.library.hub.recently_added` |
 
 The per-type Home wording ("Recently Added Movies") is right only when nothing needs
 disambiguating: `home_keeps_recently_added_rows_for_two_same_type_libraries`
@@ -674,7 +674,7 @@ this table at all: Continue Watching's `HubRow.title` has never come from PMS �
 merged into `HubRow`s (`pms.rs::merge_with_scope`) — and the standard-hub override above is the
 SAME rule (an unconditional client-side string, not one gated on PMS's per-tag coverage) applied
 to the shelves Continue Watching's own fix never touched. A per-section deck
-(`movie.inprogress.<id>` / `tv.inprogress.<id>`, §3a) and every other section-hub family this
+(`movie.inprogress.<id>` / `tv.inprogress.<id>` / `video.inprogress.<id>`, §3a) and every other section-hub family this
 catalog has not specifically enumerated — a rotating genre/actor rail, a collection
 (`custom.collection.*`) — keep drawing `hub.title` verbatim at BOTH scopes, exactly as before:
 there is still no substitute catalog for arbitrary server-owned text, and no live evidence (this

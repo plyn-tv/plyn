@@ -96,3 +96,31 @@ fn other_videos_posters_do_not_fill_the_movie_preview_slot() {
     assert_eq!(snapshot.view().tab_count(), 1);
     assert_eq!(snapshot.view().tab_kind(0), Some(SecKind::Video));
 }
+
+/// Frame-0 server catalog persistence (`export_server_catalog` -> `normalize_server_catalog` ->
+/// `sync_roster_owned`) must keep `SecKind::Video` sections so the `Videos` pill is ready on Frame 0
+/// instead of popping in after live discovery.
+#[test]
+fn other_videos_sections_round_trip_through_frame0_server_catalog() {
+    let _g = plx_base::testlock::serial();
+    let mut state = BrowseState::default();
+    state.sources = vec![a_source("own-video-only", "", true)];
+    state.sources[0].sections_done = true;
+    state.append_sections_for_test(0, vec![(3, "Home Clips".into(), SecKind::Video)]);
+
+    let exported = state.export_server_catalog(|_| None);
+    assert_eq!(exported.len(), 1, "video-only server must not be dropped by normalize_server_catalog");
+    assert_eq!(exported[0].sections.len(), 1);
+    assert_eq!(
+        (exported[0].sections[0].key, exported[0].sections[0].title.as_str(), exported[0].sections[0].kind.as_str()),
+        (3, "Home Clips", "video"),
+    );
+
+    let json = serde_json::to_string(&exported).expect("serialize server catalog");
+    let decoded: Vec<plx_plex::plex::session::CachedServerCatalog> =
+        serde_json::from_str(&json).expect("deserialize server catalog");
+    let normalized = plx_plex::plex::session::normalize_server_catalog(decoded);
+    assert_eq!(normalized, exported);
+    assert_eq!(SecKind::from_wire(&normalized[0].sections[0].kind), Some(SecKind::Video));
+}
+

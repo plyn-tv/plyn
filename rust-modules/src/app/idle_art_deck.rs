@@ -68,11 +68,24 @@ struct LapState {
 #[derive(Clone, PartialEq)]
 enum DeckPhase {
     Unprobed,
-    UnprobedBackoff { retry_at: u32 },
-    Probing,
-    Ready { lap: LapState },
-    ReadyBackoff { lap: LapState, retry_at: u32 },
-    FetchingPage { lap: LapState, prev_cursor: u64 },
+    UnprobedBackoff {
+        retry_at: u32,
+        buffered: VecDeque<PmsMovie>,
+    },
+    Probing {
+        buffered: VecDeque<PmsMovie>,
+    },
+    Ready {
+        lap: LapState,
+    },
+    ReadyBackoff {
+        lap: LapState,
+        retry_at: u32,
+    },
+    FetchingPage {
+        lap: LapState,
+        prev_cursor: u64,
+    },
 }
 
 #[derive(Clone, PartialEq)]
@@ -186,11 +199,18 @@ impl LibraryDeck {
                         prepend_unshown(&mut lap.buffered, items);
                         DeckPhase::FetchingPage { lap, prev_cursor }
                     }
-                    DeckPhase::Unprobed => DeckPhase::Unprobed,
-                    DeckPhase::UnprobedBackoff { retry_at } => {
-                        DeckPhase::UnprobedBackoff { retry_at }
+                    DeckPhase::Probing { mut buffered } => {
+                        prepend_unshown(&mut buffered, items);
+                        DeckPhase::Probing { buffered }
                     }
-                    DeckPhase::Probing => DeckPhase::Probing,
+                    DeckPhase::UnprobedBackoff {
+                        retry_at,
+                        mut buffered,
+                    } => {
+                        prepend_unshown(&mut buffered, items);
+                        DeckPhase::UnprobedBackoff { retry_at, buffered }
+                    }
+                    DeckPhase::Unprobed => DeckPhase::Unprobed,
                 };
             }
             DeckEvent::RequestFetch { now, seed } => {
@@ -200,18 +220,26 @@ impl LibraryDeck {
                 let prev = std::mem::replace(&mut self.state, DeckPhase::Unprobed);
                 match prev {
                     DeckPhase::Unprobed => {
-                        self.state = DeckPhase::Probing;
+                        self.state = DeckPhase::Probing {
+                            buffered: VecDeque::new(),
+                        };
                         effects.push(DeckEffect::SpawnProbe {
                             generation: self.generation,
                             seed,
                             targets: self.scope.targets.clone(),
                         });
                     }
-                    DeckPhase::UnprobedBackoff { retry_at } => {
-                        if backoff_active(retry_at, now) {
-                            self.state = DeckPhase::UnprobedBackoff { retry_at };
+                    DeckPhase::UnprobedBackoff {
+                        retry_at,
+                        mut buffered,
+                    } => {
+                        if !buffered.is_empty() {
+                            effects.push(DeckEffect::DeliverItems(buffered.drain(..).collect()));
+                            self.state = DeckPhase::UnprobedBackoff { retry_at, buffered };
+                        } else if backoff_active(retry_at, now) {
+                            self.state = DeckPhase::UnprobedBackoff { retry_at, buffered };
                         } else {
-                            self.state = DeckPhase::Probing;
+                            self.state = DeckPhase::Probing { buffered };
                             effects.push(DeckEffect::SpawnProbe {
                                 generation: self.generation,
                                 seed,
@@ -219,8 +247,11 @@ impl LibraryDeck {
                             });
                         }
                     }
-                    DeckPhase::Probing => {
-                        self.state = DeckPhase::Probing;
+                    DeckPhase::Probing { mut buffered } => {
+                        if !buffered.is_empty() {
+                            effects.push(DeckEffect::DeliverItems(buffered.drain(..).collect()));
+                        }
+                        self.state = DeckPhase::Probing { buffered };
                     }
                     DeckPhase::FetchingPage {
                         mut lap,
@@ -278,7 +309,9 @@ impl LibraryDeck {
                 let prev = std::mem::replace(&mut self.state, DeckPhase::Unprobed);
                 let retry_at = now.wrapping_add(RETRY_BACKOFF_MS);
                 self.state = match prev {
-                    DeckPhase::Probing => DeckPhase::UnprobedBackoff { retry_at },
+                    DeckPhase::Probing { buffered } => {
+                        DeckPhase::UnprobedBackoff { retry_at, buffered }
+                    }
                     DeckPhase::FetchingPage {
                         mut lap,
                         prev_cursor,
@@ -287,9 +320,13 @@ impl LibraryDeck {
                         DeckPhase::ReadyBackoff { lap, retry_at }
                     }
                     DeckPhase::Unprobed => DeckPhase::Unprobed,
-                    DeckPhase::UnprobedBackoff { retry_at: existing } => {
-                        DeckPhase::UnprobedBackoff { retry_at: existing }
-                    }
+                    DeckPhase::UnprobedBackoff {
+                        retry_at: existing,
+                        buffered,
+                    } => DeckPhase::UnprobedBackoff {
+                        retry_at: existing,
+                        buffered,
+                    },
                     DeckPhase::Ready { lap } => DeckPhase::Ready { lap },
                     DeckPhase::ReadyBackoff {
                         lap,
@@ -315,14 +352,22 @@ impl LibraryDeck {
                 }
                 let prev = std::mem::replace(&mut self.state, DeckPhase::Unprobed);
                 self.state = match prev {
-                    DeckPhase::Probing => {
+                    DeckPhase::Probing { mut buffered } => {
                         if total_pages == 0 || spans.is_empty() {
                             DeckPhase::UnprobedBackoff {
                                 retry_at: now.wrapping_add(RETRY_BACKOFF_MS),
+                                buffered,
                             }
                         } else {
                             let mut seen = HashSet::new();
+                            let mut delivered: Vec<PmsMovie> = buffered.drain(..).collect();
+                            for item in &delivered {
+                                if !item.rk.is_empty() {
+                                    seen.insert((item.sid.raw(), item.rk.clone()));
+                                }
+                            }
                             let fresh = dedup_lap_items(&mut seen, items);
+                            delivered.extend(fresh);
                             let coverage = if missed.is_empty() {
                                 LapCoverage::Complete
                             } else {
@@ -331,6 +376,7 @@ impl LibraryDeck {
                                     retry_at: now.wrapping_add(RETRY_BACKOFF_MS),
                                 }
                             };
+                            let lap_done = cursor >= total_pages;
                             let lap = LapState {
                                 spans,
                                 total_pages,
@@ -340,20 +386,25 @@ impl LibraryDeck {
                                 buffered: VecDeque::new(),
                                 coverage,
                             };
-                            if fresh.is_empty() {
+                            let empty = delivered.is_empty();
+                            if !empty {
+                                effects.push(DeckEffect::DeliverItems(delivered));
+                            }
+                            if empty || lap_done {
+                                // Pace lap-boundary re-probes (including 1-title/1-page libraries)
+                                // so completed laps never spin back-to-back network workers.
                                 DeckPhase::ReadyBackoff {
                                     lap,
                                     retry_at: now.wrapping_add(RETRY_BACKOFF_MS),
                                 }
                             } else {
-                                effects.push(DeckEffect::DeliverItems(fresh));
                                 DeckPhase::Ready { lap }
                             }
                         }
                     }
                     DeckPhase::Unprobed => DeckPhase::Unprobed,
-                    DeckPhase::UnprobedBackoff { retry_at } => {
-                        DeckPhase::UnprobedBackoff { retry_at }
+                    DeckPhase::UnprobedBackoff { retry_at, buffered } => {
+                        DeckPhase::UnprobedBackoff { retry_at, buffered }
                     }
                     DeckPhase::Ready { lap } => DeckPhase::Ready { lap },
                     DeckPhase::ReadyBackoff { lap, retry_at } => {
@@ -396,21 +447,24 @@ impl LibraryDeck {
                             lap.coverage = LapCoverage::Complete;
                         }
                         let fresh = dedup_lap_items(&mut lap.seen, items);
-                        if fresh.is_empty() {
+                        let empty = fresh.is_empty();
+                        if !empty {
+                            effects.push(DeckEffect::DeliverItems(fresh));
+                        }
+                        if empty || lap.cursor >= lap.total_pages {
                             DeckPhase::ReadyBackoff {
                                 lap,
                                 retry_at: now.wrapping_add(RETRY_BACKOFF_MS),
                             }
                         } else {
-                            effects.push(DeckEffect::DeliverItems(fresh));
                             DeckPhase::Ready { lap }
                         }
                     }
                     DeckPhase::Unprobed => DeckPhase::Unprobed,
-                    DeckPhase::UnprobedBackoff { retry_at } => {
-                        DeckPhase::UnprobedBackoff { retry_at }
+                    DeckPhase::UnprobedBackoff { retry_at, buffered } => {
+                        DeckPhase::UnprobedBackoff { retry_at, buffered }
                     }
-                    DeckPhase::Probing => DeckPhase::Probing,
+                    DeckPhase::Probing { buffered } => DeckPhase::Probing { buffered },
                     DeckPhase::Ready { lap } => DeckPhase::Ready { lap },
                     DeckPhase::ReadyBackoff { lap, retry_at } => {
                         DeckPhase::ReadyBackoff { lap, retry_at }
@@ -499,7 +553,9 @@ fn dispatch_next_page(
         // Completed a full lap across every library page: re-probe all section counts so newly
         // added titles and previously unavailable sections enter the next lap.
         return (
-            DeckPhase::Probing,
+            DeckPhase::Probing {
+                buffered: lap.buffered,
+            },
             Some(DeckEffect::SpawnProbe {
                 generation,
                 seed,
@@ -518,7 +574,9 @@ fn dispatch_next_page(
     }
     if candidates.is_empty() {
         return (
-            DeckPhase::Probing,
+            DeckPhase::Probing {
+                buffered: lap.buffered,
+            },
             Some(DeckEffect::SpawnProbe {
                 generation,
                 seed,
@@ -850,11 +908,21 @@ mod tests {
         );
         assert!(matches!(fx.pop(), Some(DeckEffect::DeliverItems(_))));
 
-        // Lap finished (cursor == total_pages): next fetch re-probes section totals.
+        // Lap finished (cursor == total_pages): re-probe is paced by RETRY_BACKOFF_MS so a small
+        // or 1-title library never spins back-to-back probes.
+        let lap_end = after_backoff + 200;
         deck.step(
             DeckEvent::RequestFetch {
-                now: after_backoff + 300,
+                now: lap_end + RETRY_BACKOFF_MS - 1,
                 seed: 19,
+            },
+            &mut fx,
+        );
+        assert!(fx.is_empty());
+        deck.step(
+            DeckEvent::RequestFetch {
+                now: lap_end + RETRY_BACKOFF_MS,
+                seed: 20,
             },
             &mut fx,
         );
@@ -880,7 +948,7 @@ mod tests {
         deck.step(
             DeckEvent::ProbeCompleted {
                 generation: gen1,
-                now: after_backoff + 400,
+                now: lap_end + RETRY_BACKOFF_MS + 100,
                 spans: vec![],
                 total_pages: 0,
                 lap_seed: 0,
@@ -893,7 +961,7 @@ mod tests {
         assert!(fx.is_empty());
         deck.step(
             DeckEvent::RequestFetch {
-                now: after_backoff + 500,
+                now: lap_end + RETRY_BACKOFF_MS + 200,
                 seed: 21,
             },
             &mut fx,
@@ -902,5 +970,103 @@ mod tests {
             fx.pop(),
             Some(DeckEffect::SpawnProbe { generation, .. }) if generation != gen1
         ));
+    }
+
+    #[test]
+    fn library_deck_preserves_unshown_during_probe_and_paces_single_title_library() {
+        let s1 = ServerId::from_raw(1);
+        let mut deck = LibraryDeck::new();
+        let mut fx = Vec::new();
+        deck.step(
+            DeckEvent::SyncScope {
+                scope: DeckScope {
+                    profile_scope: 1,
+                    roster_gen: 1,
+                    targets: vec![(s1, 1)],
+                },
+            },
+            &mut fx,
+        );
+        fx.clear();
+
+        // Single-title library: 1 page total, cursor reaches total_pages on the first probe.
+        deck.step(DeckEvent::RequestFetch { now: 100, seed: 1 }, &mut fx);
+        let Some(DeckEffect::SpawnProbe { generation: gen1, .. }) = fx.pop() else {
+            panic!("expected SpawnProbe");
+        };
+        let (spans, total_pages) = build_page_spans(&[(s1, 1, 1)]);
+        assert_eq!(total_pages, 1);
+        deck.step(
+            DeckEvent::ProbeCompleted {
+                generation: gen1,
+                now: 1000,
+                spans: spans.clone(),
+                total_pages,
+                lap_seed: 7,
+                cursor: 1,
+                missed: vec![],
+                items: vec![movie(s1, "solo")],
+            },
+            &mut fx,
+        );
+        assert!(matches!(fx.pop(), Some(DeckEffect::DeliverItems(_))));
+
+        // Immediate re-fetch must NOT spin a probe while RETRY_BACKOFF_MS has not elapsed.
+        deck.step(
+            DeckEvent::RequestFetch {
+                now: 1000 + RETRY_BACKOFF_MS - 1,
+                seed: 2,
+            },
+            &mut fx,
+        );
+        assert!(fx.is_empty());
+
+        // Once RETRY_BACKOFF_MS elapses, the next lap re-probe starts.
+        let t_reprobe = 1000 + RETRY_BACKOFF_MS;
+        deck.step(
+            DeckEvent::RequestFetch {
+                now: t_reprobe,
+                seed: 3,
+            },
+            &mut fx,
+        );
+        assert!(matches!(fx.pop(), Some(DeckEffect::SpawnProbe { .. })));
+
+        // Viewer wakes WHILE Probing is in flight and returns unshown slides: they MUST be
+        // preserved across Probing and delivered ahead of the new lap (even if the probe fails).
+        deck.step(
+            DeckEvent::ReturnUnshown {
+                items: vec![movie(s1, "unshown_a"), movie(s1, "unshown_b")],
+            },
+            &mut fx,
+        );
+        assert!(fx.is_empty());
+        // If probe fails into UnprobedBackoff, unshown items still survive and deliver on next idle.
+        deck.step(
+            DeckEvent::ProbeCompleted {
+                generation: gen1,
+                now: t_reprobe + 100,
+                spans: vec![],
+                total_pages: 0,
+                lap_seed: 0,
+                cursor: 0,
+                missed: vec![(s1, 1)],
+                items: vec![],
+            },
+            &mut fx,
+        );
+        assert!(fx.is_empty());
+        deck.step(
+            DeckEvent::RequestFetch {
+                now: t_reprobe + 200,
+                seed: 4,
+            },
+            &mut fx,
+        );
+        let Some(DeckEffect::DeliverItems(preserved)) = fx.pop() else {
+            panic!("expected preserved unshown items after probe failure");
+        };
+        let rks: Vec<&str> = preserved.iter().map(|m| m.rk.as_str()).collect();
+        assert_eq!(rks, vec!["unshown_a", "unshown_b"]);
     }
 }

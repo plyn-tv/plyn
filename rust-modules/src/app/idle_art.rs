@@ -586,14 +586,12 @@ pub(super) fn publish(app: &mut App, now: u32) {
                     library_landed = true;
                 }
                 let landed = app.idle_assets.library.poll(now);
-                if !landed.is_empty() {
-                    slides.push_library_items(landed);
+                if !landed.is_empty() && slides.push_library_items(landed) {
                     library_landed = true;
                 }
                 if slides.needs_library_batch() {
                     let buffered = app.idle_assets.library.maybe_fetch(now);
-                    if !buffered.is_empty() {
-                        slides.push_library_items(buffered);
+                    if !buffered.is_empty() && slides.push_library_items(buffered) {
                         library_landed = true;
                     }
                 }

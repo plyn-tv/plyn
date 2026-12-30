@@ -394,8 +394,9 @@ impl IdleSlides {
 
     /// Append a batch of shuffled full-library items fetched by the application runner. On the
     /// first non-empty batch, replaces any unshown Home-seed fallback items while leaving the
-    /// currently visible and outgoing slides untouched.
-    pub fn push_library_items(&mut self, items: Vec<PmsMovie>) {
+    /// currently visible and outgoing slides untouched. Returns `true` when at least one new
+    /// slide was appended to `queue`.
+    pub fn push_library_items(&mut self, items: Vec<PmsMovie>) -> bool {
         let mut filtered: Vec<PmsMovie> = items
             .into_iter()
             .filter(|m| {
@@ -409,7 +410,7 @@ impl IdleSlides {
             })
             .collect();
         if filtered.is_empty() {
-            return;
+            return false;
         }
         if !self.using_library {
             self.queue.clear();
@@ -444,7 +445,7 @@ impl IdleSlides {
                 if !already_held {
                     self.deferred_seam.push(held);
                 }
-                return;
+                return false;
             }
             if matches_seam(&filtered[0]) {
                 if let Some(pos) = filtered.iter().position(|m| !matches_seam(m)) {
@@ -474,6 +475,7 @@ impl IdleSlides {
             }
             self.deferred_seam = still_deferred;
         }
+        true
     }
 
     /// A landing or keepalive can retry a miss. A stalled slide needs no motion

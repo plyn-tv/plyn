@@ -653,7 +653,7 @@ fn publish_resources(app: &mut App, fr: &mut Frame) {
     // clock rather than from a spring is folded into ONE value and compared with last frame's;
     // `PlayerScreen::clock_fingerprint` is the inventory and the argument. Nothing to do off
     // the route — the page is not mounted and nothing it owns is on screen.
-    if fr.player {
+    if fr.player && !app.idle_art.covers_page() {
         let fp = super::bridge::player(&app.pages)
             .map(|p| p.clock_fingerprint(&app.player.session, fr.now));
         if let Some(fp) = fp {
@@ -1401,7 +1401,13 @@ unsafe fn ingest_host_event(app: &mut App, fr: &mut Frame, event: HostEvent,
     if event.is_input() { app.note_input_damage(); }
     else { app.note_presentation_damage(plx_machine::present::Provenance::Lifecycle); }
     // Ingest precedes results(), which stamps fr.now. The frame still carries zero here.
-    if app.idle_art.input(&event, clock::now()) { return; }
+    let was_covered = app.idle_art.covers_page();
+    if app.idle_art.input(&event, clock::now()) {
+        if was_covered && !app.idle_art.covers_page() {
+            claim_press_after_decoder_release(app, WakePress::Wake);
+        }
+        return;
+    }
     match event {
         HostEvent::Key(press) => ingest_key(app, press),
         HostEvent::Text(text) => ingest_text_commit(app, text),
@@ -4783,7 +4789,16 @@ pub(crate) unsafe fn draw(app: &mut App, fr: &mut Frame) -> (i32, i32, i32, i32)
             plx_ui::profile::phase("frame.ui", || {
                 plx_ui::guard(|| {
                     if let Some(ms) = idle_art.slide_time_ms(fr.now) {
-                        super::idle_art::draw(idle_art, ms, brand_tex.unwrap_or(0), &bridge);
+                        let gain = if fr.player && player.video_plane_bound {
+                            let source_hdr = bridge.metadata_view().playing().is_some_and(|p| p.hdr);
+                            plx_media::route::overlay_gain(&player.session, source_hdr)
+                        } else {
+                            1.0
+                        };
+                        plx_gfx::gfx::arm_clear_probe();
+                        plx_ui::output_gain(gain, || {
+                            super::idle_art::draw(idle_art, ms, brand_tex.unwrap_or(0), &bridge);
+                        });
                     } else if fr.player {
                         // `clear_opaque_region()` used to be called here. It is
                         // §3.3 step 10's privileged call and belongs at the container library's
@@ -6664,6 +6679,217 @@ pub(in crate::app) mod lifecycle_regression_tests {
         assert!(app.idle_art.slide_time_ms(258_999).is_none());
         publish(&mut app, 259_000);
         assert_eq!(app.idle_art.slide_time_ms(259_000), Some(0));
+    }
+
+    #[test]
+    fn idle_art_covers_paused_player_and_open_menu_then_wakes_without_resuming() {
+        use plx_machine::machine::Edge;
+        use plx_media::player::readout::{Presentation, ReadoutEvent};
+        use plx_playback_contract::feed::{FeedRaw, PresentationTick, SinkPhase};
+        use plx_screens::player::overlay::OverlayKind;
+        use plx_ui::consts::Action;
+        use super::super::idle_art::{Idle, publish};
+
+        let _serial = plx_base::testlock::serial();
+        let mut app = app();
+        super::super::bridge::show_page(&mut app.pages, AppArg::Player);
+        frame(&mut app, 0);
+
+        let present = |frames| {
+            let mut raw = FeedRaw::IDLE;
+            raw.frames = frames;
+            (
+                ReadoutEvent::FactsIngested(raw),
+                ReadoutEvent::Presented(Presentation {
+                    tick: PresentationTick {
+                        stage: SinkPhase::Presenting,
+                        eos_pushed: false,
+                    },
+                    rebuffering: false,
+                    nothing_in_flight: true,
+                    duration_ns: 60_000_000_000,
+                }),
+            )
+        };
+        let (ingested, presented) = present(10);
+        app.player.session.step_readout(ingested);
+        app.player.session.step_readout(presented);
+        assert_eq!(
+            plx_media::player::state(&app.player.session),
+            plx_media::player::PlaybackState::Playing
+        );
+
+        // Active playback is never covered.
+        publish(&mut app, 1_000);
+        publish(&mut app, 121_000);
+        assert!(matches!(app.idle_art, Idle::Off));
+
+        // Paused playback with an open Tracks menu enters Showing at 2 min and Dark at 10 min,
+        // pausing both page and modal surface ticks while covered.
+        app.player
+            .session
+            .step_readout(ReadoutEvent::CommitPaused { paused: true });
+        super::super::bridge::open_player_overlay(
+            &app.player.session,
+            app.runtime.metadata_view(),
+            &mut app.pages,
+            OverlayKind::Tracks { tab: 0 },
+        );
+        frame(&mut app, 1_000);
+        assert!(app.pages.surface_up(), "Tracks overlay must be open");
+
+        publish(&mut app, 1_000);
+        assert!(matches!(app.idle_art, Idle::Waiting(1_000)));
+        publish(&mut app, 121_000);
+        assert!(matches!(app.idle_art, Idle::Showing(1_000, _)));
+
+        let (_, covered_report) = super::super::bridge::app_frame(
+            &mut app,
+            plx_machine::machine::Tick {
+                ms: 121_016,
+                dt_us: 16_000,
+            },
+            vec![],
+        );
+        assert!(
+            covered_report.ticked.is_empty(),
+            "covered player and its open modal surface must not tick"
+        );
+
+        publish(&mut app, 601_000);
+        assert!(matches!(app.idle_art, Idle::Dark));
+
+        // Wake with Play consumes the gesture without resuming or closing the menu.
+        let mut fr = Frame::begin(&app.player.session, app.runtime.metadata_view());
+        clock::set_replay(601_500);
+        for edge in [Edge::Down, Edge::Up] {
+            deliver_key(&mut app, &mut fr, true, Action::Play, edge);
+        }
+        assert!(app.inputs.is_empty(), "wake press must not reach player");
+        assert!(!app.idle_art.covers_page());
+        assert!(app.pages.surface_up(), "open menu stays intact on wake");
+        let (_, woke_report) = super::super::bridge::app_frame(
+            &mut app,
+            plx_machine::machine::Tick {
+                ms: 601_516,
+                dt_us: 16_000,
+            },
+            vec![],
+        );
+        assert!(!woke_report.ticked.is_empty(), "ticks resume after wake");
+
+        // A paused-seek preroll or remote resume immediately drops coverage.
+        app.idle_art = Idle::Showing(0, Default::default());
+        app.player
+            .session
+            .step_readout(ReadoutEvent::BeginPausedSeek);
+        publish(&mut app, 121_000);
+        assert!(matches!(app.idle_art, Idle::Off));
+
+        app.player
+            .session
+            .step_readout(ReadoutEvent::FinishSeekPreroll);
+        app.idle_art = Idle::Dark;
+        app.player
+            .session
+            .step_readout(ReadoutEvent::CommitPaused { paused: false });
+        publish(&mut app, 601_000);
+        assert!(matches!(app.idle_art, Idle::Off));
+    }
+
+    #[test]
+    fn idle_art_covers_terminal_player_error() {
+        use super::super::idle_art::{Idle, publish};
+
+        let _serial = plx_base::testlock::serial();
+        let mut app = app();
+        super::super::bridge::show_page(&mut app.pages, AppArg::Player);
+        frame(&mut app, 0);
+        app.player.session.jail_load_blocked = true;
+        assert_eq!(
+            plx_media::player::state(&app.player.session),
+            plx_media::player::PlaybackState::Error
+        );
+
+        publish(&mut app, 0);
+        assert!(matches!(app.idle_art, Idle::Waiting(0)));
+        publish(&mut app, 120_000);
+        assert!(matches!(app.idle_art, Idle::Showing(0, _)));
+        publish(&mut app, 600_000);
+        assert!(matches!(app.idle_art, Idle::Dark));
+    }
+
+    #[test]
+    fn idle_art_stays_covered_on_decoder_park_and_restores_paused_on_wake() {
+        use plx_machine::machine::Edge;
+        use plx_ui::consts::Action;
+        use super::super::idle_art::{Idle, publish};
+
+        let _serial = plx_base::testlock::serial();
+        let _paused = TransportPaused::keep();
+        let Some(mut rig) = Rig::new() else {
+            eprintln!(
+                "SKIPPED idle_art_stays_covered_on_decoder_park_and_restores_paused_on_wake: \
+                 lifecycle fixture worker thread could not be spawned"
+            );
+            return;
+        };
+        rig.request();
+        rig.resolve();
+        rig.accept_start();
+        frame(&mut rig.app, 16);
+        assert!(matches!(rig.app.pages.top_arg(), Some(AppArg::Player)));
+        {
+            use plx_media::player::readout::{Presentation, ReadoutEvent};
+            use plx_playback_contract::feed::{FeedRaw, PresentationTick, SinkPhase};
+            let mut raw = FeedRaw::IDLE;
+            raw.frames = 10;
+            rig.app.player.session.step_readout(ReadoutEvent::FactsIngested(raw));
+            rig.app.player.session.step_readout(ReadoutEvent::Presented(Presentation {
+                tick: PresentationTick {
+                    stage: SinkPhase::Presenting,
+                    eos_pushed: false,
+                },
+                rebuffering: false,
+                nothing_in_flight: true,
+                duration_ns: 60_000_000_000,
+            }));
+        }
+        assert!(plx_media::player::transport::set_transport_paused(
+            &mut rig.app.player.session,
+            &mut rig.app.adapters.player,
+            true,
+        ));
+        let mut fr = Frame::begin(&rig.app.player.session, rig.app.runtime.metadata_view());
+
+        publish(&mut rig.app, 16);
+        publish(&mut rig.app, 600_016);
+        assert!(matches!(rig.app.idle_art, Idle::Dark));
+
+        // Revoking the decoder behind the dark screen keeps idle coverage active.
+        rig.note_decoder_revoked();
+        unsafe { playback_tick(&mut rig.app, &mut fr); }
+        assert!(rig.app.decoder_parked);
+        assert!(rig.app.player.lifecycle.awaiting_load());
+        publish(&mut rig.app, 601_000);
+        assert!(matches!(rig.app.idle_art, Idle::Dark));
+
+        // The first wake press dismisses idle art and restores the parked session Paused.
+        clock::set_replay(602_000);
+        for edge in [Edge::Down, Edge::Up] {
+            deliver_key(&mut rig.app, &mut fr, true, Action::Ok, edge);
+        }
+        assert!(rig.app.inputs.is_empty());
+        assert!(!rig.app.idle_art.covers_page());
+        assert!(!rig.app.decoder_parked);
+        assert!(
+            matches!(
+                rig.app.player.lifecycle.state(),
+                ForegroundState::LoadPending { clock: ForegroundClock::Paused, .. }
+            ),
+            "wake from covered decoder park must restore Paused, got {:?}",
+            rig.app.player.lifecycle.state()
+        );
     }
 
     /// **A hosted key is the key an SDL event is.** On a page that owns the keys (Settings), every

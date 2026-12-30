@@ -1,5 +1,6 @@
-//! Foreground-only browse inactivity. Nothing here opens a route, plays media or changes
-//! the platform's screen saver. The first gesture wakes the existing navigation stack.
+//! Foreground inactivity on browse pages and parked playback (paused, terminal error, or
+//! decoder-revoked). Nothing here opens a route, changes playback state, or touches the
+//! platform's screen saver. The first gesture wakes the existing navigation stack.
 use super::{App, AppArg, HostEvent, PointerEdge};
 use plx_screens::home::IdleSlides;
 use plx_ui::consts::{Action, RawKey};
@@ -124,27 +125,51 @@ impl Idle {
     }
 }
 
+fn player_idle_allowed(app: &App) -> bool {
+    let ps = &app.player.session;
+    match plx_media::player::state(ps) {
+        plx_media::player::PlaybackState::Error => true,
+        plx_media::player::PlaybackState::Paused | plx_media::player::PlaybackState::Playing => {
+            plx_media::player::transport::viewer_paused_for(ps, &app.adapters.player)
+                && !plx_media::player::seek_preroll_active(ps)
+        }
+        plx_media::player::PlaybackState::Idle => {
+            app.decoder_parked && app.player.lifecycle.awaiting_load()
+        }
+        plx_media::player::PlaybackState::Resolving
+        | plx_media::player::PlaybackState::Connecting
+        | plx_media::player::PlaybackState::Buffering
+        | plx_media::player::PlaybackState::Seeking => false,
+    }
+}
+
 pub(super) fn publish(app: &mut App, now: u32) {
+    let route_allowed = match app.pages.top_arg() {
+        Some(
+            AppArg::Home
+            | AppArg::Library
+            | AppArg::LibraryRecommended { .. }
+            | AppArg::LibraryCollections { .. }
+            | AppArg::Watchlist
+            | AppArg::Content(_),
+        ) => {
+            !app.pages.surface_up()
+                && !app.player.video_plane_bound
+                && plx_media::player::state(&app.player.session)
+                    == plx_media::player::PlaybackState::Idle
+        }
+        // Paused/error/decoder-parked playback stays covered even with a player menu open so a
+        // forgotten pause or Tracks/More popover never burns in on OLED panels.
+        Some(AppArg::Player) => player_idle_allowed(app),
+        _ => false,
+    };
     let allowed = app.window_activity.allow_present(true)
         && matches!(app.rec, super::recorder::Recplay::Off)
-        && matches!(
-            app.pages.top_arg(),
-            Some(
-                AppArg::Home
-                    | AppArg::Library
-                    | AppArg::LibraryRecommended { .. }
-                    | AppArg::LibraryCollections { .. }
-                    | AppArg::Watchlist
-                    | AppArg::Content(_)
-            )
-        )
-        && !app.pages.surface_up()
+        && route_allowed
         && !app.pages.system_keyboard_up()
         && !app.pages.has_pending_navigation()
         && !app.pages.nav.tabs.stack.transition.in_flight()
-        && !app.ptr.button_down
-        && !app.player.video_plane_bound
-        && plx_media::player::state(&app.player.session) == plx_media::player::PlaybackState::Idle;
+        && !app.ptr.button_down;
     let changed = app.idle_art.tick(now, allowed);
     let moving = match &app.idle_art {
         Idle::Showing(start, slides) => {

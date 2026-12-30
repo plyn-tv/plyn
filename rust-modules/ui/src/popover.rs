@@ -1150,7 +1150,7 @@ pub mod host {
         }
 
         pub(crate) fn snapshot_uses_art(&self, content: f32, art: crate::tex::ArtTex) -> bool {
-            if content <= 0.0 {
+            if content <= 0.0 || content >= 1.0 {
                 return art.id != 0;
             }
             let has_art = match self.captured_art.get() {
@@ -1431,23 +1431,23 @@ pub mod host {
                 if frame.cover < 1.0 {
                     // Match the page's full-bleed artwork (or heavily blurred opener while cold)
                     // with the final darkening gradient underneath the fading controls.
-                    let use_art = self.snapshot_uses_art(frame.content, art);
-                    let content = if use_art && frame.content < 1.0 {
-                        let uv = frame.bounds.cover_uv(art.w, art.h, crate::Crop::Centre);
-                        let was = plx_gfx::gfx::set_page_frozen(false);
-                        let p = crate::Painter::root();
-                        p.tex_uv(art.id, uv, frame.bounds, frame.radius, crate::theme::TINT_WHITE);
-                        draw_detail_shade_in(p, frame.bounds, frame.approach);
-                        plx_gfx::gfx::set_page_frozen(was);
-                        frame.content
-                    } else if !use_art && frame.content < 1.0 {
-                        let blur_alpha = 0.85 - (0.85 - OPENER_BLUR_DIM) * frame.approach;
-                        if let Some(blur) = self.blur_or_card() {
-                            blur.draw_cover(frame.bounds, frame.radius, blur_alpha);
+                    let content = if frame.content < 1.0 {
+                        if self.snapshot_uses_art(frame.content, art) {
+                            let uv = frame.bounds.cover_uv(art.w, art.h, crate::Crop::Centre);
+                            let was = plx_gfx::gfx::set_page_frozen(false);
+                            let p = crate::Painter::root();
+                            p.tex_uv(art.id, uv, frame.bounds, frame.radius, crate::theme::TINT_WHITE);
+                            draw_detail_shade_in(p, frame.bounds, frame.approach);
+                            plx_gfx::gfx::set_page_frozen(was);
+                        } else {
+                            let blur_alpha = 0.85 - (0.85 - OPENER_BLUR_DIM) * frame.approach;
+                            if let Some(blur) = self.blur_or_card() {
+                                blur.draw_cover(frame.bounds, frame.radius, blur_alpha);
+                            }
+                            let was = plx_gfx::gfx::set_page_frozen(false);
+                            draw_detail_shade_in(crate::Painter::root(), frame.bounds, frame.approach);
+                            plx_gfx::gfx::set_page_frozen(was);
                         }
-                        let was = plx_gfx::gfx::set_page_frozen(false);
-                        draw_detail_shade_in(crate::Painter::root(), frame.bounds, frame.approach);
-                        plx_gfx::gfx::set_page_frozen(was);
                         frame.content
                     } else { 1.0 };
                     if content > 0.0 {
@@ -2528,7 +2528,10 @@ mod tests {
 
         // Releasing or discarding resets the latch so the next warm capture uses live art.
         snap.release();
-        assert!(snap.snapshot_uses_art(0.2, sharp));
+        // First Rewind frame (`content == 1.0`) skips `transition_art` (passing `ArtTex::default()`):
+        // it must not poison `captured_art` before `content` drops below 1.0 on the next frame.
+        assert!(!snap.snapshot_uses_art(1.0, none));
+        assert!(snap.snapshot_uses_art(0.8, sharp), "Rewind must still use resident backdrop once content < 1.0");
         snap.discard_card();
         assert!(!snap.snapshot_uses_art(0.2, none));
     }

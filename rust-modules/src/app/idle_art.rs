@@ -87,7 +87,15 @@ fn fetch_page_items(page: PageCoord) -> Option<Vec<PmsMovie>> {
         mc.metadata
             .iter()
             .map(|it| parse_item(it, page.sid))
-            .filter(|m| !m.art.is_empty())
+            .filter(|m| {
+                !m.art.is_empty()
+                    && matches!(
+                        m.kind,
+                        plx_data::pms::KIND_MOVIE
+                            | plx_data::pms::KIND_SHOW
+                            | plx_data::pms::KIND_EPISODE
+                    )
+            })
             .collect(),
     )
 }

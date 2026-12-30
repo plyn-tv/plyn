@@ -370,7 +370,15 @@ impl IdleSlides {
     pub fn push_library_items(&mut self, items: Vec<PmsMovie>) {
         let mut filtered: Vec<PmsMovie> = items
             .into_iter()
-            .filter(|m| !m.art.is_empty())
+            .filter(|m| {
+                !m.art.is_empty()
+                    && matches!(
+                        m.kind,
+                        plx_data::pms::KIND_MOVIE
+                            | plx_data::pms::KIND_SHOW
+                            | plx_data::pms::KIND_EPISODE
+                    )
+            })
             .collect();
         if filtered.is_empty() {
             return;
@@ -398,12 +406,12 @@ impl IdleSlides {
     }
 
     /// A landing or keepalive can retry a miss. A stalled slide needs no motion
-    /// frames once its camera has reached the end of the path, and an unloaded
-    /// first slide sleeps once warmed until texture arrival/failure wakes it.
+    /// frames once its camera has reached the end of the path, and any unwarmed
+    /// queued slide gets one prepare/probe frame before sleeping until arrival.
     pub fn moving(&self, view: HubsView<'_>, fading: bool) -> bool {
         (!self.using_library && self.key != Some(view.view_key()))
             || self.current.as_ref().is_some_and(|s| fading || !s.parked)
-            || (self.current.is_none() && !self.queue.is_empty() && !self.warmed)
+            || (!self.queue.is_empty() && !self.warmed)
     }
 
     fn refill_fallback(&mut self) {
@@ -424,22 +432,7 @@ impl IdleSlides {
         self.queue.extend(batch);
     }
 
-    pub fn prepare(&mut self, view: HubsView<'_>, measure: &dyn Measure) {
-        if !self.using_library {
-            let key = view.view_key();
-            if self.key != Some(key) {
-                self.key = Some(key);
-                self.fallback_ring = collect_hubs_fallback(view, self.shuffle_seed);
-                if self.current.is_none() || self.queue.is_empty() {
-                    self.queue.clear();
-                    self.warmed = false;
-                    self.queue.extend(self.fallback_ring.iter().cloned());
-                }
-            }
-            if self.queue.is_empty() && !self.fallback_ring.is_empty() {
-                self.refill_fallback();
-            }
-        }
+    fn drain_failed_front(&mut self) {
         // Skip items whose artwork is missing or failed to load (bounded to current queue length).
         let mut skipped = 0;
         let limit = self.queue.len();
@@ -456,6 +449,36 @@ impl IdleSlides {
             } else {
                 break;
             }
+        }
+    }
+
+    pub fn prepare(&mut self, view: HubsView<'_>, measure: &dyn Measure) {
+        let mut refilled = false;
+        if !self.using_library {
+            let key = view.view_key();
+            if self.key != Some(key) {
+                self.key = Some(key);
+                self.fallback_ring = collect_hubs_fallback(view, self.shuffle_seed);
+                if self.current.is_none() || self.queue.is_empty() {
+                    self.queue.clear();
+                    self.warmed = false;
+                    self.queue.extend(self.fallback_ring.iter().cloned());
+                    refilled = true;
+                }
+            }
+            if !refilled && self.queue.is_empty() && !self.fallback_ring.is_empty() {
+                self.refill_fallback();
+                refilled = true;
+            }
+        }
+        self.drain_failed_front();
+        if !self.using_library
+            && !refilled
+            && self.queue.is_empty()
+            && !self.fallback_ring.is_empty()
+        {
+            self.refill_fallback();
+            self.drain_failed_front();
         }
         let Some(item) = self.queue.front() else {
             return;
@@ -510,10 +533,7 @@ impl IdleSlides {
         brand: BrandAssets,
         opacity: f32,
     ) {
-        if !self.using_library && self.queue.is_empty() && !self.fallback_ring.is_empty() {
-            self.refill_fallback();
-        } else if !self.using_library && self.key != Some(view.view_key()) && self.current.is_none()
-        {
+        if !self.using_library && self.key != Some(view.view_key()) && self.current.is_none() {
             self.prepare(view, measure);
         }
         // A draw probe also reclaims an evicted slot. A speculative warm alone

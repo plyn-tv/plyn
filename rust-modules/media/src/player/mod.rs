@@ -395,9 +395,9 @@ pub use engine::{
 /// ticks a scripted clock past the release deadline (`dev::uriprobe`'s tests).
 #[cfg(any(test, feature = "test-support"))]
 pub use route_start::exit_native_with;
-pub use route_start::{begin_resume, exit_native, land_resume, pump_uri_restore, retire_if_server_stopped, stop_bufferfeed,
-    stop_for_replacement, suspend_bufferfeed, BufferfeedStartOutcome, NativeExit, ResumeOutcome, ResumeStart,
-    start_playback, start_playback_tracked, suspend_playback_if_attempt};
+pub use route_start::{begin_resume, exit_native, land_resume, pump_uri_restore, retire_feed_for_reconfigure,
+    retire_if_server_stopped, stop_bufferfeed, stop_for_replacement, suspend_bufferfeed, BufferfeedStartOutcome,
+    NativeExit, ResumeOutcome, ResumeStart, start_playback, start_playback_tracked, suspend_playback_if_attempt};
 pub use route_start::suspend_bufferfeed as suspend_playback;
 pub use route_start::stop_bufferfeed as stop_playback;
 pub use route_start::{foreground_follows_load, poll_release_frame, reap_abandoned_load,
@@ -2310,6 +2310,11 @@ pub fn intended_pos_known_ns(ps: &crate::route::PlaybackSession) -> Option<i64> 
             || facts.status == Some(PlaybackState::Playing) {
             if let Some(position) = facts.position_ns { return Some(position); }
         }
+    } else if let Some(target_ns) = ps.readout().unconfirmed_seek_target() {
+        // An unconfirmed Feed seek target (including one interrupted by a terminal Error, where
+        // `state()` outranks `Seeking` and `loading()` is false) still names where the viewer
+        // scrubbed to so `release_failed_engine` and retry preserve their latest target.
+        return Some(target_ns);
     }
     let t = seek_display_ns(ps);
     if loading(ps) && t.is_some() {

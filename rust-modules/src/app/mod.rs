@@ -60,6 +60,7 @@ mod server_security_notice;
 mod hint_taught;
 mod recorder;
 mod window_activity;
+mod idle_art;
 mod exit;
 // `pub`, not `pub(crate)`, because `host` re-exports them: a `pub use` cannot re-export a binding the crate
 // only sees, and `app` itself is private, so this reaches no further than `host`.
@@ -300,8 +301,10 @@ pub(crate) struct Adapters {
 /// Nothing here becomes `pub` — only as wide as the crate.
 pub(crate) struct App {
     home_one_poster: bool,
-    motion_one_poster: bool,
+    motion_defer_uploads: bool,
     last_input: u32,
+    idle_art: idle_art::Idle,
+    idle_assets: idle_art::Assets,
     loop_t: u32,
     iters_ct: i32,
     loop_shown: i32,

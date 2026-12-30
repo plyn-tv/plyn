@@ -1,17 +1,34 @@
-//! Non-interactive idle presentation of the current profile's Home carousel.
+//! Non-interactive idle presentation cycling across the profile's libraries (with an immediate
+//! Home fallback seed before the first library page arrives).
 use super::{
     hero_line, hero_logo_source, hero_title, HeroLine, HubsView, Measure, Painter, PmsMovie, Rect,
 };
+use plx_ui::art_fit::RegionLuma;
 use plx_ui::consts::{SCR_H, SCR_W};
 use plx_ui::hero_logo::{HeroLogo, LogoRung};
 use plx_ui::xfade::smooth;
 use plx_ui::{tex, theme, widgets, Zoom};
+use std::collections::{HashSet, VecDeque};
 
 const PERIOD: u32 = 9_000;
 const CROSS: u32 = 1_500;
 const DVD_W: f32 = 280.0;
 const DVD_SPEED_PX_S: f64 = 155.0;
 const DVD_GAIN: f32 = 0.86;
+/// Queue low-water mark below which the app runner fetches the next shuffled library page.
+const LIBRARY_REFILL_LOW: usize = 8;
+/// Exact `1664:768` aspect ratio of the PŁYŃ wordmark assets (`169 x 78` px on 1080p).
+const BRAND_RECT: Rect = Rect::new(106.0, 74.0, 169.0, 78.0);
+/// Thresholds for switching from the light-on-dark wordmark (`white-peach-shadow`) to the
+/// dark-on-light wordmark (`graphite-peach`) based on Rec.709 linear luminance of the top-left zone.
+const LIGHT_BG_MEAN_MIN: f32 = 0.42;
+const LIGHT_BG_P25_MIN: f32 = 0.25;
+/// Above this 90th-percentile luminance on a dark/mixed slide, add a gentle adaptive top-left scrim
+/// so white letters stay crisp over bright highlights cutting into the corner.
+const SPLIT_SCRIM_P90_START: f32 = 0.35;
+const SPLIT_SCRIM_P90_SPAN: f32 = 0.50;
+const SPLIT_SCRIM_CEIL: f32 = 0.36;
+const UNKNOWN_LUMA_SCRIM: f32 = 0.25;
 
 // High-saturation DVD palette; consecutive entries jump across the hue wheel on every wall hit.
 const DVD_PALETTE: [[f32; 3]; 8] = [
@@ -24,6 +41,64 @@ const DVD_PALETTE: [[f32; 3]; 8] = [
     [0.64, 0.32, 1.00], // violet
     [0.96, 0.90, 0.16], // yellow
 ];
+
+/// Paired GL texture IDs for the adaptive PŁYŃ brand wordmark (`white-peach-shadow` on dark/mixed
+/// scenes, `graphite-peach` on bright daylight scenes).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BrandAssets {
+    pub on_dark: u32,
+    pub on_light: u32,
+}
+
+impl BrandAssets {
+    fn pick(self, light_bg: bool) -> u32 {
+        let (primary, fallback) = if light_bg {
+            (self.on_light, self.on_dark)
+        } else {
+            (self.on_dark, self.on_light)
+        };
+        if primary != 0 {
+            primary
+        } else {
+            fallback
+        }
+    }
+}
+
+/// Per-slide brand wordmark choice and adaptive top-left scrim alpha, latched once from the
+/// artwork's decoded top-left luminance distribution.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BrandTreatment {
+    pub light_bg: bool,
+    pub top_scrim: f32,
+}
+
+/// Choose the cleanest brand wordmark treatment for an artwork's top-left luminance distribution:
+/// - Predominantly light corner (`mean >= 0.42 && p25 >= 0.25`): `graphite-peach`, zero dark scrim.
+/// - Dark/mid/mixed corner: `white-peach-shadow`, with zero scrim on dark/mid scenes and a subtle
+///   adaptive scrim (up to `0.36`) only when a bright highlight (`p90 > 0.35`) cuts behind the mark.
+pub fn brand_treatment(luma: Option<RegionLuma>) -> BrandTreatment {
+    let Some(l) = luma else {
+        return BrandTreatment {
+            light_bg: false,
+            top_scrim: UNKNOWN_LUMA_SCRIM,
+        };
+    };
+    let mean = l.mean_f32();
+    let p25 = l.p25_f32();
+    if mean >= LIGHT_BG_MEAN_MIN && p25 >= LIGHT_BG_P25_MIN {
+        BrandTreatment {
+            light_bg: true,
+            top_scrim: 0.0,
+        }
+    } else {
+        let split = ((l.p90_f32() - SPLIT_SCRIM_P90_START) / SPLIT_SCRIM_P90_SPAN).clamp(0.0, 1.0);
+        BrandTreatment {
+            light_bg: false,
+            top_scrim: split * SPLIT_SCRIM_CEIL,
+        }
+    }
+}
 
 fn axis_bounce(start: f64, dir_pos: bool, dist: f64, span: f64) -> (f64, u64) {
     if span <= 0.0 {
@@ -109,15 +184,20 @@ fn camera(seed: u64, progress: f32) -> Rect {
     )
 }
 
-fn art(p: Painter, item: &PmsMovie, slot: u32, age: u32) -> bool {
-    let (id, w, h) = tex::resolve_wh_on(item.sid.raw(), &item.art, 1280, 720, false);
-    if id == 0 {
-        return false;
+fn art(p: Painter, item: &PmsMovie, slot: u32, age: u32) -> Option<Option<RegionLuma>> {
+    let resolved = tex::resolve_art_on(item.sid.raw(), &item.art, 1280, 720, false, None);
+    if resolved.id == 0 {
+        return None;
     }
     let seed = plx_ui::cards::elem_key(&(item.sid.raw(), &item.rk, slot));
     let bounds = camera(seed, age as f32 / (PERIOD + CROSS) as f32);
-    p.tex(id, bounds.cover(w, h), 0.0, theme::TINT_WHITE);
-    true
+    p.tex(
+        resolved.id,
+        bounds.cover(resolved.w, resolved.h),
+        0.0,
+        theme::TINT_WHITE,
+    );
+    Some(resolved.top_left_luma)
 }
 
 fn caption(p: Painter, item: &PmsMovie, age: u32, measure: &dyn Measure) {
@@ -152,11 +232,12 @@ fn caption(p: Painter, item: &PmsMovie, age: u32, measure: &dyn Measure) {
     }) = hero_line(item)
     {
         let first = if genres.is_empty() { identity } else { genres };
-        let row = Rect::new(band.x, 896.0, 920.0, 48.0);
+        let row = Rect::new(band.x, 892.0, 1120.0, 52.0);
         let facts = p.alpha(leave * smooth((age as f32 - 1080.0) / 940.0));
-        widgets::hero_metadata(
+        widgets::hero_metadata_sized(
             facts,
             row,
+            theme::size::HEADLINE,
             &[&first, &date, &length],
             None,
             None,
@@ -166,61 +247,205 @@ fn caption(p: Painter, item: &PmsMovie, age: u32, measure: &dyn Measure) {
     }
 }
 
-#[derive(Clone, Copy)]
-struct Slide {
-    index: usize,
+fn slide_dedup_key(item: &PmsMovie) -> (u16, &str) {
+    let key = if item.kind == 3 && !item.show_rk.is_empty() {
+        item.show_rk.as_str()
+    } else {
+        item.rk.as_str()
+    };
+    (item.sid.raw(), key)
+}
+
+fn shuffle_deterministic<T>(items: &mut [T], seed: u64) {
+    let mut state = seed ^ 0x9E37_79B9_7F4A_7C15;
+    if state == 0 {
+        state = 0xD1B5_4A32_D192_ED03;
+    }
+    for i in (1..items.len()).rev() {
+        // SplitMix64 step — deterministic, fast, zero external crates.
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        let j = (z as usize) % (i + 1);
+        items.swap(i, j);
+    }
+}
+
+fn collect_hubs_fallback(view: HubsView<'_>, seed: u64) -> Vec<PmsMovie> {
+    let mut seen: HashSet<(u16, String)> = HashSet::new();
+    let mut items: Vec<PmsMovie> = Vec::new();
+    let mut push_unique = |m: &PmsMovie| {
+        if m.art.is_empty() {
+            return;
+        }
+        let (sid, key) = slide_dedup_key(m);
+        if key.is_empty() || !seen.insert((sid, key.to_owned())) {
+            return;
+        }
+        items.push(m.clone());
+    };
+    for i in 0..view.hero_count() {
+        if let Some(h) = view.hero(i) {
+            push_unique(h.item);
+        }
+    }
+    for h_idx in 0..view.hub_count() {
+        if let Some(hub) = view.hub(h_idx) {
+            for item in hub.items {
+                push_unique(item);
+            }
+        }
+    }
+    shuffle_deterministic(&mut items, seed);
+    items
+}
+
+struct ActiveSlide {
+    item: PmsMovie,
     since: u32,
     slot: u32,
     parked: bool,
+    brand: BrandTreatment,
+    luma_latched: bool,
 }
 
-/// Indices are only meaningful within a single catalog publication. Texture IDs
-/// never survive the draw that resolved them.
+/// Owned queue of idle slides. Starts immediately from a shuffled union of Home heroes and shelves,
+/// then switches to full-library pages pushed by the application runner so the entire library
+/// rotates without short repeats. Texture IDs never survive the draw that resolved them.
 #[derive(Default)]
 pub struct IdleSlides {
     key: Option<super::HubsViewKey>,
-    current: Option<Slide>,
-    previous: Option<Slide>,
-    next: usize,
-    warmed: Option<usize>,
+    shuffle_seed: u64,
+    lap: u64,
+    using_library: bool,
+    fallback_ring: Vec<PmsMovie>,
+    queue: VecDeque<PmsMovie>,
+    current: Option<ActiveSlide>,
+    previous: Option<ActiveSlide>,
+    warmed: bool,
 }
 
 impl IdleSlides {
+    pub fn with_seed(seed: u64) -> Self {
+        Self {
+            shuffle_seed: seed,
+            ..Self::default()
+        }
+    }
+
+    /// True while the queue has not yet switched to library pages or is running low on queued
+    /// library slides, telling the app runner to fetch the next shuffled library page.
+    pub fn needs_library_batch(&self) -> bool {
+        !self.using_library || self.queue.len() < LIBRARY_REFILL_LOW
+    }
+
+    /// Append a batch of shuffled full-library items fetched by the application runner. On the
+    /// first non-empty batch, replaces any unshown Home-seed fallback items while leaving the
+    /// currently visible and outgoing slides untouched.
+    pub fn push_library_items(&mut self, items: Vec<PmsMovie>) {
+        let mut filtered: Vec<PmsMovie> = items
+            .into_iter()
+            .filter(|m| !m.art.is_empty())
+            .collect();
+        if filtered.is_empty() {
+            return;
+        }
+        if !self.using_library {
+            self.queue.clear();
+            self.warmed = false;
+            self.using_library = true;
+        }
+        // Avoid showing the same title back-to-back at a batch or lap boundary.
+        if filtered.len() > 1 {
+            let seam = self
+                .queue
+                .back()
+                .or_else(|| self.current.as_ref().map(|cur| &cur.item));
+            if let Some(prev) = seam {
+                if slide_dedup_key(&filtered[0]) == slide_dedup_key(prev) {
+                    filtered.rotate_left(1);
+                }
+            }
+        }
+        self.queue.extend(filtered);
+    }
+
     /// A landing or keepalive can retry a miss. A stalled slide needs no motion
     /// frames once its camera has reached the end of the path.
     pub fn moving(&self, view: HubsView<'_>, fading: bool) -> bool {
-        self.key != Some(view.view_key()) || self.current.is_some_and(|s| fading || !s.parked)
+        (!self.using_library && self.key != Some(view.view_key()))
+            || self.current.as_ref().is_some_and(|s| fading || !s.parked)
+            || (self.current.is_none() && !self.queue.is_empty())
+    }
+
+    fn refill_fallback(&mut self) {
+        if self.fallback_ring.is_empty() {
+            return;
+        }
+        self.lap = self.lap.wrapping_add(1);
+        let mut batch = self.fallback_ring.clone();
+        shuffle_deterministic(&mut batch, self.shuffle_seed ^ self.lap.wrapping_mul(0x517C_C1B7_2722_0A95));
+        if batch.len() > 1 {
+            if let Some(cur) = &self.current {
+                let cur_key = slide_dedup_key(&cur.item);
+                if slide_dedup_key(&batch[0]) == cur_key {
+                    batch.rotate_left(1);
+                }
+            }
+        }
+        self.queue.extend(batch);
     }
 
     pub fn prepare(&mut self, view: HubsView<'_>, measure: &dyn Measure) {
-        let key = view.view_key();
-        if self.key != Some(key) {
-            *self = Self {
-                key: Some(key),
-                ..Self::default()
-            };
+        if !self.using_library {
+            let key = view.view_key();
+            if self.key != Some(key) {
+                self.key = Some(key);
+                self.fallback_ring = collect_hubs_fallback(view, self.shuffle_seed);
+                if self.current.is_none() || self.queue.is_empty() {
+                    self.queue.clear();
+                    self.warmed = false;
+                    self.queue.extend(self.fallback_ring.iter().cloned());
+                }
+            }
+            if self.queue.is_empty() && !self.fallback_ring.is_empty() {
+                self.refill_fallback();
+            }
         }
-        let Some(hero) = view.hero(self.next) else {
+        // Skip items whose artwork is missing or failed to load (bounded to current queue length).
+        let mut skipped = 0;
+        let limit = self.queue.len();
+        while skipped < limit {
+            let Some(front) = self.queue.front() else {
+                break;
+            };
+            if front.art.is_empty()
+                || tex::failed_on(front.sid.raw(), &front.art, 1280, 720, false)
+            {
+                self.queue.pop_front();
+                self.warmed = false;
+                skipped += 1;
+            } else {
+                break;
+            }
+        }
+        let Some(item) = self.queue.front() else {
             return;
         };
-        let item = hero.item;
-        if item.art.is_empty() || tex::failed_on(item.sid.raw(), &item.art, 1280, 720, false) {
-            self.warmed = None;
-            self.next = (self.next + 1) % view.hero_count();
-            return;
-        }
-        if self.warmed != Some(self.next) {
+        if !self.warmed {
             tex::logo_warm(item.sid.raw(), hero_logo_source(item));
             plx_ui::rec::speculative(|| {
                 plx_ui::record_walk(|| {
                     caption(Painter::recording(), item, PERIOD / 2, measure);
                 })
             });
-            self.warmed = Some(self.next);
+            self.warmed = true;
         }
     }
 
-    fn advance(&mut self, ms: u32, count: usize, ready: bool) {
+    fn advance(&mut self, ms: u32, ready_luma: Option<Option<RegionLuma>>) {
         if let Some(current) = &mut self.current {
             let age = ms.saturating_sub(current.since);
             if age >= CROSS {
@@ -231,20 +456,24 @@ impl IdleSlides {
             }
             // Always request the first frame across the deadline, even when
             // two consecutive samples straddle it. Then wait for a landing.
-            current.parked = !ready;
+            current.parked = ready_luma.is_none();
         }
-        if !ready {
+        let Some(luma) = ready_luma else {
             return;
-        }
-        let slot = self.current.map_or(0, |s| s.slot + 1);
-        self.previous = self.current.replace(Slide {
-            index: self.next,
+        };
+        let Some(item) = self.queue.pop_front() else {
+            return;
+        };
+        let slot = self.current.as_ref().map_or(0, |s| s.slot + 1);
+        self.previous = self.current.replace(ActiveSlide {
+            item,
             since: ms,
             slot,
             parked: false,
+            brand: brand_treatment(luma),
+            luma_latched: luma.is_some(),
         });
-        self.next = (self.next + 1) % count;
-        self.warmed = None;
+        self.warmed = false;
     }
 
     pub fn draw(
@@ -252,62 +481,77 @@ impl IdleSlides {
         view: HubsView<'_>,
         measure: &dyn Measure,
         ms: u32,
-        brand: u32,
+        brand: BrandAssets,
         opacity: f32,
     ) {
-        let at = |i| view.hero(i).map(|h| h.item);
+        if !self.using_library && self.queue.is_empty() && !self.fallback_ring.is_empty() {
+            self.refill_fallback();
+        } else if !self.using_library && self.key != Some(view.view_key()) && self.current.is_none()
+        {
+            self.prepare(view, measure);
+        }
         // A draw probe also reclaims an evicted slot. A speculative warm alone
         // leaves that slot dormant until the picture is actually requested.
-        let ready = self.warmed == Some(self.next)
-            && at(self.next).is_some_and(|item| {
-                tex::resolve_on(item.sid.raw(), &item.art, 1280, 720, false) != 0
-            });
-        self.advance(ms, view.hero_count(), ready);
-        let Some(slide) = self.current else { return };
+        let ready_luma = if self.warmed {
+            self.queue.front().and_then(|item| {
+                let resolved =
+                    tex::resolve_art_on(item.sid.raw(), &item.art, 1280, 720, false, None);
+                (resolved.id != 0).then_some(resolved.top_left_luma)
+            })
+        } else {
+            None
+        };
+        self.advance(ms, ready_luma);
+        let Some(slide) = &mut self.current else {
+            return;
+        };
         let age = ms.saturating_sub(slide.since).min(PERIOD);
         let p = Painter::root();
         let mix = smooth(age as f32 / CROSS as f32);
-        let previous = self
+        let outgoing_brand = self.previous.as_ref().map(|s| s.brand);
+        let outgoing = self
             .previous
-            .and_then(|s| at(s.index).map(|item| (item, s.slot)));
-        let outgoing = previous.is_some_and(|(item, slot)| art(p, item, slot, PERIOD + age));
-        let current = at(slide.index);
-        let incoming = current.is_some_and(|item| {
-            art(
-                p.alpha(if outgoing { mix } else { 1.0 }),
-                item,
-                slide.slot,
-                age,
-            )
-        });
+            .as_ref()
+            .is_some_and(|s| art(p, &s.item, s.slot, PERIOD + age).is_some());
+        let incoming_res = art(
+            p.alpha(if outgoing { mix } else { 1.0 }),
+            &slide.item,
+            slide.slot,
+            age,
+        );
+        let incoming = incoming_res.is_some();
+        if let Some(Some(luma)) = incoming_res {
+            if !slide.luma_latched {
+                slide.brand = brand_treatment(Some(luma));
+                slide.luma_latched = true;
+            }
+        }
         if !outgoing && !incoming {
             return;
         }
+        let curr_brand = slide.brand;
         let black = theme::scrim_black;
-        p.grad4(
-            Rect::new(0.0, 0.0, 1050.0, 400.0),
-            [black(0.66), black(0.0), black(0.0), black(0.0)],
-        );
+        let top_scrim = match outgoing_brand.filter(|_| outgoing && age < CROSS) {
+            Some(prev) => prev.top_scrim + (curr_brand.top_scrim - prev.top_scrim) * mix,
+            None => curr_brand.top_scrim,
+        };
+        if top_scrim > 0.005 {
+            p.grad4(
+                Rect::new(0.0, 0.0, 1050.0, 400.0),
+                [black(top_scrim), black(0.0), black(0.0), black(0.0)],
+            );
+        }
         p.grad4(
             Rect::new(0.0, 310.0, 1500.0, SCR_H - 310.0),
             [black(0.0), black(0.0), black(0.0), black(0.96)],
         );
-        if brand != 0 {
-            p.tex(
-                brand,
-                Rect::new(106.0, 74.0, 168.0, 78.0),
-                0.0,
-                theme::TINT_WHITE,
-            );
-        }
+        draw_adaptive_brand(p, brand, outgoing_brand.filter(|_| outgoing && age < CROSS), curr_brand, mix);
         if outgoing && age < CROSS / 2 {
-            if let Some((item, _)) = previous {
-                caption(p, item, PERIOD + age, measure);
+            if let Some(prev) = &self.previous {
+                caption(p, &prev.item, PERIOD + age, measure);
             }
         } else if incoming {
-            if let Some(item) = current {
-                caption(p, item, age, measure);
-            }
+            caption(p, &slide.item, age, measure);
         }
         if opacity < 1.0 {
             p.rrect(Rect::FULL, 0.0, 0.0, black(1.0 - opacity));
@@ -315,25 +559,67 @@ impl IdleSlides {
     }
 }
 
+fn draw_adaptive_brand(
+    p: Painter,
+    brand: BrandAssets,
+    outgoing: Option<BrandTreatment>,
+    current: BrandTreatment,
+    mix: f32,
+) {
+    if let Some(prev) = outgoing {
+        if prev.light_bg != current.light_bg {
+            let prev_tex = brand.pick(prev.light_bg);
+            let curr_tex = brand.pick(current.light_bg);
+            if prev_tex != 0 && mix < 1.0 {
+                p.alpha(1.0 - mix)
+                    .tex(prev_tex, BRAND_RECT, 0.0, theme::TINT_WHITE);
+            }
+            if curr_tex != 0 && mix > 0.0 {
+                p.alpha(mix)
+                    .tex(curr_tex, BRAND_RECT, 0.0, theme::TINT_WHITE);
+            }
+            return;
+        }
+    }
+    let tex = brand.pick(current.light_bg);
+    if tex != 0 {
+        p.tex(tex, BRAND_RECT, 0.0, theme::TINT_WHITE);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample_movie(rk: &str, art: &str) -> PmsMovie {
+        PmsMovie {
+            rk: rk.into(),
+            title: format!("Title {rk}"),
+            art: art.into(),
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn idle_art_late_slide_holds_then_gets_a_full_dissolve() {
         let mut slides = IdleSlides::default();
-        slides.advance(0, 2, true);
-        slides.advance(PERIOD - 1, 2, true);
-        assert!(!slides.current.unwrap().parked);
-        slides.advance(PERIOD + CROSS + 500, 2, false);
-        assert!(slides.current.unwrap().parked);
-        assert_eq!(slides.current.unwrap().index, 0);
+        slides.push_library_items(vec![
+            sample_movie("1", "/art/1"),
+            sample_movie("2", "/art/2"),
+        ]);
+        slides.advance(0, Some(None));
+        slides.advance(PERIOD - 1, Some(None));
+        assert!(!slides.current.as_ref().unwrap().parked);
+        slides.advance(PERIOD + CROSS + 500, None);
+        assert!(slides.current.as_ref().unwrap().parked);
+        assert_eq!(slides.current.as_ref().unwrap().item.rk, "1");
         let ready = PERIOD + CROSS + 900;
-        slides.advance(ready, 2, true);
-        assert_eq!(slides.current.unwrap().since, ready);
-        assert_eq!(slides.current.unwrap().index, 1);
-        slides.advance(ready + CROSS - 1, 2, false);
-        assert_eq!(slides.previous.unwrap().index, 0);
-        slides.advance(ready + CROSS, 2, false);
+        slides.advance(ready, Some(None));
+        assert_eq!(slides.current.as_ref().unwrap().since, ready);
+        assert_eq!(slides.current.as_ref().unwrap().item.rk, "2");
+        slides.advance(ready + CROSS - 1, None);
+        assert_eq!(slides.previous.as_ref().unwrap().item.rk, "1");
+        slides.advance(ready + CROSS, None);
         assert!(slides.previous.is_none());
     }
 
@@ -345,6 +631,66 @@ mod tests {
         slides.prepare(view, &plx_ui::fixture::FixtureMeasure);
         assert!(!slides.moving(view, false));
         assert!(slides.moving(view.with_shelf("test", "Test", &[], 1), false));
+    }
+
+    #[test]
+    fn idle_art_switches_from_home_fallback_to_full_library_without_dropping_current() {
+        let mut slides = IdleSlides::with_seed(42);
+        slides.queue.push_back(sample_movie("h1", "/art/h1"));
+        slides.queue.push_back(sample_movie("h2", "/art/h2"));
+        slides.advance(0, Some(None));
+        assert_eq!(slides.current.as_ref().unwrap().item.rk, "h1");
+        assert!(slides.needs_library_batch());
+
+        slides.push_library_items(
+            (1..=12)
+                .map(|i| sample_movie(&format!("lib{i}"), &format!("/art/lib{i}")))
+                .collect(),
+        );
+        assert!(!slides.needs_library_batch());
+        assert_eq!(slides.current.as_ref().unwrap().item.rk, "h1");
+        assert_eq!(slides.queue.front().unwrap().rk, "lib1");
+        assert_eq!(slides.queue.len(), 12);
+    }
+
+    #[test]
+    fn brand_treatment_adapts_to_dark_light_mid_and_split_scenes() {
+        let dark = brand_treatment(Some(RegionLuma { mean: 5, p25: 2, p90: 12 }));
+        assert!(!dark.light_bg && dark.top_scrim == 0.0, "dark scene: {dark:?}");
+
+        let mid = brand_treatment(Some(RegionLuma { mean: 54, p25: 50, p90: 60 }));
+        assert!(!mid.light_bg && mid.top_scrim == 0.0, "mid-gray scene: {mid:?}");
+
+        let light = brand_treatment(Some(RegionLuma { mean: 215, p25: 200, p90: 230 }));
+        assert!(light.light_bg && light.top_scrim == 0.0, "bright snow/sky: {light:?}");
+
+        let split = brand_treatment(Some(RegionLuma { mean: 96, p25: 4, p90: 215 }));
+        assert!(
+            !split.light_bg && split.top_scrim > 0.20 && split.top_scrim <= SPLIT_SCRIM_CEIL,
+            "high-contrast split keeps white wordmark + gentle scrim: {split:?}"
+        );
+    }
+
+    #[test]
+    fn idle_art_caption_uses_headline_rung_for_genres() {
+        let item = PmsMovie {
+            rk: "10".into(),
+            title: "Interstellar".into(),
+            art: "/art/10".into(),
+            year: 2014,
+            dur_ns: 169 * 60 * 1_000_000_000,
+            genre: Some("Sci-Fi".into()),
+            secondary_genre: Some("Drama".into()),
+            ..Default::default()
+        };
+        let runs = plx_ui::draw_census::capture_runs(|| {
+            caption(Painter::recording(), &item, PERIOD / 2, &plx_ui::fixture::FixtureMeasure);
+        });
+        assert!(
+            runs.iter().any(|r| r.text.contains("Sci-Fi") && r.size == theme::size::HEADLINE),
+            "expected genre line at HEADLINE ({}), got {runs:?}",
+            theme::size::HEADLINE
+        );
     }
 
     #[test]

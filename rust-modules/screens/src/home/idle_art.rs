@@ -681,12 +681,8 @@ mod tests {
         let mut collection = sample_movie("c1", "/art/c1");
         collection.kind = plx_data::pms::KIND_COLLECTION;
         let snapshot = plx_data::pms::HubsSnapshot::empty_for_test();
-        let view = snapshot.view().with_shelf(
-            "recent",
-            "Recent",
-            &[movie.into(), season.into(), collection.into()],
-            1,
-        );
+        let items = [movie.into(), season.into(), collection.into()];
+        let view = snapshot.view().with_shelf("recent", "Recent", &items, 1);
         let fallback = collect_hubs_fallback(view, 7);
         assert_eq!(fallback.len(), 1);
         assert_eq!(fallback[0].rk, "m1");

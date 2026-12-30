@@ -301,6 +301,7 @@ pub(crate) struct Adapters {
 /// Nothing here becomes `pub` — only as wide as the crate.
 pub(crate) struct App {
     home_one_poster: bool,
+    motion_defer_uploads: bool,
     last_input: u32,
     idle_art: idle_art::Idle,
     brand_tex: Option<u32>,

@@ -623,6 +623,12 @@ struct StoreSessionCapture {
     household: Vec<i64>,
     controlled: bool,
     tape_active: bool,
+    /// The plex.tv identity the Search catalog lane asks as (`SearchInput::account`): what
+    /// [`Bridge::watchlist_input`] would build, read in the same fenced capture as the profile it
+    /// belongs to and kept until the session or the profile publication moves, so a Search pump
+    /// running every frame reads no credential. `None` in a controlled run (a recording or a replay
+    /// asks plex.tv nothing) and with no plex.tv credential seated.
+    account: Option<plx_data::watchlist::WatchlistAuth>,
 }
 
 impl StoreSessionCapture {
@@ -637,6 +643,8 @@ impl StoreSessionCapture {
         let visible_generation = session::visible_generation();
         let tenure = session::tenure();
         let profile = session::current_snapshot();
+        let credential = profile.user.as_ref().and_then(session::plex_tv_credential);
+        let client_id = session::peek().client_id.clone();
         if revision() != before { return false; }
         if !std::sync::Arc::ptr_eq(&self.observed, &observed) {
             self.household = observed.household_ids();
@@ -648,14 +656,18 @@ impl StoreSessionCapture {
         self.visible_generation = visible_generation;
         self.tenure = tenure;
         self.profile_generation = profile.generation;
+        self.account = plx_data::watchlist::WatchlistInput::new(profile, credential, &client_id).auth().cloned();
         self.revision = Some(before);
         true
     }
+    /// The account rides only while it belongs to the profile this capture publishes: a Bridge whose
+    /// session publisher is scoped can seat another profile than the global one it was read from.
     fn search_input<'a>(&'a self, keys: &'a plx_plex::plex::ClientKeys) -> plx_data::search::SearchInput<'a> {
         plx_data::search::SearchInput { keys, recents: plx_data::search::recents::Input {
             session: &self.observed, settled: self.session.is_some(),
             profile_generation: self.profile_generation, session_generation: self.visible_generation, tenure: self.tenure,
-            profile_key: &self.profile_key } }
+            profile_key: &self.profile_key },
+            account: self.account.as_ref().filter(|auth| !self.controlled && auth.generation == self.profile_generation) }
     }
 }
 
@@ -1349,13 +1361,24 @@ impl Bridge<'_> {
         Some((item, plx_ui::popover::Opener { rect: Some(card.rest_rect?) }))
     }
 
+    /// The catalog title (the Search page's Plex catalog row) `focus` is on, read from the page as
+    /// [`Self::search_selection`] reads a server result, and where it is drawn.
+    pub(crate) fn search_catalog_selection(&self, d: &Dispatcher<AppHost>, entry: EntryId, focus: Option<FocusKey<u32>>)
+        -> Option<(plx_data::search::catalog::CatalogHit, plx_ui::popover::Opener)> {
+        let e = d.nav.entry(entry).filter(|e| e.arg == AppArg::Search)?;
+        let screen = &e.inst.as_ref()?.screen;
+        let parts = CxParts { tick: Tick::default(), press: Default::default(),
+            focus: plx_machine::machine::FocusRead { current: focus, ..Default::default() }, owner: InputOwner::Entry(entry),
+            ..d.parts(Tick::default()) };
+        let cx = parts.cx::<AppHost>(self.views(), &self.retained.measure);
+        let card = screen.focused_card(&cx, focus, Some(At::Drawn))?;
+        let hit = card.item.downcast_ref::<plx_data::search::catalog::CatalogHit>()?.clone();
+        Some((hit, plx_ui::popover::Opener { rect: Some(card.rest_rect?) }))
+    }
+
     pub(crate) fn search_tab_available(&self, tab: HomeTab) -> bool {
-        match tab {
-            HomeTab::Movies => self.retained.directory.view().preferred(plx_data::browse::SecKind::Movie).is_some(),
-            HomeTab::Shows => self.retained.directory.view().preferred(plx_data::browse::SecKind::Show).is_some(),
-            HomeTab::LiveTv => self.livetv_available(),
-            _ => true,
-        }
+        if tab == HomeTab::LiveTv { return self.livetv_available(); }
+        tab.section().is_none_or(|kind| self.retained.directory.view().preferred(kind).is_some())
     }
 
     pub(crate) fn library_selection(&self, d: &Dispatcher<AppHost>, entry: EntryId, focus: Option<FocusKey<u32>>)
@@ -2412,6 +2435,7 @@ impl Bridge<'_> {
             capture.profile_generation = profile.generation;
             if capture.profile_key != key { capture.profile_key.clear(); capture.profile_key.push_str(key); }
             capture.revision = None;
+            capture.account = None;
         } else {
             if !capture.refill_store_session(session::screen_input_revision) { return false; }
             if !self.session_adapter.publishes_globally() {
@@ -6245,7 +6269,6 @@ pub(crate) fn nav_tab(
     focus_pill: Option<crate::app::chrome::Pill>,
     ret: Option<ReturnState<u32, PageMemory>>,
 ) {
-    use crate::app::chrome::Pill;
     if tab == HomeTab::LiveTv && !rig.livetv_available() { return; }
     let arg = match tab {
         HomeTab::Home => {
@@ -6253,20 +6276,12 @@ pub(crate) fn nav_tab(
             // pill can appear or disappear while the dip runs, and `HomeCmd::FocusStrip` is
             // delivered when Home MOUNTS, not now.
             if let Some(pill) = focus_pill.filter(|pill| crate::app::chrome::pill_of(rig.retained.directory.view(), rig.livetv_available(), *pill).is_some()) {
-                let want = match pill {
-                    Pill::Home => HomeTab::Home,
-                    Pill::Search => HomeTab::Search,
-                    Pill::Watchlist => HomeTab::Watchlist,
-                    Pill::LiveTv => HomeTab::LiveTv,
-                    Pill::Section(plx_data::browse::SecKind::Movie) => HomeTab::Movies,
-                    Pill::Section(plx_data::browse::SecKind::Show) => HomeTab::Shows,
-                };
-                rig.home_command(HomeCmd::FocusStrip(want));
+                rig.home_command(HomeCmd::FocusStrip(pill.tab()));
             }
             AppArg::Home
         }
-        HomeTab::Movies | HomeTab::Shows => {
-            let kind = if tab == HomeTab::Movies { plx_data::browse::SecKind::Movie } else { plx_data::browse::SecKind::Show };
+        HomeTab::Movies | HomeTab::Shows | HomeTab::Videos => {
+            let Some(kind) = tab.section() else { return };
             if let Some((child, machine, key)) = rig.remembered_library_child(kind) {
                 let already_open = rig.retained.library_page_visit.as_ref().is_some_and(|visit|
                     d.nav.top_page().is_some_and(|entry| entry.id == visit.entry)
@@ -7203,6 +7218,10 @@ mod search_owned_tests;
 mod search_fetch_pin_tests;
 
 #[cfg(test)]
+#[path = "search_catalog_bridge_tests.rs"]
+mod search_catalog_bridge_tests;
+
+#[cfg(test)]
 #[path = "detail_panel_tests.rs"]
 mod detail_panel_tests;
 
@@ -7983,3 +8002,60 @@ mod server_catalog_write_suppression_tests {
         plx_plex::plex::reset_servers_for_test();
     }
 }
+
+#[cfg(test)]
+mod type_pill_route_tests {
+    use super::*;
+    use plx_data::browse::SecKind;
+    use plx_screens::registry::HomeTab;
+
+    struct Cleanup;
+    impl Drop for Cleanup {
+        fn drop(&mut self) { plx_plex::plex::reset_servers_for_test(); }
+    }
+
+    fn seed_registered(bridge: &mut Bridge<'_>) {
+        plx_plex::plex::reset_servers_for_test();
+        let own = plx_plex::plex::register_for_test("mac-mini", "127.0.0.1", 9, "tok-a", "cid-a");
+        let shared = plx_plex::plex::register_for_test("nas-home", "127.0.0.1", 10, "tok-b", "cid-b");
+        plx_plex::plex::set_current(own);
+        bridge.seed_registered_browse_for_test([own, shared]);
+    }
+
+    #[test]
+    fn the_search_page_offers_a_type_pill_only_for_a_type_the_profile_has() {
+        let _serial = plx_base::testlock::serial();
+        let _cleanup = Cleanup;
+        let mut owner = crate::app::runtime_owners::Harness::new(|| 1_000);
+        let mut bridge = owner.bridge();
+        seed_registered(&mut bridge);
+        assert!(bridge.search_tab_available(HomeTab::Movies));
+        assert!(bridge.search_tab_available(HomeTab::Shows));
+        assert!(!bridge.search_tab_available(HomeTab::Videos), "no Other Videos library yet");
+
+        bridge.stores.browse.borrow_mut().append_section_for_test(0, 3, "Home Videos", SecKind::Video);
+        bridge.refresh_browse_directory();
+        assert!(bridge.search_tab_available(HomeTab::Movies));
+        assert!(bridge.search_tab_available(HomeTab::Shows));
+        assert!(bridge.search_tab_available(HomeTab::Videos), "Videos pill is offered once an Other Videos library is pinned");
+    }
+
+    #[test]
+    fn a_press_on_the_videos_pill_enters_an_other_videos_library() {
+        let _serial = plx_base::testlock::serial();
+        let _cleanup = Cleanup;
+        let mut owner = crate::app::runtime_owners::Harness::new(|| 1_000);
+        let mut dispatcher = Dispatcher::<AppHost>::new();
+        let mut bridge = owner.bridge();
+        seed_registered(&mut bridge);
+        bridge.stores.browse.borrow_mut().append_section_for_test(0, 3, "Home Videos", SecKind::Video);
+        bridge.refresh_browse_directory();
+        nav_tab(&mut dispatcher, &mut bridge, HomeTab::Videos, None, None);
+        assert_eq!(bridge.mounter.library_kind, Some(SecKind::Video));
+        bridge.refresh_browse_directory();
+        let dir = bridge.retained.directory.view();
+        assert_eq!(dir.current().and_then(|i| dir.sections().get(i)).map(|s| (s.kind, s.key)),
+            Some((SecKind::Video, 3)));
+    }
+}
+

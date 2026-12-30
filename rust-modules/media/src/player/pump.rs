@@ -416,12 +416,15 @@ fn drive_open_recovery(ps: &mut crate::route::PlaybackSession, first: super::rec
                     let secs = (ps.readout().raw().playpos_ns / 1_000_000_000).max(0);
                     crate::route::dispatch_unopened_auto_hls(ps, secs)
                 }
-                RecoveryEffect::LiveTranscode { flight } => {
+                RecoveryEffect::LiveTranscode { flight, lower_video } => {
                     // A channel's own playlist could not be decoded as emitted (a tune's cut begins
-                    // wherever the tuner was, so it may carry no parameter sets at all). The server is
+                    // wherever the tuner was, so it may carry no parameter sets at all), or a 4K
+                    // live H.264 stream was refused by the pipeline (`num=601`). The server is
                     // already recording that session: read it through the live universal transcoder.
-                    super::log(&format!("open recovery: converting the live channel (flight {flight}/1)"));
-                    crate::route::dispatch_live_refusal_conversion(ps)
+                    super::log(&format!(
+                        "open recovery: converting the live channel (flight {flight}, lower_video={lower_video})"
+                    ));
+                    crate::route::dispatch_live_refusal_conversion_with(ps, lower_video)
                 }
                 RecoveryEffect::DecodeInApp { audio, refusal } => {
                     if let plx_os::devcaps::Facet::Audio { codec, .. } = &audio {
@@ -3454,6 +3457,58 @@ mod flight_tests {
             crate::route::unpresented_resume_ns(&rig.ps),
             SEEK_TARGET_NS,
             "a retry resumes where the viewer scrubbed to"
+        );
+    }
+
+    /// If the viewer scrubs a second time while an in-place seek is reopening and the source fails
+    /// before that newer seek runs, `playpos_ns` still holds the first target while `pending_seek`
+    /// holds the newer one. Returning `Error` over `Seeking` makes `loading(ps)` false, so
+    /// `intended_pos_known_ns` must still honor `unconfirmed_seek_target()` before teardown clears
+    /// it — Try Again resumes at the viewer's latest scrub target, not the superseded first one.
+    #[test]
+    fn a_terminal_error_after_a_second_unapplied_seek_preserves_the_latest_target() {
+        const FIRST_SEEK_NS: i64 = 229_000_000_000;
+        const SECOND_SEEK_NS: i64 = 415_000_000_000;
+        let mut rig = Rig::direct(0);
+        FEED_SHARED.file_size.store(50_000_000_000, Relaxed);
+        rig.pa.host_sink().set_clock_position_ns(60_000_000_000);
+        rig.pa.host_sink().freeze_clock();
+        FEED_SHARED.frames.store(10, Relaxed);
+        FEED_SHARED.seen_frame.store(true, Release);
+        rig.pa.publish_feed_attempt_view(&mut rig.ps);
+        rig.frame();
+
+        crate::player::request_seek(&mut rig.ps, &mut rig.pa, FIRST_SEEK_NS);
+        for _ in 0..20 {
+            rig.frame();
+            if rig.pa.engine().is_some_and(|e| e.flushed) {
+                break;
+            }
+        }
+        assert!(rig.pa.engine().is_some_and(|e| e.flushed), "first in-place seek is armed");
+        assert_eq!(FEED_SHARED.playpos_ns.load(Relaxed), FIRST_SEEK_NS);
+
+        crate::player::request_seek(&mut rig.ps, &mut rig.pa, SECOND_SEEK_NS);
+        assert_eq!(rig.ps.readout().pending_seek(), Some(SECOND_SEEK_NS));
+        assert_eq!(FEED_SHARED.playpos_ns.load(Relaxed), FIRST_SEEK_NS);
+
+        FEED_SHARED.demux_io_failed.store(true, Release);
+        rig.pa.publish_feed_attempt_view(&mut rig.ps);
+        rig.frame();
+        assert_eq!(crate::player::state(&rig.ps), crate::player::PlaybackState::Error);
+        assert_eq!(
+            crate::player::intended_pos_known_ns(&rig.ps),
+            Some(SECOND_SEEK_NS),
+            "Error makes loading() false, yet intended_pos_known_ns keeps the unapplied seek target"
+        );
+
+        rig.frame();
+        assert!(!rig.pa.is_live(), "the failed Engine is released");
+        assert_eq!(crate::player::state(&rig.ps), crate::player::PlaybackState::Error);
+        assert_eq!(
+            crate::route::unpresented_resume_ns(&rig.ps),
+            SECOND_SEEK_NS,
+            "a retry resumes at the viewer's latest scrub target, not the superseded first one"
         );
     }
 
@@ -6570,7 +6625,7 @@ mod flight_tests {
         );
         assert_eq!(
             rig.ps.attempt_caps().receiver,
-            ReceiverAdmission { dts_core: true, hbr: false }
+            ReceiverAdmission { dts_core: true, hbr: false, hbr_dts: false }
         );
         assert!(crate::route::receiver_watch_active(&rig.ps));
         assert_eq!(spy.counts(), (1, 0), "downgrade preserves live watch");
@@ -6657,7 +6712,7 @@ mod flight_tests {
         assert_eq!(spy.counts(), (1, 0), "watch stays active during PendingDowngrade");
         assert_eq!(
             rig.ps.attempt_caps().receiver,
-            ReceiverAdmission { dts_core: true, hbr: false }
+            ReceiverAdmission { dts_core: true, hbr: false, hbr_dts: false }
         );
 
         // Once Load finishes, the very next frame downgrades cleanly to DtsCore on optical locally.
@@ -7039,7 +7094,7 @@ mod flight_tests {
         );
         assert_eq!(
             rig.ps.attempt_caps().receiver,
-            ReceiverAdmission { dts_core: true, hbr: false }
+            ReceiverAdmission { dts_core: true, hbr: false, hbr_dts: false }
         );
         assert_eq!(spy.counts(), (1, 0), "downgrade keeps sound-output watch alive");
         assert!(!crate::route::flight_outstanding(), "downgrade reloads locally, not via server");

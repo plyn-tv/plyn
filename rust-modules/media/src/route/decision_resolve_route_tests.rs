@@ -1547,7 +1547,10 @@ fn a_retry_keeps_the_subtitle_offset_a_new_item_does_not() {
             direct_play_mode: DirectPlayMode::Auto,
         resume_ns: 0,
         candidate_purpose: CandidatePurpose::ReopenCurrent,
-        selection: Some(HeldSelection { part_id: 0, audio_sid: 17, sub_sid: 23 }),
+        selection: Some(HeldSelection {
+            part_id: 0, audio_sid: 17, sub_sid: 23,
+            sub_put: plx_plex::plex::SubtitleSelection::Stream(23),
+        }),
         sub_offset_ms: crate::player::subtitle_offset_ms(),
         suppress_enhancement: false,
         sub_mode: SubMode::Track,
@@ -1613,7 +1616,10 @@ fn a_refused_retry_keeps_its_position_and_full_request_for_the_next_quality() {
             direct_play_mode: DirectPlayMode::Auto,
             resume_ns: 3_600_000_000_000,
             candidate_purpose: CandidatePurpose::ReopenCurrent,
-            selection: Some(HeldSelection { part_id: 0, audio_sid: 17, sub_sid: 23 }),
+            selection: Some(HeldSelection {
+            part_id: 0, audio_sid: 17, sub_sid: 23,
+            sub_put: plx_plex::plex::SubtitleSelection::Stream(23),
+        }),
             sub_offset_ms: 0,
             suppress_enhancement: false,
             sub_mode: SubMode::Track,
@@ -2816,8 +2822,7 @@ fn retry_after_start_failure_suppresses_enhancement() {
 /// PlayQueue POST always, then the `hasMDE=1` direct-play probe, the transcode `/decision` and
 /// the track-selection PUT only where the scenario reaches them (two for a probe that settles on
 /// a direct play, three for a fixed-rung re-encode, four where a probe is followed by a transcode
-/// decision and its PUT). The mock fails the test when it is told to expect more than the code
-/// sends, rather than idling on its deadline while holding the serial lock.
+/// decision and its PUT). The mock fails the test on a wrong count.
 #[cfg(feature = "devtriggers")]
 fn cold_audio_resolve(
     name: &'static str,
@@ -3627,9 +3632,7 @@ fn wire_shape(requests: &[String]) -> Vec<String> {
 /// plans to be one: no URI source, the same route, the same wire. Returns Standard's plan and requests
 /// for the caller to say what Standard did.
 ///
-/// `expected_requests` is the WHOLE wire Standard makes: the mock PMS stops at that many, so a smaller
-/// count compares only whichever requests raced in first (the PlayQueue POST is asked beside the
-/// selection PUT), and the same file then passes or fails at random.
+/// `expected_requests` is the WHOLE wire Standard makes: the mock PMS fails the test on a wrong count.
 #[cfg(feature = "devtriggers")]
 fn experimental_plays_as_standard(
     name: &'static str,
@@ -3700,7 +3703,9 @@ fn experimental_offers_an_original_that_standard_direct_plays() {
 #[cfg(feature = "devtriggers")]
 fn an_opted_in_auto_play_on_a_remote_link_says_why_the_original_stayed_in_standard() {
     use plx_plex::plex::session::UriEngine;
-    let (plan, _) = uri_engine_resolve("uri-decline-auto-remote", UriEngine::On, 4, MDE_DIRECTPLAY,
+    // Auto also probes the remote Part, over curl.
+    let probes = usize::from(plx_net::net::global_init() && crate::curlio::available());
+    let (plan, _) = uri_engine_resolve("uri-decline-auto-remote", UriEngine::On, 4 + probes, MDE_DIRECTPLAY,
         vec![cold_track(1, "ac3", "eng", true, "")], "ac3", |env, _| {
             env.quality = Quality::Auto;
             plx_plex::plex::client_for(env.sid).expect("registered")
@@ -3962,6 +3967,7 @@ fn uri_only_external_sidecar_qualifies_and_restores_on_landing_while_refused_pla
         assert!(ps.cur_sub_sidecar && ps.cur_sub_client_drawable, "{label}");
         assert_eq!(ps.cur_sub_ordinal, -1, "{label}");
         reset_player_control_for_test(&ps);
+        crate::player::sidecar::wait_download_for_test();
         crate::player::sidecar::reset();
     }
 
@@ -4037,6 +4043,7 @@ fn uri_only_external_sidecar_qualifies_and_restores_on_landing_while_refused_pla
         let retry = current_retry_context(&ps, 12_000_000_000);
         assert_eq!(retry.selection.map(|s| s.sub_sid), Some(11_782_920));
         clear_track_selection(&mut ps);
+        crate::player::sidecar::wait_download_for_test();
         crate::player::sidecar::reset();
 
         let (restored_plan, _) = cold_part_resolve_held(
@@ -4078,6 +4085,7 @@ fn uri_only_external_sidecar_qualifies_and_restores_on_landing_while_refused_pla
         assert!(crate::player::sidecar::selected(), "sidecar is restored after foreground resume");
         assert_eq!(cur_sub_sid(&ps), 11_782_920);
         reset_player_control_for_test(&ps);
+        crate::player::sidecar::wait_download_for_test();
         crate::player::sidecar::reset();
 
         // Control: an active burned embedded subtitle (or unrenderable external PGS) still refuses as SubtitleBurn.
@@ -4292,19 +4300,19 @@ fn experimental_offers_a_profile_8_file_whose_base_layer_the_frozen_decision_adm
 #[cfg(feature = "devtriggers")]
 fn experimental_leaves_a_dolby_vision_mkv_on_standard_where_the_tv_reads_no_dolby_vision_in_matroska() {
     use plx_plex::plex::session::UriEngine;
-    let resolve = |dv_matroska: bool| uri_engine_resolve("uri-optin-p8-mkv", UriEngine::On, 1, MDE_DIRECTPLAY,
+    let resolve = |expected_requests, dv_matroska| uri_engine_resolve("uri-optin-p8-mkv", UriEngine::On, expected_requests, MDE_DIRECTPLAY,
         vec![cold_track(1, "ac3", "eng", true, "")], "ac3", |env, item| {
             env.dv_capability = plx_os::devcaps::dv::DvCapability::Supported;
             env.dolby_vision_mode = plx_plex::plex::session::DolbyVisionMode::Auto;
             std::sync::Arc::make_mut(&mut env.caps).dv_matroska = dv_matroska;
             item.dovi = p8();
         }).0;
-    let before_10 = resolve(false);
+    let before_10 = resolve(2, false);
     assert!(COLD_PART.ends_with(".mkv") && before_10.src_dv_decision.presentation.declared().is_some(),
         "the premise: an MKV Standard plays as Dolby Vision");
     assert!(before_10.uri_original.is_none(), "kept on Standard");
     assert_eq!(before_10.uri_decline, Some(crate::route::uri_preflight::UriDecline::DolbyVisionBaseLayer));
-    assert!(resolve(true).uri_original.is_some(), "a set whose Matroska demuxer reads Dolby Vision is offered it");
+    assert!(resolve(1, true).uri_original.is_some(), "a set whose Matroska demuxer reads Dolby Vision is offered it");
 }
 
 /// A Profile 7 Feed converts plays as Dolby Vision only on Standard: the TV's own pipeline shows its
@@ -4316,7 +4324,7 @@ fn experimental_leaves_a_profile_7_feed_converts_on_standard() {
     use plx_plex::plex::session::UriEngine;
     let p7 = plx_data::metadata::Dovi { present: true, profile: 7, bl_compat: 6, el_present: true,
         ..plx_data::metadata::Dovi::NONE };
-    let (plan, _) = uri_engine_resolve("uri-optin-p7", UriEngine::On, 1, MDE_DIRECTPLAY,
+    let (plan, _) = uri_engine_resolve("uri-optin-p7", UriEngine::On, 2, MDE_DIRECTPLAY,
         vec![cold_track(1, "ac3", "eng", true, "")], "ac3", |env, item| {
             env.dv_capability = plx_os::devcaps::dv::DvCapability::Supported;
             env.dolby_vision_mode = plx_plex::plex::session::DolbyVisionMode::Auto;
@@ -4327,6 +4335,31 @@ fn experimental_leaves_a_profile_7_feed_converts_on_standard() {
         "the premise: Feed converts it and Standard declares it");
     assert!(plan.uri_original.is_none());
     assert_eq!(plan.uri_decline, Some(crate::route::uri_preflight::UriDecline::DolbyVisionBaseLayer));
+}
+
+/// On a set with a `TRUEHD` row its Matroska demuxer may be the patched one that carries Profile 7, so the
+/// file is offered, but only as Dolby Vision: the driver holds the play to what the service reports. A
+/// Profile 8 needs no such condition.
+#[test]
+#[cfg(feature = "devtriggers")]
+fn experimental_offers_a_profile_7_mkv_as_dolby_vision_only_where_the_demuxer_may_be_patched() {
+    use plx_plex::plex::session::UriEngine;
+    let p7 = plx_data::metadata::Dovi { present: true, profile: 7, bl_compat: 6, el_present: true,
+        ..plx_data::metadata::Dovi::NONE };
+    let resolve = |tag, dovi| uri_engine_resolve(tag, UriEngine::On, 1, MDE_DIRECTPLAY,
+        vec![cold_track(1, "truehd", "eng", true, "")], "truehd", |env, item| {
+            env.dv_capability = plx_os::devcaps::dv::DvCapability::Supported;
+            env.dolby_vision_mode = plx_plex::plex::session::DolbyVisionMode::Auto;
+            let caps = std::sync::Arc::make_mut(&mut env.caps);
+            caps.dv_matroska = true;
+            caps.audio_channels.insert("truehd".into(), 8);
+            item.dovi = dovi;
+        }).0;
+    let seven = resolve("uri-optin-p7-patched", p7);
+    assert_eq!(seven.uri_decline, None);
+    assert!(seven.uri_original.as_ref().expect("offered").source.dolby_vision_expected());
+    let eight = resolve("uri-optin-p8-truehd", p8());
+    assert!(!eight.uri_original.as_ref().expect("offered").source.dolby_vision_expected());
 }
 
 /// An audio codec Standard does not direct-play (DTS on a table with no DTS row): the server converts
@@ -4349,11 +4382,11 @@ fn experimental_keeps_an_audio_codec_the_set_cannot_decode_in_standard() {
 fn experimental_leaves_dts_on_standard_when_edid_disables_dts_unless_restored() {
     use plx_os::devcaps::edid::EdidDts;
     use plx_plex::plex::session::UriEngine;
-    let resolve = |tag, edid_dts, dts_restored| {
+    let resolve = |tag, expected_requests, edid_dts, dts_restored| {
         uri_engine_resolve(
             tag,
             UriEngine::On,
-            1,
+            expected_requests,
             MDE_DIRECTPLAY,
             vec![cold_track(1, "dca", "eng", true, "")],
             "dca",
@@ -4369,18 +4402,56 @@ fn experimental_leaves_dts_on_standard_when_edid_disables_dts_unless_restored() 
         .0
     };
 
-    let blocked = resolve("uri-edid-no-dts", EdidDts::Unsupported, false);
+    let blocked = resolve("uri-edid-no-dts", 2, EdidDts::Unsupported, false);
     assert!(blocked.uri_original.is_none());
     assert_eq!(blocked.uri_decline, Some(crate::route::uri_preflight::UriDecline::PipelineNoDts));
 
-    let restored = resolve("uri-edid-dts-restored", EdidDts::Unsupported, true);
+    let restored = resolve("uri-edid-dts-restored", 1, EdidDts::Unsupported, true);
     assert!(restored.uri_original.is_some(), "dts_restore_plus must keep URI DTS enabled");
 
-    let supported = resolve("uri-edid-dts-supported", EdidDts::Supported, false);
+    let supported = resolve("uri-edid-dts-supported", 1, EdidDts::Supported, false);
     assert!(supported.uri_original.is_some());
 
-    let unknown = resolve("uri-edid-dts-unknown", EdidDts::Unknown, false);
+    let unknown = resolve("uri-edid-dts-unknown", 1, EdidDts::Unknown, false);
     assert!(unknown.uri_original.is_some(), "pre-webOS 8 or probe failure fails open");
+}
+
+/// A `dts_restore_plus` patch gives the TV's own player a TrueHD decoder and lists it as a `TRUEHD` row
+/// of the device table, so Experimental hands that player a TrueHD original whole (#1832). The app's own
+/// feed gains nothing from the row: Standard keeps its route, and so does a set without the row.
+#[test]
+#[cfg(feature = "devtriggers")]
+fn experimental_offers_a_truehd_original_only_on_a_set_with_a_truehd_row() {
+    use crate::route::uri_preflight::UriDecline;
+    use plx_plex::plex::session::UriEngine;
+    let resolve = |tag, engine, expected_requests, truehd_row: Option<u32>| {
+        uri_engine_resolve(tag, engine, expected_requests, MDE_DIRECTPLAY,
+            vec![cold_track(1, "truehd", "eng", true, ""), cold_track(2, "ac3", "eng", false, "")],
+            "truehd", |env, item| {
+                item.audio[0].channels = 8;
+                let mut caps = (*env.caps).clone();
+                if let Some(channels) = truehd_row {
+                    caps.audio_channels.insert("truehd".into(), channels);
+                    caps.dts_restored = true;
+                }
+                env.caps = std::sync::Arc::new(caps);
+            }).0
+    };
+
+    let restored = resolve("uri-truehd-row", UriEngine::On, 1, Some(8));
+    assert!(restored.uri_original.is_some(), "declined: {:?}", restored.uri_decline);
+    assert_eq!(restored.source_selection.unwrap().audio_sid, 1, "the TrueHD track, not its AC-3 sibling");
+
+    for (tag, row) in [("uri-truehd-stock", None), ("uri-truehd-narrow", Some(6))] {
+        let plan = resolve(tag, UriEngine::On, 2, row);
+        assert!(plan.uri_original.is_none(), "{tag}");
+        assert_eq!(plan.uri_decline, Some(UriDecline::StandardAudio), "{tag}");
+    }
+
+    let standard = resolve("uri-truehd-standard", UriEngine::Off, 2, Some(8));
+    let stock = resolve("uri-truehd-standard-stock", UriEngine::Off, 2, None);
+    assert!(standard.uri_original.is_none());
+    assert_eq!(standard.feed_audio_ordinal, stock.feed_audio_ordinal, "the row changes nothing the app feeds itself");
 }
 
 /// Standard may decode a codec in the APP (the lossy rows, `Caps::app_lossy_in_force`), which the TV's

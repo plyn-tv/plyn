@@ -2310,6 +2310,11 @@ pub fn intended_pos_known_ns(ps: &crate::route::PlaybackSession) -> Option<i64> 
             || facts.status == Some(PlaybackState::Playing) {
             if let Some(position) = facts.position_ns { return Some(position); }
         }
+    } else if let Some(target_ns) = ps.readout().unconfirmed_seek_target() {
+        // An unconfirmed Feed seek target (including one interrupted by a terminal Error, where
+        // `state()` outranks `Seeking` and `loading()` is false) still names where the viewer
+        // scrubbed to so `release_failed_engine` and retry preserve their latest target.
+        return Some(target_ns);
     }
     let t = seek_display_ns(ps);
     if loading(ps) && t.is_some() {
@@ -2761,6 +2766,17 @@ pub fn subtitle_draw(ps: &crate::route::PlaybackSession) -> Option<(std::sync::A
         return Some((source, sidecar_clock_ns(ps, playhead)));
     }
     ass_source::selected(desired_sub_idx()).map(|source| (source, playhead))
+}
+
+/// **The longest a playing position may stay unreported**, for [`ass_source::Clock`]: one report interval
+/// plus jitter. Feed's clock moves several times a second; the LG media service reports `currentTime`
+/// once a second (webOS 11.2.0: 349 reports, median 1001 ms, longest 1202 ms, each within 22 ms of the
+/// wall clock), so a Feed bound there would hold a cue back for most of every second.
+pub fn position_report_gap_ms(ps: &crate::route::PlaybackSession) -> u32 {
+    match ps.attempt_view().backend() {
+        Some(attempt_view::Backend::Uri) => 1_250,
+        _ => 250,
+    }
 }
 
 /// **How the subtitle playhead is moving**, for the renderer's pacing of a moving cue's frames

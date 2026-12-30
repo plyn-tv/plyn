@@ -345,6 +345,9 @@ pub struct IdleSlides {
     using_library: bool,
     fallback_ring: Vec<PmsMovie>,
     queue: VecDeque<PmsMovie>,
+    /// Single-item lap-boundary batches matching the tail item are held here until a different
+    /// title separates the two laps, so a 25-item library never repeats its 1-item tail back-to-back.
+    deferred_seam: Vec<PmsMovie>,
     current: Option<ActiveSlide>,
     previous: Option<ActiveSlide>,
     warmed: bool,
@@ -356,6 +359,31 @@ impl IdleSlides {
             shuffle_seed: seed,
             ..Self::default()
         }
+    }
+
+    /// Drain any unshown library slides before `IdleSlides` is dropped (wake / Dark / lifecycle),
+    /// so `LibraryDeck` can redeliver them on the next idle entry instead of losing an entire batch.
+    pub fn take_unshown_library_items(&mut self) -> Vec<PmsMovie> {
+        if !self.using_library {
+            return Vec::new();
+        }
+        let mut out: Vec<PmsMovie> = self.queue.drain(..).collect();
+        out.extend(self.deferred_seam.drain(..));
+        self.warmed = false;
+        out
+    }
+
+    /// Clear queued and active slides when the profile, server roster, or eligible section list
+    /// changes so items from a removed server or previous profile cannot block or bleed through.
+    pub fn reset_on_scope_change(&mut self) {
+        self.key = None;
+        self.using_library = false;
+        self.fallback_ring.clear();
+        self.queue.clear();
+        self.deferred_seam.clear();
+        self.current = None;
+        self.previous = None;
+        self.warmed = false;
     }
 
     /// True while the queue has not yet switched to library pages or is running low on queued
@@ -385,24 +413,67 @@ impl IdleSlides {
         }
         if !self.using_library {
             self.queue.clear();
+            self.deferred_seam.clear();
             self.warmed = false;
             self.using_library = true;
         } else if self.queue.is_empty() {
             self.warmed = false;
         }
-        // Avoid showing the same title back-to-back at a batch or lap boundary.
-        if filtered.len() > 1 {
-            let seam = self
-                .queue
-                .back()
-                .or_else(|| self.current.as_ref().map(|cur| &cur.item));
-            if let Some(prev) = seam {
-                if slide_dedup_key(&filtered[0]) == slide_dedup_key(prev) {
-                    filtered.rotate_left(1);
+        // Avoid showing the same title back-to-back at a batch or lap boundary, including when a
+        // trailing partial page contains only a single item.
+        let seam_key = self
+            .queue
+            .back()
+            .or_else(|| self.current.as_ref().map(|cur| &cur.item))
+            .map(|prev| {
+                let (sid, k) = slide_dedup_key(prev);
+                (sid, k.to_owned())
+            });
+        if let Some((prev_sid, prev_key)) = seam_key {
+            let matches_seam = |m: &PmsMovie| {
+                let (sid, k) = slide_dedup_key(m);
+                sid == prev_sid && k == prev_key.as_str()
+            };
+            if filtered.len() == 1 && matches_seam(&filtered[0]) {
+                let held = filtered.pop().unwrap();
+                // Keep at most one held copy per title so a 1-item library stays bounded.
+                let already_held = self
+                    .deferred_seam
+                    .iter()
+                    .any(|m| slide_dedup_key(m) == slide_dedup_key(&held));
+                if !already_held {
+                    self.deferred_seam.push(held);
+                }
+                return;
+            }
+            if matches_seam(&filtered[0]) {
+                if let Some(pos) = filtered.iter().position(|m| !matches_seam(m)) {
+                    filtered.rotate_left(pos);
                 }
             }
         }
         self.queue.extend(filtered);
+        // Once a different title is queued, release any single-item seam batch behind it so the
+        // new title cleanly separates the two laps.
+        if !self.deferred_seam.is_empty() {
+            let tail_key = self.queue.back().map(|m| {
+                let (sid, k) = slide_dedup_key(m);
+                (sid, k.to_owned())
+            });
+            let mut still_deferred = Vec::new();
+            for item in self.deferred_seam.drain(..) {
+                let same_as_tail = tail_key.as_ref().is_some_and(|(tsid, tk)| {
+                    let (sid, k) = slide_dedup_key(&item);
+                    sid == *tsid && k == tk.as_str()
+                });
+                if same_as_tail {
+                    still_deferred.push(item);
+                } else {
+                    self.queue.push_back(item);
+                }
+            }
+            self.deferred_seam = still_deferred;
+        }
     }
 
     /// A landing or keepalive can retry a miss. A stalled slide needs no motion
@@ -726,6 +797,37 @@ mod tests {
         assert_eq!(slides.current.as_ref().unwrap().item.rk, "h1");
         assert_eq!(slides.queue.front().unwrap().rk, "lib1");
         assert_eq!(slides.queue.len(), 12);
+
+        // Waking drains all unshown library slides for LibraryDeck to redeliver next time.
+        let returned = slides.take_unshown_library_items();
+        assert_eq!(returned.len(), 12);
+        assert!(slides.queue.is_empty());
+
+        // Scope change clears active and queued items so removed servers cannot block playback.
+        slides.push_library_items(vec![sample_movie("stale_srv", "/art/stale")]);
+        slides.reset_on_scope_change();
+        assert!(slides.current.is_none());
+        assert!(slides.queue.is_empty());
+        assert!(!slides.using_library);
+    }
+
+    #[test]
+    fn idle_art_holds_matching_single_item_page_until_separator_arrives() {
+        let mut slides = IdleSlides::with_seed(9);
+        slides.push_library_items(vec![sample_movie("only25", "/art/25")]);
+        assert_eq!(slides.queue.len(), 1);
+        // Next lap starts with the same 1-item page: held in deferred_seam instead of repeating.
+        slides.push_library_items(vec![sample_movie("only25", "/art/25")]);
+        assert_eq!(slides.queue.len(), 1);
+        assert_eq!(slides.deferred_seam.len(), 1);
+        // Once a different page arrives, the separator sits between the two occurrences.
+        slides.push_library_items(vec![
+            sample_movie("a", "/art/a"),
+            sample_movie("b", "/art/b"),
+        ]);
+        let order: Vec<&str> = slides.queue.iter().map(|m| m.rk.as_str()).collect();
+        assert_eq!(order, vec!["only25", "a", "b", "only25"]);
+        assert!(slides.deferred_seam.is_empty());
     }
 
     #[test]

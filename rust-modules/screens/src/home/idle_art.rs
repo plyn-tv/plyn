@@ -9,6 +9,80 @@ use plx_ui::{tex, theme, widgets, Zoom};
 
 const PERIOD: u32 = 9_000;
 const CROSS: u32 = 1_500;
+const DVD_W: f32 = 280.0;
+const DVD_SPEED_PX_S: f64 = 155.0;
+const DVD_GAIN: f32 = 0.86;
+
+// High-saturation DVD palette; consecutive entries jump across the hue wheel on every wall hit.
+const DVD_PALETTE: [[f32; 3]; 8] = [
+    [0.18, 0.44, 1.00], // electric blue
+    [0.96, 0.20, 0.72], // magenta
+    [0.10, 0.88, 0.96], // cyan
+    [1.00, 0.68, 0.10], // amber
+    [0.24, 0.92, 0.36], // lime
+    [1.00, 0.28, 0.26], // coral
+    [0.64, 0.32, 1.00], // violet
+    [0.96, 0.90, 0.16], // yellow
+];
+
+fn axis_bounce(start: f64, dir_pos: bool, dist: f64, span: f64) -> (f64, u64) {
+    if span <= 0.0 {
+        return (0.0, 0);
+    }
+    let travel = if dir_pos {
+        start + dist
+    } else {
+        (span - start) + dist
+    };
+    let hits = (travel / span).floor() as u64;
+    let rem = travel - (hits as f64) * span;
+    let moving_pos = if dir_pos {
+        hits % 2 == 0
+    } else {
+        hits % 2 == 1
+    };
+    let pos = if moving_pos { rem } else { span - rem };
+    (pos.clamp(0.0, span), hits)
+}
+
+fn dvd_frame(tex_w: i32, tex_h: i32, ms: u32, seed: u32) -> (Rect, [f32; 4]) {
+    let w = DVD_W;
+    let h = if tex_w > 0 && tex_h > 0 {
+        w * (tex_h as f32 / tex_w as f32)
+    } else {
+        w * (228.0 / 512.0)
+    };
+    let span_x = (SCR_W - w).max(0.0) as f64;
+    let span_y = (SCR_H - h).max(0.0) as f64;
+    let hash = plx_ui::cards::elem_key(&seed);
+    let frac = |shift: u32| ((hash >> shift) & 255) as f64 / 255.0;
+    let start_x = span_x * (0.15 + 0.70 * frac(0));
+    let start_y = span_y * (0.15 + 0.70 * frac(8));
+    let dir_x = (hash & (1 << 16)) == 0;
+    let dir_y = (hash & (1 << 17)) == 0;
+    let dist = DVD_SPEED_PX_S * (ms as f64 / 1000.0);
+    let (x, hits_x) = axis_bounce(start_x, dir_x, dist, span_x);
+    let (y, hits_y) = axis_bounce(start_y, dir_y, dist, span_y);
+    let base_color = ((hash >> 24) as usize) % DVD_PALETTE.len();
+    let idx = (base_color + (hits_x + hits_y) as usize) % DVD_PALETTE.len();
+    let [r, g, b] = DVD_PALETTE[idx];
+    let alpha = smooth(ms as f32 / 800.0);
+    (
+        Rect::new(x as f32, y as f32, w, h),
+        [r * DVD_GAIN, g * DVD_GAIN, b * DVD_GAIN, alpha],
+    )
+}
+
+pub fn draw_dvd(tex: u32, tex_w: i32, tex_h: i32, ms: u32, seed: u32) {
+    if tex == 0 {
+        return;
+    }
+    let (bounds, tint) = dvd_frame(tex_w, tex_h, ms, seed);
+    if tint[3] <= 0.0 {
+        return;
+    }
+    Painter::root().tex(tex, bounds, 0.0, tint);
+}
 
 // Pick one continuous camera path per slide. Keep both endpoints within the
 // overscan available at their own zoom, including the much tighter wide end.
@@ -280,6 +354,42 @@ mod tests {
                 let r = camera(seed, step as f32 / 100.0);
                 assert!(r.x <= 0.0 && r.y <= 0.0 && r.x + r.w >= SCR_W && r.y + r.h >= SCR_H);
             }
+        }
+    }
+
+    #[test]
+    fn dvd_bounce_stays_in_bounds_and_cycles_color_on_every_edge() {
+        for seed in [0_u32, 1, 42, 123_456, u32::MAX] {
+            let mut prev_pos: Option<(f32, f32)> = None;
+            let mut colors_seen = std::collections::BTreeSet::new();
+            for step in 0..=600 {
+                let ms = step * 100;
+                let (r, tint) = dvd_frame(512, 228, ms, seed);
+                assert!(
+                    r.x >= 0.0 && r.y >= 0.0 && r.x + r.w <= SCR_W + 0.01 && r.y + r.h <= SCR_H + 0.01,
+                    "seed={seed} ms={ms}: out of bounds {r:?}"
+                );
+                if let Some((px, py)) = prev_pos {
+                    let dx = (r.x - px).abs();
+                    let dy = (r.y - py).abs();
+                    assert!(
+                        dx <= 20.0 && dy <= 20.0,
+                        "seed={seed} ms={ms}: discontinuous jump ({dx}, {dy})"
+                    );
+                }
+                prev_pos = Some((r.x, r.y));
+                let key = (
+                    (tint[0] * 1000.0) as i32,
+                    (tint[1] * 1000.0) as i32,
+                    (tint[2] * 1000.0) as i32,
+                );
+                colors_seen.insert(key);
+            }
+            assert!(
+                colors_seen.len() >= 5,
+                "seed={seed}: expected multiple DVD colors across bounces, saw {}",
+                colors_seen.len()
+            );
         }
     }
 }

@@ -1542,7 +1542,7 @@ pub(crate) unsafe fn construct(
         platform,
         last_input,
         idle_art: Default::default(),
-        brand_tex: None,
+        idle_assets: Default::default(),
         loop_t,
         iters_ct,
         loop_shown,

@@ -4779,7 +4779,7 @@ pub(crate) unsafe fn draw(app: &mut App, fr: &mut Frame) -> (i32, i32, i32, i32)
             // read of loop state, so the closure only borrows; nothing is moved out of the loop.
             // An empty selected phase provides the profiler floor for this build; it
             // deliberately issues no GL commands between its two boundaries.
-            let App { runtime, bridge: retained, player, pages, glass, diagnostics, lab_toast, platform, idle_art, brand_tex,
+            let App { runtime, bridge: retained, player, pages, glass, diagnostics, lab_toast, platform, idle_art, idle_assets,
                 #[cfg(feature = "threadcheck")] boot_initial,
                 #[cfg(feature = "devtools")] buffer_flip_count,
                 #[cfg(feature = "devtools")] fps_shown,
@@ -4797,7 +4797,7 @@ pub(crate) unsafe fn draw(app: &mut App, fr: &mut Frame) -> (i32, i32, i32, i32)
                         };
                         plx_gfx::gfx::arm_clear_probe();
                         plx_ui::output_gain(gain, || {
-                            super::idle_art::draw(idle_art, ms, brand_tex.unwrap_or(0), &bridge);
+                            super::idle_art::draw(idle_art, ms, idle_assets, &bridge);
                         });
                     } else if fr.player {
                         // `clear_opaque_region()` used to be called here. It is
@@ -6648,7 +6648,7 @@ pub(in crate::app) mod lifecycle_regression_tests {
         use super::super::idle_art::Idle;
         let _serial = plx_base::testlock::serial();
         let mut app = home_app();
-        for (i, phase) in [Idle::Showing(0, Default::default()), Idle::Dark, Idle::Waiting(600_001)]
+        for (i, phase) in [Idle::Showing(0, Default::default()), Idle::Dark(600_000), Idle::Waiting(600_001)]
             .into_iter().enumerate()
         {
             app.idle_art = phase;
@@ -6757,7 +6757,7 @@ pub(in crate::app) mod lifecycle_regression_tests {
         );
 
         publish(&mut app, 601_000);
-        assert!(matches!(app.idle_art, Idle::Dark));
+        assert!(matches!(app.idle_art, Idle::Dark(601_000)));
 
         // Wake with Play consumes the gesture without resuming or closing the menu.
         let mut fr = Frame::begin(&app.player.session, app.runtime.metadata_view());
@@ -6789,7 +6789,7 @@ pub(in crate::app) mod lifecycle_regression_tests {
         app.player
             .session
             .step_readout(ReadoutEvent::FinishSeekPreroll);
-        app.idle_art = Idle::Dark;
+        app.idle_art = Idle::Dark(600_000);
         app.player
             .session
             .step_readout(ReadoutEvent::CommitPaused { paused: false });
@@ -6816,7 +6816,7 @@ pub(in crate::app) mod lifecycle_regression_tests {
         publish(&mut app, 120_000);
         assert!(matches!(app.idle_art, Idle::Showing(0, _)));
         publish(&mut app, 600_000);
-        assert!(matches!(app.idle_art, Idle::Dark));
+        assert!(matches!(app.idle_art, Idle::Dark(600_000)));
     }
 
     #[test]
@@ -6864,7 +6864,7 @@ pub(in crate::app) mod lifecycle_regression_tests {
 
         publish(&mut rig.app, 16);
         publish(&mut rig.app, 600_016);
-        assert!(matches!(rig.app.idle_art, Idle::Dark));
+        assert!(matches!(rig.app.idle_art, Idle::Dark(600_016)));
 
         // Revoking the decoder behind the dark screen keeps idle coverage active.
         rig.note_decoder_revoked();
@@ -6872,7 +6872,7 @@ pub(in crate::app) mod lifecycle_regression_tests {
         assert!(rig.app.decoder_parked);
         assert!(rig.app.player.lifecycle.awaiting_load());
         publish(&mut rig.app, 601_000);
-        assert!(matches!(rig.app.idle_art, Idle::Dark));
+        assert!(matches!(rig.app.idle_art, Idle::Dark(600_016)));
 
         // The first wake press dismisses idle art and restores the parked session Paused.
         clock::set_replay(602_000);

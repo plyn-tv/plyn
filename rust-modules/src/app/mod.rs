@@ -304,7 +304,7 @@ pub(crate) struct App {
     motion_defer_uploads: bool,
     last_input: u32,
     idle_art: idle_art::Idle,
-    brand_tex: Option<u32>,
+    idle_assets: idle_art::Assets,
     loop_t: u32,
     iters_ct: i32,
     loop_shown: i32,

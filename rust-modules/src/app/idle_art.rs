@@ -9,12 +9,18 @@ const START: u32 = 120_000;
 const BLACK: u32 = 600_000;
 
 #[derive(Default)]
+pub(super) struct Assets {
+    brand: Option<u32>,
+    dvd: Option<(u32, i32, i32)>,
+}
+
+#[derive(Default)]
 pub(super) enum Idle {
     #[default]
     Off,
     Waiting(u32),
     Showing(u32, IdleSlides),
-    Dark,
+    Dark(u32),
     // The remote can deliver repeats and an Up after the wake Down. Neither belongs
     // to the page. A new Down always wins, even after a lost release.
     Waking(u32, RawKey),
@@ -80,7 +86,7 @@ impl Idle {
     }
 
     pub(super) fn covers_page(&self) -> bool {
-        matches!(self, Self::Showing(..) | Self::Dark)
+        matches!(self, Self::Showing(..) | Self::Dark(_))
     }
 
     fn tick(&mut self, now: u32, allowed: bool) -> bool {
@@ -97,7 +103,7 @@ impl Idle {
         }
         match *self {
             Self::Off => *self = Self::Waiting(now),
-            Self::Dark => return false,
+            Self::Dark(_) => return false,
             Self::Waiting(start)
             | Self::Waking(start, _)
             | Self::Clicking(start)
@@ -105,7 +111,7 @@ impl Idle {
                 let age = now.wrapping_sub(start);
                 if age >= START && (!self.covers_page() || age >= BLACK) {
                     *self = if age >= BLACK {
-                        Self::Dark
+                        Self::Dark(now)
                     } else {
                         Self::Showing(start, IdleSlides::default())
                     };
@@ -119,7 +125,7 @@ impl Idle {
     pub(super) fn slide_time_ms(&self, now: u32) -> Option<u32> {
         match *self {
             Self::Showing(start, _) => Some(now.wrapping_sub(start).saturating_sub(START)),
-            Self::Dark => Some(BLACK - START),
+            Self::Dark(since) => Some(now.wrapping_sub(since)),
             _ => None,
         }
     }
@@ -177,6 +183,7 @@ pub(super) fn publish(app: &mut App, now: u32) {
             let bridge = app.runtime.bridge(&mut app.bridge);
             slides.moving(bridge.views().hubs, age >= BLACK - 2000)
         }
+        Idle::Dark(_) => true,
         _ => false,
     };
     if changed || moving {
@@ -186,29 +193,57 @@ pub(super) fn publish(app: &mut App, now: u32) {
     }
 }
 
-// Decode once in the admitted resource window. The texture lives with the GL context.
+// Decode once in the admitted resource window. The textures live with the GL context.
 pub(super) fn prepare(app: &mut App) {
-    let Idle::Showing(_, slides) = &mut app.idle_art else {
-        return;
-    };
-    let bridge = app.runtime.bridge(&mut app.bridge);
-    slides.prepare(bridge.views().hubs, bridge.measure());
-    if app.brand_tex.is_none() {
-        let bytes = include_bytes!("../../../assets/plyn-wordmark.png");
-        app.brand_tex = Some(
-            plx_gfx::img::img_decode_owned(bytes).map_or(0, |(w, h, pixels)| {
-                plx_gfx::img::img_upload_rgba(pixels.as_ptr(), w as i32, h as i32)
-            }),
-        );
+    match &mut app.idle_art {
+        Idle::Showing(_, slides) => {
+            let bridge = app.runtime.bridge(&mut app.bridge);
+            slides.prepare(bridge.views().hubs, bridge.measure());
+            if app.idle_assets.brand.is_none() {
+                let bytes = include_bytes!("../../../assets/plyn-wordmark.png");
+                app.idle_assets.brand = Some(
+                    plx_gfx::img::img_decode_owned(bytes).map_or(0, |(w, h, pixels)| {
+                        plx_gfx::img::img_upload_rgba(pixels.as_ptr(), w as i32, h as i32)
+                    }),
+                );
+            }
+        }
+        Idle::Dark(_) => {
+            if app.idle_assets.dvd.is_none() {
+                let bytes = include_bytes!("../../../assets/plyn-dvd.png");
+                app.idle_assets.dvd = Some(plx_gfx::img::img_decode_owned(bytes).map_or(
+                    (0, 0, 0),
+                    |(w, h, pixels)| {
+                        let tex =
+                            plx_gfx::img::img_upload_rgba(pixels.as_ptr(), w as i32, h as i32);
+                        (tex, w as i32, h as i32)
+                    },
+                ));
+            }
+        }
+        _ => {}
     }
 }
 
-pub(super) fn draw(idle: &mut Idle, ms: u32, brand: u32, bridge: &super::bridge::Bridge<'_>) {
+pub(super) fn draw(idle: &mut Idle, ms: u32, assets: &Assets, bridge: &super::bridge::Bridge<'_>) {
     plx_gfx::gfx::frame_clear(0.0, 0.0, 0.0);
-    if let Idle::Showing(_, slides) = idle {
-        let opacity = plx_ui::xfade::smooth(ms as f32 / 800.0)
-            * plx_ui::xfade::smooth((BLACK - START - ms) as f32 / 2000.0);
-        slides.draw(bridge.views().hubs, bridge.measure(), ms, brand, opacity);
+    match idle {
+        Idle::Showing(_, slides) => {
+            let opacity = plx_ui::xfade::smooth(ms as f32 / 800.0)
+                * plx_ui::xfade::smooth((BLACK - START - ms) as f32 / 2000.0);
+            slides.draw(
+                bridge.views().hubs,
+                bridge.measure(),
+                ms,
+                assets.brand.unwrap_or(0),
+                opacity,
+            );
+        }
+        Idle::Dark(since) => {
+            let (tex, w, h) = assets.dvd.unwrap_or((0, 0, 0));
+            plx_screens::home::draw_dvd(tex, w, h, ms, *since);
+        }
+        _ => {}
     }
 }
 
@@ -247,7 +282,7 @@ mod tests {
             y: 120.0,
             edge,
         };
-        idle = Idle::Dark;
+        idle = Idle::Dark(BLACK);
         assert!(idle.input(&click(PointerEdge::Down), BLACK));
         assert!(idle.input(&click(PointerEdge::Move), BLACK + 10));
         assert!(idle.input(&click(PointerEdge::Up), BLACK + 20));
@@ -255,7 +290,7 @@ mod tests {
     }
 
     #[test]
-    fn idle_art_rearms_after_background_and_sleeps_once_black() {
+    fn idle_art_rearms_after_background_and_tracks_dark_elapsed_time() {
         let mut idle = Idle::Off;
         let t = u32::MAX - 500;
         assert!(!idle.tick(t, true));
@@ -264,6 +299,8 @@ mod tests {
         assert!(idle.tick(t.wrapping_add(START + 1), false));
         assert!(!idle.tick(START, true));
         assert!(idle.tick(START + BLACK, true));
+        assert_eq!(idle.slide_time_ms(START + BLACK), Some(0));
+        assert_eq!(idle.slide_time_ms(START + BLACK + 250), Some(250));
         assert!(!idle.tick(START + BLACK + 1, true));
         assert!(idle.input(&HostEvent::Wheel { dy: 1 }, START + BLACK + 2));
         assert!(!idle.input(&HostEvent::Wheel { dy: 1 }, START + BLACK + 3));

@@ -33,7 +33,7 @@ pub(crate) fn app_on(platform: &'static crate::app::platform::Platform) -> App {
         platform,
         last_input: Default::default(),
         idle_art: Default::default(),
-        brand_tex: None,
+        idle_assets: Default::default(),
         loop_t: Default::default(),
         iters_ct: Default::default(),
         loop_shown: Default::default(),

@@ -3333,17 +3333,19 @@ impl DetailScreen {
             !preview.picture && base_art_alpha > 0.01 && (texture == 0 || arrival < 1.0);
         let mut drew_ground = false;
         let opener_blur = if want_opener_blur {
-            // Fade the keyed wash in continuously as the blurred opener recedes so scrolling
-            // or preview fade-out never snaps between SURFACE_APP and the full ambient wash.
+            let blur_fade = if texture != 0 { (1.0 - arrival).clamp(0.0, 1.0) } else { 1.0 };
+            // Bring the keyed wash smoothly to full strength as either the page scrolls or the
+            // backdrop dissolve completes, so handoff to `keyed_ground_over_plane` at
+            // `arrival == 1.0` lands on the exact same ground color without a 1-frame jump.
+            let wash_alpha = opener_blur_wash_alpha(base_art_alpha, blur_fade);
             if !ground_flat
-                && base_art_alpha < 0.99
+                && wash_alpha > 0.01
                 && !p.is_recording()
                 && f.opener_blur.is_some_and(|b| b.tex != 0 && b.w > 0.0 && b.h > 0.0)
             {
-                self.ground.draw_ground(p.alpha(1.0 - base_art_alpha), Rect::FULL, None, None, None);
+                self.ground.draw_ground(p.alpha(wash_alpha), Rect::FULL, None, None, None);
                 drew_ground = true;
             }
-            let blur_fade = if texture != 0 { (1.0 - arrival).clamp(0.0, 1.0) } else { 1.0 };
             f.draw_opener_blur(base_art_alpha * scroll_dim * blur_fade)
         } else {
             false
@@ -5502,9 +5504,17 @@ fn backdrop_shade_visible(
     ((preview_picture || texture != 0 || opener_blur) && visible > 0.01).then_some(visible)
 }
 
+/// Ambient-wash alpha while the blurred opener poster stands in for a pending or dissolving
+/// backdrop: `0` at the top of the page while pending, rising smoothly to `1` as the page scrolls
+/// or the backdrop dissolve completes (`blur_fade -> 0`) so handoff to `keyed_ground_over_plane`
+/// has no 1-frame background jump.
+fn opener_blur_wash_alpha(base_art_alpha: f32, blur_fade: f32) -> f32 {
+    (1.0 - base_art_alpha * blur_fade).clamp(0.0, 1.0)
+}
+
 #[cfg(test)]
 mod preview_plane_tests {
-    use super::{keyed_ground_over_plane, preview_punch_through};
+    use super::{keyed_ground_over_plane, opener_blur_wash_alpha, preview_punch_through};
 
     /// `view.field` (the player's `PREVIEW_FIELD`) is what the hero scrim is multiplied by, and the
     /// scrim curve's own bound is `ui::landing_hero::PREVIEW_FIELD`. Neither layer may name the
@@ -5556,6 +5566,19 @@ mod preview_plane_tests {
             !keyed_ground_over_plane(false, 1, 1.0, false),
             "opaque art covers the wash"
         );
+    }
+
+    #[test]
+    fn opener_blur_wash_reaches_full_strength_at_dissolve_end() {
+        // Top of page while backdrop is still missing: no ambient wash under the blur.
+        assert_eq!(opener_blur_wash_alpha(1.0, 1.0), 0.0);
+        // Partly scrolled while pending: partial wash proportional to scroll.
+        assert!((opener_blur_wash_alpha(0.5, 1.0) - 0.5).abs() < 1e-6);
+        // Partly scrolled mid-dissolve: rises monotonically toward 1.0.
+        assert!((opener_blur_wash_alpha(0.5, 0.5) - 0.75).abs() < 1e-6);
+        // Dissolve completion (`blur_fade == 0`): lands at 1.0 to match `keyed_ground_over_plane`.
+        assert_eq!(opener_blur_wash_alpha(0.5, 0.0), 1.0);
+        assert_eq!(opener_blur_wash_alpha(1.0, 0.0), 1.0);
     }
 }
 

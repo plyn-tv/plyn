@@ -47,7 +47,7 @@ enum DeckPhase {
     FetchingPage { lap: LapState, dispatched: Vec<PageCoord> },
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub(crate) enum DeckEvent {
     SyncScope {
         scope: DeckScope,
@@ -75,7 +75,7 @@ pub(crate) enum DeckEvent {
     },
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub(crate) enum DeckEffect {
     CancelInFlight,
     SpawnProbe {
@@ -467,9 +467,8 @@ mod tests {
 
         // First fetch emits SpawnProbe.
         deck.step(DeckEvent::RequestFetch { now: 100, seed: 7 }, &mut fx);
-        let gen1 = match fx.pop() {
-            Some(DeckEffect::SpawnProbe { generation, .. }) => generation,
-            other => panic!("expected SpawnProbe, got {other:?}"),
+        let Some(DeckEffect::SpawnProbe { generation: gen1, .. }) = fx.pop() else {
+            panic!("expected SpawnProbe");
         };
 
         let all_pages = vec![
@@ -486,20 +485,24 @@ mod tests {
             },
             &mut fx,
         );
-        match fx.pop() {
-            Some(DeckEffect::DeliverItems(first)) => assert_eq!(first.len(), 2),
-            other => panic!("expected DeliverItems, got {other:?}"),
-        }
+        let Some(DeckEffect::DeliverItems(first)) = fx.pop() else {
+            panic!("expected DeliverItems");
+        };
+        assert_eq!(first.len(), 2);
 
         // Request next page -> SpawnPage -> PageCompleted restores unconsumed candidates and dedups.
         deck.step(DeckEvent::RequestFetch { now: 1500, seed: 11 }, &mut fx);
-        match fx.pop() {
-            Some(DeckEffect::SpawnPage { generation, candidates, .. }) => {
-                assert_eq!(generation, gen1);
-                assert_eq!(candidates, vec![all_pages[1]]);
-            }
-            other => panic!("expected SpawnPage, got {other:?}"),
-        }
+        let Some(DeckEffect::SpawnPage {
+            generation,
+            candidates,
+            ..
+        }) = fx.pop()
+        else {
+            panic!("expected SpawnPage");
+        };
+        assert_eq!(generation, gen1);
+        assert_eq!(candidates, vec![all_pages[1]]);
+
         deck.step(
             DeckEvent::PageCompleted {
                 generation: gen1,
@@ -509,13 +512,11 @@ mod tests {
             },
             &mut fx,
         );
-        match fx.pop() {
-            Some(DeckEffect::DeliverItems(second)) => {
-                assert_eq!(second.len(), 1);
-                assert_eq!(second[0].rk, "3");
-            }
-            other => panic!("expected DeliverItems, got {other:?}"),
-        }
+        let Some(DeckEffect::DeliverItems(second)) = fx.pop() else {
+            panic!("expected DeliverItems");
+        };
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].rk, "3");
 
         // SpawnFailed while FetchingPage restores candidates and enters backoff until RETRY_BACKOFF_MS.
         deck.step(DeckEvent::RequestFetch { now: 2500, seed: 13 }, &mut fx);
@@ -529,16 +530,26 @@ mod tests {
         );
         assert!(fx.is_empty());
         // Still inside backoff -> no effect.
-        deck.step(DeckEvent::RequestFetch { now: 2500 + RETRY_BACKOFF_MS - 1, seed: 15 }, &mut fx);
+        deck.step(
+            DeckEvent::RequestFetch {
+                now: 2500 + RETRY_BACKOFF_MS - 1,
+                seed: 15,
+            },
+            &mut fx,
+        );
         assert!(fx.is_empty());
         // Backoff elapsed -> re-dispatches the restored candidate.
-        deck.step(DeckEvent::RequestFetch { now: 2500 + RETRY_BACKOFF_MS, seed: 17 }, &mut fx);
-        match fx.pop() {
-            Some(DeckEffect::SpawnPage { candidates, .. }) => {
-                assert_eq!(candidates, vec![all_pages[0]]);
-            }
-            other => panic!("expected restored SpawnPage, got {other:?}"),
-        }
+        deck.step(
+            DeckEvent::RequestFetch {
+                now: 2500 + RETRY_BACKOFF_MS,
+                seed: 17,
+            },
+            &mut fx,
+        );
+        let Some(DeckEffect::SpawnPage { candidates, .. }) = fx.pop() else {
+            panic!("expected restored SpawnPage");
+        };
+        assert_eq!(candidates, vec![all_pages[0]]);
 
         // Scope change while in flight emits CancelInFlight and bumps generation so stale replies drop.
         deck.step(
@@ -551,7 +562,7 @@ mod tests {
             },
             &mut fx,
         );
-        assert_eq!(fx, vec![DeckEffect::CancelInFlight]);
+        assert!(matches!(fx.as_slice(), [DeckEffect::CancelInFlight]));
         fx.clear();
 
         deck.step(

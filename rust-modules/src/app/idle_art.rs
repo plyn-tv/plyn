@@ -601,7 +601,7 @@ mod tests {
             .step(DeckEvent::RequestFetch { now: 100, seed: 1 }, &mut fx);
         let gen1 = match fx.pop() {
             Some(DeckEffect::SpawnProbe { generation, .. }) => generation,
-            other => panic!("expected SpawnProbe, got {other:?}"),
+            _ => panic!("expected SpawnProbe"),
         };
         let slot1: JobSlot = Arc::new(Mutex::new(None));
         driver.active_slot = Some(Arc::clone(&slot1));
@@ -620,7 +620,7 @@ mod tests {
             .step(DeckEvent::RequestFetch { now: 200, seed: 2 }, &mut fx);
         let gen2 = match fx.pop() {
             Some(DeckEffect::SpawnProbe { generation, .. }) => generation,
-            other => panic!("expected gen2 SpawnProbe, got {other:?}"),
+            _ => panic!("expected gen2 SpawnProbe"),
         };
         let slot2: JobSlot = Arc::new(Mutex::new(None));
         driver.active_slot = Some(Arc::clone(&slot2));

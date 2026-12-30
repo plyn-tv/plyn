@@ -119,17 +119,21 @@ fn probe_section_count(sid: ServerId, section_key: i64) -> Option<i64> {
 #[derive(Default)]
 struct LibraryDeckDriver {
     machine: LibraryDeck,
-    seed_counter: u64,
+    seed_state: Option<u64>,
     active_slot: Option<JobSlot>,
 }
 
 impl LibraryDeckDriver {
     fn next_seed(&mut self, now: u32) -> u64 {
-        self.seed_counter = self.seed_counter.wrapping_add(1);
-        let entropy = urandom_u64().unwrap_or(0);
-        entropy
-            ^ (now as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            ^ self.seed_counter.wrapping_mul(0xBF58_476D_1CE4_E5B9)
+        let mut s = *self
+            .seed_state
+            .get_or_insert_with(|| urandom_u64().unwrap_or(0xD1B5_4A32_D192_ED03));
+        s = s.wrapping_add(0x9E37_79B9_7F4A_7C15 ^ (now as u64));
+        self.seed_state = Some(s);
+        let mut z = s;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
     }
 
     fn sync_scope(&mut self, scope: DeckScope) {
@@ -187,6 +191,9 @@ impl LibraryDeckDriver {
     }
 
     fn maybe_fetch(&mut self, now: u32) {
+        if !self.machine.can_fetch(now) {
+            return;
+        }
         let seed = self.next_seed(now);
         let mut effects = Vec::new();
         self.machine

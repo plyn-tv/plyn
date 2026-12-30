@@ -117,6 +117,19 @@ impl LibraryDeck {
         self.transition(event, effects);
     }
 
+    pub(crate) fn can_fetch(&self, now: u32) -> bool {
+        if self.scope.targets.is_empty() {
+            return false;
+        }
+        match &self.state {
+            DeckPhase::Unprobed | DeckPhase::Ready { .. } => true,
+            DeckPhase::UnprobedBackoff { retry_at } | DeckPhase::ReadyBackoff { retry_at, .. } => {
+                !backoff_active(*retry_at, now)
+            }
+            DeckPhase::Probing | DeckPhase::FetchingPage { .. } => false,
+        }
+    }
+
     fn transition(&mut self, event: DeckEvent, effects: &mut Vec<DeckEffect>) {
         match event {
             DeckEvent::SyncScope { scope } => {

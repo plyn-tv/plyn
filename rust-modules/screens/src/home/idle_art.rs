@@ -295,7 +295,12 @@ fn collect_hubs_fallback(view: HubsView<'_>, seed: u64) -> Vec<PmsMovie> {
     let mut seen: HashSet<(u16, String)> = HashSet::new();
     let mut items: Vec<PmsMovie> = Vec::new();
     let mut push_unique = |m: &PmsMovie| {
-        if m.art.is_empty() {
+        if m.art.is_empty()
+            || !matches!(
+                m.kind,
+                plx_data::pms::KIND_MOVIE | plx_data::pms::KIND_SHOW | plx_data::pms::KIND_EPISODE
+            )
+        {
             return;
         }
         let (sid, key) = slide_dedup_key(m);
@@ -665,6 +670,23 @@ mod tests {
         slides.prepare(view, &plx_ui::fixture::FixtureMeasure);
         // Once warmed with artwork not yet resident (`current` still None), sleeps until arrival/failure.
         assert!(!slides.moving(view, false));
+    }
+
+    #[test]
+    fn idle_art_fallback_excludes_seasons_and_collections() {
+        let mut movie = sample_movie("m1", "/art/m1");
+        movie.kind = plx_data::pms::KIND_MOVIE;
+        let mut season = sample_movie("s1", "/art/s1");
+        season.kind = plx_data::pms::KIND_SEASON;
+        let mut collection = sample_movie("c1", "/art/c1");
+        collection.kind = plx_data::pms::KIND_COLLECTION;
+        let snapshot = plx_data::pms::HubsSnapshot::empty_for_test();
+        let view = snapshot
+            .view()
+            .with_shelf("recent", "Recent", &[movie, season, collection], 1);
+        let fallback = collect_hubs_fallback(view, 7);
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].rk, "m1");
     }
 
     #[test]

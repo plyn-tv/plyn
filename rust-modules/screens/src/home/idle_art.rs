@@ -374,6 +374,8 @@ impl IdleSlides {
             self.queue.clear();
             self.warmed = false;
             self.using_library = true;
+        } else if self.queue.is_empty() {
+            self.warmed = false;
         }
         // Avoid showing the same title back-to-back at a batch or lap boundary.
         if filtered.len() > 1 {
@@ -391,11 +393,12 @@ impl IdleSlides {
     }
 
     /// A landing or keepalive can retry a miss. A stalled slide needs no motion
-    /// frames once its camera has reached the end of the path.
+    /// frames once its camera has reached the end of the path, and an unloaded
+    /// first slide sleeps once warmed until texture arrival/failure wakes it.
     pub fn moving(&self, view: HubsView<'_>, fading: bool) -> bool {
         (!self.using_library && self.key != Some(view.view_key()))
             || self.current.as_ref().is_some_and(|s| fading || !s.parked)
-            || (self.current.is_none() && !self.queue.is_empty())
+            || (self.current.is_none() && !self.queue.is_empty() && !self.warmed)
     }
 
     fn refill_fallback(&mut self) {
@@ -649,6 +652,19 @@ mod tests {
         slides.prepare(view, &plx_ui::fixture::FixtureMeasure);
         assert!(!slides.moving(view, false));
         assert!(slides.moving(view.with_shelf("test", "Test", &[], 1), false));
+    }
+
+    #[test]
+    fn idle_art_sleeps_while_waiting_for_first_slide_artwork() {
+        let snapshot = plx_data::pms::HubsSnapshot::empty_for_test();
+        let view = snapshot.view();
+        let mut slides = IdleSlides::default();
+        slides.push_library_items(vec![sample_movie("lib1", "/art/lib1")]);
+        // Wakes once to warm and probe the newly queued front item.
+        assert!(slides.moving(view, false));
+        slides.prepare(view, &plx_ui::fixture::FixtureMeasure);
+        // Once warmed with artwork not yet resident (`current` still None), sleeps until arrival/failure.
+        assert!(!slides.moving(view, false));
     }
 
     #[test]

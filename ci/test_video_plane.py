@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shlex
 import subprocess
 import tempfile
 import unittest
@@ -17,9 +18,9 @@ class VideoPlaneAcbTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls._tmp = tempfile.TemporaryDirectory(prefix="plx-video-plane-test.")
         cls.binary = Path(cls._tmp.name) / "video-plane-acb-test"
-        cc = os.environ.get("CC", "cc")
+        cc = shlex.split(os.environ.get("HOST_CC") or "cc")
         cmd = [
-            cc, "-std=c11", "-O1", "-Wall", "-Wextra", "-Werror",
+            *cc, "-std=c11", "-O1", "-Wall", "-Wextra", "-Werror",
             "-Isrc", str(ROOT / "ci/test_video_plane_acb.c"),
             "-o", str(cls.binary),
         ]

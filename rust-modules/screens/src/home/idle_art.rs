@@ -19,10 +19,13 @@ const DVD_GAIN: f32 = 0.86;
 const LIBRARY_REFILL_LOW: usize = 8;
 /// Exact `1664:768` aspect ratio of the PŁYŃ wordmark assets (`169 x 78` px on 1080p).
 const BRAND_RECT: Rect = Rect::new(106.0, 74.0, 169.0, 78.0);
-/// Thresholds for switching from the light-on-dark wordmark (`white-peach-shadow`) to the
-/// dark-on-light wordmark (`graphite-peach`) based on Rec.709 linear luminance of the top-left zone.
+/// Thresholds for switching from the white wordmark to `graphite-peach` based on Rec.709 linear
+/// luminance of the top-left brand zone.
 const LIGHT_BG_MEAN_MIN: f32 = 0.42;
 const LIGHT_BG_P25_MIN: f32 = 0.25;
+/// At or below this 90th-percentile luminance (uniform dark background, >5.5:1 contrast against
+/// pure white), draw the clean flat `white-peach` wordmark without a drop shadow.
+const DARK_UNIFORM_P90_CEIL: f32 = 0.14;
 /// Above this 90th-percentile luminance on a dark/mixed slide, add a gentle adaptive top-left scrim
 /// so white letters stay crisp over bright highlights cutting into the corner.
 const SPLIT_SCRIM_P90_START: f32 = 0.35;
@@ -42,26 +45,34 @@ const DVD_PALETTE: [[f32; 3]; 8] = [
     [0.96, 0.90, 0.16], // yellow
 ];
 
-/// Paired GL texture IDs for the adaptive PŁYŃ brand wordmark (`white-peach-shadow` on dark/mixed
-/// scenes, `graphite-peach` on bright daylight scenes).
+/// Flat PŁYŃ wordmark variant chosen per slide from top-left artwork luminance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BrandVariant {
+    /// Clean flat `white-peach` without shadow, for uniform dark backgrounds.
+    WhiteClean,
+    /// `white-peach-shadow` with soft drop shadow, for mid-tone, busy, or mixed backgrounds.
+    WhiteShadow,
+    /// Clean flat `graphite-peach` without shadow, for bright light backgrounds.
+    GraphiteClean,
+}
+
+/// Paired GL texture IDs for the adaptive PŁYŃ brand wordmark (`white-peach` on uniform dark
+/// scenes, `white-peach-shadow` on mid-tone/mixed scenes, `graphite-peach` on bright scenes).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BrandAssets {
-    pub on_dark: u32,
-    pub on_light: u32,
+    pub white_clean: u32,
+    pub white_shadow: u32,
+    pub graphite_clean: u32,
 }
 
 impl BrandAssets {
-    fn pick(self, light_bg: bool) -> u32 {
-        let (primary, fallback) = if light_bg {
-            (self.on_light, self.on_dark)
-        } else {
-            (self.on_dark, self.on_light)
+    fn pick(self, variant: BrandVariant) -> u32 {
+        let order = match variant {
+            BrandVariant::WhiteClean => [self.white_clean, self.white_shadow, self.graphite_clean],
+            BrandVariant::WhiteShadow => [self.white_shadow, self.white_clean, self.graphite_clean],
+            BrandVariant::GraphiteClean => [self.graphite_clean, self.white_shadow, self.white_clean],
         };
-        if primary != 0 {
-            primary
-        } else {
-            fallback
-        }
+        order.into_iter().find(|&tex| tex != 0).unwrap_or(0)
     }
 }
 
@@ -69,32 +80,39 @@ impl BrandAssets {
 /// artwork's decoded top-left luminance distribution.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BrandTreatment {
-    pub light_bg: bool,
+    pub variant: BrandVariant,
     pub top_scrim: f32,
 }
 
 /// Choose the cleanest brand wordmark treatment for an artwork's top-left luminance distribution:
-/// - Predominantly light corner (`mean >= 0.42 && p25 >= 0.25`): `graphite-peach`, zero dark scrim.
-/// - Dark/mid/mixed corner: `white-peach-shadow`, with zero scrim on dark/mid scenes and a subtle
-///   adaptive scrim (up to `0.36`) only when a bright highlight (`p90 > 0.35`) cuts behind the mark.
+/// - Predominantly light corner (`mean >= 0.42 && p25 >= 0.25`): `graphite-peach`, zero scrim.
+/// - Uniform dark corner (`p90 <= 0.14`): clean `white-peach` without shadow, zero scrim.
+/// - Mid-tone/busy/mixed corner: `white-peach-shadow`, with a gentle adaptive scrim (up to `0.36`)
+///   only when a bright highlight (`p90 > 0.35`) cuts behind the mark.
 pub fn brand_treatment(luma: Option<RegionLuma>) -> BrandTreatment {
     let Some(l) = luma else {
         return BrandTreatment {
-            light_bg: false,
+            variant: BrandVariant::WhiteShadow,
             top_scrim: UNKNOWN_LUMA_SCRIM,
         };
     };
     let mean = l.mean_f32();
     let p25 = l.p25_f32();
+    let p90 = l.p90_f32();
     if mean >= LIGHT_BG_MEAN_MIN && p25 >= LIGHT_BG_P25_MIN {
         BrandTreatment {
-            light_bg: true,
+            variant: BrandVariant::GraphiteClean,
+            top_scrim: 0.0,
+        }
+    } else if p90 <= DARK_UNIFORM_P90_CEIL {
+        BrandTreatment {
+            variant: BrandVariant::WhiteClean,
             top_scrim: 0.0,
         }
     } else {
-        let split = ((l.p90_f32() - SPLIT_SCRIM_P90_START) / SPLIT_SCRIM_P90_SPAN).clamp(0.0, 1.0);
+        let split = ((p90 - SPLIT_SCRIM_P90_START) / SPLIT_SCRIM_P90_SPAN).clamp(0.0, 1.0);
         BrandTreatment {
-            light_bg: false,
+            variant: BrandVariant::WhiteShadow,
             top_scrim: split * SPLIT_SCRIM_CEIL,
         }
     }
@@ -567,9 +585,9 @@ fn draw_adaptive_brand(
     mix: f32,
 ) {
     if let Some(prev) = outgoing {
-        if prev.light_bg != current.light_bg {
-            let prev_tex = brand.pick(prev.light_bg);
-            let curr_tex = brand.pick(current.light_bg);
+        if prev.variant != current.variant {
+            let prev_tex = brand.pick(prev.variant);
+            let curr_tex = brand.pick(current.variant);
             if prev_tex != 0 && mix < 1.0 {
                 p.alpha(1.0 - mix)
                     .tex(prev_tex, BRAND_RECT, 0.0, theme::TINT_WHITE);
@@ -581,7 +599,7 @@ fn draw_adaptive_brand(
             return;
         }
     }
-    let tex = brand.pick(current.light_bg);
+    let tex = brand.pick(current.variant);
     if tex != 0 {
         p.tex(tex, BRAND_RECT, 0.0, theme::TINT_WHITE);
     }
@@ -656,18 +674,22 @@ mod tests {
     #[test]
     fn brand_treatment_adapts_to_dark_light_mid_and_split_scenes() {
         let dark = brand_treatment(Some(RegionLuma { mean: 5, p25: 2, p90: 12 }));
-        assert!(!dark.light_bg && dark.top_scrim == 0.0, "dark scene: {dark:?}");
+        assert_eq!(dark.variant, BrandVariant::WhiteClean, "uniform dark scene uses shadowless white: {dark:?}");
+        assert_eq!(dark.top_scrim, 0.0);
 
         let mid = brand_treatment(Some(RegionLuma { mean: 54, p25: 50, p90: 60 }));
-        assert!(!mid.light_bg && mid.top_scrim == 0.0, "mid-gray scene: {mid:?}");
+        assert_eq!(mid.variant, BrandVariant::WhiteShadow, "mid-gray scene keeps soft shadow: {mid:?}");
+        assert_eq!(mid.top_scrim, 0.0);
 
         let light = brand_treatment(Some(RegionLuma { mean: 215, p25: 200, p90: 230 }));
-        assert!(light.light_bg && light.top_scrim == 0.0, "bright snow/sky: {light:?}");
+        assert_eq!(light.variant, BrandVariant::GraphiteClean, "bright snow/sky uses shadowless graphite: {light:?}");
+        assert_eq!(light.top_scrim, 0.0);
 
         let split = brand_treatment(Some(RegionLuma { mean: 96, p25: 4, p90: 215 }));
+        assert_eq!(split.variant, BrandVariant::WhiteShadow);
         assert!(
-            !split.light_bg && split.top_scrim > 0.20 && split.top_scrim <= SPLIT_SCRIM_CEIL,
-            "high-contrast split keeps white wordmark + gentle scrim: {split:?}"
+            split.top_scrim > 0.20 && split.top_scrim <= SPLIT_SCRIM_CEIL,
+            "high-contrast split keeps shadowed white + gentle scrim: {split:?}"
         );
     }
 

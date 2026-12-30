@@ -598,8 +598,13 @@ pub(super) fn prepare(app: &mut App) {
                     })
                 };
                 app.idle_assets.brand = Some(BrandAssets {
-                    on_dark: upload(include_bytes!("../../../assets/plyn-wordmark-dark.png")),
-                    on_light: upload(include_bytes!("../../../assets/plyn-wordmark-light.png")),
+                    white_clean: upload(include_bytes!("../../../assets/plyn-wordmark-dark.png")),
+                    white_shadow: upload(include_bytes!(
+                        "../../../assets/plyn-wordmark-dark-shadow.png"
+                    )),
+                    graphite_clean: upload(include_bytes!(
+                        "../../../assets/plyn-wordmark-light.png"
+                    )),
                 });
             }
         }

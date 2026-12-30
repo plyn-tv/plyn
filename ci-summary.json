@@ -337,50 +337,8 @@
    "test": "plxnative_modules::app::bridge::home_retention_tests::home_worker_results_cross_the_addressed_dispatcher_ingest_once"
   }
  ],
- "generated": "2026-12-30T12:11:25Z",
+ "generated": "2026-12-30T12:13:30Z",
  "metrics": [
-  {
-   "change30_pct": null,
-   "change7_pct": 60.1,
-   "d30": null,
-   "delta30": null,
-   "delta7": 16.7,
-   "group": "local",
-   "id": "bench.app",
-   "kind": "local",
-   "label": "Rebuild after editing the app crate",
-   "n_now": 7,
-   "n_prev": 6,
-   "now": 44.5,
-   "prev7": 27.8,
-   "shown": true,
-   "state": "worse",
-   "state30": "new",
-   "threshold_abs": 5.0,
-   "threshold_pct": 25.0,
-   "unit": "s"
-  },
-  {
-   "change30_pct": null,
-   "change7_pct": 45.5,
-   "d30": null,
-   "delta30": null,
-   "delta7": 24.5,
-   "group": "local",
-   "id": "bench.screens",
-   "kind": "local",
-   "label": "Rebuild after editing plx_screens",
-   "n_now": 7,
-   "n_prev": 6,
-   "now": 78.3,
-   "prev7": 53.8,
-   "shown": true,
-   "state": "worse",
-   "state30": "new",
-   "threshold_abs": 5.0,
-   "threshold_pct": 25.0,
-   "unit": "s"
-  },
   {
    "change30_pct": 19.5,
    "change7_pct": 10.5,
@@ -425,20 +383,20 @@
   },
   {
    "change30_pct": null,
-   "change7_pct": 4.0,
+   "change7_pct": null,
    "d30": null,
    "delta30": null,
-   "delta7": 3.8,
+   "delta7": null,
    "group": "local",
-   "id": "bench.ui",
+   "id": "bench.app",
    "kind": "local",
-   "label": "Rebuild after editing plx_ui",
-   "n_now": 7,
-   "n_prev": 6,
-   "now": 97.3,
-   "prev7": 93.5,
+   "label": "Rebuild after editing the app crate",
+   "n_now": 1,
+   "n_prev": 0,
+   "now": 29.4,
+   "prev7": null,
    "shown": true,
-   "state": "flat",
+   "state": "new",
    "state30": "new",
    "threshold_abs": 5.0,
    "threshold_pct": 25.0,
@@ -446,20 +404,116 @@
   },
   {
    "change30_pct": null,
-   "change7_pct": -2.9,
+   "change7_pct": null,
    "d30": null,
    "delta30": null,
-   "delta7": -6.2,
+   "delta7": null,
+   "group": "local",
+   "id": "bench.screens",
+   "kind": "local",
+   "label": "Rebuild after editing plx_screens",
+   "n_now": 1,
+   "n_prev": 0,
+   "now": 52.3,
+   "prev7": null,
+   "shown": true,
+   "state": "new",
+   "state30": "new",
+   "threshold_abs": 5.0,
+   "threshold_pct": 25.0,
+   "unit": "s"
+  },
+  {
+   "change30_pct": null,
+   "change7_pct": null,
+   "d30": null,
+   "delta30": null,
+   "delta7": null,
+   "group": "local",
+   "id": "bench.ui",
+   "kind": "local",
+   "label": "Rebuild after editing plx_ui",
+   "n_now": 1,
+   "n_prev": 0,
+   "now": 56.4,
+   "prev7": null,
+   "shown": true,
+   "state": "new",
+   "state30": "new",
+   "threshold_abs": 5.0,
+   "threshold_pct": 25.0,
+   "unit": "s"
+  },
+  {
+   "change30_pct": null,
+   "change7_pct": null,
+   "d30": null,
+   "delta30": null,
+   "delta7": null,
    "group": "local",
    "id": "bench.leaf",
    "kind": "local",
    "label": "Rebuild after editing plx_base",
-   "n_now": 7,
-   "n_prev": 6,
-   "now": 205.6,
-   "prev7": 211.8,
+   "n_now": 1,
+   "n_prev": 0,
+   "now": 115.7,
+   "prev7": null,
    "shown": true,
-   "state": "flat",
+   "state": "new",
+   "state30": "new",
+   "threshold_abs": 5.0,
+   "threshold_pct": 25.0,
+   "unit": "s"
+  },
+  {
+   "change30_pct": null,
+   "change7_pct": null,
+   "d30": null,
+   "delta30": null,
+   "delta7": null,
+   "group": "local",
+   "id": "bench.tests",
+   "kind": "local",
+   "label": "Unit suite",
+   "n_now": 1,
+   "n_prev": 0,
+   "now": 165.1,
+   "prev7": null,
+   "shown": true,
+   "state": "new",
+   "state30": "new",
+   "threshold_abs": 5.0,
+   "threshold_pct": 25.0,
+   "unit": "s"
+  },
+  {
+   "change30_pct": null,
+   "change7_pct": null,
+   "d30": null,
+   "delta30": null,
+   "delta7": null,
+   "group": "local",
+   "id": "bench.check",
+   "kind": "local",
+   "label": "make check, the whole gate",
+   "n_now": 1,
+   "n_prev": 0,
+   "now": 936.3,
+   "parts": [
+    {
+     "id": "bench.check.cargo",
+     "label": "make check: cargo branch",
+     "now": 936.0
+    },
+    {
+     "id": "bench.check.python",
+     "label": "make check: python branch",
+     "now": 607.0
+    }
+   ],
+   "prev7": null,
+   "shown": true,
+   "state": "new",
    "state30": "new",
    "threshold_abs": 5.0,
    "threshold_pct": 25.0,
@@ -718,6 +772,50 @@
    "unit": "s"
   },
   {
+   "change30_pct": null,
+   "change7_pct": null,
+   "d30": null,
+   "delta30": null,
+   "delta7": null,
+   "group": "local",
+   "id": "bench.check.cargo",
+   "kind": "local",
+   "label": "make check: cargo branch",
+   "n_now": 1,
+   "n_prev": 0,
+   "now": 936.0,
+   "parent": "bench.check",
+   "prev7": null,
+   "shown": false,
+   "state": "new",
+   "state30": "new",
+   "threshold_abs": 5.0,
+   "threshold_pct": 25.0,
+   "unit": "s"
+  },
+  {
+   "change30_pct": null,
+   "change7_pct": null,
+   "d30": null,
+   "delta30": null,
+   "delta7": null,
+   "group": "local",
+   "id": "bench.check.python",
+   "kind": "local",
+   "label": "make check: python branch",
+   "n_now": 1,
+   "n_prev": 0,
+   "now": 607.0,
+   "parent": "bench.check",
+   "prev7": null,
+   "shown": false,
+   "state": "new",
+   "state30": "new",
+   "threshold_abs": 5.0,
+   "threshold_pct": 25.0,
+   "unit": "s"
+  },
+  {
    "change30_pct": 18.6,
    "change7_pct": 10.7,
    "d30": 35,
@@ -866,150 +964,27 @@
   },
   {
    "change30_pct": null,
-   "change7_pct": -15.3,
+   "change7_pct": null,
    "d30": null,
    "delta30": null,
-   "delta7": -0.1,
+   "delta7": null,
    "group": "local",
    "id": "bench.noop",
    "kind": "local",
    "label": "No-op build",
-   "n_now": 7,
-   "n_prev": 6,
-   "now": 0.7,
-   "prev7": 0.8,
+   "n_now": 1,
+   "n_prev": 0,
+   "now": 0.1,
+   "prev7": null,
    "shown": false,
-   "state": "flat",
+   "state": "new",
    "state30": "new",
    "threshold_abs": 5.0,
    "threshold_pct": 25.0,
    "unit": "s"
   }
  ],
- "regressions": [
-  {
-   "change_pct": 60.1,
-   "commits": [
-    {
-     "pr": 1919,
-     "sha": "9022c2f8e",
-     "title": "route,plex: type subtitle PUT and transcode params; omit subtitleStreamID=0 unless explicit Off"
-    },
-    {
-     "pr": 1917,
-     "sha": "7037bbe99",
-     "title": "search: the Plex Catalog row (catalog lane on screen)"
-    },
-    {
-     "pr": 1923,
-     "sha": "fe93126eb",
-     "title": "Fix macOS SUN_LEN socket test failure and Tizen drop-detach CI flake"
-    },
-    {
-     "pr": 1907,
-     "sha": "66c717c3e",
-     "title": "perf(low-ram): cut swap thrash and hold 60 fps on 1 GiB webOS TVs"
-    },
-    {
-     "pr": 1924,
-     "sha": "7fe35150b",
-     "title": "CI: move build-bench to Linux and path-gate macOS simulator on main pushes"
-    },
-    {
-     "pr": 1925,
-     "sha": "adc187ff2",
-     "title": "feat(ui): tint card skeletons with item UltraBlurColors"
-    },
-    {
-     "pr": 1928,
-     "sha": "e09906fc3",
-     "title": "perf(posters): fix Home logo_warm ping-pong, cap low-RAM backdrops to 720p, defer motion uploads"
-    },
-    {
-     "pr": 1943,
-     "sha": "b2edb2af1",
-     "title": "media: forward-port v0.11 Greptile bug fixes onto main"
-    },
-    {
-     "pr": 1921,
-     "sha": "40779f488",
-     "title": "Show animated Plex artwork while browsing is idle and brighten metadata separators"
-    },
-    {
-     "pr": 1944,
-     "sha": "891366081",
-     "title": "play-uri: normalize webOS 9.x sourceInfo DTS codecs and log mismatch codecs"
-    }
-   ],
-   "from": 27.8,
-   "id": "bench.app",
-   "label": "Rebuild after editing the app crate",
-   "since": "2026-11-16",
-   "threshold_pct": 25.0,
-   "to": 44.5
-  },
-  {
-   "change_pct": 45.5,
-   "commits": [
-    {
-     "pr": 1919,
-     "sha": "9022c2f8e",
-     "title": "route,plex: type subtitle PUT and transcode params; omit subtitleStreamID=0 unless explicit Off"
-    },
-    {
-     "pr": 1917,
-     "sha": "7037bbe99",
-     "title": "search: the Plex Catalog row (catalog lane on screen)"
-    },
-    {
-     "pr": 1923,
-     "sha": "fe93126eb",
-     "title": "Fix macOS SUN_LEN socket test failure and Tizen drop-detach CI flake"
-    },
-    {
-     "pr": 1907,
-     "sha": "66c717c3e",
-     "title": "perf(low-ram): cut swap thrash and hold 60 fps on 1 GiB webOS TVs"
-    },
-    {
-     "pr": 1924,
-     "sha": "7fe35150b",
-     "title": "CI: move build-bench to Linux and path-gate macOS simulator on main pushes"
-    },
-    {
-     "pr": 1925,
-     "sha": "adc187ff2",
-     "title": "feat(ui): tint card skeletons with item UltraBlurColors"
-    },
-    {
-     "pr": 1928,
-     "sha": "e09906fc3",
-     "title": "perf(posters): fix Home logo_warm ping-pong, cap low-RAM backdrops to 720p, defer motion uploads"
-    },
-    {
-     "pr": 1943,
-     "sha": "b2edb2af1",
-     "title": "media: forward-port v0.11 Greptile bug fixes onto main"
-    },
-    {
-     "pr": 1921,
-     "sha": "40779f488",
-     "title": "Show animated Plex artwork while browsing is idle and brighten metadata separators"
-    },
-    {
-     "pr": 1944,
-     "sha": "891366081",
-     "title": "play-uri: normalize webOS 9.x sourceInfo DTS codecs and log mismatch codecs"
-    }
-   ],
-   "from": 53.8,
-   "id": "bench.screens",
-   "label": "Rebuild after editing plx_screens",
-   "since": "2026-11-15",
-   "threshold_pct": 25.0,
-   "to": 78.3
-  }
- ],
+ "regressions": [],
  "schema": 2,
  "slowest_ci": [
   {
@@ -1046,27 +1021,33 @@
  "slowest_local": [
   {
    "group": "local",
+   "id": "bench.check",
+   "label": "make check, the whole gate",
+   "now": 936.3
+  },
+  {
+   "group": "local",
+   "id": "bench.tests",
+   "label": "Unit suite",
+   "now": 165.1
+  },
+  {
+   "group": "local",
    "id": "bench.leaf",
    "label": "Rebuild after editing plx_base",
-   "now": 205.6
+   "now": 115.7
   },
   {
    "group": "local",
    "id": "bench.ui",
    "label": "Rebuild after editing plx_ui",
-   "now": 97.3
+   "now": 56.4
   },
   {
    "group": "local",
    "id": "bench.screens",
    "label": "Rebuild after editing plx_screens",
-   "now": 78.3
-  },
-  {
-   "group": "local",
-   "id": "bench.app",
-   "label": "Rebuild after editing the app crate",
-   "now": 44.5
+   "now": 52.3
   }
  ],
  "thresholds": {

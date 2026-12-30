@@ -1018,13 +1018,13 @@ pub trait PageSnapshot {
     /// [`PageCapture::begin`] while the destination's full-resolution backdrop loads or dissolves in.
     fn opener_blur(&self) -> Option<OpenerBlur> { None }
 
-    /// While the card or resident artwork covers the entire page, spend
-    /// the draw on text warmup. Capture the page when its controls appear.
-    /// Without art the first exposed frame still needs the page snapshot.
-    fn covered_paint(&self, transition: &dyn Transition, paint: PagePaint, has_art: bool) -> PagePaint {
+    /// While the card or full-bleed backdrop/blurred opener covers the entire page
+    /// (`cover == 1.0` or `content == 0.0`), `composite` never draws the page snapshot; spend
+    /// those frames on text warmup and capture the page when its controls first appear.
+    fn covered_paint(&self, transition: &dyn Transition, paint: PagePaint) -> PagePaint {
         if paint == PagePaint::Capture && self.has_card()
             && transition.expansion().is_some_and(|e| e.incoming
-                && (e.cover == 1.0 || (has_art && e.content == 0.0))) {
+                && (e.cover == 1.0 || e.content == 0.0)) {
             PagePaint::Held(0.0)
         } else {
             paint
@@ -1612,12 +1612,12 @@ mod tests {
         d.request(false);
         d.expand_from(Rect::new(80.0, 620.0, 352.0, 198.0));
         assert_eq!(frames(&mut d, 5).0, 1);
-        assert_eq!(Crop(false).covered_paint(&d, PagePaint::Capture, true), PagePaint::Capture);
+        assert_eq!(Crop(false).covered_paint(&d, PagePaint::Capture), PagePaint::Capture);
         for i in 0..11 {
-            let paint = |resident| Crop(true).covered_paint(&d, PagePaint::Capture, resident);
+            let paint = Crop(true).covered_paint(&d, PagePaint::Capture);
             let held = PagePaint::Held(0.0);
-            assert_eq!(paint(false), if i < 2 { held } else { PagePaint::Capture });
-            assert_eq!(paint(true), if i < 9 { held } else { PagePaint::Capture });
+            let content = d.expansion().unwrap().content;
+            assert_eq!(paint, if content == 0.0 { held } else { PagePaint::Capture }, "frame {i}");
             frames(&mut d, 1);
         }
     }

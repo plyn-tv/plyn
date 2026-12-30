@@ -28,20 +28,22 @@
 //! oldest `last_used` first within each class, so one backdrop goes before dozens of older
 //! posters. **Eviction order is not the whole policy either**: see the next paragraph.
 //!
-//! **On-screen art stays; arrivals lose.** `resolve` stamps each [`Entry`] with the draw-frame
-//! serial it was resolved on ([`TexCache::frame`], advanced once per [`prepare`] call, always
-//! before that frame's draw). `evict_for` will not evict an entry drawn in the current or the
-//! last completed frame, nor `protect` (a key being re-uploaded in place); if evicting every
-//! OTHER eligible entry still would not make room, the incoming upload is REJECTED instead: a
+//! **On-screen art and pinned openers stay; arrivals lose.** `resolve` stamps each [`Entry`] with
+//! the draw-frame serial it was resolved on ([`TexCache::frame`], advanced once per [`prepare`]
+//! call, always before that frame's draw). `evict_for` will not evict an entry drawn in the
+//! current or the last completed frame, a pinned non-[`Class::Residency`] opener poster
+//! ([`set_pinned`]), or `protect` (a key being re-uploaded in place); if evicting every OTHER
+//! eligible entry still would not make room, the incoming upload is REJECTED instead: a
 //! brand-new key's pixels are dropped and the key joins [`TexCache::unresident`] as a REFUSAL
 //! (`app/adapters/poster.rs`'s `RESIDENCY_LOST`/`RESIDENCY_REFUSED` split counts this apart from a
 //! genuine loss), so the source parks it with its existing cooldown instead of the tile cycling
 //! with its row sibling forever (device log: `posters: residency lost=` climbing on an idle
 //! screen; the `poster-gate` eviction scenario failing `reason=target-or-art`). An image bigger
-//! than the whole budget, with no on-screen art in the way, is still admitted: sheer size never
-//! loses, only on-screen art does. This mirrors the glyph cache's own hot window (`text.rs`, phase
-//! 11) — each keeps its OWN frame serial, advanced at its own use point, rather than a cache
-//! reaching across the crate for another's clock.
+//! than the whole budget, with neither on-screen art nor a pinned opener poster in the way, is
+//! still admitted: sheer size never loses on its own, only on-screen art or a pinned opener does.
+//! This mirrors the glyph cache's own hot window (`text.rs`, phase 11) — each keeps its OWN frame
+//! serial, advanced at its own use point, rather than a cache reaching across the crate for
+//! another's clock.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
@@ -121,8 +123,9 @@ pub trait Source {
     }
     /// The render cache cannot keep this key resident: its decoded result was rejected, an
     /// already-resident texture was released under count/byte pressure, or a brand-new arrival was
-    /// refused outright because pressure left nothing evictable that was not on screen a moment
-    /// ago (never resident at all, in that last case — `refused` is `true`). This is one residency
+    /// refused outright because pressure left nothing evictable that was neither on screen a
+    /// moment ago nor a pinned opener poster (never resident at all, in that last case —
+    /// `refused` is `true`). This is one residency
     /// notification, not a fetch request; before it returns, the source must stop answering READY
     /// for the key. A later source probe decides whether and when to fetch again.
     ///
@@ -1069,13 +1072,14 @@ impl<K: Copy + Eq + Hash> TexCache<K> {
     /// Nothing is freed until it is known to be worth it: eligible entries are taken in eviction order
     /// (heavy first, then oldest) only in a simulation first, and the real removals happen only if that reaches both
     /// ceilings. If it does not, and some OTHER resident entry (not `protect`) failed
-    /// [`TexCache::victim_ok`] only because it was drawn a moment ago, this returns `false` and
-    /// frees nothing — on-screen art stays, and the incoming upload retries after its cooldown.
+    /// [`TexCache::victim_ok`] because it was drawn a moment ago or is a pinned opener poster, this
+    /// returns `false` and frees nothing — on-screen art and pinned openers stay, and the incoming
+    /// upload retries after its cooldown.
     /// Otherwise — the cache is empty, `protect` was the sole survivor, or every entry that was
     /// not taken was `protect` itself — every eligible entry taken is freed and this returns
     /// `true` regardless of whether the ceilings are now actually met: a single image bigger than
-    /// the whole budget, with nothing on-screen in the way, is admitted rather than refused
-    /// forever, since nothing would ever make it smaller.
+    /// the whole budget, with neither on-screen art nor a pinned opener in the way, is admitted
+    /// rather than refused forever, since nothing would ever make it smaller.
     ///
     /// Known cost, not fixed here: a tile uploaded earlier in the SAME [`prepare`] call has
     /// `drawn_frame == 0` (it has not been resolved yet) and so is not `victim_ok`-protected — a

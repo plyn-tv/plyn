@@ -2368,7 +2368,7 @@ where
                 let paint = image.plan(entry.id, transition.in_flight(),
                     transition.page_alpha(), self.last_tick.ms, valid,
                     self.page_quiescent);
-                let paint = self.page_snapshot.covered_paint(transition.as_ref(), paint, false);
+                let paint = self.page_snapshot.covered_paint(transition.as_ref(), paint);
                 if let Some(alpha) = paint.frozen_alpha() {
                     // Only a held image blocks: the replacement capture walks the page live to take
                     // the image it shows, and a blocking layer there refuses the page's own glass in
@@ -2635,7 +2635,7 @@ where
             if valid { super::containers::transition::PagePaint::Held(1.0) }
             else { super::containers::transition::PagePaint::Capture }
         } else {
-            self.page_snapshot.covered_paint(transition, paint, art.id != 0)
+            self.page_snapshot.covered_paint(transition, paint)
         };
         let page_suppressed = matches!(paint, super::containers::transition::PagePaint::Held(_))
             || (host_render == HostRender::Cached

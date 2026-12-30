@@ -3333,17 +3333,18 @@ impl DetailScreen {
             !preview.picture && base_art_alpha > 0.01 && (texture == 0 || arrival < 1.0);
         let mut drew_ground = false;
         let opener_blur = if want_opener_blur {
-            // Draw the keyed wash underneath first when scrolled or fading out so scrolling
-            // smoothly reveals the page's ambient ground behind the dimming blurred poster.
+            // Fade the keyed wash in continuously as the blurred opener recedes so scrolling
+            // or preview fade-out never snaps between SURFACE_APP and the full ambient wash.
             if !ground_flat
                 && base_art_alpha < 0.99
                 && !p.is_recording()
                 && f.opener_blur.is_some_and(|b| b.tex != 0 && b.w > 0.0 && b.h > 0.0)
             {
-                self.ground.draw_ground(p, Rect::FULL, None, None, None);
+                self.ground.draw_ground(p.alpha(1.0 - base_art_alpha), Rect::FULL, None, None, None);
                 drew_ground = true;
             }
-            f.draw_opener_blur(base_art_alpha * scroll_dim)
+            let blur_fade = if texture != 0 { (1.0 - arrival).clamp(0.0, 1.0) } else { 1.0 };
+            f.draw_opener_blur(base_art_alpha * scroll_dim * blur_fade)
         } else {
             false
         };

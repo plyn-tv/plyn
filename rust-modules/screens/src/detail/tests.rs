@@ -6509,6 +6509,14 @@ fn a_late_clearlogo_still_replaces_the_text_fallback_after_card_reveal_expires()
     };
     let _guard = install(item.clone());
     let src: &'static LateLogoSource = Box::leak(Box::new(LateLogoSource { key: Cell::new(None) }));
+    struct TexCleanup(&'static LateLogoSource);
+    impl Drop for TexCleanup {
+        fn drop(&mut self) {
+            self.0.key.set(None);
+            plx_ui::tex::reset_for_test(0);
+        }
+    }
+    let _tex_cleanup = TexCleanup(src);
     plx_ui::tex::reset_for_test(4 * 1024 * 1024);
     plx_ui::tex::install(src);
 

@@ -1279,8 +1279,10 @@ pub mod host {
             if let Some((mut card, _)) = self.card.take() { card.release(); }
             if let Some(mut blur) = self.card_blur.take() { blur.release(); }
             if let Some(mut shelf) = self.shelf.take() { shelf.release(); }
-            self.pinned.clear();
-            self.sync_pinned();
+            if !self.pinned.is_empty() {
+                self.pinned.clear();
+                self.sync_pinned();
+            }
         }
         fn handoff(&mut self) -> Option<&mut crate::containers::transition::CardHandoff> {
             Some(&mut self.handoff)

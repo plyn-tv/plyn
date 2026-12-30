@@ -3993,7 +3993,7 @@ where
             if !frame.incoming && !self.nav.tabs.stack.transition.lifting_card() {
                 let updated = self.nav.tabs.stack.top().and_then(|entry| {
                     let inst = entry.inst.as_ref()?;
-                    let key = self.input.engine.current(InputOwner::Entry(entry.id)).or(entry.ret.focus)?;
+                    let key = entry.ret.focus.or_else(|| self.input.engine.current(InputOwner::Entry(entry.id)))?;
                     let opener = CxParts { tick: parts.tick, ..self.opener_parts(entry.id, Some(key)) };
                     let Split { views, measure, .. } = rig.split();
                     let cx = opener.page_cx::<H>(

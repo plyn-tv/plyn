@@ -1099,7 +1099,6 @@ pub fn card(p: Painter, frame: Rect, art: Art, rad: f32, focused: bool, scale: f
 /// is the tile's ONLY resolve this frame, so it must name the key (picture and copy) the tile draws
 /// with, or a contained tile would be led a picture without its copy and take a second slot.
 pub fn lead_card_art(p: Painter, frame: Rect, art: &Art<'_>, focused: bool, scale: f32, fit: ArtFit) -> ArtImage {
-    let _focused = focused.then(crate::tex::FocusedScope::enter);
     resolve_card_art_fitted(p, if focused { frame.scaled(scale) } else { frame }, art, fit)
 }
 
@@ -1177,10 +1176,7 @@ pub fn card_fitted(p: Painter, frame: Rect, art: Art, fan_name: Option<&str>, ra
     let r = if focused { frame.scaled(scale) } else { frame };
     // All card variants resolve inside their final placement scope. Neither the
     // screen nor its springs can forget to report a new positional expression.
-    let image = led.unwrap_or_else(|| {
-        let _focused = focused.then(crate::tex::FocusedScope::enter);
-        resolve_card_art_fitted(p, r, &art, fit)
-    });
+    let image = led.unwrap_or_else(|| resolve_card_art_fitted(p, r, &art, fit));
     // Art that landed late dissolves in over the skeleton the card wore until now: the texture is
     // drawn at `shown` and the placeholder underneath it (uncounted: the art is here).
     let shown = image.shown;

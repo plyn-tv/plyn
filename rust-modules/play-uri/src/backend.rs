@@ -1147,6 +1147,27 @@ fn canonical_audio_codec(raw: &str) -> String {
     mapped.chars().filter(|c| !matches!(c, '.' | '-')).collect()
 }
 
+const CODEC_LOG_WORD_CHARS: usize = 32;
+
+/// A `sourceInfo` audio codec token safe for a diagnostic log line: short ASCII codec-shaped text
+/// (at least one ASCII letter, only letters/digits/`.``-``_`, up to [`CODEC_LOG_WORD_CHARS`] bytes),
+/// `"<none>"` when absent, or `"<other>"` for anything longer or non-codec-shaped.
+fn log_codec_word(raw: Option<&str>) -> &str {
+    match raw {
+        None => "<none>",
+        Some(text) => {
+            let trimmed = text.trim();
+            let plain = !trimmed.is_empty()
+                && trimmed.len() <= CODEC_LOG_WORD_CHARS
+                && trimmed.bytes().any(|b| b.is_ascii_alphabetic())
+                && trimmed
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
+            if plain { trimmed } else { "<other>" }
+        }
+    }
+}
+
 fn choose_audio_index(
     stream_id: u64,
     ordinal: i64,
@@ -1190,7 +1211,7 @@ fn choose_audio_index(
         if matched.is_empty() {
             let got: Vec<&str> = candidates
                 .iter()
-                .map(|&i| native[i].codec.as_deref().unwrap_or("<none>"))
+                .map(|&i| log_codec_word(native[i].codec.as_deref()))
                 .collect();
             return Err(format!(
                 "no sourceInfo audio track matches codec {codec:?} (got: {got:?})"
@@ -3871,6 +3892,44 @@ mod tests {
         assert_eq!(
             err,
             "no sourceInfo audio track matches codec \"dca\" (got: [\"aac\", \"eac3\"])"
+        );
+
+        // Overlong or non-codec-shaped service text is replaced with "<other>" before logging.
+        let overlong = "a".repeat(CODEC_LOG_WORD_CHARS + 1);
+        assert_eq!(log_codec_word(None), "<none>");
+        assert_eq!(log_codec_word(Some("  mp4a.40.2  ")), "mp4a.40.2");
+        assert_eq!(log_codec_word(Some("dts_hd_ma")), "dts_hd_ma");
+        assert_eq!(log_codec_word(Some("")), "<other>");
+        assert_eq!(log_codec_word(Some("   ")), "<other>");
+        assert_eq!(log_codec_word(Some(&overlong)), "<other>");
+        assert_eq!(log_codec_word(Some("203.0.113.10")), "<other>");
+        assert_eq!(log_codec_word(Some("http://example.invalid/path?X-Plex-Token=abc")), "<other>");
+        assert_eq!(log_codec_word(Some("unexpected error text")), "<other>");
+
+        let tainted_tracks = vec![
+            SourceAudioTrack {
+                language: Some("eng".into()),
+                codec: Some("http://example.invalid:32400/library?X-Plex-Token=redacted".into()),
+                channels: Some(2),
+                sample_rate: Some(48),
+            },
+            SourceAudioTrack {
+                language: Some("eng".into()),
+                codec: Some(overlong),
+                channels: Some(6),
+                sample_rate: Some(48),
+            },
+            SourceAudioTrack {
+                language: Some("eng".into()),
+                codec: Some("aac".into()),
+                channels: Some(2),
+                sample_rate: Some(48),
+            },
+        ];
+        let err = choose_audio_index(15543, 0, "eng", "dca", 6, &tainted_tracks).unwrap_err();
+        assert_eq!(
+            err,
+            "no sourceInfo audio track matches codec \"dca\" (got: [\"<other>\", \"<other>\", \"aac\"])"
         );
     }
 

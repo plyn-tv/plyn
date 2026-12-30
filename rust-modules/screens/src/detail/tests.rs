@@ -6541,7 +6541,7 @@ fn a_late_clearlogo_still_replaces_the_text_fallback_after_card_reveal_expires()
     let key = PosterKey(1);
     plx_ui::tex::accept(PosterReady {
         key,
-        result: Ok(Decoded { rgba: vec![255; 600 * 120 * 4].into(), w: 600, h: 120, backdrop: None, ink: None }),
+        result: Ok(Decoded { rgba: vec![255; 600 * 120 * 4].into(), w: 600, h: 120, backdrop: None, ink: None, top_left_luma: None }),
     });
     let mut budget = Budget::default();
     budget.begin_frame(0);

@@ -2240,7 +2240,7 @@ mod tests {
         for key in [11, 22, 33] {
             accept(PosterReady {
                 key: PosterKey(key),
-                result: Ok(Decoded { w: 10, h: 15, rgba: vec![0; 10 * 15 * 4].into_boxed_slice(), backdrop: None, ink: None }),
+                result: Ok(Decoded { w: 10, h: 15, rgba: vec![0; 10 * 15 * 4].into_boxed_slice(), backdrop: None, ink: None, top_left_luma: None }),
             });
         }
         assert_eq!(prepare(&mut budget, &mut up, &mut PresentHandle(&mut present), || 0), 3);

@@ -2514,7 +2514,7 @@ mod tests {
         use crate::tex::ArtTex;
 
         let none = ArtTex::default();
-        let sharp = ArtTex { id: 7, w: 1920.0, h: 1080.0, backdrop: 0, ink: None };
+        let sharp = ArtTex { id: 7, w: 1920.0, h: 1080.0, backdrop: 0, ink: None, top_left_luma: None };
         let mut snap = host::TransitionSnapshot::default();
 
         // Pre-capture (`content == 0.0`) tracks live art without latching.

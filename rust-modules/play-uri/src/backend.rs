@@ -1125,6 +1125,24 @@ fn canonical_audio_codec(raw: &str) -> String {
     if lower == "ac-3" {
         return "ac3".to_owned();
     }
+    // webOS `libpf` (`mediapipeline::Pipeline::handleGstMediaInfoAudio`, verified on
+    // `HE_DTV_W24H_AFADATAA`) builds `sourceInfo` codec names from `mime-type.substr(8)`
+    // (`dtsh`/`dtsl`/`dtse`/`private1-dts`) and `libomx_adec.so` `codec-name`
+    // (`dts_hd_ma`/`dts_express`/`dts_x_p1`/`dts_x_p2`).
+    if matches!(
+        lower.as_str(),
+        "dtsh"
+            | "dtsl"
+            | "dtse"
+            | "private1-dts"
+            | "dts_hd_ma"
+            | "dts-hd-ma"
+            | "dts_express"
+            | "dts_x_p1"
+            | "dts_x_p2"
+    ) {
+        return "dts".to_owned();
+    }
     let mapped = audio_codec_id(&lower);
     mapped.chars().filter(|c| !matches!(c, '.' | '-')).collect()
 }
@@ -1159,15 +1177,26 @@ fn choose_audio_index(
     }
     if !codec.trim().is_empty() && candidates.iter().any(|&i| native[i].codec.is_some()) {
         let want = canonical_audio_codec(codec);
-        candidates.retain(|&i| {
-            native[i]
-                .codec
-                .as_deref()
-                .map_or(true, |nc| canonical_audio_codec(nc) == want)
-        });
-        if candidates.is_empty() {
-            return Err(format!("no sourceInfo audio track matches codec {codec:?}"));
+        let matched: Vec<usize> = candidates
+            .iter()
+            .copied()
+            .filter(|&i| {
+                native[i]
+                    .codec
+                    .as_deref()
+                    .map_or(true, |nc| canonical_audio_codec(nc) == want)
+            })
+            .collect();
+        if matched.is_empty() {
+            let got: Vec<&str> = candidates
+                .iter()
+                .map(|&i| native[i].codec.as_deref().unwrap_or("<none>"))
+                .collect();
+            return Err(format!(
+                "no sourceInfo audio track matches codec {codec:?} (got: {got:?})"
+            ));
         }
+        candidates = matched;
     }
     if candidates.len() > 1
         && channels > 0
@@ -3755,6 +3784,94 @@ mod tests {
             SourceAudioTrack { language: Some("eng".into()), codec: Some("ac3".into()), channels: Some(6), sample_rate: None },
         ];
         assert!(choose_audio_index(13, 0, "eng", "aac", 2, &confirmed_lang_wrong_codec).is_err());
+    }
+
+    #[test]
+    fn canonical_audio_codec_and_choose_audio_index_handle_webos_dts_sourceinfo_variants() {
+        for raw in [
+            "dtsh",
+            "dtsl",
+            "dtse",
+            "private1-dts",
+            "dts_hd_ma",
+            "dts-hd-ma",
+            "dts_express",
+            "dts_x_p1",
+            "dts_x_p2",
+            "DTS_HD_MA",
+            "DTSL",
+            "DTSH",
+            "DTSE",
+            "PRIVATE1-DTS",
+            "DTS_EXPRESS",
+            "DTS_X_P1",
+            "DTS_X_P2",
+        ] {
+            assert_eq!(canonical_audio_codec(raw), "dts", "raw codec {raw:?} must map to dts");
+        }
+
+        for native_codec in [
+            "dts_hd_ma",
+            "dtsl",
+            "dtsh",
+            "dtse",
+            "dts_express",
+            "dts_x_p1",
+            "dts_x_p2",
+            "private1-dts",
+        ] {
+            let tracks = vec![
+                SourceAudioTrack {
+                    language: Some("eng".into()),
+                    codec: Some(native_codec.into()),
+                    channels: Some(6),
+                    sample_rate: Some(48),
+                },
+                SourceAudioTrack {
+                    language: Some("eng".into()),
+                    codec: Some("ac3".into()),
+                    channels: Some(6),
+                    sample_rate: Some(48),
+                },
+            ];
+            assert_eq!(
+                choose_audio_index(15540, 0, "eng", "dca", 6, &tracks),
+                Ok(0),
+                "PMS dca must match sourceInfo {native_codec:?}"
+            );
+            assert_eq!(
+                choose_audio_index(15541, 0, "eng", "dca-ma", 6, &tracks),
+                Ok(0),
+                "PMS dca-ma must match sourceInfo {native_codec:?}"
+            );
+        }
+
+        // Codec mismatch error includes received sourceInfo codecs from pre-codec candidates only.
+        let mismatch_tracks = vec![
+            SourceAudioTrack {
+                language: Some("jpn".into()),
+                codec: Some("ac3".into()),
+                channels: Some(6),
+                sample_rate: Some(48),
+            },
+            SourceAudioTrack {
+                language: Some("eng".into()),
+                codec: Some("aac".into()),
+                channels: Some(2),
+                sample_rate: Some(48),
+            },
+            SourceAudioTrack {
+                language: Some("eng".into()),
+                codec: Some("eac3".into()),
+                channels: Some(6),
+                sample_rate: Some(48),
+            },
+        ];
+        let err = choose_audio_index(15542, 0, "eng", "dca", 6, &mismatch_tracks).unwrap_err();
+        assert_eq!(
+            err,
+            "no sourceInfo audio track matches codec \"dca\" (got: [\"aac\", \"eac3\"])"
+        );
     }
 
     #[test]

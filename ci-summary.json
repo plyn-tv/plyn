@@ -337,7 +337,7 @@
    "test": "plxnative_modules::app::bridge::home_retention_tests::home_worker_results_cross_the_addressed_dispatcher_ingest_once"
   }
  ],
- "generated": "2026-12-30T00:05:18Z",
+ "generated": "2026-12-30T00:16:10Z",
  "metrics": [
   {
    "change30_pct": null,
@@ -382,19 +382,19 @@
    "unit": "s"
   },
   {
-   "change30_pct": 20.0,
-   "change7_pct": 12.4,
+   "change30_pct": 19.8,
+   "change7_pct": 11.3,
    "d30": 429,
-   "delta30": 86,
-   "delta7": 57.0,
+   "delta30": 85.0,
+   "delta7": 52.0,
    "group": "ci",
    "id": "pr_wait",
    "kind": "wait",
    "label": "PR CI wait",
-   "n_now": 151,
-   "n_prev": 110,
-   "now": 515,
-   "prev7": 458.0,
+   "n_now": 150,
+   "n_prev": 111,
+   "now": 514.0,
+   "prev7": 462,
    "shown": true,
    "state": "flat",
    "state30": "flat",
@@ -403,18 +403,18 @@
    "unit": "s"
   },
   {
-   "change30_pct": 14.4,
-   "change7_pct": 1.0,
-   "d30": 424,
-   "delta30": 61,
-   "delta7": 5,
+   "change30_pct": 13.9,
+   "change7_pct": 0.6,
+   "d30": 424.0,
+   "delta30": 59.0,
+   "delta7": 3.0,
    "group": "ci",
    "id": "push_wait",
    "kind": "wait",
    "label": "Wait after merge",
-   "n_now": 39,
+   "n_now": 40,
    "n_prev": 35,
-   "now": 485,
+   "now": 483.0,
    "prev7": 480,
    "shown": true,
    "state": "flat",
@@ -466,10 +466,10 @@
    "unit": "s"
   },
   {
-   "change30_pct": 5.8,
+   "change30_pct": 6.0,
    "change7_pct": 1.3,
-   "d30": 2742.0,
-   "delta30": 159.0,
+   "d30": 2737,
+   "delta30": 164,
    "delta7": 38,
    "group": "ci",
    "id": "minutes",
@@ -488,18 +488,18 @@
   },
   {
    "change30_pct": 12.9,
-   "change7_pct": 0.9,
+   "change7_pct": 0.7,
    "d30": 1152,
-   "delta30": 149,
-   "delta7": 12,
+   "delta30": 149.0,
+   "delta7": 8.5,
    "group": "ci",
    "id": "nightly|ARM build + gates / build + verify",
    "kind": "job",
    "label": "Nightly: ARM build + gates / build + verify",
-   "n_now": 19,
-   "n_prev": 7,
-   "now": 1301,
-   "prev7": 1289,
+   "n_now": 18,
+   "n_prev": 8,
+   "now": 1301.0,
+   "prev7": 1292.5,
    "shown": true,
    "state": "flat",
    "state30": "flat",
@@ -508,18 +508,18 @@
    "unit": "s"
   },
   {
-   "change30_pct": 26.7,
-   "change7_pct": 0.4,
-   "d30": 363.5,
-   "delta30": 97.0,
-   "delta7": 2.0,
+   "change30_pct": 27.1,
+   "change7_pct": 0.3,
+   "d30": 362,
+   "delta30": 98,
+   "delta7": 1.5,
    "group": "ci",
    "id": "sim|Linux simulator build + launch",
    "kind": "job",
    "label": "Simulator CI: Linux simulator build + launch",
-   "n_now": 36,
+   "n_now": 37,
    "n_prev": 30,
-   "now": 460.5,
+   "now": 460,
    "prev7": 458.5,
    "shown": true,
    "state": "flat",
@@ -529,10 +529,10 @@
    "unit": "s"
   },
   {
-   "change30_pct": 1.7,
+   "change30_pct": 1.9,
    "change7_pct": 5.1,
-   "d30": 415,
-   "delta30": 7.0,
+   "d30": 414.0,
+   "delta30": 8.0,
    "delta7": 20.5,
    "group": "ci",
    "id": "ci|armv7 cross-build and artifact assertions",
@@ -550,9 +550,30 @@
    "unit": "s"
   },
   {
+   "change30_pct": 24.7,
+   "change7_pct": 6.2,
+   "d30": 328,
+   "delta30": 81.0,
+   "delta7": 24.0,
+   "group": "ci",
+   "id": "nightly|build Samsung nightly / Tizen package (armv7)",
+   "kind": "job",
+   "label": "Nightly: build Samsung nightly / Tizen package (armv7)",
+   "n_now": 18,
+   "n_prev": 8,
+   "now": 409.0,
+   "prev7": 385.0,
+   "shown": true,
+   "state": "flat",
+   "state30": "flat",
+   "threshold_abs": 120.0,
+   "threshold_pct": 25.0,
+   "unit": "s"
+  },
+  {
    "change30_pct": 5.2,
    "change7_pct": -2.1,
-   "d30": 382,
+   "d30": 382.0,
    "delta30": 20.0,
    "delta7": -8.5,
    "group": "ci",
@@ -571,31 +592,10 @@
    "unit": "s"
   },
   {
-   "change30_pct": 22.6,
-   "change7_pct": 5.0,
-   "d30": 328,
-   "delta30": 74,
-   "delta7": 19,
-   "group": "ci",
-   "id": "nightly|build Samsung nightly / Tizen package (armv7)",
-   "kind": "job",
-   "label": "Nightly: build Samsung nightly / Tizen package (armv7)",
-   "n_now": 19,
-   "n_prev": 7,
-   "now": 402,
-   "prev7": 383,
-   "shown": true,
-   "state": "flat",
-   "state30": "flat",
-   "threshold_abs": 120.0,
-   "threshold_pct": 25.0,
-   "unit": "s"
-  },
-  {
-   "change30_pct": 13.8,
+   "change30_pct": 13.6,
    "change7_pct": -8.2,
-   "d30": 275,
-   "delta30": 38.0,
+   "d30": 275.5,
+   "delta30": 37.5,
    "delta7": -28.0,
    "group": "ci",
    "id": "ci|host python/shell/C gates",
@@ -613,10 +613,10 @@
    "unit": "s"
   },
   {
-   "change30_pct": 9.9,
+   "change30_pct": 9.7,
    "change7_pct": 4.1,
-   "d30": 257,
-   "delta30": 25.5,
+   "d30": 257.5,
+   "delta30": 25.0,
    "delta7": 11.0,
    "group": "ci",
    "id": "ci|host unit tests (hostsim)",
@@ -634,10 +634,10 @@
    "unit": "s"
   },
   {
-   "change30_pct": -1.1,
+   "change30_pct": -1.5,
    "change7_pct": 3.1,
-   "d30": 267,
-   "delta30": -3.0,
+   "d30": 268.0,
+   "delta30": -4.0,
    "delta7": 8.0,
    "group": "ci",
    "id": "ci|host harness tests",
@@ -657,7 +657,7 @@
   {
    "change30_pct": 8.0,
    "change7_pct": 3.6,
-   "d30": 243,
+   "d30": 243.0,
    "delta30": 19.5,
    "delta7": 9.0,
    "group": "ci",
@@ -676,10 +676,10 @@
    "unit": "s"
   },
   {
-   "change30_pct": -17.1,
+   "change30_pct": -17.0,
    "change7_pct": 15.3,
-   "d30": 309.5,
-   "delta30": -53.0,
+   "d30": 309,
+   "delta30": -52.5,
    "delta7": 34.0,
    "group": "ci",
    "id": "sim|macOS simulator build + launch",
@@ -698,17 +698,17 @@
   },
   {
    "change30_pct": null,
-   "change7_pct": -2.5,
+   "change7_pct": -2.2,
    "d30": null,
    "delta30": null,
-   "delta7": -4.0,
+   "delta7": -3.5,
    "group": "ci",
    "id": "sim|Linux tests against bundled FFmpeg and ASS",
    "kind": "job",
    "label": "Simulator CI: Linux tests against bundled FFmpeg and ASS",
-   "n_now": 36,
+   "n_now": 37,
    "n_prev": 30,
-   "now": 158.5,
+   "now": 159,
    "prev7": 162.5,
    "shown": true,
    "state": "flat",
@@ -718,19 +718,19 @@
    "unit": "s"
   },
   {
-   "change30_pct": 14.3,
-   "change7_pct": 2.6,
+   "change30_pct": 18.6,
+   "change7_pct": 10.7,
    "d30": 35,
-   "delta30": 5,
-   "delta7": 1,
+   "delta30": 6.5,
+   "delta7": 4.0,
    "group": "ci",
    "id": "nightly|publish nightly prerelease",
    "kind": "job",
    "label": "Nightly: publish nightly prerelease",
-   "n_now": 19,
-   "n_prev": 7,
-   "now": 40,
-   "prev7": 39,
+   "n_now": 18,
+   "n_prev": 8,
+   "now": 41.5,
+   "prev7": 37.5,
    "shown": false,
    "state": "flat",
    "state30": "flat",
@@ -740,18 +740,18 @@
   },
   {
    "change30_pct": 10.7,
-   "change7_pct": -6.1,
+   "change7_pct": -1.6,
    "d30": 28,
-   "delta30": 3,
-   "delta7": -2,
+   "delta30": 3.0,
+   "delta7": -0.5,
    "group": "ci",
    "id": "nightly|plan today's nightly",
    "kind": "job",
    "label": "Nightly: plan today's nightly",
-   "n_now": 19,
-   "n_prev": 7,
-   "now": 31,
-   "prev7": 33,
+   "n_now": 18,
+   "n_prev": 8,
+   "now": 31.0,
+   "prev7": 31.5,
    "shown": false,
    "state": "flat",
    "state30": "flat",
@@ -762,16 +762,16 @@
   {
    "change30_pct": 10.0,
    "change7_pct": 4.8,
-   "d30": 20.0,
-   "delta30": 2.0,
+   "d30": 20,
+   "delta30": 2,
    "delta7": 1.0,
    "group": "ci",
    "id": "sim|Windows launcher syntax",
    "kind": "job",
    "label": "Simulator CI: Windows launcher syntax",
-   "n_now": 36,
+   "n_now": 37,
    "n_prev": 30,
-   "now": 22.0,
+   "now": 22,
    "prev7": 21.0,
    "shown": false,
    "state": "flat",
@@ -783,7 +783,7 @@
   {
    "change30_pct": 0.0,
    "change7_pct": 0.0,
-   "d30": 5,
+   "d30": 5.0,
    "delta30": 0.0,
    "delta7": 0.0,
    "group": "ci",
@@ -811,9 +811,9 @@
    "id": "sim|which macOS simulator gates apply",
    "kind": "job",
    "label": "Simulator CI: which macOS simulator gates apply",
-   "n_now": 36,
+   "n_now": 37,
    "n_prev": 30,
-   "now": 5.0,
+   "now": 5,
    "prev7": 5.0,
    "shown": false,
    "state": "flat",
@@ -825,7 +825,7 @@
   {
    "change30_pct": 16.7,
    "change7_pct": 16.7,
-   "d30": 3,
+   "d30": 3.0,
    "delta30": 0.5,
    "delta7": 0.5,
    "group": "ci",
@@ -846,7 +846,7 @@
   {
    "change30_pct": 0.0,
    "change7_pct": 0.0,
-   "d30": 3,
+   "d30": 3.0,
    "delta30": 0.0,
    "delta7": 0.0,
    "group": "ci",
@@ -891,11 +891,6 @@
    "change_pct": 60.1,
    "commits": [
     {
-     "pr": 1890,
-     "sha": "5b1f0973a",
-     "title": "Experimental engine on webOS: TrueHD, Dolby Vision Profile 7 MKVs and external text subtitles"
-    },
-    {
      "pr": 1914,
      "sha": "506f976c9",
      "title": "i18n(cs): add the Search paragraph to the Plex privacy text"
@@ -939,6 +934,11 @@
      "pr": 1928,
      "sha": "e09906fc3",
      "title": "perf(posters): fix Home logo_warm ping-pong, cap low-RAM backdrops to 720p, defer motion uploads"
+    },
+    {
+     "pr": 1943,
+     "sha": "b2edb2af1",
+     "title": "media: forward-port v0.11 Greptile bug fixes onto main"
     }
    ],
    "from": 27.8,
@@ -952,11 +952,6 @@
    "change_pct": 45.5,
    "commits": [
     {
-     "pr": 1890,
-     "sha": "5b1f0973a",
-     "title": "Experimental engine on webOS: TrueHD, Dolby Vision Profile 7 MKVs and external text subtitles"
-    },
-    {
      "pr": 1914,
      "sha": "506f976c9",
      "title": "i18n(cs): add the Search paragraph to the Plex privacy text"
@@ -1000,6 +995,11 @@
      "pr": 1928,
      "sha": "e09906fc3",
      "title": "perf(posters): fix Home logo_warm ping-pong, cap low-RAM backdrops to 720p, defer motion uploads"
+    },
+    {
+     "pr": 1943,
+     "sha": "b2edb2af1",
+     "title": "media: forward-port v0.11 Greptile bug fixes onto main"
     }
    ],
    "from": 53.8,
@@ -1016,13 +1016,13 @@
    "group": "ci",
    "id": "nightly|ARM build + gates / build + verify",
    "label": "Nightly: ARM build + gates / build + verify",
-   "now": 1301
+   "now": 1301.0
   },
   {
    "group": "ci",
    "id": "sim|Linux simulator build + launch",
    "label": "Simulator CI: Linux simulator build + launch",
-   "now": 460.5
+   "now": 460
   },
   {
    "group": "ci",
@@ -1032,15 +1032,15 @@
   },
   {
    "group": "ci",
-   "id": "ci|host unit tests (default features)",
-   "label": "CI: host unit tests (default features)",
-   "now": 402.0
+   "id": "nightly|build Samsung nightly / Tizen package (armv7)",
+   "label": "Nightly: build Samsung nightly / Tizen package (armv7)",
+   "now": 409.0
   },
   {
    "group": "ci",
-   "id": "nightly|build Samsung nightly / Tizen package (armv7)",
-   "label": "Nightly: build Samsung nightly / Tizen package (armv7)",
-   "now": 402
+   "id": "ci|host unit tests (default features)",
+   "label": "CI: host unit tests (default features)",
+   "now": 402.0
   }
  ],
  "slowest_local": [

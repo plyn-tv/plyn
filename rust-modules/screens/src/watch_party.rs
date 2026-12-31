@@ -113,10 +113,11 @@ pub(crate) fn party_form(view: &PartyView, room_time: &str) -> Form<RowId, Act, 
 
 fn outside_form(view: &PartyView, draft: Option<&TextBuffer>) -> Form<RowId, Act, SettingsPage> {
     let connecting = view.phase == Phase::Connecting;
+    let relay = Row::new(msg::watch_party_relay_own());
     let relay = match (draft, &view.relay) {
-        (Some(draft), _) => draft.with_insertion_marker("|"),
-        (None, Some(own)) => own.clone(),
-        (None, None) => msg::watch_party_relay_hint().to_owned(),
+        (Some(draft), _) => relay.detail_typed(draft),
+        (None, Some(own)) => relay.detail(own).server_detail(),
+        (None, None) => relay.detail(msg::watch_party_relay_hint()),
     };
     Form::new()
         .section(
@@ -128,7 +129,7 @@ fn outside_form(view: &PartyView, draft: Option<&TextBuffer>) -> Form<RowId, Act
         )
         .section(
             FormSection::new("")
-                .item(RowId::Relay, RowKind::Button, Act::Relay, Row::new(msg::watch_party_relay_own()).detail(relay))
+                .item(RowId::Relay, RowKind::Button, Act::Relay, relay)
                 .inert(connecting),
         )
 }

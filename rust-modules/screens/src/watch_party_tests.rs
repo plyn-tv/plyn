@@ -617,6 +617,22 @@ mod join_page {
     }
 
     #[test]
+    fn an_address_is_the_viewer_s_text_and_the_hint_the_app_s() {
+        use plx_ui::table::Origin;
+        let origin = |page: &PartyPage| {
+            let row = page.form.index_of(&RowId::Relay).expect("the relay row");
+            page.form.table.sections.iter().flat_map(|section| section.rows.iter()).nth(row).expect("its row").detail_origin
+        };
+        let mut page = page_on_relay(&outside());
+        assert_eq!(origin(&page), Origin::App);
+        let row = row_key(&page, RowId::Relay);
+        step_on(&mut page, &outside(), ScreenEvent::Activate(row));
+        assert_eq!(origin(&page), Origin::Server);
+        let own = PartyView { relay: Some("https://relay.example.com".to_owned()), ..outside() };
+        assert_eq!(origin(&page_on_relay(&own)), Origin::Server);
+    }
+
+    #[test]
     fn a_pointer_press_while_typing_only_puts_the_keyboard_down() {
         let view = PartyView { notice_due: false, ..outside() };
         let mut page = page_on_relay(&view);

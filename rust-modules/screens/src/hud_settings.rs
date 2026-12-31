@@ -377,12 +377,12 @@ fn hud_form(list: &HudList, draft: Option<&TextBuffer>, saving_end_time: bool) -
     }
     // The address row: the keyboard's text while it is up, "Downloading…" while a fetch runs, else what to type. The
     // line is a field hint (and the typed text), so it stays the row's sub-line.
-    let detail = match draft {
-        Some(text) => text.with_insertion_marker("|"),
-        None if list.fetching => msg::settings_hud_fetching().to_owned(),
-        None => msg::settings_hud_address_hint().to_owned(),
+    let row = Row::new(msg::settings_hud_address()).dim(list.fetching);
+    let row = match draft {
+        Some(text) => row.detail_typed(text),
+        None if list.fetching => row.detail(msg::settings_hud_fetching()),
+        None => row.detail(msg::settings_hud_address_hint()),
     };
-    let row = Row::new(msg::settings_hud_address()).detail(detail).dim(list.fetching);
     let address = FormSection::new("").item_keyed(HudId::Address, RowKey(ADDRESS_KEY), RowKind::Button, HudAction::Address, row);
     let mut folder = FormSection::new(msg::settings_hud_folder()).visible(!list.drops.is_empty());
     for (i, file) in list.drops.iter().enumerate() {

@@ -288,8 +288,8 @@ the code it had, for the message that names it.
 
 A screen asks with `AppFx::WatchParty(WatchPartyReq)`, an external effect the bridge runs at its FIFO head
 (`app/watch_party_ui.rs`). Create and Join start a party first, with the seated profile's name folded and cut to
-32 characters, on the relay `relay_for` picks: the `owprelay` trigger's base when it is set, else the public
-relays only in a build without `devtriggers` and once the privacy notice is accepted, else none. The other
+32 characters, on the relay `relay_for` picks: the `owprelay` trigger's base when it is set, else the
+profile's own relay when it has one, else the public relays only in a build without `devtriggers` and once the privacy notice is accepted, else none. The other
 requests go to the party there is. Each call is remembered by what it asked (`Asked`), and the next failure of
 one, or a refusal before the call (no name, no relay, no party, a party still closing), is the view's
 `failure`, with the relay's code read into a `Refusal`, until the next request.
@@ -304,11 +304,21 @@ view carries `notice_due` and `name`, the name the others will see, for the noti
 answer is account-bound like the rest of `profile_prefs`: a profile switch keeps it, a sign-out drops it. The
 policy's section is `settings.legal.privacy.watch_party(_body)` and PRIVACY.md's "Watch Party".
 
+A profile can have its own relay. `WatchPartyReq::UseRelay` keeps its base address in the profile's
+`watch_party_relay`, written and dropped like the notice's answer, and counts at once for that seat until the next
+profile publication; no address means the public relays. Every create, join and rejoin then goes to that relay alone
+(`Relays::at`: no list is fetched), in a developer build too, and a code opens a room only on the relay that made it.
+An address that cannot be used, such as one a hand edited, refuses the room (`no_relay`) and never falls back to the
+public relays. The view carries it as `relay`, and `notice_due` is false while it is set, since the notice describes
+the public relays. Choosing a relay clears the last `failure`. The address is `plx_data::web_address::base`'s: https
+to any host, http only to a literal RFC 1918 address (the rule of "Install from address"), with no user, query or
+fragment, and without its trailing slashes. The `watchparty:` lines never carry it.
+
 The page is a root of the Settings family, `SettingsPage::WatchParty` (`screens/src/watch_party.rs`), so
 `LoopReq::OpenSettings(SettingsPage::WatchParty)` presents it with the family's ground, stack and crumbs, and
-`settings=watch-party` boots it. Outside a room it offers Create room and Join room, both inert while a party
+`settings=watch-party` boots it. Outside a room it offers Create room, Join room and Your own relay, all inert while a party
 connects, its sentence follows the view (connecting, a create refusal), and the picture slot lists Display name
-(the profile's, the name the others see) and Relay, "Open Watch Party (public)", as label and value lines with a
+(the profile's, the name the others see) and Relay, "Open Watch Party (public)" or the own relay's host, as label and value lines with a
 hairline under each and none above the first (`watch_party/facts.rs`, `Facts::rules_at`, GLinnik21's mockups on #1711). The slot hangs `MD` under the longest sentence the
 page can show in its state and language (`sentences`, `Header::with_picture_under_copy`) rather than at y 440, so it
 sits under the copy and focus never moves it. Create or Join with `notice_due` first opens the notice (`DecisionPrompt`, Not now seated):
@@ -318,6 +328,12 @@ up once, every edit goes through `code_from` (a prediction replaces the word typ
 the keyboard stays up. A failed join flashes the six boxes like a wrong PIN and says why under them; the next key
 starts over. The keyboard put down (Back, or webOS by itself) pops the page, since webOS 7.4 does not raise it a
 second time. A joined room pops it too.
+
+Your own relay is an `AddressField` (`screens/src/address_field.rs`), the field of the Player HUD page's "Install from
+address": OK raises the TV keyboard, the row's detail line shows the text with its caret, and OK on the keyboard
+sends `UseRelay`, with no address for an empty field. A refused address stores nothing, says why in the page's
+sentence and leaves the keyboard up, because webOS 7.4 may not raise it again. Back, webOS taking the keyboard down,
+a page that goes and a room that starts close the field and store nothing; the text stays for the next time.
 
 In a room the same page shows the room (`screens/src/watch_party/room.rs`). The picture slot holds the code block:
 the code at `DISPLAY`, then Role (Host or Guest) and Status, Connected behind the green dot (`PRESENCE_ON`) or

@@ -766,6 +766,7 @@ pub(crate) struct BridgeRetained {
     screen_grant_session: std::sync::Arc<plx_plex::plex::session::Session>,
     live_screen_inputs: bool,
     watch_party_notice_seat: Option<(plx_plex::plex::session::Seat, u32)>,
+    watch_party_relay_seat: Option<(plx_plex::plex::session::Seat, u32, Option<String>)>,
     pub(crate) card_motion_policy: super::card_motion_policy::Capture,
 
     /// This frame's publication of the playback session — see `AppViews::session`. Refreshed by
@@ -1200,6 +1201,7 @@ impl BridgeRetained {
             clock_scratch: Default::default(),
             screen_inputs: Default::default(), screen_grant_key: None, screen_cache_revision: None, screen_grant_session: Default::default(), live_screen_inputs,
             watch_party_notice_seat: None,
+            watch_party_relay_seat: None,
             card_motion_policy: if live_screen_inputs { Default::default() } else { super::card_motion_policy::Capture::neutral() },
 
             playback: plx_media::route::PlaybackSession::IDLE,
@@ -1924,7 +1926,8 @@ impl Bridge<'_> {
         let mut next = self.watch_party.view(now);
         next.carry_from(&self.retained.screen_inputs.watch_party);
         next.name = self.seated_profile_title().and_then(super::watch_party_ui::party_name).unwrap_or_default();
-        next.notice_due = !self.watch_party_notice_accepted();
+        next.relay = self.watch_party_relay();
+        next.notice_due = next.relay.is_none() && !self.watch_party_notice_accepted();
         next.offered = self.retained.screen_inputs.settled && plx_net::net::threaded_tls_ready();
         let waiting = next.phase == plx_appkit::watch_party::Phase::Reconnecting;
         let room = next.people_in_room().map(|count| super::chrome::BarRoom { count, waiting });
@@ -4489,6 +4492,24 @@ impl Bridge<'_> {
         let version = super::watch_party_ui::NOTICE_VERSION;
         let _ = super::preferences::keep_capability("watch party notice", move |write| {
             plx_plex::plex::session::persist_profile_watch_party_notice(write, version)
+        });
+    }
+
+    pub(crate) fn watch_party_relay(&self) -> Option<String> {
+        let inputs = &self.retained.screen_inputs;
+        let seat = inputs.profile.seat();
+        match &self.retained.watch_party_relay_seat {
+            Some((chosen, generation, relay)) if (chosen, *generation) == (&seat, inputs.profile.generation) => relay.clone(),
+            Some(_) | None => plx_plex::plex::session::stored_watch_party_relay(&inputs.session, &seat),
+        }
+    }
+
+    pub(crate) fn use_watch_party_relay(&mut self, relay: Option<String>) {
+        let profile = &self.retained.screen_inputs.profile;
+        self.retained.watch_party_relay_seat = Some((profile.seat(), profile.generation, relay.clone()));
+        self.watch_party.forget_failure();
+        let _ = super::preferences::keep_capability("watch party relay", move |write| {
+            plx_plex::plex::session::persist_profile_watch_party_relay(write, relay)
         });
     }
 
@@ -7607,6 +7628,79 @@ mod screen_input_publication_tests {
         assert!(bridge.publish_watch_party(1000), "the answer is a visible change");
         assert!(!bridge.retained.screen_inputs.watch_party.notice_due);
         assert_eq!(bridge.retained.screen_inputs.watch_party.failure, None, "accepting is not a call");
+    }
+
+    #[test]
+    fn an_own_relay_carries_every_room_shows_on_the_view_and_asks_for_no_notice() {
+        use plx_appkit::watch_party::{Asked, Failure, Refusal, WatchPartyReq};
+        use plx_plex::plex::session::{CurrentProfile, UserRef};
+        let _serial = plx_base::testlock::serial();
+        let mut owner = crate::app::runtime_owners::Harness::new(|| 0);
+        let mut bridge = owner.bridge();
+        *bridge.watch_party = crate::app::watch_party::WatchParty::new(crate::app::adapters::watch_party::WatchPartyAdapter::fixture());
+        bridge.retained.live_screen_inputs = true;
+        let sam = |generation: u32| {
+            let user = Some(UserRef { uuid: "sam".to_owned(), title: "Sam".to_owned(), ..UserRef::default() });
+            std::sync::Arc::new(CurrentProfile { generation, user, stamp: "account".to_owned() })
+        };
+        bridge.retained.screen_inputs.profile = sam(1);
+        let own = "https://relay.example.com".to_owned();
+        plx_base::devtrig::with_private_triggers(|| {
+            bridge.watch_party.refuse(Asked::Create, "unreachable");
+            bridge.publish_watch_party(1000);
+            assert!(bridge.retained.screen_inputs.watch_party.notice_due);
+            bridge.execute_watch_party_request(WatchPartyReq::UseRelay { base: Some(own.clone()) }, 1000);
+            bridge.publish_watch_party(1000);
+            let view = bridge.retained.screen_inputs.watch_party.clone();
+            assert_eq!((view.relay.as_ref(), view.notice_due, view.failure), (Some(&own), false, None));
+            bridge.execute_watch_party_request(WatchPartyReq::Create, 1000);
+            assert_eq!(bridge.watch_party.view(1000).failure, None);
+            let opened: Vec<String> = bridge.watch_party.adapter_mut().fixture_mut().opened.iter().map(|(_, url)| url.clone()).collect();
+            assert_eq!(opened, ["wss://relay.example.com/v1/ws"], "the own relay alone, with no list fetched");
+            assert!(bridge.watch_party.adapter_mut().fixture_mut().fetched.is_empty());
+        });
+        bridge.retained.screen_inputs.profile = sam(2);
+        assert_eq!(bridge.watch_party_relay(), None, "another sign-in reads what is stored");
+        *bridge.watch_party = crate::app::watch_party::WatchParty::new(crate::app::adapters::watch_party::WatchPartyAdapter::fixture());
+        plx_base::devtrig::with_private_triggers(|| {
+            bridge.execute_watch_party_request(WatchPartyReq::UseRelay { base: Some("https://relay.example.com?x".to_owned()) }, 1000);
+            bridge.execute_watch_party_request(WatchPartyReq::Create, 1000);
+            assert_eq!(bridge.watch_party.view(1000).failure, Some(Failure { asked: Asked::Create, refusal: Refusal::Other }));
+            assert!(!bridge.watch_party.started(), "a relay that cannot be used is never swapped for the public ones");
+            bridge.execute_watch_party_request(WatchPartyReq::UseRelay { base: None }, 1000);
+            bridge.publish_watch_party(1000);
+            let view = bridge.retained.screen_inputs.watch_party.clone();
+            assert_eq!((view.relay.as_ref(), view.notice_due), (None, true), "back on the public relays the notice is due again");
+        });
+    }
+
+    #[test]
+    fn a_stored_relay_is_the_seated_profile_s_until_a_new_one_is_chosen() {
+        use plx_plex::plex::session::{CurrentProfile, ProfilePrefs, ProfilePrefsRecord, Session, UserRef};
+        let _serial = plx_base::testlock::serial();
+        let mut owner = crate::app::runtime_owners::Harness::new(|| 0);
+        let mut bridge = owner.bridge();
+        let record = |user: &str, relay: &str| ProfilePrefsRecord {
+            user: user.to_owned(),
+            account: "account".to_owned(),
+            prefs: ProfilePrefs { watch_party_relay: Some(relay.to_owned()), ..ProfilePrefs::default() },
+            ..ProfilePrefsRecord::default()
+        };
+        let mut session = Session::default();
+        session.prefs.profile_prefs = vec![record("sam", "https://sam.example"), record("ann", "https://ann.example")];
+        bridge.retained.screen_inputs.session = std::sync::Arc::new(session);
+        let seat = |bridge: &mut super::Bridge<'_>, uuid: &str| {
+            let user = Some(UserRef { uuid: uuid.to_owned(), title: uuid.to_owned(), ..UserRef::default() });
+            bridge.retained.screen_inputs.profile = std::sync::Arc::new(CurrentProfile { generation: 1, user, stamp: "account".to_owned() });
+        };
+        seat(&mut bridge, "sam");
+        assert_eq!(bridge.watch_party_relay().as_deref(), Some("https://sam.example"));
+        bridge.use_watch_party_relay(None);
+        assert_eq!(bridge.watch_party_relay(), None, "cleared at once, before the write lands");
+        seat(&mut bridge, "ann");
+        assert_eq!(bridge.watch_party_relay().as_deref(), Some("https://ann.example"), "each profile has its own");
+        seat(&mut bridge, "ben");
+        assert_eq!(bridge.watch_party_relay(), None);
     }
 
     #[test]

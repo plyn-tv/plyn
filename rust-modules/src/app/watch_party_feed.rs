@@ -59,6 +59,10 @@ impl PartyFeed {
         self.failure = Some(Failure { asked, refusal: refusal_of(code) });
     }
 
+    pub(crate) fn forget_failure(&mut self) {
+        self.failure = None;
+    }
+
     pub(crate) fn absorb(&mut self, outcomes: &[(u64, Outcome)]) {
         for (call, outcome) in outcomes {
             let Some(asked) = self.asked.remove(call) else { continue };

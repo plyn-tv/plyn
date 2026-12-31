@@ -390,7 +390,8 @@ impl PartyPage {
 
     fn show_relay(&mut self, fx: &mut Effects<'_, InnerHost>) {
         if !self.view.in_room() {
-            self.form.set_sliding(outside_form(&self.view, self.state.relay.draft()), Some(&RowId::Relay));
+            let row = self.form.selected_id().copied();
+            self.form.set_sliding(outside_form(&self.view, self.state.relay.draft()), row.as_ref());
             self.follow_row();
         }
         fx.invalidate(plx_machine::present::Provenance::Input);
@@ -497,6 +498,13 @@ impl PartyPage {
 
     fn activate(&mut self, key: u32, fx: &mut Effects<'_, InnerHost>) {
         let Some(index) = self.form.index_of_key(RowKey(key)) else { return };
+        if self.state.relay.is_open() {
+            if self.form.index_of(&RowId::Relay) != Some(index) {
+                self.state.relay.close(fx);
+                self.show_relay(fx);
+            }
+            return;
+        }
         if let Some(plx_ui::form::Activation::Action(act)) = self.form.activate(index) {
             self.act(act, fx);
         }

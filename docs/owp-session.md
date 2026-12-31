@@ -333,7 +333,9 @@ Your own relay is an `AddressField` (`screens/src/address_field.rs`), the field 
 address": OK raises the TV keyboard, the row's detail line shows the text with its caret, and OK on the keyboard
 sends `UseRelay`, with no address for an empty field. A refused address stores nothing, says why in the page's
 sentence and leaves the keyboard up, because webOS 7.4 may not raise it again. Back, webOS taking the keyboard down,
-a page that goes and a room that starts close the field and store nothing; the text stays for the next time.
+a page that goes and a room that starts close the field and store nothing; the typed text stays only while the page
+does, and a page opened again starts from the stored address. A pointer press on another row while the field is open
+only closes it, so no room starts on a relay other than the one being typed.
 
 In a room the same page shows the room (`screens/src/watch_party/room.rs`). The picture slot holds the code block:
 the code at `DISPLAY`, then Role (Host or Guest) and Status, Connected behind the green dot (`PRESENCE_ON`) or

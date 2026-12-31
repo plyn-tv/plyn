@@ -617,6 +617,28 @@ mod join_page {
     }
 
     #[test]
+    fn a_pointer_press_while_typing_only_puts_the_keyboard_down() {
+        let view = PartyView { notice_due: false, ..outside() };
+        let mut page = page_on_relay(&view);
+        let row = row_key(&page, RowId::Relay);
+        let create = row_key(&page, RowId::Create);
+        step_on(&mut page, &view, ScreenEvent::Activate(row));
+        step_on(&mut page, &view, text(TextEdit::Commit("relay.example.com".into())));
+        step_on(&mut page, &view, press(Key::Ok));
+        let emitted = step_on(&mut page, &view, ScreenEvent::Activate(row));
+        assert!(keyboards(&emitted).is_empty(), "the open field is not raised again");
+        assert!(page.relay_error.is_some() && relay_detail(&page) == "relay.example.com|", "its text and the reason stay");
+        let to = FocusKey { entry: EntryId(0), elem: create };
+        step_on(&mut page, &view, ScreenEvent::FocusMoved { from: None, to, by: plx_machine::machine::By::Dir });
+        let creates = |emitted: &[Fx<InnerHost>]| emitted.iter().any(|fx| matches!(fx, Fx::App(AppFx::WatchParty(WatchPartyReq::Create))));
+        let emitted = step_on(&mut page, &view, ScreenEvent::Activate(create));
+        assert_eq!(keyboards(&emitted), [false]);
+        assert!(!creates(&emitted) && relays(&emitted).is_empty(), "no room on a relay other than the one being typed");
+        assert_eq!((relay_detail(&page).as_str(), page.form.selected_id()), (msg::watch_party_relay_hint(), Some(&RowId::Create)));
+        assert!(creates(&step_on(&mut page, &view, ScreenEvent::Activate(create))), "the next press creates");
+    }
+
+    #[test]
     fn back_a_page_that_goes_and_a_room_put_the_keyboard_down_and_store_nothing() {
         let view = outside();
         let room = super::room_page::room(false, Here::Away);

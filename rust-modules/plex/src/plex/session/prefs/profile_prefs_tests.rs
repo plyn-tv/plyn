@@ -769,8 +769,26 @@ fn the_watch_party_relay_is_kept_per_profile_and_can_be_cleared() {
     assert!(put_own_watch_party_relay(&mut records, "kid", "acct", None));
     assert_eq!(own(&records, "kid"), None);
     assert_eq!(own_prefs(&records, "kid", "acct").and_then(|p| p.watch_party_notice), Some(1), "clearing the relay keeps the notice's answer");
+    assert!(put_own_watch_party_relay(&mut records, "sib", "acct", relay("https://a.example")));
+    assert!(put_own_watch_party_relay(&mut records, "sib", "acct", None));
+    assert!(own_prefs(&records, "sib", "acct").is_none(), "a record that held only the relay goes with it");
     let garbage: ProfilePrefs = serde_json::from_str(r#"{"watch_party_relay":7,"watch_party_notice":1}"#).unwrap();
     assert_eq!((garbage.watch_party_relay, garbage.watch_party_notice), (None, Some(1)));
+}
+
+#[test]
+fn a_watch_party_relay_is_the_profile_s_and_survives_a_reload() {
+    let _g = plx_base::testlock::serial();
+    let session = TempSession::new("watch-party-relay");
+    let stamp = session.seated("a", "account-token");
+    let w = ProfileWrite::capture().expect("a seated profile");
+    let a = Seat::Seated { user: "a".into(), stamp: stamp.clone() };
+    let b = Seat::Seated { user: "b".into(), stamp };
+    assert!(persist_profile_watch_party_relay(&w, Some("https://a.example".to_owned())));
+    assert_eq!(stored_watch_party_relay(&stored(), &a).as_deref(), Some("https://a.example"));
+    assert_eq!(stored_watch_party_relay(&stored(), &b), None, "a second profile stays on the public relays");
+    assert!(persist_profile_watch_party_relay(&w, None));
+    assert_eq!(stored_watch_party_relay(&stored(), &a), None);
 }
 
 #[test]

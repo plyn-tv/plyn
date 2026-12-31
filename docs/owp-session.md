@@ -287,8 +287,10 @@ is stored with the tick it was read at, and a later reading on the same course (
 the code it had, for the message that names it.
 
 A screen asks with `AppFx::WatchParty(WatchPartyReq)`, an external effect the bridge runs at its FIFO head
-(`app/watch_party_ui.rs`). Create and Join start a party first, with the seated profile's name folded and cut to
-32 characters, on the relay `relay_for` picks: the `owprelay` trigger's base when it is set, else the public
+(`app/watch_party_ui.rs`). Create and Join start a party first, under the name `seat_name` gives the page,
+the request and the `owp` trigger alike: `Session::account`'s, which is the seated profile's or, for an account
+without Plex Home, the account's own, folded and cut to 32 characters, and "Plyn" when a signed-in account has
+none. The party starts on the relay `relay_for` picks: the `owprelay` trigger's base when it is set, else the public
 relays only in a build without `devtriggers` and once the privacy notice is accepted, else none. The other
 requests go to the party there is. Each call is remembered by what it asked (`Asked`), and the next failure of
 one, or a refusal before the call (no name, no relay, no party, a party still closing), is the view's

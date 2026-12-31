@@ -7672,6 +7672,18 @@ mod screen_input_publication_tests {
     }
 
     #[test]
+    fn nobody_has_a_name_before_the_stored_session_is_read() {
+        let _serial = plx_base::testlock::serial();
+        let mut owner = crate::app::runtime_owners::Harness::new(|| 0);
+        let mut bridge = owner.bridge();
+        seated_bridge(&mut bridge, signed_in("Ann", &[]), None);
+        bridge.retained.screen_inputs.settled = false;
+        assert_eq!(bridge.seated_name(), None);
+        bridge.retained.screen_inputs.settled = true;
+        assert_eq!(bridge.seated_name().as_deref(), Some("Ann"));
+    }
+
+    #[test]
     fn a_request_the_app_refuses_leaves_one_line_with_its_code_and_no_name() {
         use plx_appkit::watch_party::{Asked, Failure, Refusal, WatchPartyReq};
         let _serial = plx_base::testlock::serial();

@@ -1569,7 +1569,7 @@ mod tests {
     }
 
     #[test]
-    fn the_owp_trigger_waits_for_a_seated_profile() {
+    fn the_owp_trigger_waits_for_a_signed_in_session() {
         let signed_out = plx_plex::plex::session::Session::default();
         for session in [None, Some(&signed_out)] {
             assert_eq!(super::watch_party_step("create", Some("http://192.0.2.1:8080"), session), super::WatchPartyStep::Wait);

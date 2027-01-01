@@ -162,9 +162,13 @@ struct HubProjection {
     elems: Vec<u32>,
     /// The row is a descriptor: its `elems` are placeholder slots, minted when the ring released it.
     placeholders: bool,
-    /// **This row is EPISODES, so Home draws it as landscape stills** ([`RowStyle::EPISODE`]) rather
-    /// than portrait posters ([`RowStyle::HOME`]), matching the Library Recommended page.
+    /// **This row is drawn as 16:9 landscape tiles** (episodes or personal videos) rather than
+    /// portrait posters ([`RowStyle::HOME`]), matching the Library Recommended page.
     landscape: bool,
+    /// **This row is personal videos (Other Videos)** ([`RowStyle::VIDEO`], `Art::Video`), carried
+    /// from [`plx_data::pms::HubRef::video`] so promoted clip collections and ring-evicted
+    /// descriptors stay classified as personal videos. Derived; not canon.
+    video: bool,
     /// Where the row's linked heading leads: the collection a promoted `custom.collection.*` hub
     /// lists, classified once per publication. Every other row is unlinked and keeps its plain
     /// heading.
@@ -189,7 +193,7 @@ struct HubProjection {
 
 impl HubProjection {
     fn kind(&self) -> HomeRowKind {
-        row_kind(&self.identity, self.landscape)
+        row_kind(&self.identity, self.landscape, self.video)
     }
 }
 
@@ -1168,7 +1172,8 @@ impl HomeScreen {
             // cards are nowhere on screen or near it, so a ring move costs nothing per such row.
             // A row of cards keeps them while they are the same cards.
             if same_place && seats.at(row).is_some_and(|old|
-                !old.stale && old.placeholders == placeholders && old.landscape == hub.landscape && old.title == hub.title
+                !old.stale && old.placeholders == placeholders && old.landscape == hub.landscape
+                    && old.video == hub.video && old.title == hub.title
                     && if placeholders {
                         old.elems.len() == hub.items.len()
                     } else {
@@ -1220,6 +1225,7 @@ impl HomeScreen {
                 elems,
                 placeholders,
                 landscape: hub.landscape,
+                video: hub.video,
                 link,
                 title: hub.title.to_owned(),
                 cards: if placeholders { Vec::new() } else { hub.items.iter().take(MAX_ITEMS).cloned().collect() },
@@ -4446,12 +4452,12 @@ enum HomeRowKind {
     Poster,
 }
 
-fn row_kind(identity: &HomeHubIdentity, landscape: bool) -> HomeRowKind {
+fn row_kind(identity: &HomeHubIdentity, landscape: bool, video: bool) -> HomeRowKind {
     if *identity == HomeHubIdentity::ContinueWatching {
         HomeRowKind::Deck
     } else if is_live_hub(identity) {
         HomeRowKind::Live
-    } else if landscape && is_video_hub(identity) {
+    } else if landscape && video {
         HomeRowKind::Video
     } else if landscape {
         HomeRowKind::Episode
@@ -4463,9 +4469,10 @@ fn row_kind(identity: &HomeHubIdentity, landscape: bool) -> HomeRowKind {
 /// **The row style a hub's shelf is drawn in**: the Continue Watching row is a row of landscape
 /// stills ([`RowStyle::STILL`]), an all-episodes shelf (Recently Watched Episodes, Recently
 /// Released Episodes, …) uses the episode strip's landscape stills ([`RowStyle::EPISODE`]), a
-/// personal-video shelf (Recently Added Videos, `video.*`) uses [`RowStyle::VIDEO`] (16:9 with
-/// `ArtFit::ContainOnBlur`), Live TV's Recent channels row uses 250×140 channel plates
-/// ([`RowStyle::CHANNEL`]), and every other hub a poster shelf ([`RowStyle::HOME`]).
+/// personal-video shelf (Recently Added Videos, `video.*`, or a promoted clip collection) uses
+/// [`RowStyle::VIDEO`] (16:9 with `ArtFit::ContainOnBlur`), Live TV's Recent channels row uses
+/// 250×140 channel plates ([`RowStyle::CHANNEL`]), and every other hub a poster shelf
+/// ([`RowStyle::HOME`]).
 fn kind_style(kind: HomeRowKind) -> &'static RowStyle {
     match kind {
         HomeRowKind::Deck => &RowStyle::STILL,
@@ -4517,9 +4524,6 @@ fn shelf_policy(deck: bool, policy: plx_ui::caption_policy::CaptionPolicy) -> pl
 }
 fn is_live_hub(identity: &HomeHubIdentity) -> bool {
     matches!(identity, HomeHubIdentity::Identifier { id, .. } if id.as_ref() == plx_data::livetv::LIVE_TV_HUB)
-}
-fn is_video_hub(identity: &HomeHubIdentity) -> bool {
-    matches!(identity, HomeHubIdentity::Identifier { id, .. } if plx_data::pms::personal_video_hub(id))
 }
 /// The caption policy a Home row follows: landscape episode and personal-video shelves are not
 /// posters and follow no Under posters policy (`None`, keeping the legacy 114 px band), matching

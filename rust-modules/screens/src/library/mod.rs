@@ -579,9 +579,6 @@ impl LibraryScreen {
         self.caption_policy = crate::registry::captions::policy_for(H::screen_inputs(cx));
         let listing = H::listing(cx);
         self.listed = listing.library_type();
-        self.layout = self.layout
-            .with_episodes(self.listed == plx_data::browse::LibraryType::Episodes)
-            .with_videos(self.is_video_grid());
         let directory = H::directory(cx);
         let identity = listing.id().map(|id| LibrarySectionIdentity { sid: id.sid, key: id.section });
         let epoch = listing.id().map(|id| id.epoch).or(directory.epoch());
@@ -649,6 +646,11 @@ impl LibraryScreen {
                 self.wanted_kind = None;
             }
         }
+        // Update layout flags AFTER `self.kind` has adopted the current section so `project_grid`
+        // and `relayout` see the new column count (4 vs 6) and video-grid style on the same sync.
+        self.layout = self.layout
+            .with_episodes(self.listed == plx_data::browse::LibraryType::Episodes)
+            .with_videos(self.is_video_grid());
         let values = shows_sort_values(self.kind, self.listed, crate::registry::captions::sort_value_for(H::screen_inputs(cx)),
             listing.sorts().get(listing.sort_index()).map(|sort| sort.key.as_str()));
         // The rows' pitch changes with the value lines (60 <-> 40 px) under a grid that is already

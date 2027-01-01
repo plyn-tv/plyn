@@ -139,6 +139,7 @@ impl Row {
 #[derive(Clone, Debug, Default)]
 pub(super) struct Basis {
     landscape: bool,
+    video: bool,
     linked: bool,
     slots: usize,
     /// Any col keyed as a placeholder: the keys then carry `query`.
@@ -158,7 +159,7 @@ pub(super) struct Basis {
 impl Basis {
     fn of(shelf: &HubShelf, query: u32) -> Self {
         Self {
-            landscape: shelf.landscape, linked: shelf.link.is_some(), slots: shelf.slots(),
+            landscape: shelf.landscape, video: shelf.video, linked: shelf.link.is_some(), slots: shelf.slots(),
             slot_form: shelf.items.is_empty() || shelf.items.iter().any(|item| item.rk.is_empty()),
             query,
             items: shelf.items.iter().map(|item| (item.sid, item.rk.clone())).collect(),
@@ -167,7 +168,8 @@ impl Basis {
     }
 
     fn matches(&self, shelf: &HubShelf, query: u32) -> bool {
-        self.landscape == shelf.landscape && self.linked == shelf.link.is_some() && self.slots == shelf.slots()
+        self.landscape == shelf.landscape && self.video == shelf.video
+            && self.linked == shelf.link.is_some() && self.slots == shelf.slots()
             && (!self.slot_form || self.query == query)
             && self.items.len() == shelf.items.len()
             && self.items.iter().zip(&shelf.items).all(|((sid, rk), item)| item.sid == *sid && item.rk == *rk)
@@ -361,12 +363,10 @@ fn row_style(row: &Row) -> &'static RowStyle { hub_style(row.landscape, row.stil
 fn is_still_deck(shelf: &HubShelf) -> bool { shelf.is_continue && shelf.landscape }
 
 /// Is `shelf` a non-deck 16:9 personal-video row (Other Videos `video.*` hub, or a promoted
-/// collection whose items are all personal video clips)?
+/// collection whose items are all personal video clips)? Reads the parse-time `shelf.video` flag
+/// so ARC ring eviction (`shelf.items` cleared) keeps the row's style and horizontal scroll intact.
 fn is_video_shelf(shelf: &HubShelf) -> bool {
-    !shelf.is_continue
-        && shelf.landscape
-        && (plx_data::pms::personal_video_hub(&shelf.id)
-            || (!shelf.items.is_empty() && shelf.items.iter().all(plx_data::pms::is_video_clip)))
+    !shelf.is_continue && shelf.landscape && shelf.video
 }
 
 /// A hub row's card section. Cards a screen's width off to either side still paint: a popped

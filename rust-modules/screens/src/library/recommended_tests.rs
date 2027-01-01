@@ -639,6 +639,7 @@ fn other_videos_recommended_shelves_draw_landscape_video_and_still_deck() {
         title: "Continue Watching".into(),
         is_continue: true,
         landscape: true,
+        video: true,
         items: vec![clip.clone()],
         positions: vec![0],
         ..Default::default()
@@ -648,8 +649,19 @@ fn other_videos_recommended_shelves_draw_landscape_video_and_still_deck() {
         title: "Recently Added".into(),
         is_continue: false,
         landscape: true,
+        video: true,
         items: vec![clip.clone()],
         positions: vec![0],
+        ..Default::default()
+    };
+    let evicted_collection = HubShelf {
+        id: "custom.collection.3.9.9".into(),
+        title: "Match Replays".into(),
+        is_continue: false,
+        landscape: true,
+        video: true,
+        items: Vec::new(),
+        shown: 3,
         ..Default::default()
     };
     assert!(is_still_deck(&inprogress));
@@ -658,6 +670,7 @@ fn other_videos_recommended_shelves_draw_landscape_video_and_still_deck() {
 
     assert!(!is_still_deck(&recent));
     assert!(is_video_shelf(&recent));
+    assert!(is_video_shelf(&evicted_collection), "ring-evicted promoted clip collection stays a video shelf");
     let style = hub_style(recent.landscape, false, true);
     assert!(*style == RowStyle::VIDEO);
     assert_eq!(style.fit, ArtFit::ContainOnBlur);

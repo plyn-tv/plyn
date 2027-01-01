@@ -1174,10 +1174,11 @@ fn paint_poster_art(p: Painter, pa: Painter, placement: Placement, t: u32, backd
 }
 
 /// [`card_named_led`] for a row that declares how its art meets the tile ([`RowStyle::fit`], which
-/// `card_row`'s tile draws pass). Only a poster's art is fitted: [`ArtFit::ContainOnBlur`] contains a
-/// picture that is not within [`crate::art_fit::POSTER_FIT_TOLERANCE`] of the tile's shape over its own
-/// blurred copy ([`crate::art_fit::place`]); every other art, and a poster that came without a
-/// copy, is covered as it always was.
+/// `card_row`'s tile draws pass). Poster (`Art::Poster`) and personal-video (`Art::Video`) art is
+/// fitted: [`ArtFit::ContainOnBlur`] contains a picture that is not within
+/// [`crate::art_fit::POSTER_FIT_TOLERANCE`] of the tile's shape over its own blurred copy
+/// ([`crate::art_fit::place`]); every other art, and art that came without a copy, is covered as it
+/// always was.
 #[allow(clippy::too_many_arguments)]
 pub fn card_fitted(p: Painter, frame: Rect, art: Art, fan_name: Option<&str>, rad: f32, focused: bool,
     scale: f32, f: f32, led: Option<ArtImage>, fit: ArtFit) {
@@ -1263,7 +1264,8 @@ pub fn card_fitted(p: Painter, frame: Rect, art: Art, fan_name: Option<&str>, ra
             // three states for a still, and its table is the authority for all of them).
             if let Some(m) = m {
                 if poster_mark(&m) == PosterMark::Watched {
-                    watched_mark(p, r, rad);
+                    let unit_w = watched_mark_unit_w(is_video, r.w, focused, scale);
+                    corner_mark_sized(p, r, rad, unit_w, crate::icons::Icon::Check);
                 }
             }
         }
@@ -1576,14 +1578,33 @@ pub fn watched_mark(p: Painter, card: Rect, rad: f32) {
 /// own glyph, so every corner mark shares one veil, one inset, one size and one shadow
 /// (TileStates board: "one bare mark in the watched tick's slot over a darker corner shadow").
 pub fn corner_mark(p: Painter, card: Rect, rad: f32, icon: crate::icons::Icon) {
-    let v = card.w * VEIL_RATIO;
+    corner_mark_sized(p, card, rad, card.w, icon);
+}
+
+/// Width basis for the watched corner mark on a card: poster cards scale with `r_w`, while wider
+/// 16:9 personal-video cards (`Art::Video`) keep poster physical size (`CARD_W`, scaled with the
+/// focus pop) matching [`versions_mark`].
+fn watched_mark_unit_w(is_video: bool, r_w: f32, focused: bool, scale: f32) -> f32 {
+    if is_video {
+        crate::consts::CARD_W * if focused { scale } else { 1.0 }
+    } else {
+        r_w
+    }
+}
+
+/// [`corner_mark`] scaled from `unit_w` rather than `card.w` (matching [`versions_mark`]): on a
+/// 420×236 16:9 video tile, passing `CARD_W * scale` keeps the watched tick and corner veil at
+/// poster physical size (~26 px tick, ~104 px veil) instead of scaling up to 44 px / 175 px.
+pub fn corner_mark_sized(p: Painter, card: Rect, rad: f32, unit_w: f32, icon: crate::icons::Icon) {
+    let v = unit_w * VEIL_RATIO;
+    let veil = if p.is_recording() { 0 } else { veil_tex() };
     p.tex(
-        veil_tex(),
+        veil,
         Rect::new(card.x + card.w - v, card.y, v, v),
         rad,
         theme::TILE_MARK_VEIL,
     );
-    let (d, ins) = tick_box(card.w);
+    let (d, ins) = tick_box(unit_w);
     let tick = Rect::new(card.x + card.w - ins - d, card.y + ins, d, d);
     p.shadow(
         tick,

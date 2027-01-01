@@ -9,9 +9,12 @@
 //! [`ArtFit`] is that choice, declared on the row ([`crate::card_row::RowStyle::fit`]) and read by the
 //! shared card draw, never decided by a screen:
 //!
-//! - [`ArtFit::Cover`]: today's fit, for every row but Live TV's posters.
+//! - [`ArtFit::Cover`]: today's fit, for every row except Live TV's programme posters
+//!   ([`crate::card_row::RowStyle::PROGRAMME`]) and personal videos
+//!   ([`crate::card_row::RowStyle::VIDEO`]).
 //! - [`ArtFit::ContainOnBlur`]: a picture within [`POSTER_FIT_TOLERANCE`] of the tile's own aspect is
-//!   still covered (a 2:3 poster draws exactly as before). Any other picture is CONTAINED: the whole
+//!   still covered (a 2:3 poster in a poster tile, or a 16:9 frame in a personal-video tile, draws
+//!   exactly as before). Any other picture is CONTAINED: the whole
 //!   image, centred, its aspect kept, over a backdrop that is the same image cover-filled to the tile
 //!   and blurred, and dimmed ([`crate::theme::ART_BACKDROP_DIM`]) so the contained image reads. **A
 //!   picture with transparency (a channel's logo, a PNG with a clear ground) gets no blurred copy**: a
@@ -36,9 +39,10 @@
 //!
 //! **A request asks for the copy** ([`Derive::Copy`], carried by the request that names the art:
 //! [`crate::tex::Source::probe`]), so only art whose request declares a copy pays for one: a poster
-//! under a fit that contains ([`ArtFit::derive_request`]) and the Live TV art ground's programme still
-//! ([`crate::art_ground::SPEC`], a full-screen copy it draws as one quad). Never a logo or a headshot on a row, a
-//! backdrop, or a Cover row's poster. The copy rides in
+//! under a fit that contains ([`ArtFit::derive_request`]), a personal-video tile under
+//! `ContainOnBlur` ([`ArtFit::derive_request_still`], [`Derive::STILL`]), and the Live TV art
+//! ground's programme still ([`crate::art_ground::SPEC`], a full-screen copy it draws as one quad).
+//! Never a logo or a headshot on a row, a backdrop, or a Cover row's poster. The copy rides in
 //! [`crate::tex::Decoded::backdrop`], is uploaded with the image and lives and dies in the same
 //! cache entry ([`crate::tex::TexCache`]); drawing a tile is two textured quads (one pass when
 //! focused: [`crate::Painter::tex_carded_inset`]) and no render pass. The GPU upscales the copy

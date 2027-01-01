@@ -4,12 +4,14 @@
 //! line under every card, `registry::sort_info`): the Library grid, the Collections
 //! page, the Watchlist, Home's shelves, the Library's Recommended poster shelves, Search's poster rows,
 //! the person page's filmography, Detail's Related and collection shelves and the Collection screen's
-//! members. (A landscape still or a headshot is not a poster and is not on the policy: the Library's
-//! Episodes listing, Search's Episode and Person rows, Detail's Extras and Cast, and Home's and
-//! Recommended's landscape episode rows keep the legacy block, [`still_label`] / [`still_block`], except while the
-//! Library's Episodes view shows its sort value, which reads `sort_info::label` instead. The ONE
-//! landscape row off both is the Continue Watching STILL deck, Home's and Recommended's alike: its
-//! footer stands on the tile and nothing hangs under it, [`NOTHING_UNDER_STILLS`].)
+//! members. (A landscape still, personal-video tile or headshot is not a poster and is not on the
+//! policy: the Library's Episodes and Other Videos primary listings, Search's Episode and Person
+//! rows, Detail's Extras and Cast, and Home's and Recommended's landscape episode and
+//! personal-video rows keep the legacy block, [`still_label`] / [`video_label`] / [`still_block`],
+//! except while the Library's Episodes or Other Videos primary view shows its sort value, which
+//! reads `sort_info::label` instead. The ONE landscape row off both is the Continue Watching STILL
+//! deck, Home's and Recommended's alike: its footer stands on the tile and nothing hangs under it,
+//! [`NOTHING_UNDER_STILLS`].)
 //!
 //! - [`policy_for`] maps this host's retained effective preference to [`CaptionPolicy`].
 //!   Labels and geometry consume that same owner/frame value. Test pins are fixture inputs only.

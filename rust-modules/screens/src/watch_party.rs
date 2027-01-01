@@ -171,6 +171,7 @@ pub(crate) fn join_refusal(refusal: Refusal) -> &'static str {
 pub(crate) fn sentence(view: &PartyView) -> &'static str {
     match view.failure {
         Some(Failure { asked: Asked::Create, refusal }) if !view.in_room() => create_refusal(refusal),
+        Some(Failure { asked: Asked::Relay, .. }) if !view.in_room() => msg::settings_playback_save_failed(),
         Some(_) | None if view.phase == Phase::Connecting => msg::watch_party_connecting(),
         Some(_) | None if matches!(view.here, plx_appkit::watch_party::Here::Mismatch { .. }) && view.in_room() => msg::watch_party_mismatch_sentence(),
         Some(_) | None if view.in_room() && view.host => msg::watch_party_room_copy_host(),
@@ -186,6 +187,7 @@ pub(crate) fn row_sentence(view: &PartyView, id: Option<RowId>) -> Option<String
             .get(usize::from(index))
             .filter(|person| room::makes_host(view, person))
             .map(|person| msg::watch_party_make_host_sentence(&person.name)),
+        RowId::Relay if matches!(view.failure, Some(Failure { asked: Asked::Relay, .. })) => None,
         RowId::Relay => Some(msg::watch_party_relay_sentence().to_owned()),
         RowId::Watch => Some(msg::watch_party_watch_sentence().to_owned()),
         RowId::Control => Some(msg::watch_party_control_sentence().to_owned()),
@@ -207,6 +209,7 @@ pub(crate) fn sentences(view: &PartyView) -> Vec<String> {
             msg::watch_party_relay_sentence(),
             msg::watch_party_relay_form(),
             msg::settings_hud_address_lan(),
+            msg::settings_playback_save_failed(),
         ]
         .map(str::to_owned)
         .into();

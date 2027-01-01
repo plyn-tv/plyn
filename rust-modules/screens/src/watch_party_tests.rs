@@ -36,6 +36,16 @@ fn the_sentence_says_what_the_page_is_doing() {
 }
 
 #[test]
+fn a_relay_that_could_not_be_saved_is_said_on_every_row_outside_a_room() {
+    let unsaved = Some(Failure { asked: Asked::Relay, refusal: Refusal::Other });
+    let view = PartyView { failure: unsaved, ..outside() };
+    assert_eq!(sentence(&view), msg::settings_playback_save_failed());
+    assert_eq!(row_sentence(&view, Some(RowId::Relay)), None, "its own row does not cover it");
+    assert_eq!(row_sentence(&outside(), Some(RowId::Relay)).as_deref(), Some(msg::watch_party_relay_sentence()));
+    assert_eq!(sentence(&PartyView { phase: Phase::Room, ..view }), msg::watch_party_room_copy_guest());
+}
+
+#[test]
 fn each_refusal_has_its_words() {
     assert_eq!(create_refusal(Refusal::Unreachable), msg::watch_party_refused_unreachable());
     assert_eq!(create_refusal(Refusal::Other), msg::watch_party_refused_create());
@@ -158,6 +168,7 @@ fn every_sentence_the_page_can_show_is_one_the_left_column_hangs_under() {
     ];
     let mut views = vec![outside(), PartyView { phase: Phase::Connecting, ..outside() }];
     views.extend(refusals.map(|refusal| PartyView { failure: Some(Failure { asked: Asked::Create, refusal }), ..outside() }));
+    views.push(PartyView { failure: Some(Failure { asked: Asked::Relay, refusal: Refusal::Other }), ..outside() });
     for host in [true, false] {
         for here in [Here::NoMedia, Here::Looking, Here::Watching, Here::Away, Here::Mismatch { delta_ms: -134_000 }, Here::NoCopy] {
             views.push(room_page::room(host, here));
@@ -576,6 +587,23 @@ mod join_page {
         let own = PartyView { relay: Some("https://relay.example.com".to_owned()), ..view };
         tick_once(&mut page, own);
         assert_eq!(relay_detail(&page), "https://relay.example.com");
+    }
+
+    #[test]
+    fn an_address_that_could_not_be_saved_is_still_in_the_field_to_try_again() {
+        let view = outside();
+        let mut page = page_on_relay(&view);
+        let row = row_key(&page, RowId::Relay);
+        step_on(&mut page, &view, ScreenEvent::Activate(row));
+        step_on(&mut page, &view, text(TextEdit::Commit("https://relay.example.com".into())));
+        step_on(&mut page, &view, press(Key::Ok));
+        let unsaved = PartyView { failure: Some(Failure { asked: Asked::Relay, refusal: Refusal::Other }), ..outside() };
+        tick_once(&mut page, unsaved.clone());
+        assert_eq!(page.follow.text(), msg::settings_playback_save_failed());
+        assert_eq!(relay_detail(&page), msg::watch_party_relay_hint(), "the row shows what is stored");
+        step_on(&mut page, &unsaved, ScreenEvent::Activate(row));
+        assert_eq!(relay_detail(&page), "https://relay.example.com|");
+        assert_eq!(relays(&step_on(&mut page, &unsaved, press(Key::Ok))), [Some("https://relay.example.com".to_owned())]);
     }
 
     #[test]

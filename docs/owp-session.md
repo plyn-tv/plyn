@@ -309,7 +309,10 @@ policy's section is `settings.legal.privacy.watch_party(_body)` and PRIVACY.md's
 
 A profile can have its own relay. `WatchPartyReq::UseRelay` keeps its base address in the profile's
 `watch_party_relay`, written and dropped like the notice's answer, and counts at once for that seat until the next
-profile publication; no address means the public relays. Every create, join and rejoin then goes to that relay alone
+profile publication; no address means the public relays. Unlike the notice's answer, it does not outlive a refused
+write: `settle_watch_party_relay` reads the write's ticket each pump, and a choice that did not land is dropped for
+the stored one, with `failure` set (`Asked::Relay`, logged as `not_saved`), so the page never shows a relay the next
+start would not use. Every create, join and rejoin then goes to that relay alone
 (`Relays::at`: no list is fetched), in a developer build too, and a code opens a room only on the relay that made it.
 An address that cannot be used, such as one a hand edited, refuses the room (`no_relay`) and never falls back to the
 public relays. The view carries it as `relay`, and `notice_due` is false while it is set, since the notice describes
@@ -335,10 +338,11 @@ second time. A joined room pops it too.
 Your own relay is an `AddressField` (`screens/src/address_field.rs`), the field of the Player HUD page's "Install from
 address": OK raises the TV keyboard, the row's detail line shows the text with its caret, and OK on the keyboard
 sends `UseRelay`, with no address for an empty field. A refused address stores nothing, says why in the page's
-sentence and leaves the keyboard up, because webOS 7.4 may not raise it again. Back, webOS taking the keyboard down,
-a page that goes and a room that starts close the field and store nothing; the typed text stays only while the page
-does, and a page opened again starts from the stored address. A pointer press on another row while the field is open
-only closes it, so no room starts on a relay other than the one being typed.
+sentence and leaves the keyboard up, because webOS 7.4 may not raise it again. An address that could not be saved is
+said in the same sentence, on every row, and stays in the field for OK to try again. Back, webOS taking the keyboard
+down, a page that goes and a room that starts close the field and store nothing; the typed text stays only while the
+page does, and a page opened again starts from the stored address. A pointer press on another row while the field is
+open only closes it, so no room starts on a relay other than the one being typed.
 
 In a room the same page shows the room (`screens/src/watch_party/room.rs`). The picture slot holds the code block:
 the code at `DISPLAY`, then Role (Host or Guest) and Status, Connected behind the green dot (`PRESENCE_ON`) or

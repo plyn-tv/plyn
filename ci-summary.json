@@ -337,7 +337,7 @@
    "test": "plxnative_modules::app::bridge::home_retention_tests::home_worker_results_cross_the_addressed_dispatcher_ingest_once"
   }
  ],
- "generated": "2027-01-01T13:14:35Z",
+ "generated": "2027-01-01T13:24:07Z",
  "metrics": [
   {
    "change30_pct": 70.7,
@@ -361,18 +361,18 @@
    "unit": "s"
   },
   {
-   "change30_pct": 20.1,
-   "change7_pct": 5.8,
+   "change30_pct": 20.0,
+   "change7_pct": 5.7,
    "d30": 433.0,
-   "delta30": 87.0,
-   "delta7": 28.5,
+   "delta30": 86.5,
+   "delta7": 28.0,
    "group": "ci",
    "id": "pr_wait",
    "kind": "wait",
    "label": "PR CI wait",
-   "n_now": 105,
+   "n_now": 106,
    "n_prev": 152,
-   "now": 520,
+   "now": 519.5,
    "prev7": 491.5,
    "shown": true,
    "state": "flat",

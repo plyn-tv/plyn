@@ -195,7 +195,18 @@ impl LibraryScreen {
             return;
         }
         if key.genre.is_none() && !key.unwatched {
-            self.unfiltered = Some((key.library, listing.total()));
+            // A primary title-ordered listing sends `includeCollections=1`. When inline
+            // collections actually landed in the listing, its `total` counts collections (and may
+            // hide their members) rather than the library's pure item count, so never latch it as
+            // the unfiltered denominator of a filtered listing (which drops `includeCollections=1`).
+            // Discovery's own pure section count (`DirectoryView::section_item_count`) supplies the
+            // exact primary denominator even when collections are inline.
+            let mixed = listing.includes_collections() && listing.has_loaded_collection();
+            if !mixed {
+                self.unfiltered = Some((key.library, listing.total()));
+            } else if self.unfiltered.as_ref().is_some_and(|(seen, _)| *seen != key.library) {
+                self.unfiltered = None;
+            }
             self.filtered = None;
         } else {
             if self.unfiltered.as_ref().is_some_and(|(seen, _)| *seen != key.library) { self.unfiltered = None; }
@@ -203,13 +214,14 @@ impl LibraryScreen {
         }
     }
 
-    /// "312 of 1,284 films", once a filter is on and the unfiltered total is known. The noun is the
-    /// listing's own (`LibraryType::count_label`, the words the Sources list's counts wear), so the
-    /// read-out cannot be taken for a count of the Collections beside it.
+    /// "312 of 1,284 films" when a filter is on and the pure unfiltered item total is known (from
+    /// discovery's pure section count for primary listings, or the last pure unfiltered listing),
+    /// else "312 films". The noun is the listing's own (`LibraryType::count_label`, the words the
+    /// Sources list's counts wear), so the read-out cannot be taken for a count of the Collections
+    /// beside it.
     fn filtered_readout<H: LibraryLike>(&self, cx: &Cx<'_, H>) -> Option<String> {
         if !self.filter_active(cx) { return None; }
         let listing = H::listing(cx);
-        let (_, total) = self.unfiltered.as_ref()?;
         // The listing's own count once it has one; while it reloads under the same terms, the count
         // held for them (see [`Self::note_totals`]).
         let matching = if listing.total() >= 0 && listing.fetch() == SecFetch::Ready {
@@ -219,9 +231,21 @@ impl LibraryScreen {
             if self.filter_key(cx).as_ref() != Some(held) { return None; }
             *matching
         };
-        let locale = plx_os::i18n::current();
-        let of_total = listing.library_type().count_label(self.kind, *total);
-        Some(plx_os::i18n::msg::library_header_filtered_of(&locale.number(matching), &of_total))
+        let section_total = (listing.library_type() == plx_data::browse::LibraryType::Primary)
+            .then(|| self.view_section(cx).and_then(|i| H::directory(cx).section_item_count(i)))
+            .flatten();
+        let unfiltered_total = section_total.or_else(|| {
+            self.unfiltered.as_ref()
+                .filter(|(seen, _)| self.filter_key(cx).is_some_and(|key| key.library == *seen))
+                .map(|(_, total)| *total)
+        });
+        if let Some(total) = unfiltered_total.filter(|&total| total >= matching) {
+            let locale = plx_os::i18n::current();
+            let of_total = listing.library_type().count_label(self.kind, total);
+            Some(plx_os::i18n::msg::library_header_filtered_of(&locale.number(matching), &of_total))
+        } else {
+            Some(listing.library_type().count_label(self.kind, matching))
+        }
     }
 
     /// The right cluster as it is now, and in its widest case (every value at its longest), which
@@ -253,7 +277,9 @@ impl LibraryScreen {
         for (id, source) in directory.sources() { (id.raw(), source.handle.as_str()).hash(&mut h); }
         (listing.id().map(|id| (id.epoch, id.section, id.query)), listing.sort_index(), listing.sort_desc(),
             listing.unwatched(), listing.genre().map(|genre| genre.id.as_str()), listing.total(),
-            listing.fetch() == SecFetch::Ready, listing.sorts().len(), self.unfiltered.as_ref().map(|(_, total)| *total),
+            listing.fetch() == SecFetch::Ready, listing.sorts().len(),
+            self.view_section(cx).and_then(|i| directory.section_item_count(i)),
+            self.unfiltered.as_ref().map(|(_, total)| *total),
             self.filtered.as_ref().map(|(_, total)| *total)).hash(&mut h);
         match self.pending.grid().filter(|(target, _)| target.matches(listing)).map(|(_, action)| action) {
             Some(GridAction::Sort { key, desc }) => (1u8, key.as_str(), *desc).hash(&mut h),

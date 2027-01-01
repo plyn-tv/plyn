@@ -871,6 +871,12 @@ impl SecItems {
         };
         self.retain_pages(|p| (lo..hi).contains(&p));
     }
+    /// Whether any loaded page currently holds an inline collection row (`KIND_COLLECTION`).
+    pub(super) fn has_collection(&self) -> bool {
+        self.pages.iter().flatten().any(|page| {
+            page.iter().flatten().any(|item| item.kind == crate::pms::KIND_COLLECTION)
+        })
+    }
     /// Drops the rows of every loaded page `keep` rejects. Copies the page table only when there
     /// is something to drop, so a read view holding the table is not disturbed for nothing.
     fn retain_pages(&mut self, keep: impl Fn(usize) -> bool) {
@@ -1004,7 +1010,24 @@ impl SecState {
             .find(|&page| items.page_missing(page))
             .map(|page| page * PAGE)
     }
-    fn query_filters(&self, section_kind: SecKind) -> Vec<(String, String)> {
+    /// Whether a title-ordered view (and `/firstCharacter`) of this section asks for inline
+    /// collections (`includeCollections=1`): primary listing with no filters.
+    pub(super) fn title_includes_collections(&self) -> bool {
+        listing_includes_collections(self.library_type, self.unwatched, self.genre.is_some(), None)
+    }
+
+    /// Whether the section's current grid query (`/all`) asks for inline collections
+    /// (`includeCollections=1`).
+    pub(super) fn includes_collections(&self) -> bool {
+        listing_includes_collections(
+            self.library_type,
+            self.unwatched,
+            self.genre.is_some(),
+            self.sorts.get(self.sort_idx),
+        )
+    }
+
+    fn base_query_filters(&self, section_kind: SecKind) -> Vec<(String, String)> {
         let mut filters = self.library_type.type_terms(section_kind);
         if !self.library_type.filters() {
             return filters;
@@ -1021,6 +1044,43 @@ impl SecState {
         }
         filters
     }
+
+    fn query_filters(&self, section_kind: SecKind) -> Vec<(String, String)> {
+        let mut filters = self.base_query_filters(section_kind);
+        if self.includes_collections() {
+            filters.push(("includeCollections".into(), "1".into()));
+        }
+        filters
+    }
+
+    /// The query terms for `/firstCharacter`: always the title-ordered view's terms, even when
+    /// asked while the grid is on a value sort (`Directory::Letters`), so cached letters match
+    /// the grid when returning to Title order.
+    fn letters_filters(&self, section_kind: SecKind) -> Vec<(String, String)> {
+        let mut filters = self.base_query_filters(section_kind);
+        if self.title_includes_collections() {
+            filters.push(("includeCollections".into(), "1".into()));
+        }
+        filters
+    }
+}
+
+/// Whether a listing with these query terms asks the server to apply its library collection
+/// display mode (`includeCollections=1`): the library's own primary listing, unfiltered, ordered
+/// by title (ascending, descending, or default before the sort menu has landed).
+///
+/// Verified live against PMS 1.43.6: on Movies without `type=1`, PMS does not strip inline
+/// collections on non-title sorts or `unwatched=1`, so the client gates the parameter itself.
+pub(super) fn listing_includes_collections(
+    library_type: LibraryType,
+    unwatched: bool,
+    has_genre: bool,
+    sort: Option<&SortEntry>,
+) -> bool {
+    library_type == LibraryType::Primary
+        && !unwatched
+        && !has_genre
+        && sort.is_none_or(|s| s.is_title_order(library_type))
 }
 
 /// The main-thread state of Browse. Worker mailboxes and their single-flight atomics live in the
@@ -2049,11 +2109,12 @@ impl BrowseState {
         let kind = self.sections[current].kind;
         let state = &self.states[current];
         let library_type = state.library_type;
-        // The letters are asked with the terms the grid's pages are, from the same source, and keyed
+        // The letters are asked with the title-ordered view's terms (including `includeCollections=1`
+        // when unfiltered on the primary listing, even if asked while on a value sort), and keyed
         // by them; the genre list is scoped by the listing's type alone.
         let (filters, letters) = match which {
             listing_jobs::Directory::Genres => (library_type.type_terms(kind), None),
-            listing_jobs::Directory::Letters => (state.query_filters(kind), Some(state.letters_key())),
+            listing_jobs::Directory::Letters => (state.letters_filters(kind), Some(state.letters_key())),
             // The bands carry the page's terms too; the family is in the key the answer comes back with.
             listing_jobs::Directory::Bands => {
                 let Some(family) = state.rail_family(kind) else { return };
@@ -4100,6 +4161,7 @@ fn fetch_listing_page(
                 .map(|container| container.directory.iter().filter_map(genre_entry).collect::<Vec<_>>());
             if let Some(list) = list {
                 if let Some(found) = list.iter().find(|entry| &entry.id == wanted) {
+                    filters.retain(|(k, _)| k != "includeCollections");
                     filters.push(("genre".into(), found.id.clone()));
                     genre = Some(found.clone());
                 }
@@ -4160,7 +4222,12 @@ fn fetch_listing_page(
         });
         if let Some((entry, desc, key)) = order {
             let sort = entry.query(desc);
-            let sorted = SectionQuery { sort: &sort, include_meta: false, ..base };
+            let library_type = restore.map_or(LibraryType::Primary, |restore| restore.library_type);
+            let mut sorted_filters = filters.clone();
+            if !entry.is_title_order(library_type) {
+                sorted_filters.retain(|(k, _)| k != "includeCollections");
+            }
+            let sorted = SectionQuery { sort: &sort, filters: &sorted_filters, include_meta: false, ..base };
             match client.section_items_query(&sorted) {
                 Some(sorted_container) => {
                     container = sorted_container;

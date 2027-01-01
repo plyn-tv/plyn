@@ -143,6 +143,7 @@ impl SideIo {
             path,
             credentials: None,
             range_from,
+            range_end: None,
             deadline: None,
             same_origin_only: false,
             credential_gate: plx_plex::http::credential_transport_allowed,

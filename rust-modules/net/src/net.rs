@@ -1564,10 +1564,10 @@ mod loopback_pms {
             }
         }
 
-        /// The bytes of this reply to a request that asked for the body from `start` (`Range`).
-        fn bytes(&self, start: Option<usize>, connection: &str) -> Vec<u8> {
+        /// The bytes of this reply to a request that asked for `range` (`Range`).
+        fn bytes(&self, range: Option<(usize, Option<usize>)>, connection: &str) -> Vec<u8> {
             if self.status == 200 {
-                return body_reply(&self.body, start, connection);
+                return body_reply(&self.body, range, connection);
             }
             let mut out = format!("HTTP/1.1 {} {}\r\n", self.status, self.reason());
             if let Some(location) = &self.location {
@@ -1594,38 +1594,60 @@ mod loopback_pms {
             let target = head.split_whitespace().nth(1).unwrap_or_default();
             let path = target.split('?').next().unwrap_or_default();
             match routes.get(path) {
-                Some(reply) => reply.bytes(range_start(request), "Connection: close\r\n"),
+                Some(reply) => reply.bytes(range_bounds(request), "Connection: close\r\n"),
                 None => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
             }
         })
     }
 
-    /// `N` of a request's `Range: bytes=N-`, when it carries one.
-    fn range_start(request: &[u8]) -> Option<usize> {
+    /// `(start, end)` of a request's `Range: bytes=N-` or `Range: bytes=N-M`, when it carries one.
+    fn range_bounds(request: &[u8]) -> Option<(usize, Option<usize>)> {
         String::from_utf8_lossy(request)
             .to_ascii_lowercase()
             .lines()
             .find_map(|l| l.strip_prefix("range: bytes="))
-            .and_then(|v| v.split('-').next())
-            .and_then(|v| v.trim().parse::<usize>().ok())
+            .and_then(|v| {
+                let (s, e) = v.trim().split_once('-')?;
+                let start = s.trim().parse::<usize>().ok()?;
+                let end = e.trim();
+                let end = if end.is_empty() {
+                    None
+                } else {
+                    Some(end.parse::<usize>().ok()?)
+                };
+                Some((start, end))
+            })
     }
 
-    /// `body` as a media server answers a request for it: all of it with `200`, or the tail from
-    /// `start` with `206` and a `Content-Range` when the request asked for one.
-    fn body_reply(body: &[u8], start: Option<usize>, connection: &str) -> Vec<u8> {
-        match start {
-            Some(at) if at < body.len() => {
-                let tail = &body[at..];
+    /// `body` as a media server answers a request for it: all of it with `200`, or the requested
+    /// byte range (`bytes=N-` or `bytes=N-M`) with `206` and a `Content-Range` when the request
+    /// asked for one.
+    fn body_reply(body: &[u8], range: Option<(usize, Option<usize>)>, connection: &str) -> Vec<u8> {
+        match range {
+            Some((at, end)) if at < body.len() => {
+                let last = end.map_or(body.len() - 1, |e| e.min(body.len() - 1));
+                if last < at {
+                    return format!(
+                        "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{}\r\nContent-Length: 0\r\n{connection}\r\n",
+                        body.len()
+                    )
+                    .into_bytes();
+                }
+                let slice = &body[at..=last];
                 let mut out = format!(
-                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {at}-{}/{}\r\n{connection}\r\n",
-                    tail.len(),
-                    body.len() - 1,
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {at}-{last}/{}\r\n{connection}\r\n",
+                    slice.len(),
                     body.len()
                 )
                 .into_bytes();
-                out.extend_from_slice(tail);
+                out.extend_from_slice(slice);
                 out
             }
+            Some((at, _)) if at >= body.len() => format!(
+                "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{}\r\nContent-Length: 0\r\n{connection}\r\n",
+                body.len()
+            )
+            .into_bytes(),
             _ => {
                 let mut out = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{connection}\r\n",
@@ -1640,7 +1662,7 @@ mod loopback_pms {
 
     fn spawn_observed_conn(cert: Arc<TestCert>, body: Vec<u8>, keep_alive: bool) -> Observed {
         let connection = if keep_alive { "" } else { "Connection: close\r\n" };
-        spawn_tls_double(cert, keep_alive, move |request| body_reply(&body, range_start(request), connection))
+        spawn_tls_double(cert, keep_alive, move |request| body_reply(&body, range_bounds(request), connection))
     }
 
     /// The TLS accept loop every double here shares: terminate TLS, read each whole request, record

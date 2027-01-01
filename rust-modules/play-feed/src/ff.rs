@@ -1768,6 +1768,11 @@ mod curl_cut_reopen_tests {
             self.cut_at = None;
             true
         }
+        fn seek_range(&mut self, to: i64, _last: Option<i64>) -> bool {
+            self.seek(to)
+        }
+        fn response_last(&self) -> Option<i64> { None }
+        fn dialled(&self) -> Option<bool> { None }
         fn reopen_until(
             &mut self,
             _: &str,
@@ -2193,6 +2198,7 @@ pub extern "C" fn seek_cb(op: *mut c_void, offset: i64, whence: c_int) -> i64 {
                     path: &from,
                     credentials: None,
                     range_from: Some(target),
+                    range_end: None,
                     deadline: None,
                     same_origin_only: false,
                     credential_gate: s.credential_gate,
@@ -4326,6 +4332,7 @@ fn hls_open_plain(
         path: request_path,
         credentials: None,
         range_from: None,
+        range_end: None,
         deadline,
         // The HLS contract (`crate::hls`): every request stays on the PMS origin.
         same_origin_only: true,
@@ -4416,6 +4423,7 @@ pub fn open_plain_progressive(
         path,
         credentials: None,
         range_from: None,
+        range_end: None,
         deadline: None,
         same_origin_only: false,
         credential_gate: transport.credential_gate,

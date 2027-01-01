@@ -110,8 +110,11 @@ pub struct Request<'a> {
     pub path: &'a str,
     /// A credential header block (`Name: value\r\n`…), sent to the original origin only.
     pub credentials: Option<&'a str>,
-    /// `Range: bytes=N-` on every hop when set.
+    /// `Range: bytes=N-` (or `bytes=N-M` when [`Self::range_end`] is also set) on every hop when set.
     pub range_from: Option<i64>,
+    /// Inclusive last byte of a finite range (`Range: bytes=N-M`) when paired with
+    /// [`Self::range_from`]. Ignored when `range_from` is `None`.
+    pub range_end: Option<i64>,
     /// Absolute setup deadline for the whole chain (connect/send/headers of every hop).
     pub deadline: Option<Instant>,
     /// Refuse, undialled, any hop whose scheme+host+port differ from [`Self::origin`].
@@ -152,7 +155,14 @@ pub fn open_following(
             return Err(FollowError::Refused);
         }
         if let Some(at) = req.range_from {
-            extra.push_str(&format!("Range: bytes={at}-\r\n"));
+            if at < 0 {
+                return Err(FollowError::Open(HttpOpenError::Transport));
+            }
+            match req.range_end {
+                Some(end) if end >= at => extra.push_str(&format!("Range: bytes={at}-{end}\r\n")),
+                Some(_) => return Err(FollowError::Open(HttpOpenError::Transport)),
+                None => extra.push_str(&format!("Range: bytes={at}-\r\n")),
+            }
         }
         let (Ok(host), Ok(path), Ok(extra)) = (
             CString::new(cur.origin.host()),
@@ -532,6 +542,7 @@ mod tests {
             path: "/x",
             credentials: None,
             range_from: None,
+            range_end: None,
             deadline: None,
             same_origin_only: false,
             credential_gate: allow_all,
@@ -556,6 +567,7 @@ mod tests {
             path: "/x",
             credentials: Some("X-Plex-Token: secret\r\n"),
             range_from: None,
+            range_end: None,
             deadline: None,
             same_origin_only: false,
             credential_gate: refuse,
@@ -607,6 +619,7 @@ mod tests {
             path: "/p",
             credentials: Some("X-Plex-Token: secret\r\n"),
             range_from: Some(7),
+            range_end: None,
             deadline: None,
             same_origin_only: false,
             credential_gate: allow_all,
@@ -621,5 +634,60 @@ mod tests {
         assert!(pms_head.contains("X-Plex-Token: secret"), "{pms_head}");
         assert!(!cdn_head.contains("secret"), "{cdn_head}");
         assert!(cdn_head.contains("Range: bytes=7-"), "{cdn_head}");
+    }
+
+    #[test]
+    fn finite_range_formats_both_bounds_and_rejects_inverted_bounds() {
+        use std::io::{Read, Write};
+        let _serial = plx_base::testlock::serial();
+        let srv = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = srv.local_addr().unwrap().port();
+        let h = plx_base::testnet::serve_once(srv, plx_base::testnet::CLIENT_WAIT, move |mut s| {
+            let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            let mut raw = Vec::new();
+            let mut c = [0u8; 2048];
+            while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                match s.read(&mut c) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => raw.extend_from_slice(&c[..n]),
+                }
+            }
+            let _ = s.write_all(
+                b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 7-99/200\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            String::from_utf8_lossy(&raw).into_owned()
+        });
+        let origin = Origin::http("127.0.0.1", port as i32);
+        let mut hs = super::super::http_stream_boxed();
+        let bad = Request {
+            origin: &origin,
+            path: "/p",
+            credentials: None,
+            range_from: Some(99),
+            range_end: Some(7),
+            deadline: None,
+            same_origin_only: false,
+            credential_gate: allow_all,
+        };
+        assert_eq!(
+            open_following(&mut *hs, &bad, &mut plx_base::checkpoint::NoCheckpoint).err(),
+            Some(FollowError::Open(HttpOpenError::Transport)),
+            "inverted range must fail before dialling"
+        );
+        let req = Request {
+            origin: &origin,
+            path: "/p",
+            credentials: None,
+            range_from: Some(7),
+            range_end: Some(99),
+            deadline: None,
+            same_origin_only: false,
+            credential_gate: allow_all,
+        };
+        let got = open_following(&mut *hs, &req, &mut plx_base::checkpoint::NoCheckpoint);
+        super::super::http_close(&mut *hs);
+        let head = h.join().unwrap();
+        assert!(matches!(got, Ok(Opened::Socket(_))), "{got:?}");
+        assert!(head.contains("Range: bytes=7-99\r\n"), "{head}");
     }
 }

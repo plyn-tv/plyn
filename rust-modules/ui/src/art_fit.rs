@@ -85,7 +85,8 @@ const TAPS_PER_AXIS: usize = 4;
 /// How a tile's art meets its box ([`crate::card_row::RowStyle::fit`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum ArtFit {
-    /// Fill the tile and crop the overflow: every row but Live TV's posters.
+    /// Fill the tile and crop the overflow: every row but Live TV's programme posters and personal
+    /// videos.
     #[default]
     Cover,
     /// Cover a picture of the tile's own shape; contain any other over its own blurred copy, or over a
@@ -94,13 +95,23 @@ pub enum ArtFit {
 }
 
 impl ArtFit {
-    /// What a request for art drawn under this fit asks for: nothing under
-    /// [`Cover`](Self::Cover), a poster's blurred copy under [`ContainOnBlur`](Self::ContainOnBlur) (the only
-    /// tile that contains is a poster tile).
+    /// What a request for a 2:3 poster tile drawn under this fit asks for: nothing under
+    /// [`Cover`](Self::Cover), a poster's blurred copy ([`Derive::POSTER`]) under
+    /// [`ContainOnBlur`](Self::ContainOnBlur).
     pub const fn derive_request(self) -> Option<Derive> {
         match self {
             Self::Cover => None,
             Self::ContainOnBlur => Some(Derive::POSTER),
+        }
+    }
+
+    /// What a request for a 16:9 video tile drawn under this fit asks for: nothing under
+    /// [`Cover`](Self::Cover), a 16:9 still's blurred copy ([`Derive::STILL`], skipping pictures
+    /// within tolerance of 16:9) under [`ContainOnBlur`](Self::ContainOnBlur).
+    pub const fn derive_request_still(self) -> Option<Derive> {
+        match self {
+            Self::Cover => None,
+            Self::ContainOnBlur => Some(Derive::STILL),
         }
     }
 }

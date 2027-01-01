@@ -4441,6 +4441,7 @@ fn col_at(x: f32, scroll: f32, count: usize) -> Option<usize> {
 enum HomeRowKind {
     Deck,
     Episode,
+    Video,
     Live,
     Poster,
 }
@@ -4450,6 +4451,8 @@ fn row_kind(identity: &HomeHubIdentity, landscape: bool) -> HomeRowKind {
         HomeRowKind::Deck
     } else if is_live_hub(identity) {
         HomeRowKind::Live
+    } else if landscape && is_video_hub(identity) {
+        HomeRowKind::Video
     } else if landscape {
         HomeRowKind::Episode
     } else {
@@ -4459,20 +4462,25 @@ fn row_kind(identity: &HomeHubIdentity, landscape: bool) -> HomeRowKind {
 
 /// **The row style a hub's shelf is drawn in**: the Continue Watching row is a row of landscape
 /// stills ([`RowStyle::STILL`]), an all-episodes shelf (Recently Watched Episodes, Recently
-/// Released Episodes, …) uses the episode strip's landscape stills ([`RowStyle::EPISODE`]),
-/// Live TV's Recent channels row uses 250×140 channel plates ([`RowStyle::CHANNEL`]), and every
-/// other hub a poster shelf ([`RowStyle::HOME`]).
+/// Released Episodes, …) uses the episode strip's landscape stills ([`RowStyle::EPISODE`]), a
+/// personal-video shelf (Recently Added Videos, `video.*`) uses [`RowStyle::VIDEO`] (16:9 with
+/// `ArtFit::ContainOnBlur`), Live TV's Recent channels row uses 250×140 channel plates
+/// ([`RowStyle::CHANNEL`]), and every other hub a poster shelf ([`RowStyle::HOME`]).
 fn kind_style(kind: HomeRowKind) -> &'static RowStyle {
     match kind {
         HomeRowKind::Deck => &RowStyle::STILL,
         HomeRowKind::Episode => &RowStyle::EPISODE,
+        HomeRowKind::Video => &RowStyle::VIDEO,
         HomeRowKind::Live => &RowStyle::CHANNEL,
         HomeRowKind::Poster => &RowStyle::HOME,
     }
 }
 
 fn shelf_matches_style(shelf: &Shelf, style: &RowStyle) -> bool {
-    shelf.style().w == style.w && shelf.style().h == style.h && shelf.style().gap == style.gap
+    shelf.style().w == style.w
+        && shelf.style().h == style.h
+        && shelf.style().gap == style.gap
+        && shelf.style().fit == style.fit
 }
 fn rebuild_shelf(
     entry: EntryId,
@@ -4510,13 +4518,17 @@ fn shelf_policy(deck: bool, policy: plx_ui::caption_policy::CaptionPolicy) -> pl
 fn is_live_hub(identity: &HomeHubIdentity) -> bool {
     matches!(identity, HomeHubIdentity::Identifier { id, .. } if id.as_ref() == plx_data::livetv::LIVE_TV_HUB)
 }
-/// The caption policy a Home row follows: landscape episode shelves are not posters and follow no
-/// Under posters policy (`None`, keeping the legacy 114 px band), matching Recommended.
+fn is_video_hub(identity: &HomeHubIdentity) -> bool {
+    matches!(identity, HomeHubIdentity::Identifier { id, .. } if plx_data::pms::personal_video_hub(id))
+}
+/// The caption policy a Home row follows: landscape episode and personal-video shelves are not
+/// posters and follow no Under posters policy (`None`, keeping the legacy 114 px band), matching
+/// Recommended.
 fn kind_policy(kind: HomeRowKind, policy: plx_ui::caption_policy::CaptionPolicy) -> Option<plx_ui::caption_policy::CaptionPolicy> {
     match kind {
         HomeRowKind::Live => Some(crate::registry::captions::live_tv_policy()),
         HomeRowKind::Deck => Some(crate::registry::captions::NOTHING_UNDER_STILLS),
-        HomeRowKind::Episode => None,
+        HomeRowKind::Episode | HomeRowKind::Video => None,
         HomeRowKind::Poster => Some(policy),
     }
 }
@@ -5022,18 +5034,21 @@ impl<H: HomeLike> CardSource<H> for HomeCards<'_, '_, '_> {
         let facts = self.facts(i);
         match self.kind() {
             HomeRowKind::Deck | HomeRowKind::Episode => Art::Still(facts),
+            HomeRowKind::Video => Art::Video(facts),
             HomeRowKind::Live | HomeRowKind::Poster => Art::Poster(facts),
         }
     }
 
     /// The Continue Watching still carries no label block under it: its footer is drawn ON the
     /// tile ([`Self::overlay`]). An episode shelf keeps the landscape still block
-    /// ([`captions::still_label`](crate::registry::captions::still_label)).
+    /// ([`captions::still_label`](crate::registry::captions::still_label)) and a personal-video
+    /// shelf uses [`captions::video_label`](crate::registry::captions::video_label).
     fn label(&self, i: usize) -> ui_cards::TileLabel {
         let Some(item) = self.item(i) else { return ui_cards::TileLabel::default() };
         match self.kind() {
             HomeRowKind::Deck => ui_cards::TileLabel::default(),
             HomeRowKind::Episode => crate::registry::captions::still_label(item, ""),
+            HomeRowKind::Video => crate::registry::captions::video_label(item, ""),
             HomeRowKind::Live => {
                 if let Some(ch) = self.channel(i) {
                     return crate::registry::captions::recent_channel_label(ch, self.wall);
@@ -5048,8 +5063,9 @@ impl<H: HomeLike> CardSource<H> for HomeCards<'_, '_, '_> {
         }
     }
 
-    /// A poster wears the resume bar through the shelf; a still draws its own in its footer
-    /// (`deck_overlay` or `StillFooter::Shelf`) and Live TV channel plates carry no progress bar.
+    /// A poster or personal-video tile wears the resume bar through the shelf; an episode still or
+    /// deck tile draws its own in its footer (`deck_overlay` or `StillFooter::Shelf`) and Live TV
+    /// channel plates carry no progress bar.
     fn progress(&self, i: usize) -> Option<f32> {
         if matches!(self.kind(), HomeRowKind::Deck | HomeRowKind::Episode | HomeRowKind::Live) { return None }
         self.item(i).and_then(PmsMovie::resume_frac)
@@ -5067,7 +5083,7 @@ impl<H: HomeLike> CardSource<H> for HomeCards<'_, '_, '_> {
         match self.kind() {
             HomeRowKind::Deck => crate::registry::tile_facts::deck_overlay(p, &facts, tile, measure, self.home.deck_press, self.home.deck_footer.alpha()),
             HomeRowKind::Episode => plx_ui::widgets::still_overlay(p, &facts, tile.rect, tile.radius, plx_ui::widgets::StillFooter::Shelf, measure),
-            HomeRowKind::Live | HomeRowKind::Poster => {}
+            HomeRowKind::Video | HomeRowKind::Live | HomeRowKind::Poster => {}
         }
     }
 

@@ -1813,3 +1813,24 @@ fn the_grid_damages_the_page_when_the_under_posters_setting_moved_under_a_cover(
     assert!(uncover_under(UnderPosters { sort_value: !FIXTURE_TITLE_ON.sort_value, ..FIXTURE_TITLE_ON }),
         "the sort value line is not part of the policy, and is drawn under every card");
 }
+
+#[test]
+fn other_videos_library_screen_uses_landscape_grid_for_primary_and_posters_for_collections() {
+    use plx_data::browse::LibraryType;
+    use plx_ui::art_fit::ArtFit;
+    let _guard = plx_base::testlock::serial();
+    let mut fixture = Fixture::new();
+    let mut page = LibraryScreen::new(ENTRY, InstanceId(19), SecKind::Video);
+    page.sync(&fixture.cx(None));
+    assert_eq!(page.layout.cols(), 4, "Other Videos primary grid uses 4 landscape columns");
+    assert!(page.layout.is_videos() && !page.layout.is_episodes());
+    assert_eq!(page.layout.style().fit, ArtFit::ContainOnBlur);
+    assert!(page.grid_policy().is_none(), "Other Videos primary grid uses legacy band so titles always show");
+
+    fixture.listing = fixture.listing.clone().with_library_type(LibraryType::Collections);
+    page.sync(&fixture.cx(None));
+    assert_eq!(page.layout.cols(), 6, "Other Videos Collections view keeps 6 portrait poster columns");
+    assert!(!page.layout.is_videos() && !page.layout.is_episodes());
+    assert_eq!(page.layout.style().fit, ArtFit::Cover);
+    assert!(page.grid_policy().is_some(), "Collections view follows Under posters");
+}

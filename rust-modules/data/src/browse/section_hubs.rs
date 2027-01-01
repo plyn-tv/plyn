@@ -127,10 +127,10 @@ pub struct Shelf {
     /// A Continue Watching row scoped to this section. **Not `home.continue`**, which is
     /// `pms`'s whole-server id and does not appear here — see [`shelf_is_continue`].
     pub is_continue: bool,
-    /// **This row is EPISODES, so it is drawn as landscape stills** rather than portrait posters —
-    /// see [`is_episode_shelf`] (which delegates to [`crate::pms::is_episode_hub`]) for why all
-    /// items must be episodes and why `Recently Added` hubs are still kept portrait by hub
-    /// identifier.
+    /// **This row is drawn as 16:9 landscape tiles** (episodes or personal videos) rather than
+    /// portrait posters — see [`is_episode_shelf`] (which delegates to [`crate::pms::is_landscape_hub`])
+    /// for why personal-video rows and all-episode rows are landscape while TV `Recently Added`
+    /// hubs stay portrait by hub identifier.
     pub landscape: bool,
     /// The window of the hub's listing the row holds: at most [`MAX_SHELF_ITEMS`] cards. Empty for a
     /// row the ring has given up (`shown > 0`), which the page draws as that many placeholders.
@@ -1879,12 +1879,14 @@ impl std::fmt::Debug for Shelf {
     }
 }
 
-/// **Is this row EPISODES?** — delegates to the shared [`crate::pms::is_episode_hub`] rule so
-/// Recommended and Home classify episode shelves identically: all items must be episodes, and
-/// `Recently Added` hubs (`tv.recentlyadded.<id>`, `home.television.recent`) stay portrait because
+/// **Is this row drawn as 16:9 landscape cards?** — delegates to the shared
+/// [`crate::pms::is_landscape_hub`] rule so Recommended and Home classify episode and personal-video
+/// shelves identically: personal-video hubs (`video.*`, `home.videos.*`, or all-`clip` rows such as
+/// a promoted collection of Other Videos) are landscape, all-episode hubs are landscape, and
+/// TV `Recently Added` hubs (`tv.recentlyadded.<id>`, `home.television.recent`) stay portrait because
 /// PMS mixes shows, seasons and episodes in them across pages.
 fn is_episode_shelf(hub_id: &str, items: &[PmsMovie]) -> bool {
-    crate::pms::is_episode_hub(hub_id, items.iter())
+    crate::pms::is_landscape_hub(hub_id, items.iter())
 }
 
 /// Is this the section's own Continue Watching row?
@@ -2299,6 +2301,17 @@ mod tests {
         assert!(!is_episode_shelf("tv.recentlyreleased.2", &[film.clone()]));
         // …and an empty row is not a landscape row, it is a row that gets dropped
         assert!(!is_episode_shelf("tv.recentlyreleased.2", &[]));
+
+        // Personal-video (Other Videos) hubs and promoted collections of clips are always 16:9
+        // landscape, including video.recent.<id> and home.videos.recent.
+        let clip = PmsMovie { kind: 0, subtype: Some("clip".into()), ..Default::default() };
+        assert!(is_episode_shelf("video.recent.3", &[clip.clone()]));
+        assert!(is_episode_shelf("video.inprogress.3", &[clip.clone()]));
+        assert!(is_episode_shelf("video.unwatched.random.3", &[clip.clone()]));
+        assert!(is_episode_shelf("home.videos.recent", &[clip.clone()]));
+        assert!(is_episode_shelf("custom.collection.3.9.9", &[clip.clone()]));
+        assert!(!is_episode_shelf("custom.collection.1.9.9", &[film.clone()]));
+        assert!(!is_episode_shelf("video.recent.3", &[]));
     }
 
     // ---- the publication machine, on the pure struct -----------------------------------------

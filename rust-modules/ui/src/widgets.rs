@@ -400,6 +400,13 @@ pub enum Art<'a> {
     /// LAST resort — several episodes of one show all substituting the same poster is the picture
     /// this variant exists to stop drawing.
     Still(Option<TileFacts<'a>>),
+    /// **A clean 16:9 tile of a personal video (Other Videos)** — fetched at [`STILL_RES`] through
+    /// [`still_key`] (`thumb`, falling back to `art`), drawn WITHOUT an episode's dark bottom scrim,
+    /// honouring [`ArtFit::ContainOnBlur`] via [`Derive::STILL`] so non-16:9 frames (9:16 phone
+    /// videos, 4:3 footage, manual 2:3 posters, inline collection fans) fit whole over a blurred
+    /// backdrop while standard 16:9 frames cover edge-to-edge, and wearing the poster state language
+    /// (top-right amber watched disc + bottom-edge resume bar via `CardSource::progress`).
+    Video(Option<TileFacts<'a>>),
     /// `sid` is the raw id of the server `key` is a path on — an image-transcode path embeds a
     /// server-local ratingKey, so a still or a poster fetched from another machine is a 404 or,
     /// worse, a different item's picture. Every variant here carries one for that reason.
@@ -453,7 +460,11 @@ impl Art<'_> {
             Self::Thumb { sid, key, .. } => (key.as_ptr() as usize, *sid, *key, 2),
             Self::Person { sid, key, .. } => (key.as_ptr() as usize, *sid, *key, 3),
             Self::Channel { sid, logo, .. } => (logo.as_ptr() as usize, *sid, *logo, 4),
-            Self::Poster(None) | Self::Still(None) => return None,
+            Self::Video(Some(m)) => {
+                let (srv, path) = resolved.unwrap_or_else(|| (m.src, still_key(m)));
+                (m.owner, srv, path, 5)
+            }
+            Self::Poster(None) | Self::Still(None) | Self::Video(None) => return None,
         };
         let mut hash = std::collections::hash_map::DefaultHasher::new();
         (sid, key, kind).hash(&mut hash);
@@ -976,7 +987,7 @@ pub fn art_uv(art: &Art, tw: f32, th: f32, r: Rect) -> [f32; 4] {
 pub fn art_crop(art: &Art) -> crate::Crop {
     match art {
         Art::Person { .. } => crate::Crop::Headshot,
-        Art::Poster(_) | Art::Still(_) | Art::Thumb { .. } | Art::Channel { .. } => crate::Crop::Centre,
+        Art::Poster(_) | Art::Still(_) | Art::Video(_) | Art::Thumb { .. } | Art::Channel { .. } => crate::Crop::Centre,
     }
 }
 
@@ -1063,18 +1074,20 @@ pub fn card_art_request<'a>(art: &Art<'a>) -> Option<ArtRequest<'a>> {
 }
 
 /// [`card_art_request`] for a tile that draws its art under `fit`: a POSTER's request names the
-/// blurred copy `fit` contains over, and a CHANNEL's its logo's ink box ([`Derive::INK`]); no other
-/// art asks for anything (a still, a headshot are never contained, whatever the row says). A screen that warms art for a row warms with the row's `fit`,
-/// so the warm and the draw name one key.
+/// 2:3 blurred copy `fit` contains over (`Derive::POSTER`), a VIDEO's names the 16:9 blurred copy
+/// (`Derive::STILL`), and a CHANNEL's its logo's ink box ([`Derive::INK`]); no other art asks for
+/// anything (an episode still or headshot is never contained, whatever the row says). A screen that
+/// warms art for a row warms with the row's `fit`, so the warm and the draw name one key.
 pub fn card_art_request_fitted<'a>(art: &Art<'a>, fit: ArtFit) -> Option<ArtRequest<'a>> {
     let (srv, path, (w, h), png) = match art {
         Art::Poster(m) => { let m = (*m)?; (m.src, m.thumb, POSTER_RES, false) }
-        Art::Still(m) => { let m = (*m)?; (m.src, still_key(&m), STILL_RES, false) }
+        Art::Still(m) | Art::Video(m) => { let m = (*m)?; (m.src, still_key(&m), STILL_RES, false) }
         Art::Thumb { sid, key, res } | Art::Person { sid, key, res } => (*sid, *key, *res, false),
         Art::Channel { sid, logo, .. } => (*sid, *logo, channel_tile::LOGO_RES, true),
     };
     let derive = match art {
         Art::Poster(_) => fit.derive_request(),
+        Art::Video(_) => fit.derive_request_still(),
         Art::Channel { .. } => Some(Derive::INK),
         _ => None,
     };
@@ -1182,7 +1195,7 @@ pub fn card_fitted(p: Painter, frame: Rect, art: Art, fan_name: Option<&str>, ra
     let shown = image.shown;
     let pa = p.alpha(shown);
     match art {
-        Art::Poster(m) => {
+        Art::Poster(m) | Art::Video(m) => {
             // **The ROW's server, not the current one.** A `thumb` path is a key on the server that
             // issued it — image-transcode paths embed a server-local ratingKey — so a bare
             // current-server `resolve_tex` (since removed) fetched every tile's art from
@@ -1190,6 +1203,7 @@ pub fn card_fitted(p: Painter, frame: Rect, art: Art, fan_name: Option<&str>, ra
             // also re-pointed `current`; the moment that stopped, the Library grid of a friend's
             // library drew skeletons for most tiles and OUR films for the few ratingKeys that
             // happen to collide — both servers number from 1, so collisions are the normal case.
+            let is_video = matches!(art, Art::Video(_));
             let ArtImage { tex: t, w: tw, h: th, backdrop, .. } = image;
             if let Some(name) = neutral_collection_name(m.as_ref()) {
                 // A collection with no artwork of its own: nothing will ever resolve, so a skeleton
@@ -1201,17 +1215,25 @@ pub fn card_fitted(p: Painter, frame: Rect, art: Art, fan_name: Option<&str>, ra
             let blur = m.and_then(|m| m.blur);
             if t != 0 {
                 if shown < 1.0 { crate::placeholder::skeleton_under(p, r, rad, blur); }
-                paint_poster_art(p, pa, place(fit, art_crop(&art), tw, th, r, backdrop != 0), t, backdrop, r, rad, f);
+                let placement = place(fit, art_crop(&art), tw, th, r, backdrop != 0);
+                paint_poster_art(p, pa, placement, t, backdrop, r, rad, f);
                 // A collection whose thumb is the server's composite is drawn as our baked fan,
-                // which leaves its name to be set live — on every tile, focused or not.
+                // which leaves its name to be set live — on every tile, focused or not. Inside a
+                // contained 16:9 video slot, place the fan name inside the contained 2:3 rect.
                 if let Some(m) = m.filter(|m| m.kind == TileKind::Collection && m.composite_thumb) {
-                    crate::collection_tile::draw_fan_name(pa, frame, r, m.title);
+                    let (fan_rest, fan_r) = match placement {
+                        Placement::Contained { inner, .. } => (frame.contain(tw, th), inner),
+                        Placement::Cover { .. } => (frame, r),
+                    };
+                    crate::collection_tile::draw_fan_name(pa, fan_rest, fan_r, m.title);
                 }
             } else {
-                // Counted where it is DRAWN: `Art::Poster(None)` (a not-yet-loaded index) and an
-                // empty thumb path reach here with no resolve at all, as does a miss.
+                // Counted where it is DRAWN: `Art::Poster(None)` / `Art::Video(None)` (a
+                // not-yet-loaded index) and an empty path reach here with no resolve at all, as does
+                // a miss.
+                let path = m.map_or("", |m| if is_video { still_key(&m) } else { m.thumb });
                 crate::placeholder::skeleton(p, crate::placeholder::Reason::CardSkeleton,
-                    m.map_or("", |m| m.thumb), r, rad, blur);
+                    path, r, rad, blur);
             }
             // The ONE state language on every poster, drawn in this shared composite so Home
             // shelves + the Library grid + Search + the person page + the detail page's Related

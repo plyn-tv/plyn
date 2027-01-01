@@ -51,6 +51,7 @@ fn a_clip_hub_whose_items_are_movies_is_a_home_row() {
     assert_eq!(hubs.len(), 1, "the clip hub reaches Home");
     assert_eq!(hubs[0].title, "Recently Added Videos");
     assert_eq!(hubs[0].hub_id, "home.videos.recent");
+    assert!(hubs[0].landscape, "Other Videos hubs draw as 16:9 landscape video tiles");
     assert_eq!(items.iter().map(|m| (m.rk.as_str(), m.sec)).collect::<Vec<_>>(), [("901", 3), ("902", 3)]);
 }
 

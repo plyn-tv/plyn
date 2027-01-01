@@ -79,13 +79,19 @@ fn hub_listable(hub_type: &str) -> bool {
 
 /// Whether a hub is a library of personal videos' own row, by its locale-independent id: the
 /// whole-server `home.videos.*` family and a section's `video.*` family (`video.recent.<id>`,
-/// `video.inprogress.<id>`). Such a row is a Home row but never feeds the recently-added families'
-/// hero allowance and pool: a hero is a title worth leading Home with, and a recently added home
-/// clip is not (the hero pool and the refresh's hero allowance both read this ONE predicate). An
-/// in-progress clip of a visible library still reaches the hero through Continue Watching, the
-/// deck, as any resume does.
-fn personal_video_hub(hub_id: &str) -> bool {
+/// `video.inprogress.<id>`). Such a row is a Home row (drawn as 16:9 landscape video tiles, never
+/// portrait movie posters) and never feeds the recently-added families' hero allowance and pool: a
+/// hero is a title worth leading Home with, and a recently added home clip is not (the hero pool
+/// and the refresh's hero allowance both read this ONE predicate). An in-progress clip of a visible
+/// library still reaches the hero through Continue Watching, the deck, as any resume does.
+pub fn personal_video_hub(hub_id: &str) -> bool {
     hub_id.starts_with("home.videos.") || hub_id.starts_with("video.")
+}
+
+/// Whether a catalog row is a personal video clip (an Other Videos library's `movie` row of
+/// subtype `clip`, measured on PMS 1.43.5).
+pub fn is_video_clip(m: &PmsMovie) -> bool {
+    m.kind == 0 && m.subtype.as_deref() == Some("clip")
 }
 
 /// Items asked of each hub endpoint, per source. `/hubs?count=` is items-per-hub, so this bounds
@@ -1341,32 +1347,47 @@ enum ShelfShape {
     Landscape,
 }
 
-/// **Is this hub an episode-only shelf (drawn as 16:9 landscape stills)?**
+/// **Is this hub drawn as 16:9 landscape cards (episodes or personal videos)?**
 ///
 /// Shared by Home (`pms`) and Library > Recommended (`browse::section_hubs`):
-/// - `Recently Added` hubs (`home.television.recent`, `tv.recentlyadded.<id>`, …) stay portrait
+/// - A personal-video hub (`home.videos.*`, `video.*`) or a non-empty hub whose items are ALL
+///   personal video clips (`is_video_clip`: `type: movie`, `subtype: clip`, e.g. a promoted
+///   collection of Other Videos) is landscape — including `home.videos.recent` and `video.recent.<id>`,
+///   which only hold personal videos whose server thumbnails are 16:9 frames.
+/// - TV `Recently Added` hubs (`home.television.recent`, `tv.recentlyadded.<id>`, …) stay portrait
 ///   even when their first page happens to hold only single episodes, because PMS mixes shows,
 ///   seasons and single episodes in them — a season on page 2 would otherwise land in a 16:9
 ///   episode slot, and adding a season later would flip the row's shape.
 /// - Every other hub is landscape iff it is non-empty and ALL of its items are episodes
 ///   (`KIND_EPISODE`), so a mixed row never puts a movie or season poster in a landscape slot.
-pub(crate) fn is_episode_hub<'a>(hub_id: &str, items: impl IntoIterator<Item = &'a PmsMovie>) -> bool {
-    if plx_plex::plex::hub_title::is_recently_added_hub(hub_id) {
-        return false;
-    }
+pub(crate) fn is_landscape_hub<'a>(hub_id: &str, items: impl IntoIterator<Item = &'a PmsMovie>) -> bool {
     let mut any = false;
+    let mut all_episodes = true;
+    let mut all_clips = true;
     for m in items {
         any = true;
         if m.kind != KIND_EPISODE {
-            return false;
+            all_episodes = false;
+        }
+        if !is_video_clip(m) {
+            all_clips = false;
         }
     }
-    any
+    if !any {
+        return false;
+    }
+    if personal_video_hub(hub_id) || all_clips {
+        return true;
+    }
+    if plx_plex::plex::hub_title::is_recently_added_hub(hub_id) {
+        return false;
+    }
+    all_episodes
 }
 
 impl ShelfShape {
     fn projected(hub_id: &str, items: &[Arc<PmsMovie>]) -> Self {
-        if is_episode_hub(hub_id, items.iter().map(|m| &**m)) {
+        if is_landscape_hub(hub_id, items.iter().map(|m| &**m)) {
             Self::Landscape
         } else {
             Self::Portrait
@@ -1445,7 +1466,7 @@ impl Shelf {
         match self.shape {
             ShelfShape::Landscape => true,
             ShelfShape::Portrait => false,
-            ShelfShape::Unknown => is_episode_hub(&self.hub_id, self.items.iter().map(|m| &**m)),
+            ShelfShape::Unknown => is_landscape_hub(&self.hub_id, self.items.iter().map(|m| &**m)),
         }
     }
 }

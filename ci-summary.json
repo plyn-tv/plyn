@@ -337,7 +337,7 @@
    "test": "plxnative_modules::app::bridge::home_retention_tests::home_worker_results_cross_the_addressed_dispatcher_ingest_once"
   }
  ],
- "generated": "2027-01-01T22:01:33Z",
+ "generated": "2027-01-01T23:32:33Z",
  "metrics": [
   {
    "change30_pct": 70.7,
@@ -361,18 +361,18 @@
    "unit": "s"
   },
   {
-   "change30_pct": 20.1,
+   "change30_pct": 19.5,
    "change7_pct": 4.2,
-   "d30": 433,
-   "delta30": 87.0,
+   "d30": 435.0,
+   "delta30": 85.0,
    "delta7": 21.0,
    "group": "ci",
    "id": "pr_wait",
    "kind": "wait",
    "label": "PR CI wait",
-   "n_now": 110,
+   "n_now": 111,
    "n_prev": 154,
-   "now": 520.0,
+   "now": 520,
    "prev7": 499.0,
    "shown": true,
    "state": "flat",
@@ -541,10 +541,10 @@
    "unit": "s"
   },
   {
-   "change30_pct": -0.5,
+   "change30_pct": -0.9,
    "change7_pct": -5.8,
-   "d30": 2742.0,
-   "delta30": -13.0,
+   "d30": 2753.5,
+   "delta30": -24.5,
    "delta7": -169.0,
    "group": "ci",
    "id": "minutes",
@@ -583,10 +583,10 @@
    "unit": "s"
   },
   {
-   "change30_pct": 26.4,
+   "change30_pct": 26.0,
    "change7_pct": 4.3,
-   "d30": 368.0,
-   "delta30": 97.0,
+   "d30": 369.0,
+   "delta30": 96.0,
    "delta7": 19,
    "group": "ci",
    "id": "sim|Linux simulator build + launch",
@@ -604,10 +604,10 @@
    "unit": "s"
   },
   {
-   "change30_pct": 1.9,
+   "change30_pct": 1.7,
    "change7_pct": 2.8,
-   "d30": 419,
-   "delta30": 8,
+   "d30": 420,
+   "delta30": 7,
    "delta7": 11.5,
    "group": "ci",
    "id": "ci|armv7 cross-build and artifact assertions",
@@ -688,10 +688,10 @@
    "unit": "s"
   },
   {
-   "change30_pct": 16.0,
+   "change30_pct": 14.5,
    "change7_pct": 3.3,
-   "d30": 231,
-   "delta30": 37,
+   "d30": 234,
+   "delta30": 34,
    "delta7": 8.5,
    "group": "ci",
    "id": "ci|host harness tests",
@@ -730,10 +730,10 @@
    "unit": "s"
   },
   {
-   "change30_pct": -20.5,
+   "change30_pct": -20.9,
    "change7_pct": 3.3,
-   "d30": 314.5,
-   "delta30": -64.5,
+   "d30": 316.0,
+   "delta30": -66.0,
    "delta7": 8.0,
    "group": "ci",
    "id": "sim|macOS simulator build + launch",
@@ -858,10 +858,10 @@
    "unit": "s"
   },
   {
-   "change30_pct": 5.0,
+   "change30_pct": 2.4,
    "change7_pct": 0.0,
-   "d30": 20.0,
-   "delta30": 1.0,
+   "d30": 20.5,
+   "delta30": 0.5,
    "delta7": 0,
    "group": "ci",
    "id": "sim|Windows launcher syntax",

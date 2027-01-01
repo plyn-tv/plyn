@@ -1626,15 +1626,22 @@ class Library:
         direction, _, modifier = rest.partition(":")
         desc = direction == "desc"
         # `includeCollections=1` applies the library's `collection_mode` (0 = disabled,
-        # 1 = hide items in collections, 2 = show collections and their items) on unfiltered
-        # primary listings ordered by title (asc or desc), as verified against PMS 1.43.6.
+        # 1 = hide items in collections, 2 = show collections and their items). As verified
+        # against PMS 1.43.6: untyped movie queries (`t is None`, how Plyn fetches Movies)
+        # still return inline collections even on non-title sorts or filters (which is why
+        # the client must omit `includeCollections=1` itself); explicit `type=1`/`type=2`
+        # queries only include them on unfiltered title-sorted listings.
+        untyped_movies = t is None and kind == "movie"
+        title_unfiltered = (
+            field == "titleSort"
+            and not (q.get("unwatched") == "1" or q.get("unwatchedLeaves") == "1"
+                     or g or a or c or ranges)
+        )
         if (q.get("includeCollections") == "1"
                 and self.collection_mode in (1, 2)
                 and t in (None, "1", "2")
                 and kind in ("movie", "show")
-                and field == "titleSort"
-                and not (q.get("unwatched") == "1" or q.get("unwatchedLeaves") == "1"
-                         or g or a or c or ranges)):
+                and (untyped_movies or title_unfiltered)):
             cols = [col for col in self.collection_metadata(key) if col.get("childCount", 0) > 0]
             if cols:
                 if self.collection_mode == 1:

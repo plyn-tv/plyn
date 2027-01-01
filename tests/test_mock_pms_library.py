@@ -2678,11 +2678,23 @@ class MediaDeletionTests(unittest.TestCase):
         self.assertTrue(any(r["type"] == "collection" for r in asc1["Metadata"]))
         fc1 = get(pms1, "/library/sections/1/firstCharacter?includeCollections=1")["Directory"]
         self.assertEqual(sum(d["size"] for d in fc1), asc1["totalSize"])
-        # Filters and non-title sorts never include collections even if the flag is present.
-        by_year = get(pms1, "/library/sections/1/all?sort=year:desc&includeCollections=1"
-                            "&X-Plex-Container-Start=0&X-Plex-Container-Size=200")
-        self.assertEqual(by_year["totalSize"], 40)
-        self.assertFalse(any(r["type"] == "collection" for r in by_year["Metadata"]))
+        # Explicit `type=1` drops inline collections on non-title sorts and filters, whereas
+        # untyped movie queries (`no type=`, as Plyn sends for Movies) still return them on
+        # PMS 1.43.6 — so the mock exposes client gating mistakes instead of masking them.
+        typed_by_year = get(pms1, "/library/sections/1/all?type=1&sort=year:desc&includeCollections=1"
+                                  "&X-Plex-Container-Start=0&X-Plex-Container-Size=200")
+        self.assertEqual(typed_by_year["totalSize"], 40)
+        self.assertFalse(any(r["type"] == "collection" for r in typed_by_year["Metadata"]))
+        typed_unwatched = get(pms1, "/library/sections/1/all?type=1&unwatched=1&includeCollections=1"
+                                    "&X-Plex-Container-Start=0&X-Plex-Container-Size=200")
+        self.assertFalse(any(r["type"] == "collection" for r in typed_unwatched["Metadata"]))
+
+        untyped_by_year = get(pms1, "/library/sections/1/all?sort=year:desc&includeCollections=1"
+                                    "&X-Plex-Container-Start=0&X-Plex-Container-Size=200")
+        self.assertTrue(any(r["type"] == "collection" for r in untyped_by_year["Metadata"]))
+        untyped_unwatched = get(pms1, "/library/sections/1/all?unwatched=1&includeCollections=1"
+                                      "&X-Plex-Container-Start=0&X-Plex-Container-Size=200")
+        self.assertTrue(any(r["type"] == "collection" for r in untyped_unwatched["Metadata"]))
 
 
 if __name__ == "__main__":

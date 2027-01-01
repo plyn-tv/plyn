@@ -370,6 +370,11 @@ pub struct BrowseSection {
     /// QUERY: with an unwatched filter on, that number describes what you are looking at and would
     /// misdescribe the library in a list whose whole job is naming libraries.
     pub count: i64,
+    /// True after [`BrowseState::listings_changed`] notifies that items were added or removed on
+    /// this section's server, until a fresh pure count lands (from discovery or an unfiltered
+    /// non-collection primary listing). Keeps [`view::DirectoryView::section_item_count`] from
+    /// serving a pre-scan denominator while leaving the Sources row's display line intact.
+    pub(super) count_stale: bool,
     /// **Is this library a FAVOURITE?** The user's one control — *Favorite libraries* in the words
     /// they read, `pinned` in the identifiers, which were deliberately not renamed with it (the
     /// persisted `home_pins` key is a ROLLBACK hazard, not an upgrade one).
@@ -870,12 +875,6 @@ impl SecItems {
             (window.start / PAGE, window.end.div_ceil(PAGE))
         };
         self.retain_pages(|p| (lo..hi).contains(&p));
-    }
-    /// Whether any loaded page currently holds an inline collection row (`KIND_COLLECTION`).
-    pub(super) fn has_collection(&self) -> bool {
-        self.pages.iter().flatten().any(|page| {
-            page.iter().flatten().any(|item| item.kind == crate::pms::KIND_COLLECTION)
-        })
     }
     /// Drops the rows of every loaded page `keep` rejects. Copies the page table only when there
     /// is something to drop, so a read view holding the table is not disturbed for nothing.
@@ -1858,9 +1857,16 @@ impl BrowseState {
         let current = self.cur();
         let mut relist = false;
         let mut hit = false;
+        let mut invalidated_count = false;
         for i in 0..self.states.len() {
             if self.section_sid(i) != Some(sid) {
                 continue;
+            }
+            if let Some(section) = self.sections.get_mut(i) {
+                if section.count >= 0 && !section.count_stale {
+                    section.count_stale = true;
+                    invalidated_count = true;
+                }
             }
             let Some(state) = self.states.get_mut(i) else { continue };
             if i != current {
@@ -1879,11 +1885,14 @@ impl BrowseState {
                 hit = true;
             }
         }
+        if invalidated_count {
+            self.bump_source_facts_gen();
+        }
         if relist {
             // A page still out for the old listing is dropped when it lands.
             self.refetch_gen();
         }
-        relist || hit
+        relist || hit || invalidated_count
     }
     /// Is a membership re-query's first page still owed, so that the store must be pumped even
     /// though no Library page is on top to do it?
@@ -2857,7 +2866,7 @@ impl BrowseState {
         let first_fresh = self.sections.len();
         for (key, title, kind) in fresh {
             self.sections.push(BrowseSection {
-                src: source, key, title, kind, count: -1, pinned: false,
+                src: source, key, title, kind, count: -1, count_stale: false, pinned: false,
             });
             self.states.push(SecState::default());
         }
@@ -2983,6 +2992,7 @@ impl BrowseState {
                     title,
                     kind,
                     count: -1,
+                    count_stale: false,
                     pinned: false,
                 });
                 self.states.push(SecState::default());
@@ -3288,6 +3298,7 @@ impl BrowseState {
                             if let Some((_, count)) =
                                 counts.iter().find(|(key, _)| *key == section.key) {
                                 section.count = *count;
+                                section.count_stale = false;
                             }
                         }
                         if answered {
@@ -3519,6 +3530,7 @@ impl BrowseState {
                             title: sec.title.clone(),
                             kind,
                             count: -1,
+                            count_stale: false,
                             pinned: false,
                         });
                         self.states.push(SecState::default());
@@ -3943,6 +3955,7 @@ impl BrowseState {
             if let Some(source) = self.sections.get(result.sec).map(|section| section.src) {
                 let client = result.client;
                 let token_gen = result.token_gen;
+                let mut pure_primary_total: Option<(usize, i64)> = None;
                 let _ = plx_plex::plex::commit_reachability_if_current(
                     client.id(), client, token_gen, result.total >= 0, None, |outcome| {
                         if !self.apply_source_outcome(source, client, outcome) {
@@ -4033,11 +4046,29 @@ impl BrowseState {
                                 } else {
                                     state.items.land(result.start, items, &keep);
                                 }
+                                if !state.relist
+                                    && state.library_type == LibraryType::Primary
+                                    && !state.unwatched
+                                    && state.genre.is_none()
+                                    && !state.includes_collections()
+                                    && state.total >= 0
+                                {
+                                    pure_primary_total = Some((result.sec, state.total));
+                                }
                                 changed = true;
                             }
                         }
                         true
                     });
+                if let Some((sec, total)) = pure_primary_total {
+                    if let Some(section) = self.sections.get_mut(sec) {
+                        if section.count != total || section.count_stale {
+                            section.count = total;
+                            section.count_stale = false;
+                            self.bump_source_facts_gen();
+                        }
+                    }
+                }
             }
         }
         self.maybe_spawn_owned(adapter, keys, jobs);
@@ -4803,6 +4834,18 @@ pub fn seed_items_for_owner_test(state: &mut BrowseState, n: usize) {
     });
 }
 
+/// Seed section `section`'s pure primary-item discovery count (`BrowseSection::count`), matching
+/// what `discovery_job`'s `size=0` probe lands on a real server.
+#[cfg(any(test, feature = "test-support"))]
+pub fn seed_section_count_for_owner_test(state: &mut BrowseState, section: usize, count: i64) {
+    plx_base::testlock::assert_held("browse's section table (seed_section_count_for_test)");
+    if let Some(sec) = state.sections.get_mut(section) {
+        sec.count = count;
+        sec.count_stale = false;
+        state.bump_source_facts_gen();
+    }
+}
+
 /// [`seed_items_for_owner_test`]'s listing as the section lists on `type=18`: `n` collections,
 /// each with a ratingKey of its own (`5000<i>`, none of the films'), a title and a child count.
 #[cfg(any(test, feature = "test-support"))]
@@ -4949,6 +4992,7 @@ pub fn seed_pins_for_owner_test(state: &mut BrowseState, pinned: &[bool]) {
             title: format!("Library {index}"),
             kind: SecKind::Movie,
             count: -1,
+            count_stale: false,
             pinned: on,
         })
         .collect();
@@ -5027,6 +5071,7 @@ pub fn land_pin_for_owner_test(state: &mut BrowseState, pinned: bool) {
         title: format!("Library {}", state.sections.len()),
         kind: SecKind::Movie,
         count: -1,
+        count_stale: false,
         pinned,
     });
     state.states.push(SecState::default());

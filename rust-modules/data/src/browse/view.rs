@@ -351,10 +351,6 @@ impl<'a> ListingView<'a> {
                 self.sorts().get(self.sort_index()),
             )
     }
-    /// Whether any loaded page of this listing holds a collection card (`KIND_COLLECTION`).
-    pub fn has_loaded_collection(self) -> bool {
-        self.0.data.as_ref().is_some_and(|s| s.items.has_collection())
-    }
     /// Is the A-Z LETTERS rail offered? The sort is the listing's Title entry
     /// ([`SortEntry::is_title_order`]: `titleSort` for the section's own listing, the server's declared
     /// composite for seasons and episodes), ascending (the order the counts sum in), and there are
@@ -687,7 +683,9 @@ impl DirectorySnapshot {
                         sid: state.sources().get(section.src).map(|source| source.sid),
                         key: section.key, kind: section.kind, row,
                     }).collect(),
-                section_counts: state.sections().iter().map(|section| section.count).collect(),
+                section_counts: state.sections().iter()
+                    .map(|section| if section.count_stale { -1 } else { section.count })
+                    .collect(),
                 favorites: state.favorite_sections(),
                 order: state.section_order(),
                 order_slots: state.order_slots(),

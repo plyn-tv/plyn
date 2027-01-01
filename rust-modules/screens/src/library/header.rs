@@ -190,19 +190,30 @@ impl LibraryScreen {
     fn note_totals<H: LibraryLike>(&mut self, cx: &Cx<'_, H>) {
         let listing = H::listing(cx);
         let Some(key) = self.filter_key(cx) else { return };
+        if listing.relisting() {
+            // The server added or removed items and the replacement listing is in flight: forget
+            // this library's latched unfiltered total so it cannot outlive the change as a stale
+            // denominator while the old rows stay on screen.
+            if self.unfiltered.as_ref().is_some_and(|(seen, _)| *seen == key.library) {
+                self.unfiltered = None;
+            }
+            if self.filtered.as_ref().is_some_and(|(held, _)| *held != key) { self.filtered = None; }
+            return;
+        }
         if listing.total() < 0 || listing.fetch() != SecFetch::Ready {
             if self.filtered.as_ref().is_some_and(|(held, _)| *held != key) { self.filtered = None; }
             return;
         }
         if key.genre.is_none() && !key.unwatched {
-            // A primary title-ordered listing sends `includeCollections=1`. When inline
-            // collections actually landed in the listing, its `total` counts collections (and may
-            // hide their members) rather than the library's pure item count, so never latch it as
-            // the unfiltered denominator of a filtered listing (which drops `includeCollections=1`).
-            // Discovery's own pure section count (`DirectoryView::section_item_count`) supplies the
-            // exact primary denominator even when collections are inline.
-            let mixed = listing.includes_collections() && listing.has_loaded_collection();
-            if !mixed {
+            // A primary title-ordered listing sends `includeCollections=1`. Unless the library is
+            // known to have no collections (`CollectionsControl::Hidden`), `listing.total()` may
+            // include inline collections (and hide their members even if the loaded pages so far
+            // contain only movies), so never latch it as the unfiltered denominator of a filtered
+            // listing (which drops `includeCollections=1`). Discovery's pure section count
+            // (`DirectoryView::section_item_count`) supplies the primary denominator otherwise.
+            let pure_item_total = !listing.includes_collections()
+                || self.collections == CollectionsControl::Hidden;
+            if pure_item_total {
                 self.unfiltered = Some((key.library, listing.total()));
             } else if self.unfiltered.as_ref().is_some_and(|(seen, _)| *seen != key.library) {
                 self.unfiltered = None;
@@ -215,7 +226,7 @@ impl LibraryScreen {
     }
 
     /// "312 of 1,284 films" when a filter is on and the pure unfiltered item total is known (from
-    /// discovery's pure section count for primary listings, or the last pure unfiltered listing),
+    /// the last pure unfiltered listing, or discovery's pure section count for primary listings),
     /// else "312 films". The noun is the listing's own (`LibraryType::count_label`, the words the
     /// Sources list's counts wear), so the read-out cannot be taken for a count of the Collections
     /// beside it.
@@ -231,14 +242,13 @@ impl LibraryScreen {
             if self.filter_key(cx).as_ref() != Some(held) { return None; }
             *matching
         };
+        let listing_total = self.unfiltered.as_ref()
+            .filter(|(seen, _)| self.filter_key(cx).is_some_and(|key| key.library == *seen))
+            .map(|(_, total)| *total);
         let section_total = (listing.library_type() == plx_data::browse::LibraryType::Primary)
             .then(|| self.view_section(cx).and_then(|i| H::directory(cx).section_item_count(i)))
             .flatten();
-        let unfiltered_total = section_total.or_else(|| {
-            self.unfiltered.as_ref()
-                .filter(|(seen, _)| self.filter_key(cx).is_some_and(|key| key.library == *seen))
-                .map(|(_, total)| *total)
-        });
+        let unfiltered_total = listing_total.or(section_total);
         if let Some(total) = unfiltered_total.filter(|&total| total >= matching) {
             let locale = plx_os::i18n::current();
             let of_total = listing.library_type().count_label(self.kind, total);

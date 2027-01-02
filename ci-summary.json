@@ -351,7 +351,7 @@
    "test": "plxnative_modules::app::bridge::home_retention_tests::home_worker_results_cross_the_addressed_dispatcher_ingest_once"
   }
  ],
- "generated": "2027-01-02T10:41:12Z",
+ "generated": "2027-01-02T11:56:50Z",
  "metrics": [
   {
    "change30_pct": 70.2,
@@ -376,18 +376,18 @@
   },
   {
    "change30_pct": 19.3,
-   "change7_pct": 3.8,
+   "change7_pct": 4.2,
    "d30": 436,
-   "delta30": 84.0,
-   "delta7": 19.0,
+   "delta30": 84,
+   "delta7": 21.0,
    "group": "ci",
    "id": "pr_wait",
    "kind": "wait",
    "label": "PR CI wait",
-   "n_now": 114,
-   "n_prev": 155,
-   "now": 520.0,
-   "prev7": 501,
+   "n_now": 113,
+   "n_prev": 156,
+   "now": 520,
+   "prev7": 499.0,
    "shown": true,
    "state": "flat",
    "state30": "flat",
@@ -396,10 +396,10 @@
    "unit": "s"
   },
   {
-   "change30_pct": 10.2,
+   "change30_pct": 9.5,
    "change7_pct": -3.9,
-   "d30": 428.5,
-   "delta30": 43.5,
+   "d30": 431,
+   "delta30": 41,
    "delta7": -19,
    "group": "ci",
    "id": "push_wait",
@@ -426,9 +426,9 @@
    "id": "bench.app",
    "kind": "local",
    "label": "Rebuild after editing the app crate",
-   "n_now": 3,
+   "n_now": 4,
    "n_prev": 0,
-   "now": 29.4,
+   "now": 27.2,
    "prev7": null,
    "shown": true,
    "state": "new",
@@ -447,9 +447,9 @@
    "id": "bench.screens",
    "kind": "local",
    "label": "Rebuild after editing plx_screens",
-   "n_now": 3,
+   "n_now": 4,
    "n_prev": 0,
-   "now": 52.3,
+   "now": 48.4,
    "prev7": null,
    "shown": true,
    "state": "new",
@@ -468,9 +468,9 @@
    "id": "bench.ui",
    "kind": "local",
    "label": "Rebuild after editing plx_ui",
-   "n_now": 3,
+   "n_now": 4,
    "n_prev": 0,
-   "now": 74.9,
+   "now": 67.3,
    "prev7": null,
    "shown": true,
    "state": "new",
@@ -489,9 +489,9 @@
    "id": "bench.leaf",
    "kind": "local",
    "label": "Rebuild after editing plx_base",
-   "n_now": 3,
+   "n_now": 4,
    "n_prev": 0,
-   "now": 161.6,
+   "now": 143.1,
    "prev7": null,
    "shown": true,
    "state": "new",
@@ -510,9 +510,9 @@
    "id": "bench.tests",
    "kind": "local",
    "label": "Unit suite",
-   "n_now": 3,
+   "n_now": 4,
    "n_prev": 0,
-   "now": 165.1,
+   "now": 154.6,
    "prev7": null,
    "shown": true,
    "state": "new",
@@ -531,19 +531,19 @@
    "id": "bench.check",
    "kind": "local",
    "label": "make check, the whole gate",
-   "n_now": 3,
+   "n_now": 4,
    "n_prev": 0,
-   "now": 1084.6,
+   "now": 1148.0,
    "parts": [
     {
      "id": "bench.check.cargo",
      "label": "make check: cargo branch",
-     "now": 1084.0
+     "now": 1147.0
     },
     {
      "id": "bench.check.python",
      "label": "make check: python branch",
-     "now": 745.0
+     "now": 788.5
     }
    ],
    "prev7": null,
@@ -555,10 +555,10 @@
    "unit": "s"
   },
   {
-   "change30_pct": -1.2,
+   "change30_pct": -1.6,
    "change7_pct": -5.9,
-   "d30": 2760,
-   "delta30": -33,
+   "d30": 2772.0,
+   "delta30": -45.0,
    "delta7": -172.5,
    "group": "ci",
    "id": "minutes",
@@ -597,10 +597,10 @@
    "unit": "s"
   },
   {
-   "change30_pct": 26.4,
+   "change30_pct": 26.0,
    "change7_pct": 2.0,
-   "d30": 368,
-   "delta30": 97,
+   "d30": 369.0,
+   "delta30": 96.0,
    "delta7": 9.0,
    "group": "ci",
    "id": "sim|Linux simulator build + launch",
@@ -618,10 +618,10 @@
    "unit": "s"
   },
   {
-   "change30_pct": 2.7,
+   "change30_pct": 2.6,
    "change7_pct": 3.6,
-   "d30": 418.5,
-   "delta30": 11.5,
+   "d30": 419,
+   "delta30": 11,
    "delta7": 15,
    "group": "ci",
    "id": "ci|armv7 cross-build and artifact assertions",
@@ -639,10 +639,10 @@
    "unit": "s"
   },
   {
-   "change30_pct": 6.2,
+   "change30_pct": 7.0,
    "change7_pct": 0.0,
-   "d30": 387.0,
-   "delta30": 24.0,
+   "d30": 384,
+   "delta30": 27,
    "delta7": 0,
    "group": "ci",
    "id": "ci|host unit tests (default features)",
@@ -660,10 +660,10 @@
    "unit": "s"
   },
   {
-   "change30_pct": 13.3,
+   "change30_pct": 13.5,
    "change7_pct": -1.0,
-   "d30": 274.5,
-   "delta30": 36.5,
+   "d30": 274,
+   "delta30": 37,
    "delta7": -3,
    "group": "ci",
    "id": "ci|host python/shell/C gates",
@@ -683,8 +683,8 @@
   {
    "change30_pct": 16.5,
    "change7_pct": 3.9,
-   "d30": 231.0,
-   "delta30": 38.0,
+   "d30": 231,
+   "delta30": 38,
    "delta7": 10,
    "group": "ci",
    "id": "ci|host harness tests",
@@ -702,10 +702,10 @@
    "unit": "s"
   },
   {
-   "change30_pct": 1.5,
+   "change30_pct": 1.1,
    "change7_pct": -3.6,
-   "d30": 263.0,
-   "delta30": 4.0,
+   "d30": 264,
+   "delta30": 3,
    "delta7": -10,
    "group": "ci",
    "id": "ci|host unit tests (hostsim)",
@@ -723,10 +723,10 @@
    "unit": "s"
   },
   {
-   "change30_pct": 2.8,
+   "change30_pct": 1.6,
    "change7_pct": 2.0,
-   "d30": 253.0,
-   "delta30": 7.0,
+   "d30": 256,
+   "delta30": 4,
    "delta7": 5,
    "group": "ci",
    "id": "ci|host lint + type-checks",
@@ -744,10 +744,10 @@
    "unit": "s"
   },
   {
-   "change30_pct": -17.1,
+   "change30_pct": -17.9,
    "change7_pct": 6.2,
-   "d30": 310,
-   "delta30": -53,
+   "d30": 313.0,
+   "delta30": -56.0,
    "delta7": 15.0,
    "group": "ci",
    "id": "sim|macOS simulator build + launch",
@@ -795,9 +795,9 @@
    "id": "bench.check.cargo",
    "kind": "local",
    "label": "make check: cargo branch",
-   "n_now": 3,
+   "n_now": 4,
    "n_prev": 0,
-   "now": 1084.0,
+   "now": 1147.0,
    "parent": "bench.check",
    "prev7": null,
    "shown": false,
@@ -817,9 +817,9 @@
    "id": "bench.check.python",
    "kind": "local",
    "label": "make check: python branch",
-   "n_now": 3,
+   "n_now": 4,
    "n_prev": 0,
-   "now": 745.0,
+   "now": 788.5,
    "parent": "bench.check",
    "prev7": null,
    "shown": false,
@@ -874,8 +874,8 @@
   {
    "change30_pct": 0.0,
    "change7_pct": -4.5,
-   "d30": 21,
-   "delta30": 0,
+   "d30": 21.0,
+   "delta30": 0.0,
    "delta7": -1.0,
    "group": "ci",
    "id": "sim|Windows launcher syntax",
@@ -916,8 +916,8 @@
   {
    "change30_pct": 0.0,
    "change7_pct": 0.0,
-   "d30": 5.0,
-   "delta30": 0.0,
+   "d30": 5,
+   "delta30": 0,
    "delta7": 0,
    "group": "ci",
    "id": "ci|which gates apply",
@@ -937,8 +937,8 @@
   {
    "change30_pct": 0.0,
    "change7_pct": 0.0,
-   "d30": 3.0,
-   "delta30": 0.0,
+   "d30": 3,
+   "delta30": 0,
    "delta7": 0,
    "group": "ci",
    "id": "ci|cross-build (armv7) + artifact assertions",
@@ -956,10 +956,10 @@
    "unit": "s"
   },
   {
-   "change30_pct": -14.3,
+   "change30_pct": -25.0,
    "change7_pct": 0.0,
-   "d30": 3.5,
-   "delta30": -0.5,
+   "d30": 4,
+   "delta30": -1,
    "delta7": 0,
    "group": "ci",
    "id": "ci|host checks (NOT a device gate)",
@@ -986,7 +986,7 @@
    "id": "bench.noop",
    "kind": "local",
    "label": "No-op build",
-   "n_now": 3,
+   "n_now": 4,
    "n_prev": 0,
    "now": 0.1,
    "prev7": null,
@@ -1099,31 +1099,31 @@
    "group": "local",
    "id": "bench.check",
    "label": "make check, the whole gate",
-   "now": 1084.6
+   "now": 1148.0
   },
   {
    "group": "local",
    "id": "bench.tests",
    "label": "Unit suite",
-   "now": 165.1
+   "now": 154.6
   },
   {
    "group": "local",
    "id": "bench.leaf",
    "label": "Rebuild after editing plx_base",
-   "now": 161.6
+   "now": 143.1
   },
   {
    "group": "local",
    "id": "bench.ui",
    "label": "Rebuild after editing plx_ui",
-   "now": 74.9
+   "now": 67.3
   },
   {
    "group": "local",
    "id": "bench.screens",
    "label": "Rebuild after editing plx_screens",
-   "now": 52.3
+   "now": 48.4
   }
  ],
  "thresholds": {

@@ -55,6 +55,9 @@ enum ServerBehavior {
     ChunkedDelayedDone,
     /// Cuts the first response after `cut_after` bytes (clean close), then serves honestly.
     CutFirstAfter(u64),
+    /// Cuts the response at `req_idx` (0-based) after `bytes` bytes (clean close), serving all
+    /// other responses honestly.
+    CutReqAfter { req_idx: usize, bytes: u64 },
     /// Cuts the first response after `cut_after` bytes, then answers every reopen with
     /// `206 Content-Range: bytes N-M/size, Content-Length: 0` (the `Reopen::Stuck` shape).
     StuckAfter(u64),
@@ -212,6 +215,7 @@ impl TraceServer {
                                     ServerBehavior::KeepAlive
                                     | ServerBehavior::IgnoreRangeEnd
                                     | ServerBehavior::CutFirstAfter(_)
+                                    | ServerBehavior::CutReqAfter { .. }
                                     | ServerBehavior::StuckAfter(_) => {}
                                 }
 
@@ -228,6 +232,10 @@ impl TraceServer {
                                             {
                                                 Some(n)
                                             }
+                                            ServerBehavior::CutReqAfter {
+                                                req_idx: target,
+                                                bytes,
+                                            } if req_idx == target => Some(bytes),
                                             _ => None,
                                         };
                                         let conn = if cut.is_some() { "Connection: close\r\n" } else { "" };
@@ -245,6 +253,10 @@ impl TraceServer {
                                             {
                                                 Some(n)
                                             }
+                                            ServerBehavior::CutReqAfter {
+                                                req_idx: target,
+                                                bytes,
+                                            } if req_idx == target => Some(bytes),
                                             _ => None,
                                         };
                                         let conn = if cut.is_some() { "Connection: close\r\n" } else { "" };
@@ -653,8 +665,16 @@ fn heal_interplay_preserves_window_and_block_shape() {
     plx_net::stream::http_close(&mut *hs);
 
     // 3. Cut mid-Block reopens the Block's remainder (`Range: bytes=<off>-<block_last>`).
+    // Cut server-side after exactly 4096 bytes of the 2nd response (the block hop) so
+    // `HttpStream`'s internal read buffer cannot prefetch beyond 4096 bytes on fast loopback.
     let big_size: u64 = 1024 * 1024;
-    let srv3 = TraceServer::start(big_size, ServerBehavior::KeepAlive);
+    let srv3 = TraceServer::start(
+        big_size,
+        ServerBehavior::CutReqAfter {
+            req_idx: 1,
+            bytes: 4096,
+        },
+    );
     let mut st3 = open_direct_play_socket(srv3.port, &mut *hs, &mut *aq);
     let op3 = &mut st3 as *mut AvioState as *mut c_void;
     // Trigger an Opening hop block at 128 KiB -> [131072, 196607] (64 KiB block).
@@ -662,8 +682,7 @@ fn heal_interplay_preserves_window_and_block_shape() {
     let mut first = [0u8; 4096];
     assert_eq!(read_exact_avio(op3, &mut first), 4096);
     assert_pattern_eq(131_072, &first, "block head");
-    // Force a mid-block socket close to simulate a LAN cut on the active Block.
-    plx_net::stream::http_close(&mut *hs);
+    // The server closed after 4096 bytes; reading the rest must heal the exact remainder.
     let mut rest = vec![0u8; 64 * 1024 - 4096];
     assert_eq!(read_exact_avio(op3, &mut rest), rest.len());
     assert_pattern_eq(131_072 + 4096, &rest, "block remainder after heal");

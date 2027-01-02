@@ -111,6 +111,10 @@
       "track": "str"
     }
   },
+  "widgets.tracks.drawn_by_server": {
+    "value": "Drawn by your server",
+    "description": "Sub-line of a subtitle track in the player's Subtitles menu, BEFORE the viewer picks it: picking this track means the server draws it into the picture (the Timing and Style rows then say so too, with widgets.tracks.sub_burn_audio / sub_burn_quality). On a row with a sub-line of its own it comes first, followed by \" · \" and that sub-line (a release name such as Netflix, which may be cut when long). No jargon: never say burn/remux/transcode."
+  },
   "widgets.action.mark_watched": {
     "value": "Mark as Watched",
     "description": "Action verb shared by the media context menu and detail-page controls."

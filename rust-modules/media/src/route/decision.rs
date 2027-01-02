@@ -16086,22 +16086,68 @@ pub(super) fn side_link_need_kbps(part_kbps: i64) -> i64 {
     part_kbps.saturating_mul(SIDE_LINK_NEED_PCT) / 100
 }
 
+/// **A subtitle pick, as the route judges it**: the three facts [`commit_subtitle_selection`] writes
+/// into the session for it (`cur_sub_sid`, `cur_sub_client_drawable`, `cur_sub_sidecar`). The commit
+/// builds one from its arguments, the Subtitles menu one per row ([`Self::of_track`]) to ask
+/// [`subtitle_drawn_by_server_if_picked`], so the row and the pick judge the same track.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SubtitlePick {
+    /// The Plex stream id, `0` for Off.
+    sid: i64,
+    /// The app can draw it itself: an embedded track (it has a demuxer ordinal) or a text sidecar.
+    drawable: bool,
+    /// An external file: it has no demuxer ordinal.
+    sidecar: bool,
+}
+
+impl SubtitlePick {
+    /// A pick in [`commit_subtitle_selection`]'s own terms: `render_ordinal` is
+    /// `metadata::sub_render_ordinal`'s (negative for an external file, and for Off, where
+    /// `stream_id == 0` tells them apart), `client_renderable` whether the app can draw it.
+    pub fn new(render_ordinal: i32, stream_id: i64, client_renderable: bool) -> Self {
+        Self::of(stream_id, client_renderable, render_ordinal < 0)
+    }
+
+    /// The pick of `subs[i]`, exactly what the Subtitles menu commits for that row: an external
+    /// file is the one track with no render ordinal (`metadata::sub_render_ordinal` is negative
+    /// for it alone), and a track is drawable when it has one or is a text sidecar
+    /// (`metadata::Stream::sidecar_renderable`, `route::commit_subtitle_and_sidecar`). Read off the
+    /// stream itself, not by counting the list: the menu asks it of every track on every live
+    /// poll. Off for an index past the end.
+    pub fn of_track(subs: &[plx_data::metadata::Stream], i: usize) -> Self {
+        match subs.get(i) {
+            Some(s) => Self::of(s.id, !s.external || s.sidecar_renderable(), s.external),
+            None => Self::of(0, false, false),
+        }
+    }
+
+    /// The one constructor: Off (`sid == 0`) is neither drawable nor a sidecar.
+    fn of(sid: i64, drawable: bool, sidecar: bool) -> Self {
+        SubtitlePick { sid, drawable: sid != 0 && drawable, sidecar: sid != 0 && sidecar }
+    }
+
+    /// The pick the session holds now.
+    fn live(ps: &PlaybackSession) -> Self {
+        SubtitlePick { sid: ps.cur_sub_sid, drawable: ps.cur_sub_client_drawable, sidecar: ps.cur_sub_sidecar }
+    }
+}
+
 /// [`side_subs_allowed`] for a prospective pick: a subtitle is chosen, the app can draw it, no
 /// failure has retired the app's drawing for this playback, the route is the Original remux's
 /// shape, and nothing but the app has to read the track (a sidecar, or an admitted reader). A sidecar
 /// is drawn over any other live remux too ([`live_family`], e.g. one under a fixed quality the file
 /// fits), as the plan (`client_draws`) and the landing assume.
-fn side_subs_allowed_for(ps: &PlaybackSession, sid: i64, drawable: bool, sidecar: bool) -> bool {
-    sid != 0
-        && drawable
+fn side_subs_allowed_for(ps: &PlaybackSession, pick: SubtitlePick) -> bool {
+    pick.sid != 0
+        && pick.drawable
         && !ps.side_subs_refused
-        && (sidecar && live_family(ps) == RouteFamily::Remux
-            || original_remux_shape(ps) && (sidecar || side_reader_admitted(ps)))
+        && (pick.sidecar && live_family(ps) == RouteFamily::Remux
+            || original_remux_shape(ps) && (pick.sidecar || side_reader_admitted(ps)))
 }
 
 /// **May the app draw the selected subtitle over a remux** instead of the server burning it?
 fn side_subs_allowed(ps: &PlaybackSession) -> bool {
-    side_subs_allowed_for(ps, ps.cur_sub_sid, ps.cur_sub_client_drawable, ps.cur_sub_sidecar)
+    side_subs_allowed_for(ps, SubtitlePick::live(ps))
 }
 
 /// Log the harness-readable pair every enhancement-graded decision produces, shared by
@@ -16890,14 +16936,37 @@ pub enum BurnReason {
 /// audio conversion when the live family is a remux or the burn is the enhancement's own or the
 /// Original-quality one ([`enhancement_family`] reads exactly those as `Remux`), else quality.
 pub fn subtitle_presenter(ps: &PlaybackSession) -> SubtitlePresenter {
-    if ps.cur_sub_sid == 0 {
+    presenter_on(ps, SubtitlePick::live(ps), live_family(ps))
+}
+
+/// **Would the server draw `pick` into the picture if the viewer chose it now?** What the
+/// Subtitles menu says on a track row before the pick: [`subtitle_presenter`]'s own rule, asked of
+/// that track on the route the pick plays on ([`pick_family`]). Direct play never: no pick
+/// rebuilds it. A remux: whenever the app cannot draw the track over it. Any other transcode:
+/// every track, as it burns whatever is selected.
+pub fn subtitle_drawn_by_server_if_picked(ps: &PlaybackSession, pick: SubtitlePick) -> bool {
+    matches!(presenter_on(ps, pick, pick_family(ps)), SubtitlePresenter::ServerBurn(_))
+}
+
+/// **The family of the route a subtitle pick plays on**: the live one, except while the server
+/// re-encodes the Original's own shape (a burn, [`live_is_original_burn`] or the enhancement's).
+/// A pick there rebuilds, and the rebuild is the remux again whenever the app can draw the pick
+/// ([`plain_rebuild_is_remux`], or the enhancement's `Remux` route), so the pick is judged on it.
+fn pick_family(ps: &PlaybackSession) -> RouteFamily {
+    match live_family(ps) {
+        RouteFamily::Other if original_remux_shape(ps) => RouteFamily::Remux,
+        family => family,
+    }
+}
+
+/// Who draws `pick` on a route of `family`: the one rule [`subtitle_presenter`] answers for the
+/// live selection and [`subtitle_drawn_by_server_if_picked`] for a track the viewer may pick.
+fn presenter_on(ps: &PlaybackSession, pick: SubtitlePick, family: RouteFamily) -> SubtitlePresenter {
+    if pick.sid == 0 {
         SubtitlePresenter::None
-    } else if !is_transcoding(ps) {
+    } else if family == RouteFamily::Direct {
         SubtitlePresenter::Client
-    } else if ps.cur_contract.remux
-        && ps.cur_contract.delivery == plx_plex::plex::TranscodeDelivery::ProgressiveMkv
-        && side_subs_allowed(ps)
-    {
+    } else if family == RouteFamily::Remux && side_subs_allowed_for(ps, pick) {
         SubtitlePresenter::ClientOverRemux
     } else if enhancement_family(ps) == RouteFamily::Remux {
         SubtitlePresenter::ServerBurn(BurnReason::AudioConversion)
@@ -18273,6 +18342,7 @@ fn commit_subtitle_selection_inner(
         ctx.rematch = None;
     }
     let transcoding = is_transcoding(ps);
+    let picked = SubtitlePick::new(sub_idx, stream_id, client_renderable);
     // A live plain remux whose new pick is Off, a sidecar, or the embedded track it already shows
     // keeps its stream; only the side reader follows (`sync_side_reader`). ANOTHER embedded track
     // rebuilds the remux so the server carries it inside the stream: reading it from the original
@@ -18282,8 +18352,7 @@ fn commit_subtitle_selection_inner(
     let in_place = transcoding
         && live_family(ps) == RouteFamily::Remux
         && (stream_id == 0
-            || ((sub_idx < 0 || stream_id == ps.cur_sub_sid)
-                && side_subs_allowed_for(ps, stream_id, client_renderable, sub_idx < 0)));
+            || ((picked.sidecar || stream_id == ps.cur_sub_sid) && side_subs_allowed_for(ps, picked)));
     // Burned subtitles are part of the server/decoder contract, so revoke old worker evidence
     // before changing them. A direct-play subtitle is client-rendered and needs no reload; fencing
     // there would kill the valid Original watchdog while leaving the physical route untouched.
@@ -18348,8 +18417,8 @@ fn commit_subtitle_selection_inner(
     // sidecar (and for Off, where `stream_id == 0` disambiguates), non-negative for an embedded
     // track. Issue #266 I6 reads this back through `facts` to tell a sidecar (unaffected by the
     // audio enhancement) apart from an embedded pick (needs a forced burn, M7).
-    ps.cur_sub_sidecar = stream_id != 0 && sub_idx < 0;
-    ps.cur_sub_client_drawable = stream_id != 0 && client_renderable;
+    ps.cur_sub_sidecar = picked.sidecar;
+    ps.cur_sub_client_drawable = picked.drawable;
     ps.cur_sub_ordinal = if stream_id != 0 { sub_idx } else { -1 };
     if !transcoding || in_place {
         // This is an immediate client-rendered change: unlike a burn/audio rebuild it is already

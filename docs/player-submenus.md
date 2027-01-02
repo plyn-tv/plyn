@@ -72,6 +72,15 @@ where every caption setting is stepped in a list panel over sample pictures.
   remux once so the server carries a SubRip track inside it (`docs/pms-api.md` M11), and Off changes
   nothing about the stream. A track the server leaves out (ASS, picture formats) is read by the side
   reader (`plx_play_feed::side_reader`) from the film's own Part beside the stream.
+- A track row says it BEFORE the pick: where picking it would have the server draw it, its sub-line
+  reads "Drawn by your server", ahead of the row's own sub-line when it has one ("Drawn by your
+  server · Netflix": the mark leads, so a long release name is what gets cut, `Row::detail_app_prefix`),
+  on the root, Other languages and a language page alike; Off, Forced only and the drill-in rows never.
+  It is the presenter's own rule asked of that track on the route the pick plays on
+  (`route::subtitle_drawn_by_server_if_picked`): never on direct play; on a remux, every track the app
+  cannot draw over it; while the Original burn is live, only what would stay burned (a track the app
+  can draw rebuilds back to the remux); on any other transcode, every track. Detail's pre-play pages
+  have no route and show none.
 - Per active renderer: image -> Size, Position, Font, Edge and Background disabled ("Image subtitles keep their
   look; gray only dims."); native ASS/SSA -> the same ("Styled subtitles keep
   ..."). Color stays pickable under every renderer: a gray tints any renderer's pixels
@@ -188,7 +197,7 @@ re-recorded.
 
 A live poll rebuilds the current page when any of these change: the subs fingerprint (count, stream
 ids, offered sidecars), the active index, the renderer kind (text / image / ASS), transcoding, or the
-presenter (`route::subtitle_presenter`) / enhancement route and subtitle effect (what the Style rows' lock and Timing's omission read).
+presenter (`route::subtitle_presenter`) / enhancement route and subtitle effect (what the Style rows' lock and Timing's omission read), or a track row's "drawn by your server" mark.
 On the root the change refreshes in place. On a sub-page the page is refreshed in place too (focus kept by id) and pops to the root by id only when its availability no longer holds: the renderer kind changed, or Style's availability did (the server drawing the subtitle, or a transcode with no subtitle that omits it), or a page's own listing is gone (`TrackMenuState::pages_hold`: an Other languages page with no language left, a language page whose language, by stream id, is no longer in `other`).
 
 ## PR sequence

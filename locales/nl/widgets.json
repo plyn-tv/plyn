@@ -21,6 +21,7 @@
   "widgets.tracks.original": "Origineel: {language}",
   "widgets.tracks.converted_by_server": "{track} · door server geconverteerd",
   "widgets.tracks.decoded_in_app_stereo": "{track} · afgespeeld in stereo",
+  "widgets.tracks.drawn_by_server": "Door je server getekend",
   "widgets.action.mark_watched": "Markeren als bekeken",
   "widgets.action.mark_unwatched": "Markeren als niet bekeken",
   "widgets.action.play_start": "Afspelen vanaf begin",

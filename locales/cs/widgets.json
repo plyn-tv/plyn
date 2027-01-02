@@ -21,6 +21,7 @@
   "widgets.tracks.original": "Původní: {language}",
   "widgets.tracks.converted_by_server": "{track} · převádí server",
   "widgets.tracks.decoded_in_app_stereo": "{track} · přehrává se ve stereu",
+  "widgets.tracks.drawn_by_server": "Vykresluje server",
   "widgets.action.mark_watched": "Označit jako zhlédnuté",
   "widgets.action.mark_unwatched": "Označit jako nezhlédnuté",
   "widgets.action.play_start": "Přehrát od začátku",

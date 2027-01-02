@@ -411,10 +411,10 @@ impl PickerCore {
             PickPage::Root => Page::root(root_form(self.set(), now)),
             PickPage::Audio => adapt(track_rows::audio_page(&cx, &self.tracks.audio, &TrackNames::new(), None)),
             PickPage::Subtitles => adapt(track_rows::subtitles_page(&cx, &self.model(now), None)),
-            PickPage::OtherLanguages => adapt(track_rows::other_languages_page(&cx, &self.model(now).other)),
+            PickPage::OtherLanguages => adapt(track_rows::other_languages_page(&cx, &self.model(now).other, &[])),
             PickPage::Language(stream) => {
                 let model = self.model(now);
-                model.other.iter().any(|o| o.id.stream == stream).then(|| adapt(track_rows::language_page(&cx, &model.other, stream)))?
+                model.other.iter().any(|o| o.id.stream == stream).then(|| adapt(track_rows::language_page(&cx, &model.other, stream, &[])))?
             }
         })
     }
@@ -631,8 +631,8 @@ mod tests {
         let pages = [
             (PickPage::Audio, track_rows::audio_page(&cx, &audio, &TrackNames::new(), None)),
             (PickPage::Subtitles, track_rows::subtitles_page(&cx, &model, None)),
-            (PickPage::OtherLanguages, track_rows::other_languages_page(&cx, &model.other)),
-            (PickPage::Language(302), track_rows::language_page(&cx, &model.other, 302)),
+            (PickPage::OtherLanguages, track_rows::other_languages_page(&cx, &model.other, &[])),
+            (PickPage::Language(302), track_rows::language_page(&cx, &model.other, 302, &[])),
         ];
         for (page, shared) in pages {
             let declared = shared.form.slots().iter().flatten().count();

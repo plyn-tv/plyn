@@ -100,8 +100,8 @@
 //! `How::Optimistic`: live value first, the durable write second, never republished).
 //!
 //! **A sub-page never outlives the root it was built on.** The root's [`SubSig`] — subs
-//! fingerprint, active index, renderer kind, transcoding, presenter and enhancement route — is
-//! stored when the root is built and compared on every live poll; a mismatch refreshes the root in
+//! fingerprint, active index, renderer kind, transcoding, presenter, enhancement route and each
+//! track row's "drawn by your server" mark ([`sub_marks`]) — is stored when the root is built and compared on every live poll; a mismatch refreshes the root in
 //! place, and a sub-page in place too — it pops straight to the root only when its availability no
 //! longer holds (the renderer, or whether Style is shown / locked). The replay canon
 //! ([`TrackMenuState::canon`]) carries the tab, the page path with each return key, and the
@@ -123,7 +123,7 @@ use plx_ui::geom::IndexElem;
 use plx_machine::machine::{Canon, GroupId};
 use plx_ui::form::{Form, FormId, FormSection, FormTable, RowKey, RowKind};
 use plx_ui::menu::{Class, Event, Host, Menu, Motion, Out, Page, Shade, Stack, State};
-use crate::track_rows::{self, AudioMark, AudioRoute, Dsp, SubState, SubtitleRoute, TrackCx, TrackPageOf};
+use crate::track_rows::{self, AudioMark, AudioRoute, Dsp, SubMark, SubState, SubtitleRoute, TrackCx, TrackPageOf};
 use plx_ui::page_stack::{popover_a11y, popover_a11y_elems, TITLE_KEY};
 use plx_ui::table::{Badge, Row};
 use plx_ui::table_screen::BAND_BASE;
@@ -479,8 +479,8 @@ impl SubRenderer {
 /// poll compares it to the current answers and rebuilds when any input changed: the subs list
 /// (stream ids and whether each is offered on this route), the active index, the renderer kind,
 /// whether the route is transcoding, the enhancement route and subtitle effect (what the Style
-/// lock and Timing's omission read), and whether the landing left a remembered subtitle unshown
-/// (the note under the first group).
+/// lock and Timing's omission read), whether the landing left a remembered subtitle unshown
+/// (the note under the first group), and which tracks the server would draw if picked.
 #[derive(Clone, Debug, PartialEq)]
 struct SubSig {
     subs: Vec<(i64, bool)>,
@@ -508,6 +508,10 @@ struct SubSig {
     /// subtitle on): the Style page says beside a font that lacks its letters
     /// ([`plx_media::player::text_style::falls_back`]).
     lang: Option<(String, String)>,
+    /// Per subtitle track, what its row says about the route ([`sub_marks`]): the root and the pages behind
+    /// Other languages draw from it, so a mark that moves (a burn landing, the side reader admitted or
+    /// refused) redraws every row that carries it.
+    marks: Vec<SubMark>,
 }
 
 impl SubSig {
@@ -874,6 +878,12 @@ impl TrackCore {
         self.forced_only.then(|| self.sub_sig.as_ref().and_then(|sig| sig.forced_only.as_deref()).unwrap_or_default())
     }
 
+    /// Each subtitle track's mark as the last root build or live poll read it ([`SubSig::marks`]), for a page
+    /// pushed over that root.
+    fn marks(&self) -> &[SubMark] {
+        self.sub_sig.as_ref().map_or(&[], |sig| sig.marks.as_slice())
+    }
+
     /// **The context every page reads** ([`TrackCx::Playing`]): what is checked, the audio track and the subtitle
     /// (`readout`: Forced only's read-out while it is the mode, see [`Self::sub_state`]). What only the Audio or the
     /// Subtitles page reads is built where that page is ([`Self::audio_page_for`], [`Self::sub_root_page`]).
@@ -1014,6 +1024,7 @@ impl TrackCore {
             transcoding_off: plx_media::route::cur_video_remux_only(ps),
             forced_only,
             lang: active_sub.map(|s| (s.lang_code.clone(), s.lang.clone())),
+            marks: sub_marks(ps, meta),
         }
     }
 
@@ -1570,11 +1581,13 @@ impl TrackCore {
         let show_timing = !plx_media::route::is_transcoding(ps)
             || presenter != plx_media::route::SubtitlePresenter::None;
         let model = self.sub_model(ps, meta, show_timing);
+        let marks = sub_marks(ps, meta);
         let route = SubtitleRoute {
             offset_ms: self.offset_ms,
             burn,
             withheld: plx_media::route::cur_subtitle_withheld(ps),
             transcoding_off: plx_media::route::cur_video_remux_only(ps),
+            marks: &marks,
         };
         let mut page = track_rows::subtitles_page(&self.cx(forced), &model, Some(&route));
         if self.search.is_some() {
@@ -2370,8 +2383,8 @@ impl TrackCore {
         use plx_os::i18n::msg;
         let cx = self.cx(self.mode_readout());
         match page {
-            TrackPage::OtherLanguages => track_rows::other_languages_page(&cx, &self.other),
-            TrackPage::Language(stream) => track_rows::language_page(&cx, &self.other, stream),
+            TrackPage::OtherLanguages => track_rows::other_languages_page(&cx, &self.other, self.marks()),
+            TrackPage::Language(stream) => track_rows::language_page(&cx, &self.other, stream, self.marks()),
             TrackPage::Style => {
                 Page::new(self.style_form(), msg::widgets_tracks_style()).initial(Some(TrackRow::OpenField(StyleField::Size)))
             }
@@ -2590,6 +2603,23 @@ fn audio_sub_line(ps: &plx_media::route::PlaybackSession, sub: String, s: &metad
     track_rows::audio_line(sub, audio_mark(ps, s))
 }
 
+// ---- the route's marks on a subtitle row ----
+
+/// What the route would do to each subtitle track of the playing item, for its sub-line ([`track_rows::with_sub_line`]
+/// words it): picking a track the server would draw into the picture says so on its row, before the pick, in the
+/// words Timing and Style use after it ("Drawn by your server"). Whether it would is the presenter's own rule asked
+/// of that track (`route::subtitle_drawn_by_server_if_picked` with the pick the row commits,
+/// `route::SubtitlePick::of_track`), so the row and the pick cannot disagree. Indexed like the item's list.
+fn sub_marks(ps: &plx_media::route::PlaybackSession, meta: metadata::MetadataView<'_>) -> Vec<SubMark> {
+    let subs: &[metadata::Stream] = tracks(meta).map_or(&[], |t| t.subs.as_slice());
+    (0..subs.len())
+        .map(|i| {
+            let pick = plx_media::route::SubtitlePick::of_track(subs, i);
+            SubMark::of(plx_media::route::subtitle_drawn_by_server_if_picked(ps, pick))
+        })
+        .collect()
+}
+
 // ---- Subtitles-tab sections (the model is `metadata::sub_layout`, plan §3) ------------------
 
 /// The languages a subtitle search can be asked in: the account picker's list (`plex::languages`)
@@ -2645,7 +2675,7 @@ mod tests {
             audio: None,
             sub: if active_sub < 0 { SubState::Off } else { SubState::Track(active_sub as usize) },
         };
-        let route = SubtitleRoute { offset_ms, burn: None, withheld: None, transcoding_off: false };
+        let route = SubtitleRoute { offset_ms, burn: None, withheld: None, transcoding_off: false, marks: &[] };
         built.set(track_rows::subtitles_page(&cx, &model, Some(&route)).form, None);
         let ids = (0..built.table.n_rows() as usize).map(|i| built.id_at(i).copied()).collect();
         (std::mem::take(&mut built.table.sections), ids)
@@ -7146,6 +7176,169 @@ mod language_page_tests {
 /// **The panel's resize and page slide** (`ui::panel_motion`, `docs/player-submenus.md`,
 /// "Animation"): running vs resting, an interrupted transition, the layout the card lands on, and
 /// the Audio/Subtitles tab switch.
+/// **A subtitle row says when the server would draw it** (`route::subtitle_drawn_by_server_if_picked`), on the root,
+/// the Other languages page and a language page, and only on track rows.
+#[cfg(test)]
+mod sub_mark_tests {
+    use super::tests::{store_with, stream};
+    use super::*;
+    use plx_media::route::{enhancement_test_session, reset_player_control_for_test, EnhTestFixture};
+
+    fn teardown(ps: &plx_media::route::PlaybackSession) {
+        reset_player_control_for_test(ps);
+        plx_media::route::restore_quality(plx_media::route::Quality::Original);
+        plx_plex::plex::reset_servers_for_test();
+    }
+
+    fn sidecar(mut s: metadata::Stream, codec: &str) -> metadata::Stream {
+        s.external = true;
+        s.key = format!("/library/streams/{}", s.id);
+        s.codec = codec.into();
+        s
+    }
+
+    /// English is "yours" with an embedded track and a text sidecar (language rows on the root); French is one
+    /// embedded track with a source (a pick row on Other languages, with a sub-line of its own); German is two
+    /// embedded tracks (a language page); Dutch an image sidecar, offered only while the server transcodes.
+    fn subs() -> Vec<metadata::Stream> {
+        vec![
+            stream(10, 0, "English", "eng", ""),
+            sidecar(stream(11, 1, "English", "eng", "Netflix"), "srt"),
+            stream(12, 2, "French", "fra", "Netflix"),
+            stream(13, 3, "German", "deu", ""),
+            stream(14, 4, "German", "deu", "SDH"),
+            sidecar(stream(15, 5, "Dutch", "nld", ""), "pgs"),
+        ]
+    }
+
+    fn open(ps: &plx_media::route::PlaybackSession) -> (TrackMenuState, plx_data::stores::metadata::MetadataStore) {
+        open_with(ps, subs())
+    }
+
+    fn open_with(
+        ps: &plx_media::route::PlaybackSession,
+        subs: Vec<metadata::Stream>,
+    ) -> (TrackMenuState, plx_data::stores::metadata::MetadataStore) {
+        let _ = plx_media::player::sidecar::reset();
+        let store = store_with(subs);
+        let menu = TrackMenuState::new(ps, store.view(), 1, vec!["eng".into()]);
+        (menu, store)
+    }
+
+    fn rows(menu: &TrackMenuState) -> Vec<(TrackRow, String)> {
+        let all: Vec<&Row> = menu.menu.form().table.sections.iter().flat_map(|s| &s.rows).collect();
+        menu.ids()
+            .into_iter()
+            .map(|id| (id, all[menu.menu.form().index_of(&id).expect("listed")].detail.clone()))
+            .collect()
+    }
+
+    fn push(menu: &mut TrackMenuState, store: &plx_data::stores::metadata::MetadataStore, id: TrackRow) {
+        let i = menu.menu.form().index_of(&id).unwrap_or_else(|| panic!("{id:?} is not on this page"));
+        menu.focus_row(i as c_int);
+        assert_eq!(menu.on_ok(store.view()), TrackOk::Navigated, "{id:?} opens a page");
+    }
+
+    /// Every row's id and sub-line on `route`: the root, then the Other languages page, then German's page.
+    fn listing(route: EnhTestFixture) -> Vec<(TrackRow, String)> {
+        let (ps, _sid) = enhancement_test_session(route);
+        let (mut menu, store) = open(&ps);
+        let mut out = rows(&menu);
+        push(&mut menu, &store, TrackRow::OpenOther);
+        out.extend(rows(&menu));
+        let german = menu.ids().into_iter().find(|id| matches!(id, TrackRow::OpenLang(_))).expect("German drills in");
+        push(&mut menu, &store, german);
+        out.extend(rows(&menu));
+        teardown(&ps);
+        out
+    }
+
+    /// The tracks whose rows carry the mark, and the rule that the mark is on track rows alone.
+    fn marked(listing: &[(TrackRow, String)]) -> Vec<usize> {
+        let drawn = plx_os::i18n::msg::widgets_tracks_drawn_by_server();
+        let lead = format!("{drawn} \u{b7} ");
+        let mut out: Vec<usize> = listing
+            .iter()
+            .filter(|(_, d)| d == drawn || d.starts_with(lead.as_str()))
+            .map(|(id, d)| match id {
+                TrackRow::Sub(i) => *i,
+                other => panic!("{other:?} is not a track, yet reads {d:?}"),
+            })
+            .collect();
+        out.sort_unstable();
+        out
+    }
+
+    #[test]
+    fn subtitle_rows_say_when_the_server_would_draw_them() {
+        use plx_os::i18n::msg;
+        let _g = plx_base::testlock::serial();
+        // Direct play: the app draws whatever is picked (the image sidecar is not even offered).
+        let direct = listing(EnhTestFixture { remux: None, ..Default::default() });
+        assert_eq!(marked(&direct), Vec::<usize>::new());
+        // A remux converting the audio, the side reader refused: all but the text sidecar would be burned.
+        let remux = listing(EnhTestFixture::default());
+        assert_eq!(marked(&remux), [0, 2, 3, 4, 5]);
+        let line = |id: TrackRow| remux.iter().find(|(r, _)| *r == id).map(|(_, d)| d.as_str());
+        let drawn = msg::widgets_tracks_drawn_by_server();
+        assert_eq!(line(TrackRow::Sub(0)), Some(drawn), "a row with no sub-line");
+        assert_eq!(line(TrackRow::Sub(2)), Some(format!("{drawn} \u{b7} Netflix").as_str()), "before its own");
+        // The side reader admitted: the app draws the embedded tracks over the remux too.
+        let admitted = listing(EnhTestFixture { side_reader: true, ..Default::default() });
+        assert_eq!(marked(&admitted), [5]);
+        // A re-encode with no Original to return to burns whatever is picked.
+        let re_encode = listing(EnhTestFixture { remux: Some(false), base_present: false, ..Default::default() });
+        assert_eq!(marked(&re_encode), [0, 1, 2, 3, 4, 5]);
+    }
+
+    /// The mark judges exactly the pick the row commits: [`plx_media::route::SubtitlePick::of_track`] is what
+    /// OK on the row hands `route::commit_subtitle_and_sidecar` (drawable when it has a render ordinal or a
+    /// sidecar key).
+    #[test]
+    fn a_rows_mark_judges_the_pick_the_row_commits() {
+        let _g = plx_base::testlock::serial();
+        let ps = plx_media::route::PlaybackSession::IDLE;
+        let (mut menu, store) = open(&ps);
+        let subs = subs();
+        for i in 0..subs.len() {
+            let TrackOk::Commit { commit: TrackCommit::Subtitle { render_ordinal, stream_id, sidecar_key, .. }, .. } =
+                menu.commit_sub_track(i, store.view())
+            else {
+                panic!("{i}: a track row commits a subtitle");
+            };
+            let committed = plx_media::route::SubtitlePick::new(render_ordinal, stream_id, render_ordinal >= 0 || sidecar_key.is_some());
+            assert_eq!(committed, plx_media::route::SubtitlePick::of_track(&subs, i), "{i}");
+        }
+        teardown(&ps);
+    }
+
+    /// **The marked sub-lines fit the panel in every shipped language**, on a re-encode where every track row
+    /// carries one: the mark alone, and the mark before a row's own sub-line, a long release name among them
+    /// (the release name is what gets cut, never the app's words).
+    #[test]
+    fn drawn_by_server_sub_lines_fit_the_panel_in_every_language() {
+        use plx_os::i18n::language_on_this_thread_for_test;
+        let mut out = Vec::new();
+        for language in plx_os::i18n::SHIPPED {
+            let _g = plx_base::testlock::serial();
+            let _guard = language_on_this_thread_for_test(language);
+            let (ps, _sid) = enhancement_test_session(EnhTestFixture { remux: Some(false), base_present: false, ..Default::default() });
+            let mut subs = subs();
+            subs.push(stream(16, 6, "Spanish", "spa", "Amazon.WEB-DL.2160p.DDP5.1.Atmos.DV.HDR10Plus.H.265-FLUX"));
+            let (mut menu, store) = open_with(&ps, subs);
+            let fit = |menu: &TrackMenuState| menu.menu.form().table.app_fit_failures(plx_ui::table::MENU_MAX_W, language.tag());
+            out.extend(fit(&menu));
+            push(&mut menu, &store, TrackRow::OpenOther);
+            out.extend(fit(&menu));
+            let german = menu.ids().into_iter().find(|id| matches!(id, TrackRow::OpenLang(_))).expect("German drills in");
+            push(&mut menu, &store, german);
+            out.extend(fit(&menu));
+            teardown(&ps);
+        }
+        plx_ui::table::assert_no_fit_failures(&out);
+    }
+}
+
 #[cfg(test)]
 mod motion_tests {
     use super::tests::{store_with, stream};

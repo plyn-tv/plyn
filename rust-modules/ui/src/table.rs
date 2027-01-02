@@ -141,6 +141,12 @@ pub struct Row {
     pub label_origin: Origin,
     pub detail: String, // optional sub-line ("" = none)
     pub detail_origin: Origin,
+    /// The app-owned LEADING part of a [`Origin::Server`] sub-line (the Subtitles menu's
+    /// `Drawn by your server ·` before a release name), which must fit the label column even though
+    /// the whole line may not: the sub-line elides from its end, so only the server part is cut.
+    /// Empty when the sub-line is wholly one origin. Only the fit report reads it, as it reads
+    /// [`Section::accessory_app_prefix`].
+    pub detail_app_prefix: String,
     detail_caret: Option<usize>,
     pub badges: Vec<Badge>,
     pub checked: bool, // shows the leading checkmark (the ACTIVE item)
@@ -243,6 +249,7 @@ impl Row {
             label_origin: Origin::default(),
             detail: String::new(),
             detail_origin: Origin::default(),
+            detail_app_prefix: String::new(),
             detail_caret: None,
             badges: Vec::new(),
             checked: false,
@@ -322,6 +329,11 @@ impl Row {
     /// Mark [`Self::detail`] as server/user text — see [`Row::server_label`].
     pub fn server_detail(mut self) -> Self {
         self.detail_origin = Origin::Server;
+        self
+    }
+    /// Declare the app-owned lead of a server sub-line — see [`Row::detail_app_prefix`].
+    pub fn detail_app_prefix(mut self, p: impl Into<String>) -> Self {
+        self.detail_app_prefix = p.into();
         self
     }
     pub fn detail_typed(mut self, draft: &crate::text_buffer::TextBuffer) -> Self {
@@ -1489,6 +1501,12 @@ impl TableView {
                 let dw = measure.width_str(&row.detail, theme::size::CAPTION, false);
                 if dw > label_budget {
                     out.push(FitIssue { role: FitRole::Detail, origin: row.detail_origin, text: row.detail.clone(), natural: dw, budget: label_budget });
+                }
+                if !row.detail_app_prefix.is_empty() {
+                    let prefix_w = measure.width_str(&row.detail_app_prefix, theme::size::CAPTION, false);
+                    if prefix_w > label_budget {
+                        out.push(FitIssue { role: FitRole::Detail, origin: Origin::App, text: row.detail_app_prefix.clone(), natural: prefix_w, budget: label_budget });
+                    }
                 }
                 if let Some(value) = row.readout() {
                     let value_nat = measure.width_str(value, theme::size::LABEL, VALUE_BOLD != 0);
@@ -3939,6 +3957,36 @@ mod tests {
         assert!((readout_edge(true) - (text_right - ACCESSORY_ICON_W - theme::space::SM)).abs() < 0.5);
         let (l, r) = crate::icons::ink_x(crate::icons::Icon::Chevron);
         assert!((readout_edge(false) - (text_right - (r - l) * ACCESSORY_ICON_W - ACCESSORY_GAP)).abs() < 0.5);
+    }
+
+    /// **A server sub-line keeps its app-owned lead whole** ([`Row::detail_app_prefix`]): the line
+    /// elides from its end, so a long release name after `Drawn by your server ·` is what gets cut,
+    /// and the fit report checks the lead as the app's own text, reporting it when it cannot fit.
+    #[test]
+    fn a_server_sub_line_keeps_its_app_lead_whole() {
+        let _serial = plx_base::testlock::serial();
+        let m = &plx_base::fontcov::advances::ShippedMeasure;
+        let frame_w = crate::route_screen::RouteLayout::screen().sectioned_table().w;
+        let lead = "Drawn by your server \u{b7}";
+        let long = format!("{lead} {}", "Release.Name.2160p.WEB-DL.".repeat(8));
+        let row = |detail: String, lead: &str| Row::new("French").detail(detail).server_detail().detail_app_prefix(lead);
+        let mut t = TableView::page();
+        t.set_sections(vec![Section::new("").row(row(long.clone(), lead))], 0, false);
+        let report = t.fit_report(frame_w, m, fit::HEADROOM);
+        assert!(report.iter().all(|i| i.origin == Origin::Server), "only the server tail may not fit: {report:?}");
+        let runs = crate::draw_census::capture_runs(|| {
+            t.draw(crate::Painter::recording(), Rect::new(0.0, 0.0, frame_w, 300.0), m);
+        });
+        let drawn = runs.iter().find(|r| r.text.starts_with("Drawn")).map(|r| r.text.as_str());
+        assert!(
+            drawn.is_some_and(|d| d.starts_with(lead) && d.len() < long.len()),
+            "the lead drawn whole, the tail cut: {drawn:?}"
+        );
+        // a lead wider than the column is the app's own text not fitting
+        let wide = "Drawn by your server ".repeat(8);
+        t.set_sections(vec![Section::new("").row(row(format!("{wide}x"), &wide))], 0, false);
+        let report = t.fit_report(frame_w, m, fit::HEADROOM);
+        assert!(report.iter().any(|i| i.origin == Origin::App && i.text == wide), "{report:?}");
     }
 
     #[test]

@@ -21,6 +21,7 @@
   "widgets.tracks.original": "Izvorno: {language}",
   "widgets.tracks.converted_by_server": "{track} · konvertira poslužitelj",
   "widgets.tracks.decoded_in_app_stereo": "{track} · reproducira se u stereu",
+  "widgets.tracks.drawn_by_server": "Prikazuje poslužitelj",
   "widgets.action.mark_watched": "Označi kao pogledano",
   "widgets.action.mark_unwatched": "Označi kao nepogledano",
   "widgets.action.play_start": "Pokreni od početka",

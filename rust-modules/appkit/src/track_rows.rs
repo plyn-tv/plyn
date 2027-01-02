@@ -12,7 +12,7 @@
 //!
 //! **The context says what exists.** [`TrackCx::Preplay`] is a viewer choosing before a playback exists: the two
 //! pages hold tracks and Off and nothing else, because Forced only, Timing, Style, the remembered-subtitle note,
-//! the Plex Pass DSP rows and the per-route marks on an audio row all act on, or read, a session. The builders
+//! the Plex Pass DSP rows and the per-route marks on an audio or a subtitle row all act on, or read, a session. The builders
 //! leave those out for it (they are not demoted, they are not declared). [`TrackCx::Playing`] carries what every page reads (the checked audio and subtitle); what only one page reads
 //! comes in as that page's own argument ([`AudioRoute`] for the Audio page, [`SubtitleRoute`] for the Subtitles
 //! page), present exactly when the context is playing. What is checked is read off the context only ([`TrackCx::checked`]), so
@@ -97,6 +97,28 @@ impl AudioMark {
     }
 }
 
+/// What a subtitle row's sub-line says about the route, read once per track by the player
+/// (`route::subtitle_drawn_by_server_if_picked`); a viewer choosing before playback has no route, so its rows
+/// are [`Self::Plain`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SubMark {
+    #[default]
+    Plain,
+    /// Picking this track means the server draws it into the picture.
+    DrawnByServer,
+}
+
+impl SubMark {
+    /// The mark for the route's answer about the track: would the server draw it if picked?
+    pub fn of(drawn_by_server: bool) -> Self {
+        if drawn_by_server {
+            Self::DrawnByServer
+        } else {
+            Self::Plain
+        }
+    }
+}
+
 /// The Audio page's Plex Pass DSP pair (Boost dialog, Normalize loudness), as the player offers it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum Dsp {
@@ -118,9 +140,9 @@ pub struct AudioRoute<'a> {
 }
 
 /// **What only the route knows about the Subtitles page**: the Timing read-out, whether the server draws the
-/// subtitle, and whether a pre-chosen subtitle was withheld on a copy remux. Passed to [`subtitles_page`]
-/// while playing, never otherwise.
-pub struct SubtitleRoute {
+/// subtitle, whether a pre-chosen subtitle was withheld on a copy remux, and each track's mark. Passed to
+/// [`subtitles_page`] while playing, never otherwise.
+pub struct SubtitleRoute<'a> {
     /// The Timing row's read-out, in ms.
     pub offset_ms: i64,
     /// Why the server draws the subtitle into the picture, when it does (Timing and Style are then disabled).
@@ -131,6 +153,9 @@ pub struct SubtitleRoute {
     /// Whether video transcoding is disabled on the playing item's Plex server
     /// (`plx_media::route::cur_video_remux_only`). Refines the withheld-subtitle note copy.
     pub transcoding_off: bool,
+    /// Per subtitle track (the index into the item's list), what its sub-line says about the route, the same
+    /// marks [`other_languages_page`] and [`language_page`] are given (a track past the end is [`SubMark::Plain`]).
+    pub marks: &'a [SubMark],
 }
 
 /// **The context a page's rows are built for**: what every page reads, the checked audio and subtitle.
@@ -238,10 +263,11 @@ pub fn audio_page(cx: &TrackCx<'_>, audio: &[Stream], names: &TrackNames, route:
 /// **The Subtitles page** from the grouping (`sub_layout::sub_sections`): Off (and, while playing, Forced only)
 /// and every single-track "yours" language under one *Subtitles* header, a several-track "yours" language in its
 /// own section, ONE *Other languages* drill-in, and, while playing, Timing and Style (disabled with the reason
-/// while the server draws the subtitle) and the remembered-subtitle note. Opens on the row that stands for the
+/// while the server draws the subtitle) and the remembered-subtitle note; a track row says when picking it would
+/// have the server draw it ([`SubtitleRoute::marks`]). Opens on the row that stands for the
 /// checked subtitle: Forced only while it is the mode, the Other languages row when the checked track lives
 /// behind it, else its own row or Off. `route` is `Some` exactly when `cx` is playing.
-pub fn subtitles_page(cx: &TrackCx<'_>, model: &SubModel, route: Option<&SubtitleRoute>) -> TrackPageOf {
+pub fn subtitles_page(cx: &TrackCx<'_>, model: &SubModel, route: Option<&SubtitleRoute<'_>>) -> TrackPageOf {
     use plx_os::i18n::msg;
     debug_assert_eq!(cx.is_playing(), route.is_some(), "the route's facts come with a playing context, and only then");
     let sub = cx.sub();
@@ -251,6 +277,7 @@ pub fn subtitles_page(cx: &TrackCx<'_>, model: &SubModel, route: Option<&Subtitl
         _ => None,
     };
     let active_other = model.other.iter().find(|o| o.tracks.iter().any(|t| checked == Some(t.i)));
+    let marks = route.map_or(&[][..], |r| r.marks);
     let form = model.sections.iter().enumerate().fold(Form::new(), |form, (at, sec)| {
         let head = match &sec.header {
             SubHeader::Subtitles => Section::new(msg::widgets_tracks_subtitles()),
@@ -269,8 +296,10 @@ pub fn subtitles_page(cx: &TrackCx<'_>, model: &SubModel, route: Option<&Subtitl
                     (),
                     Row::new(msg::widgets_tracks_off()).checked(sub == SubState::Off),
                 ),
-                (SubRow::Flat(t), _) => out.item(id, RowKind::Choice, (), flat_row(t, checked)),
-                (SubRow::InLanguage(t), _) => out.item(id, RowKind::Choice, (), in_lang_row(t, checked)),
+                (SubRow::Flat(t), _) => out.item(id, RowKind::Choice, (), flat_row(t, checked, mark(marks, t))),
+                (SubRow::InLanguage(t), _) => {
+                    out.item(id, RowKind::Choice, (), in_lang_row(t, checked, mark(marks, t)))
+                }
                 (SubRow::OtherLanguages { languages }, _) => {
                     let (value, on) = match active_other {
                         Some(o) => (o.name.clone(), true),
@@ -353,12 +382,14 @@ pub fn other_lang_row(o: &OtherLang) -> TrackRow {
 
 /// **The Other languages page**: one row per language, A-Z, from `other` (`SubModel::other`). A single-track
 /// language is a direct pick row (checked when it is the checked track); a several-track one is a drill-in
-/// reading out its track count, or, when the checked track is inside it, a check and that variant. Opens on the
+/// reading out its track count, or, when the checked track is inside it, a check and that variant. A pick row
+/// carries its track's mark (`marks`, as [`SubtitleRoute::marks`]; empty before playback). Opens on the
 /// language holding the checked track, else the first.
-pub fn other_languages_page(cx: &TrackCx<'_>, other: &[OtherLang]) -> TrackPageOf {
+pub fn other_languages_page(cx: &TrackCx<'_>, other: &[OtherLang], marks: &[SubMark]) -> TrackPageOf {
+    debug_assert!(cx.is_playing() || marks.is_empty(), "the route's marks come with a playing context only");
     let checked = cx.checked();
     let sec = other.iter().fold(FormSection::new(""), |sec, lang| match lang.tracks.as_slice() {
-        [t] => sec.item(TrackRow::Sub(t.i), RowKind::Choice, (), flat_row(t, checked)),
+        [t] => sec.item(TrackRow::Sub(t.i), RowKind::Choice, (), flat_row(t, checked, mark(marks, t))),
         tracks => {
             let current = tracks.iter().find(|t| checked == Some(t.i));
             let value = match current {
@@ -382,14 +413,16 @@ pub fn other_languages_page(cx: &TrackCx<'_>, other: &[OtherLang]) -> TrackPageO
 }
 
 /// **A language page**: the tracks of the language `stream` names ([`LangId::stream`]), ranked full < SDH < forced <
-/// commentary, a pick row each, titled by the language. A language that is gone lists nothing (the host pops a
+/// commentary, a pick row each with its track's mark (`marks`, as [`SubtitleRoute::marks`]; empty before
+/// playback), titled by the language. A language that is gone lists nothing (the host pops a
 /// page whose language left). Opens on the checked variant if it is inside, else the first track.
-pub fn language_page(cx: &TrackCx<'_>, other: &[OtherLang], stream: i64) -> TrackPageOf {
+pub fn language_page(cx: &TrackCx<'_>, other: &[OtherLang], stream: i64, marks: &[SubMark]) -> TrackPageOf {
+    debug_assert!(cx.is_playing() || marks.is_empty(), "the route's marks come with a playing context only");
     let checked = cx.checked();
     let lang = other.iter().find(|o| o.id.stream == stream);
     let tracks = lang.map(|o| o.tracks.as_slice()).unwrap_or_default();
     let sec = tracks.iter().fold(FormSection::new(""), |sec, t| {
-        sec.item(TrackRow::Sub(t.i), RowKind::Choice, (), in_lang_row(t, checked))
+        sec.item(TrackRow::Sub(t.i), RowKind::Choice, (), in_lang_row(t, checked, mark(marks, t)))
     });
     let initial = tracks.iter().find(|t| checked == Some(t.i)).or(tracks.first()).map(|t| TrackRow::Sub(t.i));
     Page::new(Form::new().section(sec), lang.map(|o| o.name.clone()).unwrap_or_default()).initial(initial)
@@ -479,9 +512,14 @@ fn row_badge(b: &RowBadge) -> Badge {
     }
 }
 
-/// A flat row: label = language, detail = source/region (+ "Track N" when this track needed one), one badge.
-/// Used for a single-track "yours" language, and for every "Other languages" row.
-pub(crate) fn flat_row(t: &SubTrack, checked: Option<usize>) -> Row {
+/// The mark of track `t` among `marks` (indexed by the track's place in the item's list).
+fn mark(marks: &[SubMark], t: &SubTrack) -> SubMark {
+    marks.get(t.i).copied().unwrap_or_default()
+}
+
+/// A flat row: label = language, detail = source/region (+ "Track N" when this track needed one) with the route's
+/// `mark` ([`with_sub_line`]), one badge. Used for a single-track "yours" language, and for every "Other languages" row.
+pub(crate) fn flat_row(t: &SubTrack, checked: Option<usize>, mark: SubMark) -> Row {
     let mut row = Row::new(t.lang.clone()).checked(checked == Some(t.i));
     let mut parts: Vec<String> = Vec::new();
     if !t.detail.is_empty() {
@@ -490,9 +528,7 @@ pub(crate) fn flat_row(t: &SubTrack, checked: Option<usize>) -> Row {
     if let Some(n) = t.ordinal {
         parts.push(plx_os::i18n::msg::widgets_tracks_track_ordinal(n as i64));
     }
-    if !parts.is_empty() {
-        row = row.detail(parts.join(" \u{b7} "));
-    }
+    row = with_sub_line(row, parts.join(" \u{b7} "), mark);
     for b in &t.badges {
         row = row.badge(row_badge(b));
     }
@@ -501,9 +537,10 @@ pub(crate) fn flat_row(t: &SubTrack, checked: Option<usize>) -> Row {
 
 /// A row inside a several-track language's section (`player.html:1110-1115`): label = the source (+ "Track N" if
 /// needed), or — for a NAMELESS track — the kind word itself ("Forced", "SDH", "Full", "Commentary"), in which
-/// case a Forced/SDH badge that would only repeat the label is dropped.
-pub(crate) fn in_lang_row(t: &SubTrack, checked: Option<usize>) -> Row {
-    let mut row = Row::new(in_lang_label(t)).checked(checked == Some(t.i));
+/// case a Forced/SDH badge that would only repeat the label is dropped. It has no sub-line but the route's `mark`
+/// ([`with_sub_line`]).
+pub(crate) fn in_lang_row(t: &SubTrack, checked: Option<usize>, mark: SubMark) -> Row {
+    let mut row = with_sub_line(Row::new(in_lang_label(t)).checked(checked == Some(t.i)), String::new(), mark);
     // a Forced/SDH chip that would only repeat the kind word the label already is, is dropped; the image codec
     // never is
     let label_is_kind = t.detail.is_empty() && t.ordinal.is_none();
@@ -513,6 +550,24 @@ pub(crate) fn in_lang_row(t: &SubTrack, checked: Option<usize>) -> Row {
         }
     }
     row
+}
+
+/// `row` with its sub-line for the route's `mark`: the row's own `detail`, or, where the server would draw the
+/// track, "Drawn by your server" before it (alone on a row that has none). The mark LEADS because a sub-line elides
+/// from its end: a long release name after it is the server's text and may be cut, the app's words never are
+/// ([`Row::detail_app_prefix`] declares them, so the fit report still checks them). Always ONE line, graded against
+/// the panel by `drawn_by_server_sub_lines_fit_the_panel_in_every_language`.
+pub(crate) fn with_sub_line(row: Row, detail: String, mark: SubMark) -> Row {
+    let drawn = plx_os::i18n::msg::widgets_tracks_drawn_by_server();
+    match (mark, detail.is_empty()) {
+        (SubMark::Plain, true) => row,
+        (SubMark::Plain, false) => row.detail(detail),
+        (SubMark::DrawnByServer, true) => row.detail(drawn),
+        (SubMark::DrawnByServer, false) => {
+            let lead = format!("{drawn} \u{b7}");
+            row.detail(format!("{lead} {detail}")).server_detail().detail_app_prefix(lead)
+        }
+    }
 }
 
 /// A track's label inside its language: the source (+ "Track N" if needed), or the kind word for a nameless one.

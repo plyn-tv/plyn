@@ -4900,6 +4900,115 @@ fn sidecar_to_embedded_and_back_rebuilds_then_returns_to_remux() {
 }
 
 
+// ---- the Subtitles menu's mark: who WOULD draw a track, before the viewer picks it ----------------
+//
+// A row says "drawn by your server" when picking its track has the server draw it into the picture
+// (`subtitle_drawn_by_server_if_picked`). Graded against the real thing: each track is picked through
+// the real commit on a fresh copy of the route, whatever rebuild the pick queued is claimed and landed,
+// and the mark must say what the live presenter says THEN. So the row cannot promise a subtitle the app
+// draws and get a burn, or the other way round.
+
+/// The tracks a mark is graded on, as the menu's row commits each (`render_ordinal`, id, drawable):
+/// two embedded tracks, a text sidecar the app draws and an image sidecar only a burn can show.
+const MARK_TRACKS: [(i32, i64, bool); 4] = [(2, 77, true), (5, 78, true), (-1, 79, true), (-1, 80, false)];
+
+/// Each of [`MARK_TRACKS`]' marks on the route `route` installs, in that order, asserting for each that
+/// it is who draws the track once the pick has landed.
+fn marks_then_landed(route: impl Fn(&mut PlaybackSession, &Live)) -> Vec<bool> {
+    MARK_TRACKS
+        .iter()
+        .map(|&(ordinal, sid, drawable)| {
+            let mut ps = PlaybackSession::IDLE;
+            let _g = fresh_registry(&mut ps);
+            let live = Live::start(EnhMode::Honor("ac3"));
+            route(&mut ps, &live);
+            let pick = SubtitlePick::new(ordinal, sid, drawable);
+            let mark = subtitle_drawn_by_server_if_picked(&ps, pick);
+            commit_subtitle_selection(&mut ps, ordinal, sid, drawable);
+            assert_eq!(SubtitlePick::live(&ps), pick, "{sid}: the pick judged is the one the commit writes");
+            if pending_user_route_intent(UserRouteIntent::Retranscode) {
+                let (action, tail) = claim(&mut ps);
+                land(&mut ps, &action, tail);
+            }
+            assert_eq!(ps.cur_sub_sid, sid, "{sid}: the pick landed");
+            let landed = subtitle_presenter(&ps);
+            assert_eq!(mark, matches!(landed, SubtitlePresenter::ServerBurn(_)), "{sid}: marked {mark}, landed {landed:?}");
+            live.finish();
+            cleanup(&mut ps);
+            mark
+        })
+        .collect()
+}
+
+/// The TrueHD remux has burned embedded track 77 (the Original-quality burn); a pick may follow.
+fn install_original_burn(ps: &mut PlaybackSession, live: &Live) {
+    install_truehd_remux(ps, live);
+    pick_embedded_subtitle_and_land(ps);
+    assert_eq!(ps.cur_contract, enhanced_remux_contract(NONE, true), "the burn is live");
+    reset_player_control_for_test(ps);
+}
+
+/// Direct play: the app draws every pick, nothing rebuilds, no row is marked.
+#[test]
+fn no_subtitle_row_is_marked_on_direct_play() {
+    let marks = marks_then_landed(|ps, live| {
+        restore_quality(Quality::Auto);
+        reset_player_control_for_test(ps);
+        install(ps, live, Delivery::Direct, a1(), Some(candidate(true, a1(), None)), 0);
+    });
+    assert_eq!(marks, [false, false, false, false]);
+}
+
+/// A remux the server converts the audio on (#1676's DTS on a set that cannot play it): the text
+/// sidecar is the app's to draw over it; an embedded track is too when the side reader is admitted,
+/// and burned when it is not; the image sidecar is always burned.
+#[test]
+fn a_remux_marks_what_the_app_cannot_draw_over_it() {
+    assert_eq!(marks_then_landed(install_truehd_remux), [true, true, false, true], "reader refused");
+    let admitted = marks_then_landed(|ps, live| {
+        install_truehd_remux(ps, live);
+        admit_side_reader(ps);
+    });
+    assert_eq!(admitted, [false, false, false, true], "reader admitted");
+}
+
+/// While the Original burn is live the rows are judged on the route the pick rebuilds: a track the
+/// app can draw returns it to the remux, so only what it cannot draw is marked. Reading the live
+/// burn instead would mark every row, the text sidecar too.
+#[test]
+fn a_live_original_burn_marks_only_what_would_stay_burned() {
+    assert_eq!(marks_then_landed(install_original_burn), [true, true, false, true], "reader refused");
+    let admitted = marks_then_landed(|ps, live| {
+        install_original_burn(ps, live);
+        admit_side_reader(ps);
+    });
+    assert_eq!(admitted, [false, false, false, true], "reader admitted");
+}
+
+/// The enhancement's remux: an embedded pick the app cannot draw takes the enhancement's own burn.
+#[test]
+fn an_enhanced_remux_marks_what_its_burn_would_draw() {
+    let marks = marks_then_landed(|ps, live| {
+        restore_quality(Quality::Auto);
+        reset_player_control_for_test(ps);
+        crate::player::restore_audio_enhancements(PREF);
+        install(ps, live, Delivery::Remux(PREF), a1(), Some(candidate(true, a1(), None)), 0);
+    });
+    assert_eq!(marks, [true, true, false, true]);
+}
+
+/// A re-encode with no Original to return to (the video is converted): the server burns whatever is
+/// picked, so every track row is marked.
+#[test]
+fn a_re_encode_marks_every_track() {
+    let marks = marks_then_landed(|ps, live| {
+        restore_quality(Quality::Auto);
+        reset_player_control_for_test(ps);
+        install(ps, live, Delivery::Burn(NONE), a1(), None, 0);
+    });
+    assert_eq!(marks, [true, true, true, true]);
+}
+
 // ---- a subtitle turned ON mid-play offers the same enhancement as one the playback started with ----
 //
 // Owner report: a Family Guy episode (MKV, AC3 2.0 with `canNormalizeLoudness`, ONE embedded ASS

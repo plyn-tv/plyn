@@ -1,6 +1,20 @@
 {
  "flaky": [
   {
+   "count": 1,
+   "first_seen": "2027-01-02T03:15:48Z",
+   "job": "host unit tests (default features)",
+   "last": {
+    "pr": 1966,
+    "run": 53239216812,
+    "sha": "af4e04286"
+   },
+   "last_seen": "2027-01-02T03:15:48Z",
+   "new": true,
+   "status": "Active",
+   "test": "plxnative_modules::app::bridge::opener_route_tests::a_home_card_is_not_answered_by_the_library_search_or_content_builders"
+  },
+  {
    "count": 3,
    "first_seen": "2026-11-25T17:50:50Z",
    "job": "host unit tests (hostsim)",
@@ -337,7 +351,7 @@
    "test": "plxnative_modules::app::bridge::home_retention_tests::home_worker_results_cross_the_addressed_dispatcher_ingest_once"
   }
  ],
- "generated": "2027-01-02T03:21:31Z",
+ "generated": "2027-01-02T03:23:18Z",
  "metrics": [
   {
    "change30_pct": 70.7,
@@ -361,18 +375,18 @@
    "unit": "s"
   },
   {
-   "change30_pct": 19.0,
-   "change7_pct": 3.6,
+   "change30_pct": 19.2,
+   "change7_pct": 3.7,
    "d30": 436,
-   "delta30": 83,
-   "delta7": 18,
+   "delta30": 83.5,
+   "delta7": 18.5,
    "group": "ci",
    "id": "pr_wait",
    "kind": "wait",
    "label": "PR CI wait",
-   "n_now": 111,
+   "n_now": 112,
    "n_prev": 155,
-   "now": 519,
+   "now": 519.5,
    "prev7": 501,
    "shown": true,
    "state": "flat",

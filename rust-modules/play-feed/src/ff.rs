@@ -839,6 +839,8 @@ pub mod acquisition;
 pub mod subs;
 #[path = "ff_native_audio.rs"]
 pub mod native_audio;
+#[path = "ff_avio_window.rs"]
+pub mod avio_window;
 use plx_playback_contract::subtitle as subside;
 use subs::{carried_track, SubTracks};
 use acquisition::{AcquisitionRuntime, Phase, SegmentAcquisition};
@@ -1285,10 +1287,10 @@ pub struct AvioState {
     /// This is the SAME runtime the segment's open and `NotReady` wait consulted, moved here
     /// unchanged; progressive playback has none. It also latches the abort (`stall_aborted`).
     pub acquisition: Option<AcquisitionRuntime>,
-    /// Bounded socket/curl overflow while Original is parked in `aq_push`. HLS does not use it:
-    /// a segment body is already complete before feed.
-    pub bounce: Vec<u8>,
-    pub bounce_pos: usize,
+    /// Progressive AVIO read window and keep-alive cursor (`AvioWindow::direct_play` for sized
+    /// direct play, `AvioWindow::off` for HLS segments, unsized transcodes, and legacy transport
+    /// fixtures). Replaces the former ahead-only `bounce` buffer.
+    pub cache: avio_window::AvioWindow,
     /// `seek_cb` answered a seek to (or past) the known size without fetching, so the transport's
     /// stream is somewhere else and `read_cb` must answer the clean end itself. Any other read at
     /// the end still asks the transport, which is how a failure there stays an error.
@@ -1381,27 +1383,54 @@ impl AvioState {
         }
     }
 
+    pub fn cache_off() -> avio_window::AvioWindow {
+        avio_window::AvioWindow::off()
+    }
+
+    pub fn cache_direct_play(at: i64) -> avio_window::AvioWindow {
+        avio_window::AvioWindow::direct_play(avio_window::AvioCursor::Streaming { at })
+    }
+
+    pub fn note_open_finished(&mut self) {
+        self.cache.open_finished();
+    }
+
+    pub fn window_stats(&self) -> avio_window::AvioWindowStats {
+        self.cache.stats()
+    }
+
+    pub fn window_summary(&self) -> String {
+        let st = self.cache.stats();
+        format!(
+            "ff: avio window hits={} readthrough={}B reopens={} continuations={} dials={} wire={}B",
+            st.hits, st.readthrough_bytes, st.reopens, st.continuations, st.dials, st.wire_bytes
+        )
+    }
+
+    /// Credit bytes received off the wire once (read, drain, read-through, finish).
+    /// Window hits never call this.
+    fn credit_received(&mut self, bytes: usize, read_started: std::time::Instant) -> bool {
+        self.body_active_us = self
+            .body_active_us
+            .saturating_add(elapsed_since(read_started).as_micros().max(1) as u64);
+        if self.first_byte_at.is_none() {
+            self.first_byte_at = Some(std::time::Instant::now());
+        }
+        self.body_bytes = self.body_bytes.saturating_add(bytes as u64);
+        self.observer
+            .publish(DemuxCallbackEffect::NetworkBytes(bytes as i64))
+    }
+
     fn clear_bounce(&mut self) {
-        self.bounce.clear();
-        self.bounce_pos = 0;
+        self.cache.clear();
     }
 
     fn take_bounce(&mut self, dst: &mut [u8]) -> usize {
-        let avail = self.bounce.len().saturating_sub(self.bounce_pos);
-        if avail == 0 || dst.is_empty() {
-            return 0;
-        }
-        let n = avail.min(dst.len());
-        dst[..n].copy_from_slice(&self.bounce[self.bounce_pos..self.bounce_pos + n]);
-        self.bounce_pos += n;
-        if self.bounce_pos == self.bounce.len() {
-            self.clear_bounce();
-        }
-        n
+        self.cache.serve(dst)
     }
 
     pub fn bounce_remaining(&self) -> bool {
-        self.bounce_pos < self.bounce.len()
+        self.cache.ahead() > 0
     }
 
     /// **Credit the acquisition with every body byte already RECEIVED**, not merely read: what
@@ -1424,7 +1453,7 @@ impl AvioState {
                 .body_active_us
                 .saturating_add(elapsed_since(asked).as_micros().max(1) as u64);
         }
-        let bounced = self.bounce.len().saturating_sub(self.bounce_pos) as i64;
+        let bounced = self.cache.ahead() as i64;
         let received = self
             .off
             .saturating_add(bounced)
@@ -1453,68 +1482,71 @@ impl AvioState {
             && matches!(self.src, Src::Socket { .. } | Src::Curl(_))
     }
 
-    /// Drain the live media socket into [`Self::bounce`] without blocking. Called from
+    /// Drain the live media socket into [`Self::cache`]'s ahead part without blocking. Called from
     /// [`crate::aq::aq_push_with_drain`] so Original's TCP window stays open while the AU
     /// queues are full. Recv time is network work; the park wait around it is not.
     ///
-    /// Returns whether the park should poll again soon: `true` only while bounce has room and
+    /// Returns whether the park should poll again soon: `true` only while ahead bytes have room and
     /// more body is still expected. Cap, abort, I/O fail, Idle, or a finished body `cond_wait`.
     /// A long pause at CAP can let the server keep-alive timer FIN the socket; reuse already
     /// redials on `Transport`. Do not raise CAP.
     pub fn drain_wire(&mut self) -> bool {
         const CAP: usize = 384 * 1024;
-        if matches!(self.src, Src::Idle) {
+        if matches!(self.src, Src::Idle) || self.parked_at_end {
             return false;
         }
         if unsafe { crate::aq::aq_is_aborted(self.aq) } {
             self.clear_bounce();
             return false;
         }
-        if self.bounce_pos > 0 {
-            self.bounce.drain(..self.bounce_pos);
-            self.bounce_pos = 0;
-        }
-        if self.bounce.len() >= CAP {
+        if self.cache.ahead() >= CAP {
             return false;
         }
+        let mut scratch = [0u8; 32 * 1024];
         loop {
             if unsafe { crate::aq::aq_is_aborted(self.aq) } {
                 self.clear_bounce();
                 return false;
             }
-            if self.bounce.len() >= CAP {
+            let ahead = self.cache.ahead();
+            if ahead >= CAP {
                 return false;
             }
-            let start = self.bounce.len();
-            self.bounce.resize(start + (CAP - start), 0);
+            let want = (CAP - ahead).min(scratch.len());
             let read_started = std::time::Instant::now();
             let n = match &mut self.src {
                 Src::Socket { hs, .. } => {
-                    plx_net::stream::http_drain_available(*hs, &mut self.bounce[start..])
+                    plx_net::stream::http_drain_available(*hs, &mut scratch[..want])
                 }
-                Src::Curl(cs) => cs.drain_available(&mut self.bounce[start..]),
+                Src::Curl(cs) => cs.drain_available(&mut scratch[..want]),
                 Src::Idle => 0,
             };
             if n > 0 {
-                self.bounce.truncate(start + n as usize);
-                self.body_active_us = self
-                    .body_active_us
-                    .saturating_add(read_started.elapsed().as_micros().max(1) as u64);
-                if self.first_byte_at.is_none() {
-                    self.first_byte_at = Some(std::time::Instant::now());
-                }
-                if !self.observer.publish(DemuxCallbackEffect::NetworkBytes(n as i64)) {
+                let got = n as usize;
+                self.cache
+                    .append_with_kind(&scratch[..got], avio_window::ReceiveKind::Drain);
+                if !self.credit_received(got, read_started) {
                     self.io_failed = true;
+                    self.cache.on_transport_failed();
                     return false;
                 }
                 continue;
             }
-            self.bounce.truncate(start);
             if n < 0 {
                 self.io_failed = true;
+                self.cache.on_transport_failed();
                 return false;
             }
-            return drain_keep_polling(self.bounce.len() < CAP, self.transfer_finished());
+            let finished = self.transfer_finished();
+            if finished && self.cache.is_block() {
+                self.cache.on_response_ended();
+                if !self.cache.is_done() {
+                    // Zero-byte ResponseEnded on a Block is a cut, not a completed block.
+                    self.io_failed = true;
+                    return false;
+                }
+            }
+            return drain_keep_polling(self.cache.ahead() < CAP, finished);
         }
     }
 }
@@ -1805,8 +1837,7 @@ mod curl_cut_reopen_tests {
             reserve_deadline: super::ReserveDeadlineState::new(None, false, observer),
             transport_watchdog: None,
             acquisition: None,
-            bounce: Vec::new(),
-            bounce_pos: 0,
+            cache: super::AvioState::cache_off(),
             parked_at_end: false,
             body_silence: super::BODY_SILENCE,
             heal: super::HealBudget::default(),
@@ -1881,11 +1912,337 @@ mod curl_cut_reopen_tests {
 /// How long a direct-play socket read waits for a byte before the transfer counts as cut.
 const BODY_SILENCE: std::time::Duration = std::time::Duration::from_secs(15);
 
-/// Reopen the source at the byte reached, through the same path a seek takes.
+/// Reopen the source at `off == end` with the cursor's own shape (remainder of a `Block`,
+/// open-ended for `Streaming`, or a hop block for `Idle`/`Done`), keeping the cached window.
 fn heal_at_offset(s: &mut AvioState) -> bool {
     let at = s.off;
-    plx_base::eventlog::log(&format!("ff: body ended early at byte {at} of {}, reopening there", s.size));
-    seek_cb(s as *mut AvioState as *mut c_void, at, SEEK_SET) == at
+    plx_base::eventlog::log(&format!(
+        "ff: body ended early at byte {at} of {}, reopening there",
+        s.size
+    ));
+    if unsafe { crate::aq::aq_is_aborted(s.aq) } {
+        s.latch_abort();
+        s.clear_bounce();
+        return false;
+    }
+    let last = s.cache.heal_last(at, s.size);
+    reopen_at(s, at, last, avio_window::ReopenKind::Heal)
+}
+
+/// Drain the short remainder of an active finite `Block` until the transport returns `0` (DONE)
+/// so the underlying HTTP/1.1 or TLS connection returns cleanly to the keep-alive pool before
+/// reopening. Returns `false` only on teardown abort; any finish error, timeout, or overflow
+/// abandons cleanly and returns `true` so the reopen proceeds without failing the seek.
+fn finish_block(s: &mut AvioState, max_bytes: usize) -> bool {
+    if s.io_failed || matches!(s.src, Src::Idle) {
+        return true;
+    }
+    let deadline = std::time::Instant::now() + avio_window::FINISH_WAIT;
+    let mut drained = 0usize;
+    let mut scratch = [0u8; 16 * 1024];
+    let mut unarmed = plx_base::checkpoint::NoCheckpoint;
+    loop {
+        if unsafe { crate::aq::aq_is_aborted(s.aq) } {
+            s.latch_abort();
+            s.clear_bounce();
+            return false;
+        }
+        if std::time::Instant::now() >= deadline {
+            return true;
+        }
+        let want = if drained < max_bytes {
+            (max_bytes - drained).min(scratch.len())
+        } else {
+            // All `max_bytes` already received; probe with a non-empty buffer for DONE (`0`).
+            1
+        };
+        let read_started = std::time::Instant::now();
+        let r = match &mut s.src {
+            Src::Socket { hs, .. } => plx_net::stream::http_read_until(
+                *hs,
+                scratch.as_mut_ptr(),
+                want as c_int,
+                Some(deadline),
+                &mut unarmed,
+            ),
+            Src::Curl(cs) => cs.read_until(&mut scratch[..want], Some(deadline), &mut unarmed),
+            Src::Idle => return true,
+        };
+        if unsafe { crate::aq::aq_is_aborted(s.aq) } {
+            s.latch_abort();
+            s.clear_bounce();
+            return false;
+        }
+        if r == 0 {
+            s.cache.on_response_ended();
+            return true;
+        }
+        if r < 0 {
+            return true;
+        }
+        let got = r as usize;
+        if drained.saturating_add(got) > max_bytes {
+            // Server sent more than the finish bound (overflow): abandon and reopen.
+            return true;
+        }
+        drained += got;
+        s.cache
+            .append_with_kind(&scratch[..got], avio_window::ReceiveKind::Finish);
+        if !s.credit_received(got, read_started) {
+            s.io_failed = true;
+            s.clear_bounce();
+            return false;
+        }
+    }
+}
+
+enum ReadThroughOutcome {
+    Landed,
+    Aborted,
+    FallbackToReopen,
+}
+
+/// Read forward from the live transport until `s.cache.end() >= target`, appending every skipped
+/// byte to the window so a subsequent backward jump hits the window.
+fn read_through_to(s: &mut AvioState, target: i64) -> ReadThroughOutcome {
+    let mut scratch = [0u8; 32 * 1024];
+    let mut unarmed = plx_base::checkpoint::NoCheckpoint;
+    while s.cache.end() < target {
+        if unsafe { crate::aq::aq_is_aborted(s.aq) } {
+            s.latch_abort();
+            s.clear_bounce();
+            return ReadThroughOutcome::Aborted;
+        }
+        if s.cache.is_done() {
+            match s.cache.continuation(s.size) {
+                Some(avio_window::AvioWindowEffect::Continue { at, last }) => {
+                    if !reopen_at(s, at, last, avio_window::ReopenKind::Continue) {
+                        if unsafe { crate::aq::aq_is_aborted(s.aq) } {
+                            s.latch_abort();
+                            s.clear_bounce();
+                            return ReadThroughOutcome::Aborted;
+                        }
+                        return ReadThroughOutcome::FallbackToReopen;
+                    }
+                    continue;
+                }
+                _ => return ReadThroughOutcome::FallbackToReopen,
+            }
+        }
+        let rem = (target - s.cache.end()).max(0) as usize;
+        let want = rem.min(scratch.len());
+        let silence_deadline = s
+            .may_heal_at_offset()
+            .then(|| std::time::Instant::now() + s.body_silence);
+        let read_started = std::time::Instant::now();
+        let r = match &mut s.src {
+            Src::Socket { hs, .. } => plx_net::stream::http_read_until(
+                *hs,
+                scratch.as_mut_ptr(),
+                want as c_int,
+                silence_deadline,
+                &mut unarmed,
+            ),
+            Src::Curl(cs) => cs.read_until(&mut scratch[..want], silence_deadline, &mut unarmed),
+            Src::Idle => -1,
+        };
+        if unsafe { crate::aq::aq_is_aborted(s.aq) } {
+            s.latch_abort();
+            s.clear_bounce();
+            return ReadThroughOutcome::Aborted;
+        }
+        if r > 0 {
+            let got = r as usize;
+            s.cache
+                .append_with_kind(&scratch[..got], avio_window::ReceiveKind::ReadThrough);
+            if !s.credit_received(got, read_started) {
+                s.io_failed = true;
+                s.cache.on_transport_failed();
+                s.clear_bounce();
+                return ReadThroughOutcome::Aborted;
+            }
+            s.heal = HealBudget::default();
+            continue;
+        }
+        if r == 0 {
+            if s.cache.is_block() {
+                s.cache.on_response_ended();
+                if s.cache.is_done() {
+                    continue;
+                }
+            }
+            s.cache.on_transport_failed();
+            return ReadThroughOutcome::FallbackToReopen;
+        }
+        s.cache.on_transport_failed();
+        return ReadThroughOutcome::FallbackToReopen;
+    }
+    ReadThroughOutcome::Landed
+}
+
+/// Issue a ranged reopen at `target` (optionally bounded by inclusive `req_last`) on the current
+/// transport. Does NOT clear `parked_at_end` (the caller handles in-file seek unparking) and only
+/// resets the window through `Reopened` (`Seek` kind); `Continue` and `Heal` keep the window.
+fn reopen_at(
+    s: &mut AvioState,
+    target: i64,
+    req_last: Option<i64>,
+    kind: avio_window::ReopenKind,
+) -> bool {
+    let aq = s.aq;
+    let sized = s.size > 0;
+    let mut hopped_to_tls = None;
+    let mut real_last: Option<i64> = None;
+    let mut dialled: Option<bool> = None;
+    let mut is_socket_reply = false;
+    let reopen_began = std::time::Instant::now();
+    let ok = match &mut s.src {
+        // Redirects are followed here too (`stream::redirect`), and the effective target is
+        // written back so the NEXT seek starts from it rather than replaying the chain. A hop
+        // to https cannot stay on this socket; it becomes the curl source below.
+        Src::Socket {
+            hs,
+            host,
+            port,
+            path,
+        } => {
+            // An unsized body that already died is a progressive transcode, on plain HTTP
+            // the same as on curl. libavformat heals a read error by calling this, and the
+            // GET would start a second transcoder. `!sized` accepts a 200, so the refusal
+            // has to land before the request, not after the status.
+            if unsized_reopen_refused(s.size, s.io_failed) {
+                plx_base::eventlog::log(
+                    "ff: seek_cb reopen refused: unsized body already failed",
+                );
+                s.cache.on_reopen_failed();
+                return false;
+            }
+            // Do not `http_close(*hs)` unconditionally: `http_open` reuses the fd when the
+            // previous response finished cleanly on a keep-alive connection and closes it
+            // otherwise.
+            let origin = Origin::http(&host.to_string_lossy(), *port);
+            let from = path.to_string_lossy().into_owned();
+            let req = plx_net::stream::redirect::Request {
+                origin: &origin,
+                path: &from,
+                credentials: None,
+                range_from: Some(target),
+                range_end: req_last,
+                deadline: None,
+                same_origin_only: false,
+                credential_gate: s.credential_gate,
+            };
+            match plx_net::stream::redirect::open_following(
+                *hs,
+                &req,
+                &mut plx_base::checkpoint::NoCheckpoint,
+            ) {
+                Ok(plx_net::stream::redirect::Opened::Socket(t)) => {
+                    is_socket_reply = true;
+                    if let (Ok(h), Ok(p)) =
+                        (CString::new(t.origin.host()), CString::new(t.path))
+                    {
+                        *host = h;
+                        *port = t.origin.port() as c_int;
+                        *path = p;
+                    }
+                    // `stream.rs` takes any 2xx, so a server that ignored the Range answers
+                    // 200 from byte 0 and would be spliced in as the bytes at `target`:
+                    // corruption that looks like success (the curl arm refuses it below). A
+                    // sized body knows where it is going, so it is held to the same rule: a
+                    // 206 that starts at the byte asked for, or a 200 for a request from 0.
+                    // An unsized body (a transcode) has no such position to hold it to.
+                    let start = plx_net::stream::hs_range_start(*hs);
+                    let status = plx_net::stream::hs_status(*hs);
+                    let crossed = !sized
+                        || (status == 206 && start == target)
+                        || (status == 200 && target == 0);
+                    if !crossed {
+                        plx_base::eventlog::log(&format!(
+                            "ff: seek_cb reopen refused: status={status} range_start={start} wanted={target}"
+                        ));
+                        plx_net::stream::http_close(*hs);
+                    } else if req_last.is_some() {
+                        // Derive the finite block's real end byte only when Content-Length is
+                        // strictly positive (`cl > 0`); a 0-length or unknown-length 206 is
+                        // classed `Streaming` so a zero-byte end before `size` stays a cut.
+                        let cl = plx_net::stream::hs_content_length(*hs);
+                        real_last = (cl > 0).then(|| target.saturating_add(cl).saturating_sub(1));
+                    }
+                    crossed
+                }
+                Ok(plx_net::stream::redirect::Opened::Tls(t)) => {
+                    plx_net::stream::http_close(*hs);
+                    match open_curl_hop(s.range.as_ref(), &t.url(), target, aq) {
+                        Ok(cs) => {
+                            dialled = cs.dialled().or(Some(true));
+                            hopped_to_tls = Some(cs);
+                            true
+                        }
+                        Err(e) => {
+                            plx_base::eventlog::log(&format!("ff: seek https hop FAILED: {e:?}"));
+                            false
+                        }
+                    }
+                }
+                Err(_) => false,
+            }
+        }
+        // `curlio` REFUSES a Range the server answered with a 200, where `stream.rs` accepts
+        // any 2xx. That is the one behavioural difference between these two arms, and it is
+        // deliberate: bytes from the head of the file, delivered as though they were the bytes
+        // at `target`, are corruption that looks like success.
+        // An unsized body that already died is a progressive transcode. libavformat heals a
+        // read error by calling this, and the GET would start a second transcoder on the
+        // session in the URL. Refuse before the request; the failure is recorded so the
+        // player stops that session.
+        Src::Curl(cs) => {
+            if unsized_reopen_refused(s.size, cs.body_failure().is_some()) {
+                cs.note_reopen_unsent(target);
+                false
+            } else if cs.seek_range(target, req_last) {
+                if req_last.is_some() {
+                    real_last = cs.response_last();
+                }
+                dialled = cs.dialled();
+                true
+            } else {
+                false
+            }
+        }
+        Src::Idle => false,
+    };
+    if let Some(cs) = hopped_to_tls {
+        s.src = Src::Curl(cs);
+    }
+    let last_display = if ok { real_last } else { req_last }
+        .map_or_else(|| "-".to_owned(), |l| l.to_string());
+    let dial_display = if is_socket_reply {
+        "-"
+    } else {
+        match dialled {
+            Some(true) => "1",
+            Some(false) => "0",
+            None => "?",
+        }
+    };
+    // One line per reopen (a seek into the file, continuation, or libavformat healing a failed read).
+    plx_base::eventlog::log(&format!(
+        "ff: seek_cb reopen off={target} last={last_display} ok={ok} ms={} dial={dial_display}",
+        reopen_began.elapsed().as_millis()
+    ));
+    if !ok {
+        s.cache.on_reopen_failed();
+        return false;
+    }
+    s.cache.on_reopened(target, real_last, dialled, kind);
+    if !matches!(kind, avio_window::ReopenKind::Continue) {
+        s.off = target;
+    }
+    // This may be libavformat healing a failed read. A source validated at the requested byte
+    // has recovered; a later callback failure will arm the bit again.
+    s.io_failed = false;
+    true
 }
 
 pub extern "C" fn read_cb(op: *mut c_void, dst: *mut u8, n: c_int) -> c_int {
@@ -1900,23 +2257,46 @@ pub extern "C" fn read_cb(op: *mut c_void, dst: *mut u8, n: c_int) -> c_int {
                 s.clear_bounce();
                 return AVERROR_EOF;
             }
+            // Parked at/past EOF by `seek_cb`: clean end, without serving cached window bytes
+            // or asking a transport whose stream sits elsewhere.
+            if s.parked_at_end {
+                return AVERROR_EOF;
+            }
             let bounced = s.take_bounce(std::slice::from_raw_parts_mut(dst, n.max(0) as usize));
             if bounced > 0 {
                 s.off += bounced as i64;
-                s.body_bytes = s.body_bytes.saturating_add(bounced as u64);
                 return bounced as c_int;
             }
             if park_read_fails_closed(s.bounce_remaining(), s.io_failed) {
                 // The failure was parked by `drain_wire` (the demuxer waits in
                 // `aq_push_with_drain` almost all the time, so it is the drain that meets a LAN
-                // reset or an early close), not by this read. The bounce is empty, so `s.off` is
-                // the first byte not yet delivered: reopen there as a cut read would. `seek_cb`
-                // clears `io_failed` on success and refuses a reopen that is not a 206 from the
-                // byte; the per-offset budget bounds a server that keeps cutting.
+                // reset or an early close), not by this read. The ahead bytes are empty, so
+                // `s.off` is the first byte not yet delivered: reopen there as a cut read would.
+                // `reopen_at` clears `io_failed` on success and refuses a reopen that is not a 206
+                // from the byte; the per-offset budget bounds a server that keeps cutting.
                 if s.may_heal_at_offset() && s.heal.take(s.off) && heal_at_offset(s) {
                     continue;
                 }
                 return AVERROR_IO;
+            }
+            // Sequential continuation (`Done`) or hop reconnect (`Idle`) at `end < size`: not a
+            // heal and does not consume `HealBudget`. If it fails, park `io_failed = true` and
+            // return `AVERROR_IO` so libavformat's cross-call retries meet the budgeted heal above.
+            if !matches!(s.src, Src::Idle) {
+                if let Some(avio_window::AvioWindowEffect::Continue { at, last }) =
+                    s.cache.continuation(s.size)
+                {
+                    if reopen_at(s, at, last, avio_window::ReopenKind::Continue) {
+                        continue;
+                    }
+                    if crate::aq::aq_is_aborted(s.aq) {
+                        s.latch_abort();
+                        s.clear_bounce();
+                        return AVERROR_EOF;
+                    }
+                    s.io_failed = true;
+                    return AVERROR_IO;
+                }
             }
             // The abort rule, evaluated where the numbers are — through the same runtime check
             // the open and the transport waits consult. See `StallGuard`.
@@ -1951,7 +2331,8 @@ pub extern "C" fn read_cb(op: *mut c_void, dst: *mut u8, n: c_int) -> c_int {
             // catches up, and cannot be reopened at a byte (its restart would answer 200 from the
             // head). It keeps the pre-heal behaviour.
             let direct_play = s.acquisition.is_none();
-            let silence_deadline = (s.may_heal_at_offset() && blocking_deadline.is_none()).then(|| std::time::Instant::now() + s.body_silence);
+            let silence_deadline = (s.may_heal_at_offset() && blocking_deadline.is_none())
+                .then(|| std::time::Instant::now() + s.body_silence);
             let live_deadline = blocking_deadline.map(|deadline| deadline.at).or(silence_deadline);
             // Both sources use the same three-way return — >0 bytes, 0 clean end, <0 error — so
             // the EOF decision below stays one branch rather than one per transport.
@@ -1962,9 +2343,6 @@ pub extern "C" fn read_cb(op: *mut c_void, dst: *mut u8, n: c_int) -> c_int {
                 None => &mut unarmed,
             };
             let r = match &mut s.src {
-                // Parked at the end by `seek_cb`: the clean end, without asking a transport whose
-                // stream sits elsewhere.
-                _ if s.parked_at_end => 0,
                 Src::Socket { hs, .. } => plx_net::stream::http_read_until(
                     *hs,
                     dst as *mut c_uchar,
@@ -2041,6 +2419,7 @@ pub extern "C" fn read_cb(op: *mut c_void, dst: *mut u8, n: c_int) -> c_int {
                 continue;
             }
             if r < 0 {
+                s.cache.on_transport_failed();
                 // A server that drops or stalls the connection mid-body (a PMS that reaps the
                 // socket while the viewer is paused, a reset from the LAN, or a silence/low-speed
                 // timeout) is answered by reopening at the byte we stopped at. libavformat only
@@ -2075,6 +2454,20 @@ pub extern "C" fn read_cb(op: *mut c_void, dst: *mut u8, n: c_int) -> c_int {
                 s.io_failed = true;
                 return AVERROR_IO;
             }
+            if r == 0 && s.cache.is_block() {
+                s.cache.on_response_ended();
+                if s.cache.is_done() {
+                    if s.size > 0 && s.off >= 0 && s.off < s.size {
+                        continue;
+                    }
+                    if let Some(acquisition) = &mut s.acquisition {
+                        acquisition.note_body(s.size, s.off, true);
+                    }
+                    return AVERROR_EOF;
+                }
+                // Zero-byte ResponseEnded on a Block fell into `FailedBlock`: take the budgeted
+                // cut -> heal path below so a stuck 206 server cannot spin unboundedly.
+            }
             // A clean close before the length is a cut too (a server that ends the response early
             // rather than resetting it): reopen at the byte reached. One that no reopen crosses is
             // still not the end of the file: it is the transfer failing, for the pump to answer.
@@ -2099,15 +2492,10 @@ pub extern "C" fn read_cb(op: *mut c_void, dst: *mut u8, n: c_int) -> c_int {
                 watchdog.reset();
             }
             s.heal = HealBudget::default();
-            s.body_active_us = s
-                .body_active_us
-                .saturating_add(elapsed_since(read_started).as_micros().max(1) as u64);
-            if s.first_byte_at.is_none() {
-                s.first_byte_at = Some(std::time::Instant::now());
-            }
-            s.body_bytes = s.body_bytes.saturating_add(r as u64);
+            let got = r as usize;
+            s.cache.record_read(std::slice::from_raw_parts(dst, got));
             s.off += r as i64;
-            if !s.observer.publish(DemuxCallbackEffect::NetworkBytes(r as i64)) {
+            if !s.credit_received(got, read_started) {
                 s.io_failed = true;
                 return -1;
             }
@@ -2140,7 +2528,6 @@ pub extern "C" fn seek_cb(op: *mut c_void, offset: i64, whence: c_int) -> i64 {
             s.clear_bounce();
             return -1;
         }
-        s.clear_bounce();
         let target = match whence {
             SEEK_SET => offset,
             SEEK_CUR => s.off + offset,
@@ -2150,140 +2537,73 @@ pub extern "C" fn seek_cb(op: *mut c_void, offset: i64, whence: c_int) -> i64 {
         if target < 0 {
             return -1;
         }
-        // **A seek to the end is a position, not a request.** libavformat restores an
-        // `avio_tell` taken at EOF this way — `mov_read_chapters` does it after reading a chapter
-        // track, and a moov-at-end MP4 leaves the AVIO at exactly the size — and the only answer
-        // a server can give `Range: bytes=<size>-` is 416. Reopening for it closed the live
-        // stream and failed, while libavformat's buffer still held the chapter samples: the first
-        // video sample just past them read a dead transport ("partial file"), and the player sat
-        // at t=0. Nothing here is fetched, so nothing is closed; `read_cb` answers EOF while
-        // `parked_at_end`, and the next seek into the file reopens as it always has
-        // (`ff_eof_seek_tests.rs`). An unsized source has no end to compare with and still asks.
-        if s.size >= 0 && target >= s.size {
-            s.off = target;
-            s.io_failed = false;
-            s.parked_at_end = true;
-            return target;
+        if s.io_failed {
+            s.cache.on_transport_failed();
         }
-        s.parked_at_end = false;
-        let aq = s.aq;
-        let sized = s.size > 0;
-        let mut hopped_to_tls = None;
-        let reopen_began = std::time::Instant::now();
-        let ok = match &mut s.src {
-            // Redirects are followed here too (`stream::redirect`), and the effective target is
-            // written back so the NEXT seek starts from it rather than replaying the chain. A hop
-            // to https cannot stay on this socket; it becomes the curl source below.
-            Src::Socket {
-                hs,
-                host,
-                port,
-                path,
-            } => {
-                // An unsized body that already died is a progressive transcode, on plain HTTP
-                // the same as on curl. libavformat heals a read error by calling this, and the
-                // GET would start a second transcoder. `!sized` accepts a 200, so the refusal
-                // has to land before the request, not after the status.
-                if unsized_reopen_refused(s.size, s.io_failed) {
-                    plx_base::eventlog::log(
-                        "ff: seek_cb reopen refused: unsized body already failed",
-                    );
+        // Every in-file seek clears `parked_at_end` before dispatching to hit, read-through, or
+        // reopen; a seek to/past the known size parks without a request below.
+        if s.size < 0 || target < s.size {
+            s.parked_at_end = false;
+        }
+        let mut fx = s.cache.seek(target, s.size);
+        loop {
+            let mut reopen_req: Option<(i64, Option<i64>)> = None;
+            let mut finish_max: Option<usize> = None;
+            let mut read_through: Option<i64> = None;
+            let mut parked = false;
+            let mut served = false;
+            for effect in &fx {
+                match *effect {
+                    avio_window::AvioWindowEffect::Park => parked = true,
+                    avio_window::AvioWindowEffect::Serve { .. } => served = true,
+                    avio_window::AvioWindowEffect::ReadThrough { to } => read_through = Some(to),
+                    avio_window::AvioWindowEffect::Finish { max } => finish_max = Some(max),
+                    avio_window::AvioWindowEffect::Reopen { at, last } => {
+                        reopen_req = Some((at, last));
+                    }
+                    avio_window::AvioWindowEffect::Continue { .. }
+                    | avio_window::AvioWindowEffect::Append { .. }
+                    | avio_window::AvioWindowEffect::EvictTo { .. }
+                    | avio_window::AvioWindowEffect::Reset { .. } => {}
+                }
+            }
+            if parked {
+                s.off = target;
+                s.io_failed = false;
+                s.parked_at_end = true;
+                return target;
+            }
+            if served {
+                s.off = target;
+                return target;
+            }
+            if let Some(to) = read_through {
+                match read_through_to(s, to) {
+                    ReadThroughOutcome::Aborted => return -1,
+                    ReadThroughOutcome::Landed => {
+                        let _ = s.cache.seek(target, s.size);
+                        s.off = target;
+                        return target;
+                    }
+                    ReadThroughOutcome::FallbackToReopen => {
+                        fx = s.cache.seek(target, s.size);
+                        continue;
+                    }
+                }
+            }
+            if let Some(max) = finish_max {
+                if !finish_block(s, max) {
                     return -1;
                 }
-                plx_net::stream::http_close(*hs);
-                let origin = Origin::http(&host.to_string_lossy(), *port);
-                let from = path.to_string_lossy().into_owned();
-                let req = plx_net::stream::redirect::Request {
-                    origin: &origin,
-                    path: &from,
-                    credentials: None,
-                    range_from: Some(target),
-                    range_end: None,
-                    deadline: None,
-                    same_origin_only: false,
-                    credential_gate: s.credential_gate,
-                };
-                match plx_net::stream::redirect::open_following(
-                    *hs,
-                    &req,
-                    &mut plx_base::checkpoint::NoCheckpoint,
-                ) {
-                    Ok(plx_net::stream::redirect::Opened::Socket(t)) => {
-                        if let (Ok(h), Ok(p)) =
-                            (CString::new(t.origin.host()), CString::new(t.path))
-                        {
-                            *host = h;
-                            *port = t.origin.port() as c_int;
-                            *path = p;
-                        }
-                        // `stream.rs` takes any 2xx, so a server that ignored the Range answers
-                        // 200 from byte 0 and would be spliced in as the bytes at `target`:
-                        // corruption that looks like success (the curl arm refuses it below). A
-                        // sized body knows where it is going, so it is held to the same rule: a
-                        // 206 that starts at the byte asked for, or a 200 for a request from 0.
-                        // An unsized body (a transcode) has no such position to hold it to.
-                        let start = plx_net::stream::hs_range_start(*hs);
-                        let status = plx_net::stream::hs_status(*hs);
-                        let crossed = !sized
-                            || (status == 206 && start == target)
-                            || (status == 200 && target == 0);
-                        if !crossed {
-                            plx_base::eventlog::log(&format!(
-                                "ff: seek_cb reopen refused: status={status} range_start={start} wanted={target}"
-                            ));
-                            plx_net::stream::http_close(*hs);
-                        }
-                        crossed
-                    }
-                    Ok(plx_net::stream::redirect::Opened::Tls(t)) => {
-                        match open_curl_hop(s.range.as_ref(), &t.url(), target, aq) {
-                            Ok(cs) => {
-                                hopped_to_tls = Some(cs);
-                                true
-                            }
-                            Err(e) => {
-                                plx_base::eventlog::log(&format!("ff: seek https hop FAILED: {e:?}"));
-                                false
-                            }
-                        }
-                    }
-                    Err(_) => false,
-                }
             }
-            // `curlio` REFUSES a Range the server answered with a 200, where `stream.rs` accepts
-            // any 2xx. That is the one behavioural difference between these two arms, and it is
-            // deliberate: bytes from the head of the file, delivered as though they were the bytes
-            // at `target`, are corruption that looks like success.
-            // An unsized body that already died is a progressive transcode. libavformat heals a
-            // read error by calling this, and the GET would start a second transcoder on the
-            // session in the URL. Refuse before the request; the failure is recorded so the
-            // player stops that session.
-            Src::Curl(cs) => {
-                if unsized_reopen_refused(s.size, cs.body_failure().is_some()) {
-                    cs.note_reopen_unsent(target);
-                    false
-                } else {
-                    cs.seek(target)
+            if let Some((at, last)) = reopen_req {
+                if reopen_at(s, at, last, avio_window::ReopenKind::Seek) {
+                    return target;
                 }
+                return -1;
             }
-            Src::Idle => false,
-        };
-        if let Some(cs) = hopped_to_tls {
-            s.src = Src::Curl(cs);
-        }
-        // One line per reopen (a seek into the file, or libavformat healing a failed read).
-        plx_base::eventlog::log(&format!(
-            "ff: seek_cb reopen off={target} ok={ok} ms={}",
-            reopen_began.elapsed().as_millis()
-        ));
-        if !ok {
             return -1;
         }
-        s.off = target;
-        // This may be libavformat healing a failed read. A source validated at the requested byte
-        // has recovered; a later callback failure will arm the bit again.
-        s.io_failed = false;
-        target
     }
 }
 
@@ -4802,8 +5122,7 @@ unsafe fn hls_input(
             reserve_deadline,
             transport_watchdog: Some(transport_watchdog),
             acquisition: Some(acquisition),
-            bounce: Vec::new(),
-            bounce_pos: 0,
+            cache: AvioState::cache_off(),
             parked_at_end: false,
             body_silence: BODY_SILENCE,
             heal: HealBudget::default(),
@@ -8042,6 +8361,7 @@ pub fn demux(
     // cheaper than a segfault. The session ends here either way.
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut reached_eof = false;
+        let mut window_summary: Option<String> = None;
         // Run-once breakable block, NOT a retry loop: every `break` below is an early exit to the
         // EOF/cleanup tail after it. It used to be a real loop that reopened the whole
         // AVFormatContext on a fresh URL, which is how a direct-play seek was supposed to reach its
@@ -8138,8 +8458,11 @@ pub fn demux(
                     // A progressive part is not on a ladder, so there is no cheaper rung to run to
                     // and the abort rule's escape does not exist. R12's terminal case, structurally.
                     acquisition: None,
-                    bounce: Vec::new(),
-                    bounce_pos: 0,
+                    cache: if size > 0 {
+                        AvioState::cache_direct_play(0)
+                    } else {
+                        AvioState::cache_off()
+                    },
                     parked_at_end: false,
                     body_silence: BODY_SILENCE,
                     heal: HealBudget::default(),
@@ -8186,9 +8509,11 @@ pub fn demux(
                     if !lane_aborted {
                         session.media().publish(DemuxEffect::NoteFault(DemuxFault::OpenInputFailed));
                     }
+                    window_summary = Some(state.window_summary());
                     free_avio(avio);
                     break;
                 }
+                state.note_open_finished();
                 // The file's font attachments leave the format's stream table now, into the buffers
                 // the source store shares with every renderer (issue #1328): left in
                 // `codecpar->extradata` they would sit beside the demuxer's own copy (the Matroska
@@ -8202,6 +8527,7 @@ pub fn demux(
                         session.media().publish(DemuxEffect::NoteFault(DemuxFault::FindStreamInfoFailed));
                     }
                     avformat_close_input(&mut fmt);
+                    window_summary = Some(state.window_summary());
                     free_avio(avio);
                     break;
                 }
@@ -9430,6 +9756,7 @@ pub fn demux(
                 let mut pkt_m = pkt;
                 av_packet_free(&mut pkt_m);
                 avformat_close_input(&mut fmt);
+                window_summary = Some(state.window_summary());
                 free_avio(avio);
                 let _ = &state; // keep the AvioState alive until after free_avio
             }
@@ -9438,6 +9765,9 @@ pub fn demux(
                 break;
             }
             break;
+        }
+        if let Some(summary) = window_summary {
+            session.media().record(&summary);
         }
         reached_eof
     })); // end panic barrier. The body above is deliberately NOT re-indented into the closure: a

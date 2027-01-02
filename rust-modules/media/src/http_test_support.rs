@@ -6,12 +6,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// observables that matter, since "did the callback go back to the server" is the whole
 /// question and no return value can answer it.
 ///
-/// **Why two counters.** Sequential HLS/media GETs now reuse a keep-alive fd, so a new
+/// **Why two counters.** Sequential HLS/media GETs and finished finite Range blocks on `seek_cb`
+/// now reuse a keep-alive fd (only an abandoned unfinished stream closes and redials), so a new
 /// request is no longer a new connection. The accept count still answers "did we dial",
-/// which is what teardown and Range-seek tests care about (`seek_cb` still `http_close`s
-/// first). libcurl keeps the connection in its multi handle's cache; HLS HTTPS now holds
-/// that multi across playlist and segment URLs. The request count is what moves when reuse
-/// works.
+/// which is what teardown and connection-reuse tests care about. libcurl keeps the connection in
+/// its multi handle's cache; HLS HTTPS holds that multi across playlist and segment URLs, and
+/// finished finite Range blocks return their connection to the same cache. The request count is
+/// what moves when reuse works.
 ///
 /// Each connection gets its own handler thread and is served keep-alive; the accept count is
 /// bumped BEFORE the reply is written, so it is already final by the time any `http_open`

@@ -220,8 +220,7 @@ fn avio_over(src: Src, size: i64, aq: *mut AuQueue) -> AvioState {
         reserve_deadline: ReserveDeadlineState::new(None, false, super::test_support::demux_observer()),
         transport_watchdog: None,
         acquisition: None,
-        bounce: Vec::new(),
-        bounce_pos: 0,
+        cache: AvioState::cache_off(),
         parked_at_end: false,
         body_silence: super::test_support::fixture_body_silence(),
         heal: HealBudget::default(),
@@ -496,6 +495,65 @@ fn an_unsized_source_still_asks_the_transport() {
         "the server refuses it, and so does the seek"
     );
     assert_eq!(server.refused(), vec![Some(64)], "{:?}", server.served());
+    drop(st);
+    plx_net::stream::http_close(&mut *hs);
+    plx_play_feed::aq::aq_destroy(&mut *aq);
+}
+
+/// Direct-play window twin of [`a_socket_seek_inside_the_file_still_reopens_with_a_range`]:
+/// in-window seeks send nothing, and out-of-window seeks send one finite Range from the byte.
+#[test]
+fn direct_play_window_serves_in_window_seeks_without_requests_and_reopens_out_of_window() {
+    let body = pattern();
+    let server = StrictServer::start(Virtual::flat(body.clone()));
+    let mut aq = plx_play_feed::aq::aq_new(1 << 20);
+    let mut hs = plx_net::stream::http_stream_boxed();
+    let origin = plx_plex::plex::Origin::http("127.0.0.1", i32::from(server.port));
+    let (src, size) = open_plain_progressive(
+        &mut *hs,
+        &origin,
+        "/library/parts/1/file.mp4",
+        &mut *aq,
+        &DemuxTransport::new(crate::curlio::range_factory(), crate::curlio::CREDENTIAL_GATE),
+        super::test_support::demux_observer().as_ref(),
+    )
+    .unwrap_or_else(|e| panic!("fixture: the plain open failed: {e:?}"));
+    let mut st = avio_over(src, size, &mut *aq);
+    st.cache = AvioState::cache_direct_play(0);
+    let op = &mut st as *mut AvioState as *mut c_void;
+    let mut dst = [0u8; 16];
+
+    // Read 16 bytes -> [0, 16) is now cached in the window.
+    assert_eq!(read_cb(op, dst.as_mut_ptr(), 16), 16);
+    assert_eq!(&dst, &body[..16]);
+    let before = server.served().len();
+
+    // Seek inside [0, 16): window hit, zero server requests.
+    assert_eq!(seek_cb(op, 4, SEEK_SET), 4);
+    assert_eq!(server.served().len(), before, "in-window seek must send nothing");
+    assert_eq!(read_cb(op, dst.as_mut_ptr(), 8), 8);
+    assert_eq!(&dst[..8], &body[4..12]);
+    assert_eq!(server.served().len(), before);
+
+    // Park at EOF (no request), then seek back into window -> hit (no request) and real bytes.
+    assert_eq!(seek_cb(op, size, SEEK_SET), size);
+    assert_eq!(server.served().len(), before);
+    assert_eq!(read_cb(op, dst.as_mut_ptr(), 8), AVERROR_EOF);
+    assert_eq!(seek_cb(op, 2, SEEK_SET), 2);
+    assert_eq!(server.served().len(), before);
+    assert_eq!(read_cb(op, dst.as_mut_ptr(), 6), 6);
+    assert_eq!(&dst[..6], &body[2..8]);
+
+    // During Opening, a seek outside [0, 16) sends one Range request from the requested byte.
+    assert_eq!(seek_cb(op, 40, SEEK_SET), 40);
+    let served = server.served();
+    assert_eq!(served.len(), before + 1, "out-of-window seek sends one reopen: {served:?}");
+    assert_eq!(served.last(), Some(&(Some(40), 206)));
+    let got = read_cb(op, dst.as_mut_ptr(), 8);
+    assert_eq!(got, 8);
+    assert_eq!(&dst[..8], &body[40..48]);
+    assert!(server.refused().is_empty());
+
     drop(st);
     plx_net::stream::http_close(&mut *hs);
     plx_play_feed::aq::aq_destroy(&mut *aq);

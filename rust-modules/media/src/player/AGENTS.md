@@ -844,8 +844,9 @@ something.
   demux thread — the only thread that touches the `AVFormatContext` — `av_seek_frame`s on it
   between two reads. Do not reintroduce an interrupt: the pump used to `shutdown(2)` the socket to
   break the read so the outer loop would reopen and seek, and it could not work, because our AVIO
-  is **seekable** (`seek_cb` reopens with a byte `Range`), so libavformat treats the broken read as
-  recoverable, calls `seek_cb`, gets a fresh connection at the same offset and reads on.
+  is **seekable** (`seek_cb` serves hits from the AVIO read window or reopens with a byte `Range`,
+  reusing a kept-alive connection when a finite block finished), so libavformat treats the broken
+  read as recoverable, calls `seek_cb`, recovers at the same offset and reads on.
   `av_read_frame` never returns an error, so the reopen never happens and the seek never lands —
   it just runs out the stuck-watchdog on pre-seek packets and escalates to a full reload. This
   survived a long time because the test suite's cases inherited a server-side `viewOffset`, so the

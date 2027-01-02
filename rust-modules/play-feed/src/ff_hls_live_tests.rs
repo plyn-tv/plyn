@@ -38,6 +38,9 @@ impl RangeReader for Playlists {
     }
     fn drain_available(&mut self, _: &mut [u8]) -> c_int { unreachable!() }
     fn seek(&mut self, _: i64) -> bool { unreachable!() }
+    fn seek_range(&mut self, _: i64, _: Option<i64>) -> bool { unreachable!() }
+    fn response_last(&self) -> Option<i64> { None }
+    fn dialled(&self) -> Option<bool> { None }
     fn abort(&self) { unreachable!() }
 }
 

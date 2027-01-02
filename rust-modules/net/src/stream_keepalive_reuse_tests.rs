@@ -497,3 +497,146 @@ fn http_1_0_keep_alive_does_not_reuse_the_fd() {
         b"HTTP/1.0 200 OK\r\nContent-Length: 8\r\nConnection: keep-alive\r\n\r\nABCDEFGH",
     );
 }
+
+#[test]
+fn two_drained_finite_ranged_gets_reuse_one_accept() {
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    fn allow_all(_: &crate::net::origin::Origin, _: &str, _: &[&str]) -> bool {
+        true
+    }
+    const BODY: &[u8] = b"0123456789ABCDEF";
+    let srv = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = srv.local_addr().unwrap().port();
+    srv.set_nonblocking(true).expect("set_nonblocking");
+    let accepts = AtomicUsize::new(0);
+    let requests = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|sc| {
+        sc.spawn(|| {
+            while !stop.load(Ordering::Acquire) {
+                match plx_base::testnet::accept(&srv) {
+                    Ok((s, _)) => {
+                        accepts.fetch_add(1, Ordering::AcqRel);
+                        let (rq, st) = (&requests, &stop);
+                        sc.spawn(move || {
+                            let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(200)));
+                            let mut w = match s.try_clone() {
+                                Ok(c) => c,
+                                Err(_) => return,
+                            };
+                            let mut buf: Vec<u8> = Vec::new();
+                            loop {
+                                if let Some(k) = buf.windows(4).position(|x| x == b"\r\n\r\n") {
+                                    let head = String::from_utf8_lossy(&buf[..k + 4]).into_owned();
+                                    buf.drain(..k + 4);
+                                    rq.fetch_add(1, Ordering::AcqRel);
+                                    let (from, to) = head
+                                        .to_ascii_lowercase()
+                                        .lines()
+                                        .find_map(|l| l.strip_prefix("range: bytes="))
+                                        .and_then(|v| {
+                                            let (a, b) = v.trim().split_once('-')?;
+                                            Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?))
+                                        })
+                                        .expect("expected finite Range: bytes=N-M");
+                                    let slice = &BODY[from..=to];
+                                    let reply = format!(
+                                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {from}-{to}/{}\r\nContent-Length: {}\r\n\r\n",
+                                        BODY.len(),
+                                        slice.len(),
+                                    );
+                                    if w.write_all(reply.as_bytes()).is_err()
+                                        || w.write_all(slice).is_err()
+                                    {
+                                        return;
+                                    }
+                                    let _ = w.flush();
+                                    continue;
+                                }
+                                let mut tmp = [0u8; 1024];
+                                match (&s).read(&mut tmp) {
+                                    Ok(0) => return,
+                                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                                    Err(e)
+                                        if e.kind() == std::io::ErrorKind::WouldBlock
+                                            || e.kind() == std::io::ErrorKind::TimedOut =>
+                                    {
+                                        if st.load(Ordering::Acquire) {
+                                            return;
+                                        }
+                                    }
+                                    Err(_) => return,
+                                }
+                            }
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        struct StopOnDrop<'a>(&'a AtomicBool);
+        impl Drop for StopOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let _stop = StopOnDrop(&stop);
+        let origin = crate::net::origin::Origin::http("127.0.0.1", port as i32);
+        let mut hs = http_stream_boxed();
+        let read_all = |hs: &mut HttpStream| -> Vec<u8> {
+            let mut out = Vec::new();
+            let mut buf = [0u8; 32];
+            loop {
+                let n = http_read(hs, buf.as_mut_ptr(), buf.len() as c_int);
+                assert!(n >= 0, "http_read failed: {n}");
+                if n == 0 {
+                    return out;
+                }
+                out.extend_from_slice(&buf[..n as usize]);
+            }
+        };
+        let req1 = redirect::Request {
+            origin: &origin,
+            path: "/part",
+            credentials: None,
+            range_from: Some(0),
+            range_end: Some(3),
+            deadline: None,
+            same_origin_only: false,
+            credential_gate: allow_all,
+        };
+        assert!(matches!(
+            redirect::open_following(&mut *hs, &req1, &mut plx_base::checkpoint::NoCheckpoint),
+            Ok(redirect::Opened::Socket(_))
+        ));
+        assert_eq!(read_all(&mut *hs), b"0123");
+
+        let req2 = redirect::Request {
+            origin: &origin,
+            path: "/part",
+            credentials: None,
+            range_from: Some(8),
+            range_end: Some(11),
+            deadline: None,
+            same_origin_only: false,
+            credential_gate: allow_all,
+        };
+        assert!(matches!(
+            redirect::open_following(&mut *hs, &req2, &mut plx_base::checkpoint::NoCheckpoint),
+            Ok(redirect::Opened::Socket(_))
+        ));
+        assert_eq!(read_all(&mut *hs), b"89AB");
+
+        assert_eq!(
+            accepts.load(Ordering::Acquire),
+            1,
+            "two drained finite ranged GETs must reuse one keep-alive connection"
+        );
+        assert_eq!(requests.load(Ordering::Acquire), 2);
+        http_close(&mut *hs);
+    });
+}

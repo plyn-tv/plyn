@@ -81,6 +81,7 @@ fn every_plaintext_redirect_hop_sends_the_installed_user_agent() {
         path: "/p",
         credentials: None,
         range_from: None,
+        range_end: None,
         deadline: None,
         same_origin_only: false,
         credential_gate: allow_all,

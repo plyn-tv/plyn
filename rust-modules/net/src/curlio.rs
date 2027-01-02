@@ -246,6 +246,11 @@ const CURLOPT_PROTOCOLS: c_int = 181;
 const CURLOPT_RESOLVE: c_int = 10203;
 const CURLPROTO_HTTP: c_long = 1 << 0;
 const CURLPROTO_HTTPS: c_long = 1 << 1;
+/// `CURLINFO_NUM_CONNECTS` (`CURLINFO_LONG` 0x200000 + 26): how many new connections libcurl
+/// created for the handle's transfer (0 = reused a cached connection, >=1 = dialled). Present
+/// since libcurl 7.12.3, well below the 7.53.1 webOS floor, on the already-bound
+/// `curl_easy_getinfo_long`.
+const CURLINFO_NUM_CONNECTS: c_int = 0x20_0000 + 26;
 /// `CURLINFO_HTTP_VERSION` (`CURLINFO_LONG` 0x200000 + 46): the HTTP version the handle's last
 /// response came over, as a `CURL_HTTP_VERSION_*` value (0 = none yet). libcurl 7.50.0+, below the
 /// 7.53.1 floor, on the already-bound `curl_easy_getinfo_long`. A libcurl that refuses it reads as
@@ -432,6 +437,18 @@ fn http_version(easy: *mut CURL) -> c_long {
     // `long`, which is what a `CURLINFO_LONG` id writes.
     let rc = unsafe { crate::net::curl_easy_getinfo_long(easy, CURLINFO_HTTP_VERSION, &mut v as *mut c_long) };
     if rc == 0 { v } else { 0 }
+}
+
+/// `CURLINFO_NUM_CONNECTS` of `easy`, `None` when libcurl cannot answer.
+fn num_connects(easy: *mut CURL) -> Option<c_long> {
+    if easy.is_null() {
+        return None;
+    }
+    let mut n: c_long = 0;
+    // SAFETY: `easy` is a live handle the caller has not cleaned up; the out pointer is a local
+    // `long`, which is what a `CURLINFO_LONG` id writes.
+    let rc = unsafe { crate::net::curl_easy_getinfo_long(easy, CURLINFO_NUM_CONNECTS, &mut n as *mut c_long) };
+    if rc == 0 { Some(n) } else { None }
 }
 
 /// Protocol floor for redirects. A TLS request may never cross back into plaintext; an HTTP
@@ -746,6 +763,9 @@ struct Xfer {
     /// `Content-Range`'s first byte, or -1 when there was no `Content-Range` at all. This is what
     /// makes "the server answered 206 from the wrong offset" detectable.
     range_start: i64,
+    /// `Content-Range`'s inclusive last byte, or -1 when absent/malformed. For a finite media
+    /// [`RangeShape::Block`] request, [`CurlSource::validate`] requires `range_end >= at`.
+    range_end: i64,
     /// The `Location` of the response being read, as the server wrote it: empty when it sent none,
     /// when it was too long to keep ([`LOCATION_CAP`], so that a truncated URL is never requested) or
     /// when no response has begun. Cleared by each status line.
@@ -764,6 +784,7 @@ impl Xfer {
             body_len: -1,
             range_total: -1,
             range_start: -1,
+            range_end: -1,
             location: Vec::new(),
             headers_done: false,
         }
@@ -775,6 +796,7 @@ impl Xfer {
         self.body_len = -1;
         self.range_total = -1;
         self.range_start = -1;
+        self.range_end = -1;
         self.location.clear();
         self.headers_done = false;
     }
@@ -815,6 +837,9 @@ pub trait RangeReader {
     fn read_until(&mut self, dst: &mut [u8], deadline: Option<std::time::Instant>,
         checkpoint: &mut dyn Checkpoint) -> c_int;
     fn seek(&mut self, to: i64) -> bool;
+    fn seek_range(&mut self, to: i64, last: Option<i64>) -> bool;
+    fn response_last(&self) -> Option<i64>;
+    fn dialled(&self) -> Option<bool>;
     fn reopen_until(&mut self, url: &str, deadline: Option<std::time::Instant>,
         checkpoint: &mut dyn Checkpoint) -> Result<(), OpenErr>;
     fn size(&self) -> i64;
@@ -859,9 +884,23 @@ impl<A: UrlAuthorizer + Send + Sync + 'static> RangeFactory for AuthorizingRange
         deadline: Option<std::time::Instant>, checkpoint: &mut dyn Checkpoint)
         -> Result<Box<dyn RangeReader>, OpenErr> {
         CurlSource::<A>::open_with_reservation_range_until(
-            url, 0, None, reservation, deadline, checkpoint, Some(origin),
+            url, 0, None, RangeShape::OpenEnded, reservation, deadline, checkpoint, Some(origin),
         ).map(|reader| reader as Box<dyn RangeReader>)
     }
+}
+
+/// What kind of byte range the current attempt requested.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RangeShape {
+    /// Unbounded open or seek (`bytes=N-`, or no `Range` header at byte 0).
+    OpenEnded,
+    /// Throughput probe's finite prefix (`bytes=0-M`), which accepts a 200 from byte zero
+    /// (#1329) and is not expected to reach `self.size`.
+    Probe,
+    /// Finite media block (`bytes=N-M`) requested by [`CurlSource::seek_range`]: must answer 206
+    /// with a valid `Content-Range` starting at `N` and ending at `last >= N`, and ends short if
+    /// the transfer finishes before delivering through `last`.
+    Block,
 }
 
 /// One remote file, pulled over http(s) by byte range.
@@ -887,12 +926,11 @@ pub struct CurlSource<A: UrlAuthorizer> {
     /// the hop was built.
     hop_origin: Option<Origin>,
     range: Option<CString>,
-    /// Whether [`range`](Self::range) is the throughput probe's finite `bytes=0-M` form
-    /// ([`open_bounded_with_reservation_until`](Self::open_bounded_with_reservation_until), which
-    /// only the throughput samplers call) rather than an ordinary open or seek's `bytes=N-`. Set
-    /// with `range` by each attempt and meaningful only while `range` is `Some`:
-    /// [`validate`](Self::validate) accepts a 200 from byte zero for the probe and for nothing else.
-    range_finite: bool,
+    /// What kind of byte range [`range`](Self::range) carries for the current attempt.
+    range_shape: RangeShape,
+    /// Inclusive last byte reported in `Content-Range` for a validated [`RangeShape::Block`]
+    /// response, or `None` for open-ended / probe / unvalidated transfers.
+    response_last: Option<i64>,
     /// The key pin (`net::keypin`) the CURRENT attempt's easy handle was given, held for the life
     /// of that attempt like `range`: `keypin::apply`'s contract is that the string outlives the
     /// transfer. Replaced by the next attempt, and not cleared by `stop`, so it can never be freed
@@ -934,7 +972,7 @@ pub struct CurlSource<A: UrlAuthorizer> {
     /// Where the current transfer began, so the bytes it delivered are `off - began_off`.
     began_off: i64,
     /// Why the last transfer died after its headers were validated, kept until a reopen recovers.
-    /// NOT cleared by [`start`](Self::start): libavformat heals a failed read by calling `seek_cb`,
+    /// NOT cleared by [`start_range_until`](Self::start_range_until): libavformat heals a failed read by calling `seek_cb`,
     /// which restarts the transfer, and `ff.rs` reads the cause after that.
     failure: Option<BodyFailure>,
     /// [`failure`](Self::failure) has not yet been answered by a successful reopen.
@@ -1026,7 +1064,16 @@ impl<A: UrlAuthorizer> CurlSource<A> {
         deadline: Option<std::time::Instant>,
         checkpoint: &mut dyn Checkpoint,
     ) -> Result<Box<CurlSource<A>>, OpenErr> {
-        Self::open_with_reservation_range_until(url, at, None, reservation, deadline, checkpoint, None)
+        Self::open_with_reservation_range_until(
+            url,
+            at,
+            None,
+            RangeShape::OpenEnded,
+            reservation,
+            deadline,
+            checkpoint,
+            None,
+        )
     }
 
     /// [`open`](Self::open) with the availability verdict injected, so the host suite can grade
@@ -1059,6 +1106,7 @@ impl<A: UrlAuthorizer> CurlSource<A> {
             url,
             at,
             None,
+            RangeShape::OpenEnded,
             reservation,
             deadline,
             &mut NoCheckpoint,
@@ -1086,6 +1134,7 @@ impl<A: UrlAuthorizer> CurlSource<A> {
             url,
             0,
             Some(end),
+            RangeShape::Probe,
             reservation,
             deadline,
             &mut NoCheckpoint,
@@ -1097,6 +1146,7 @@ impl<A: UrlAuthorizer> CurlSource<A> {
         url: &str,
         at: i64,
         range_end: Option<i64>,
+        shape: RangeShape,
         reservation: OpenReservation,
         deadline: Option<std::time::Instant>,
         checkpoint: &mut dyn Checkpoint,
@@ -1124,7 +1174,8 @@ impl<A: UrlAuthorizer> CurlSource<A> {
             url: url_c,
             permitted_origin: permitted_origin.cloned(),
             range: None,
-            range_finite: false,
+            range_shape: RangeShape::OpenEnded,
+            response_last: None,
             key_pin: None,
             roots_path: None,
             resolve_entry,
@@ -1147,7 +1198,7 @@ impl<A: UrlAuthorizer> CurlSource<A> {
             attached: false,
             authorizer: std::marker::PhantomData,
         });
-        src.start_range_until(at, range_end, deadline, checkpoint)?;
+        src.start_range_until(at, range_end, shape, deadline, checkpoint)?;
         Ok(src)
     }
 
@@ -1176,7 +1227,7 @@ impl<A: UrlAuthorizer> CurlSource<A> {
             let mut act = lock_active();
             *act = Some(Arc::clone(&self.abort));
         }
-        self.start_range_until(0, None, deadline, checkpoint)?;
+        self.start_range_until(0, None, RangeShape::OpenEnded, deadline, checkpoint)?;
         // The new transfer answers the old body failure, as a successful `seek` does (that one clears
         // only `heal_pending` and leaves `failure` masked behind it; `body_failure` reads `None`
         // after either): HLS
@@ -1186,19 +1237,6 @@ impl<A: UrlAuthorizer> CurlSource<A> {
         self.failure = None;
         self.heal_pending = false;
         Ok(())
-    }
-
-    /// Attach a fresh easy handle at byte `at` and pump until its headers are complete.
-    fn start(&mut self, at: i64) -> Result<(), OpenErr> {
-        self.start_until(at, None)
-    }
-
-    fn start_until(
-        &mut self,
-        at: i64,
-        deadline: Option<std::time::Instant>,
-    ) -> Result<(), OpenErr> {
-        self.start_range_until(at, None, deadline, &mut NoCheckpoint)
     }
 
     /// `checkpoint` is consulted between `curl_multi_wait` slices while the headers are awaited;
@@ -1222,6 +1260,7 @@ impl<A: UrlAuthorizer> CurlSource<A> {
         &mut self,
         at: i64,
         range_end: Option<i64>,
+        shape: RangeShape,
         deadline: Option<std::time::Instant>,
         checkpoint: &mut dyn Checkpoint,
     ) -> Result<(), OpenErr> {
@@ -1238,7 +1277,7 @@ impl<A: UrlAuthorizer> CurlSource<A> {
         };
         let mut hop = Hop::first(&self.url, self.resolve_entry.clone());
         loop {
-            match self.run_hop(at, range_end, deadline, checkpoint, &original, &hop)? {
+            match self.run_hop(at, range_end, shape, deadline, checkpoint, &original, &hop)? {
                 None => return Ok(()),
                 Some(next) => hop = Hop::of::<A>(&next, hop.n + 1)?,
             }
@@ -1267,6 +1306,7 @@ impl<A: UrlAuthorizer> CurlSource<A> {
         &mut self,
         at: i64,
         range_end: Option<i64>,
+        shape: RangeShape,
         deadline: Option<std::time::Instant>,
         checkpoint: &mut dyn Checkpoint,
         original: &str,
@@ -1283,7 +1323,7 @@ impl<A: UrlAuthorizer> CurlSource<A> {
         let mut roots_tried = false;
         loop {
             roots_tried |= matches!(mode, keypin::Mode::Roots { .. });
-            match self.start_attempt(at, range_end, deadline, checkpoint, original, hop, &mode, roots_tried)? {
+            match self.start_attempt(at, range_end, shape, deadline, checkpoint, original, hop, &mode, roots_tried)? {
                 Attempt::Done => return Ok(None),
                 Attempt::Redirect(next) => return Ok(Some(next)),
                 Attempt::Retry(next, why) => {
@@ -1319,6 +1359,8 @@ impl<A: UrlAuthorizer> CurlSource<A> {
     fn retire_attempt(&mut self) {
         self.stop();
         self.xfer.reset();
+        self.range_shape = RangeShape::OpenEnded;
+        self.response_last = None;
         self.done = false;
         self.rc = 0;
         self.failed = false;
@@ -1334,6 +1376,7 @@ impl<A: UrlAuthorizer> CurlSource<A> {
         &mut self,
         at: i64,
         range_end: Option<i64>,
+        shape: RangeShape,
         deadline: Option<std::time::Instant>,
         checkpoint: &mut dyn Checkpoint,
         original: &str,
@@ -1372,16 +1415,18 @@ impl<A: UrlAuthorizer> CurlSource<A> {
             return Err(OpenErr::Local);
         }
         self.easy = easy;
-        // Ordinary seeks use `bytes=N-`; the throughput probe uses the finite `bytes=0-M` form.
-        // Held in `self` rather than a local: libcurl copies string options (7.17+), but the whole
-        // table here is bound at runtime and an owned copy costs nothing to be sure of.
+        // Unbounded seeks use `bytes=N-`; finite media blocks (`seek_range`) and the throughput
+        // probe use `bytes=N-M`. Held in `self` rather than a local: libcurl copies string
+        // options (7.17+), but the whole table here is bound at runtime and an owned copy costs
+        // nothing to be sure of.
         self.range = match range_end {
             Some(end) if end >= at => CString::new(format!("{at}-{end}")).ok(),
             Some(_) => return Err(OpenErr::Local),
             None if at > 0 => CString::new(format!("{at}-")).ok(),
             None => None,
         };
-        self.range_finite = range_end.is_some();
+        self.range_shape = shape;
+        self.response_last = None;
         let setup_timeout_at = unsafe {
             let mut setup_timeout_ms = None;
             macro_rules! require_setopt {
@@ -1778,34 +1823,40 @@ impl<A: UrlAuthorizer> CurlSource<A> {
         // Original) answers every Range that way, and refusing it here threw the sample away and
         // started playback on HLS (#1329). Everything else keeps the rule: any other 200 to a
         // Range, a 206 whose Content-Range start is not `at` and a 206 with none (`-1`) are refused.
-        let probe_from_zero = self.range_finite && at == 0 && self.xfer.status == 200;
+        let probe_from_zero = self.range_shape == RangeShape::Probe && at == 0 && self.xfer.status == 200;
+        let bad_end = self.range_shape == RangeShape::Block && self.xfer.range_end < at;
         if self.range.is_some() && !probe_from_zero {
-            if self.xfer.status != 206 || self.xfer.range_start != at {
+            if self.xfer.status != 206 || self.xfer.range_start != at || bad_end {
                 plx_base::eventlog::log(&format!(
-                    "curlio: asked for bytes={} and got status={} start={} — refusing rather than \
+                    "curlio: asked for bytes={} and got status={} start={} end={} — refusing rather than \
                      feeding the demuxer the wrong offset",
                     self.range
                         .as_ref()
                         .map_or("?", |range| range.to_str().unwrap_or("?")),
                     self.xfer.status,
-                    self.xfer.range_start
+                    self.xfer.range_start,
+                    self.xfer.range_end
                 ));
                 return Err(OpenErr::RangeIgnored);
             }
         }
         self.off = at;
         self.began_off = at;
+        self.response_last = (self.range_shape == RangeShape::Block).then_some(self.xfer.range_end);
         // Size, in the order of authority: `Content-Range`'s total names the whole resource;
-        // otherwise this response's `Content-Length` plus where it started does. (A probe's 200 from
-        // byte zero has no Content-Range: its `Content-Length` is the whole resource, or absent when
-        // the body is chunked, which reads as unknown. The probe never reads the size.)
-        self.size = if self.xfer.range_total >= 0 {
-            self.xfer.range_total
-        } else if self.xfer.body_len >= 0 {
-            at + self.xfer.body_len
-        } else {
-            -1
-        };
+        // for non-block requests, this response's `Content-Length` plus where it started does.
+        // A `Block` response with an unknown total (`bytes a-b/*`) must never derive `size` from
+        // `at + Content-Length`, which would shrink the resource to the block's end; keep whatever
+        // size was already known instead.
+        if self.xfer.range_total >= 0 {
+            self.size = self.xfer.range_total;
+        } else if self.range_shape != RangeShape::Block {
+            self.size = if self.xfer.body_len >= 0 {
+                at + self.xfer.body_len
+            } else {
+                -1
+            };
+        }
         self.readable = true;
         Ok(())
     }
@@ -2024,12 +2075,18 @@ impl<A: UrlAuthorizer> CurlSource<A> {
         }
     }
 
-    /// Whether a completed open-ended transfer ended short of the resource's declared length.
+    /// Whether a completed transfer ended short of its declared end.
     ///
-    /// A finite range (`bytes=0-M`, the throughput probe) deliberately ends at the range end
-    /// rather than `self.size`, so only open-ended transfers compare `self.off` against `self.size`.
+    /// - `OpenEnded`: compares `self.off` against `self.size`.
+    /// - `Probe`: the throughput probe (`bytes=0-M`) stops at its prefix, never `self.size`.
+    /// - `Block`: compares `self.off` against the validated `Content-Range` end (`response_last`);
+    ///   finishing with `off <= last` means the block was cut short.
     fn ended_short(&self) -> bool {
-        !self.range_finite && self.size >= 0 && self.off < self.size
+        match self.range_shape {
+            RangeShape::OpenEnded => self.size >= 0 && self.off < self.size,
+            RangeShape::Probe => false,
+            RangeShape::Block => self.response_last.is_some_and(|last| self.off <= last),
+        }
     }
 
     /// Copy bytes already waiting in the multi handle, or readable without blocking.
@@ -2100,20 +2157,29 @@ impl<A: UrlAuthorizer> CurlSource<A> {
     /// answered with a brand-new connection the main thread's join is already waiting behind — the
     /// same invariant `ff.rs`'s `seek_cb` carries for the socket source, and for the same reason.
     pub fn seek(&mut self, to: i64) -> bool {
+        self.seek_range(to, None)
+    }
+
+    pub fn seek_range(&mut self, to: i64, last: Option<i64>) -> bool {
         if self.abort.is_set() || self.poisoned {
             if self.poisoned && !self.abort.is_set() {
                 self.note_reopen_refused(to, "the source refuses ranges");
             }
             return false;
         }
-        if to < 0 {
+        if to < 0 || last.is_some_and(|end| end < to) {
             return false;
         }
+        let shape = if last.is_some() {
+            RangeShape::Block
+        } else {
+            RangeShape::OpenEnded
+        };
         // A reopen that follows a body failure is libavformat healing it (or the viewer seeking
         // away from it); the line says so, with the cause, so the log shows whether the heal was
         // tried and how it ended. Any other seek keeps the one line it always had.
         let after = self.failure.filter(|_| self.heal_pending).map(|f| f.rc);
-        match self.start(to) {
+        match self.start_range_until(to, last, shape, None, &mut NoCheckpoint) {
             Ok(()) => {
                 if let Some(rc) = after {
                     plx_base::eventlog::log(&format!(
@@ -2212,6 +2278,21 @@ impl<A: UrlAuthorizer> CurlSource<A> {
     /// The last response's HTTP status — the diagnostics read-out's `dg_http_status`.
     pub fn status(&self) -> c_int {
         self.xfer.status
+    }
+
+    /// The validated `Content-Range` inclusive last byte of the current finite [`RangeShape::Block`]
+    /// transfer, or `None` when the transfer is open-ended, a probe, or not validated.
+    pub fn response_last(&self) -> Option<i64> {
+        self.response_last
+    }
+
+    /// Whether the current transfer dialled a new connection (`Some(true)`), reused a cached one
+    /// (`Some(false)`), or could not be determined (`None`).
+    pub fn dialled(&self) -> Option<bool> {
+        if !self.readable {
+            return None;
+        }
+        num_connects(self.easy).map(|n| n > 0)
     }
 
     /// What this transfer holds of the body beyond what the reader has taken. With nothing
@@ -2549,6 +2630,11 @@ impl<A: UrlAuthorizer> RangeReader for CurlSource<A> {
         CurlSource::<A>::read_until(self, dst, deadline, checkpoint)
     }
     fn seek(&mut self, to: i64) -> bool { CurlSource::<A>::seek(self, to) }
+    fn seek_range(&mut self, to: i64, last: Option<i64>) -> bool {
+        CurlSource::<A>::seek_range(self, to, last)
+    }
+    fn response_last(&self) -> Option<i64> { CurlSource::<A>::response_last(self) }
+    fn dialled(&self) -> Option<bool> { CurlSource::<A>::dialled(self) }
     fn reopen_until(&mut self, url: &str, deadline: Option<std::time::Instant>,
         checkpoint: &mut dyn Checkpoint) -> Result<(), OpenErr> {
         CurlSource::<A>::reopen_until(self, url, deadline, checkpoint)
@@ -2686,6 +2772,7 @@ fn parse_header_line(x: &mut Xfer, line: &[u8]) {
         x.body_len = -1;
         x.range_total = -1;
         x.range_start = -1;
+        x.range_end = -1;
         x.location.clear();
         x.headers_done = false;
         return;
@@ -2693,8 +2780,9 @@ fn parse_header_line(x: &mut Xfer, line: &[u8]) {
     if let Some(v) = header_value(t, b"content-length:") {
         x.body_len = parse_i64(v).unwrap_or(-1);
     } else if let Some(v) = header_value(t, b"content-range:") {
-        let (start, total) = parse_content_range(v);
+        let (start, end, total) = parse_content_range(v);
         x.range_start = start;
+        x.range_end = end;
         x.range_total = total;
     } else if let Some(v) = header_value(t, b"location:") {
         // Too long to keep is as good as absent: the open fails rather than request a truncated URL.
@@ -2728,9 +2816,9 @@ fn header_value<'a>(line: &'a [u8], name_colon: &[u8]) -> Option<&'a [u8]> {
     Some(trim_ascii(&line[name_colon.len()..]))
 }
 
-/// `bytes 4-7/8` → `(4, 8)`. `-1` for either half we cannot read, including the `*/`-unknown-total
-/// spelling the RFC allows.
-fn parse_content_range(v: &[u8]) -> (i64, i64) {
+/// `bytes 4-7/8` → `(4, 7, 8)`. `-1` for any component we cannot read, including the
+/// `*/`-unknown-total spelling the RFC allows (`bytes 0-9/*` → `(0, 9, -1)`).
+fn parse_content_range(v: &[u8]) -> (i64, i64, i64) {
     let v = trim_ascii(v);
     let rest = if v.len() >= 6 && v[..6].eq_ignore_ascii_case(b"bytes ") {
         &v[6..]
@@ -2746,11 +2834,14 @@ fn parse_content_range(v: &[u8]) -> (i64, i64) {
         ),
         None => (rest, -1),
     };
-    let start = match span.iter().position(|b| *b == b'-') {
-        Some(i) => parse_i64(trim_ascii(&span[..i])).unwrap_or(-1),
-        None => -1,
+    let (start, end) = match span.iter().position(|b| *b == b'-') {
+        Some(i) => (
+            parse_i64(trim_ascii(&span[..i])).unwrap_or(-1),
+            parse_i64(trim_ascii(&span[i + 1..])).unwrap_or(-1),
+        ),
+        None => (-1, -1),
     };
-    (start, total)
+    (start, end, total)
 }
 
 fn parse_i64(v: &[u8]) -> Option<i64> {
@@ -3540,7 +3631,10 @@ mod tests {
             let mut src = CurlSource::open(&url, 0).expect("open");
             assert_eq!(read_all(&mut src), BODY);
             src.conns.saw_version(&origin_of(&url), CURL_HTTP_VERSION_2_0);
-            assert_eq!(src.start_range_until(6, Some(2), None, &mut NoCheckpoint), Err(OpenErr::Local));
+            assert_eq!(
+                src.start_range_until(6, Some(2), RangeShape::Block, None, &mut NoCheckpoint),
+                Err(OpenErr::Local)
+            );
             src.stop();
             assert!(!is_busy(&mut src, &url), "a request that was never sent left a busy connection");
             assert!(src.seek(4));
@@ -3669,7 +3763,7 @@ mod tests {
             );
 
             // A finite range probe (`bytes=0-M`) legitimately stops before `self.size`.
-            src.range_finite = true;
+            src.range_shape = RangeShape::Probe;
             assert_eq!(src.read_until(&mut rest, None, &mut NoCheckpoint), 0);
             assert_eq!(src.drain_available(&mut rest), 0);
         });
@@ -4154,8 +4248,8 @@ mod tests {
         parse_header_line(&mut x, b"content-length: 4\r\n");
         parse_header_line(&mut x, b"\r\n");
         assert_eq!(
-            (x.status, x.range_start, x.range_total, x.body_len),
-            (206, 4, 8, 4)
+            (x.status, x.range_start, x.range_end, x.range_total, x.body_len),
+            (206, 4, 7, 8, 4)
         );
         assert!(x.headers_done);
 
@@ -4180,7 +4274,11 @@ mod tests {
         assert_eq!((i.status, i.body_len, i.headers_done), (200, 99, true));
 
         // `bytes 0-9/*` — the RFC's unknown-total spelling — must read as unknown, not as 0.
-        assert_eq!(parse_content_range(b"bytes 0-9/*"), (0, -1));
+        assert_eq!(parse_content_range(b"bytes 0-9/*"), (0, 9, -1));
+        assert_eq!(parse_content_range(b"bytes 4-/8"), (4, -1, 8));
+        assert_eq!(parse_content_range(b"bytes 4-2/8"), (4, 2, 8));
+        assert_eq!(parse_content_range(b"bytes 4-abc/8"), (4, -1, 8));
+        assert_eq!(parse_content_range(b"bytes */8"), (-1, -1, 8));
         // A non-UTF-8 byte in a value cannot turn a good response into a failure.
         let mut b = Xfer::new();
         parse_header_line(&mut b, b"HTTP/1.1 200 OK\r\n");
@@ -4778,7 +4876,7 @@ mod tests {
             let real_multi = src.multi;
             src.multi = std::ptr::null_mut();
 
-            let result = src.start(4);
+            let result = src.start_range_until(4, None, RangeShape::OpenEnded, None, &mut NoCheckpoint);
 
             assert!(matches!(result, Err(OpenErr::Multi(_))));
             assert!(src.failed && src.done && src.multi_failed);
@@ -4919,5 +5017,552 @@ mod tests {
                 "the failed open retires its reservation"
             );
         });
+    }
+
+    // -- finite keep-alive media blocks (WS1) ---------------------------------------------------
+
+    fn pattern_body(len: usize) -> Vec<u8> {
+        (0..len)
+            .map(|i| (i as u8).wrapping_mul(31).wrapping_add((i >> 8) as u8))
+            .collect()
+    }
+
+    fn read_exact_or_eof(src: &mut CurlSource, limit: usize) -> (Vec<u8>, c_int) {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        while out.len() < limit {
+            let want = buf.len().min(limit - out.len());
+            let n = src.read(&mut buf[..want]);
+            if n <= 0 {
+                return (out, n);
+            }
+            out.extend_from_slice(&buf[..n as usize]);
+        }
+        (out, 1)
+    }
+
+    fn parse_request_range(head: &[u8]) -> Option<(usize, Option<usize>)> {
+        String::from_utf8_lossy(head)
+            .to_ascii_lowercase()
+            .lines()
+            .find_map(|l| l.strip_prefix("range: bytes="))
+            .and_then(|v| {
+                let (s, e) = v.trim().split_once('-')?;
+                let start = s.trim().parse::<usize>().ok()?;
+                let end = e.trim();
+                let end = if end.is_empty() {
+                    None
+                } else {
+                    Some(end.parse::<usize>().ok()?)
+                };
+                Some((start, end))
+            })
+    }
+
+    /// A flexible loopback HTTP/1.1 keep-alive server for finite-block tests. Each callback
+    /// returns `(reply_bytes, close_after_reply)`.
+    fn with_custom_server(
+        respond: impl Fn(usize, &[u8]) -> (Vec<u8>, bool) + Send + Sync,
+        body: impl FnOnce(u16, &AtomicUsize, &AtomicUsize),
+    ) {
+        use std::io::Read;
+        let srv = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = srv.local_addr().unwrap().port();
+        srv.set_nonblocking(true).expect("set_nonblocking");
+        let accepts = AtomicUsize::new(0);
+        let requests = AtomicUsize::new(0);
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|sc| {
+            sc.spawn(|| {
+                while !stop.load(Ordering::Acquire) {
+                    match plx_base::testnet::accept(&srv) {
+                        Ok((s, _)) => {
+                            accepts.fetch_add(1, Ordering::AcqRel);
+                            let (rq, st, rsp) = (&requests, &stop, &respond);
+                            sc.spawn(move || {
+                                let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(100)));
+                                let mut w = match s.try_clone() {
+                                    Ok(c) => c,
+                                    Err(_) => return,
+                                };
+                                let mut buf: Vec<u8> = Vec::new();
+                                loop {
+                                    let head = loop {
+                                        if let Some(i) = buf.windows(4).position(|x| x == b"\r\n\r\n") {
+                                            let h = buf[..i + 4].to_vec();
+                                            buf.drain(..i + 4);
+                                            break h;
+                                        }
+                                        let mut tmp = [0u8; 1024];
+                                        match (&s).read(&mut tmp) {
+                                            Ok(0) => return,
+                                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                                            Err(ref e)
+                                                if matches!(
+                                                    e.kind(),
+                                                    std::io::ErrorKind::WouldBlock
+                                                        | std::io::ErrorKind::TimedOut
+                                                ) =>
+                                            {
+                                                if st.load(Ordering::Acquire) {
+                                                    return;
+                                                }
+                                            }
+                                            Err(_) => return,
+                                        }
+                                    };
+                                    let n = rq.fetch_add(1, Ordering::AcqRel) + 1;
+                                    let (reply, close) = rsp(n, &head);
+                                    if w.write_all(&reply).is_err() || w.flush().is_err() {
+                                        return;
+                                    }
+                                    if close {
+                                        let _ = w.shutdown(std::net::Shutdown::Both);
+                                        return;
+                                    }
+                                }
+                            });
+                        }
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            struct StopAll<'a>(&'a AtomicBool);
+            impl Drop for StopAll<'_> {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Release);
+                }
+            }
+            let _stop = StopAll(&stop);
+            body(port, &accepts, &requests);
+        });
+    }
+
+    #[test]
+    fn finite_block_seeks_reuse_one_tls_connection_while_open_ended_seeks_dial_each_time() {
+        let Some(_gate) = curl_gate() else { return };
+        let body = pattern_body(256 * 1024);
+        let cert = Arc::new(crate::net::mint_cert(&["127.0.0.1"]));
+        let _ca = crate::net::TestCaGuard::install(&cert.pem, "ws1-tls-keepalive");
+
+        let served = crate::net::spawn_observed_keepalive(Arc::clone(&cert), body.clone());
+        let url = format!("https://127.0.0.1:{}/media.mp4", served.port);
+        let mut src = CurlSource::open(&url, 0).expect("open");
+        assert_eq!(src.dialled(), Some(true), "initial open dials a fresh connection");
+        assert_eq!(src.response_last(), None, "open-ended open has no finite block end");
+        assert_eq!(read_all(&mut src), body);
+        assert_eq!(served.accepted(), 1);
+
+        for k in 0..20usize {
+            let start = (k * 4096) as i64;
+            let end = start + 1023;
+            assert!(src.seek_range(start, Some(end)), "block seek {k} must succeed");
+            assert_eq!(src.dialled(), Some(false), "block seek {k} must reuse the TLS connection");
+            assert_eq!(src.response_last(), Some(end));
+            assert_eq!(src.size(), body.len() as i64);
+            let mut got = Vec::new();
+            let mut buf = [0u8; 512];
+            loop {
+                let n = src.read(&mut buf);
+                assert!(n >= 0, "block seek {k} read failed with {n}");
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..n as usize]);
+            }
+            assert_eq!(got, &body[start as usize..=end as usize], "block seek {k} bytes");
+        }
+        assert_eq!(served.accepted(), 1, "open + 20 finite blocks must stay on one TLS handshake");
+        assert_eq!(served.requests.lock().unwrap().len(), 21);
+        drop(src);
+
+        // Contrast (F14): open-ended seeks with unread bodies force a fresh TLS handshake per seek.
+        let served_open = crate::net::spawn_observed_keepalive(Arc::clone(&cert), body.clone());
+        let url_open = format!("https://127.0.0.1:{}/media.mp4", served_open.port);
+        let mut src_open = CurlSource::open(&url_open, 0).expect("open");
+        let (head, rc) = read_exact_or_eof(&mut src_open, 1024);
+        assert!(rc > 0);
+        assert_eq!(head, &body[..1024]);
+        for k in 0..20usize {
+            let start = (k * 4096) as i64;
+            assert!(src_open.seek(start), "open-ended seek {k}");
+            assert_eq!(src_open.dialled(), Some(true), "abandoned open-ended seek {k} must dial");
+            assert_eq!(src_open.response_last(), None);
+            let (got, rc) = read_exact_or_eof(&mut src_open, 1024);
+            assert!(rc > 0);
+            assert_eq!(got, &body[start as usize..start as usize + 1024]);
+        }
+        assert_eq!(
+            served_open.accepted(),
+            21,
+            "open-ended seeks with unread bodies dial once per seek"
+        );
+    }
+
+    #[test]
+    fn finite_block_seeks_reuse_one_plaintext_connection() {
+        let Some(_gate) = curl_gate() else { return };
+        let body = pattern_body(256 * 1024);
+        let body_ref = &body;
+        with_custom_server(
+            move |_n, head| {
+                let reply = match parse_request_range(head) {
+                    Some((at, end)) if at < body_ref.len() => {
+                        let last = end.map_or(body_ref.len() - 1, |e| e.min(body_ref.len() - 1));
+                        let slice = &body_ref[at..=last];
+                        let mut out = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {at}-{last}/{}\r\nContent-Length: {}\r\n\r\n",
+                            body_ref.len(),
+                            slice.len(),
+                        )
+                        .into_bytes();
+                        out.extend_from_slice(slice);
+                        out
+                    }
+                    _ => {
+                        let mut out = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                            body_ref.len(),
+                        )
+                        .into_bytes();
+                        out.extend_from_slice(body_ref);
+                        out
+                    }
+                };
+                (reply, false)
+            },
+            |port, accepts, requests| {
+                let url = format!("http://127.0.0.1:{port}/media.mp4");
+                let mut src = CurlSource::open(&url, 0).expect("open");
+                assert_eq!(src.dialled(), Some(true));
+                assert_eq!(read_all(&mut src), body);
+                for k in 0..20usize {
+                    let start = (k * 4096) as i64;
+                    let end = start + 1023;
+                    assert!(src.seek_range(start, Some(end)));
+                    assert_eq!(src.dialled(), Some(false));
+                    assert_eq!(src.response_last(), Some(end));
+                    assert_eq!(read_all(&mut src), &body[start as usize..=end as usize]);
+                }
+                assert_eq!(accepts.load(Ordering::Acquire), 1);
+                assert_eq!(requests.load(Ordering::Acquire), 21);
+            },
+        );
+    }
+
+    #[test]
+    fn a_block_answered_200_is_refused_and_poisons_even_at_offset_zero() {
+        let Some(_gate) = curl_gate() else { return };
+        for (start, end) in [(0i64, 3i64), (4i64, 7i64)] {
+            with_server(RangeMode::Ignore, |port, _, _| {
+                let mut src =
+                    CurlSource::open(&format!("http://127.0.0.1:{port}/f.mkv"), 0).expect("open");
+                assert!(
+                    !src.seek_range(start, Some(end)),
+                    "Block ({start}-{end}) answered 200 must be refused as RangeIgnored"
+                );
+                assert!(src.poisoned, "Block 200 must poison the source");
+                let mut b = [0u8; 8];
+                assert_eq!(src.read(&mut b), -1);
+                assert!(!src.seek(0));
+            });
+        }
+    }
+
+    #[test]
+    fn a_block_with_bad_missing_or_inverted_content_range_is_refused_and_poisons() {
+        let Some(_gate) = curl_gate() else { return };
+        let cases = [
+            ("wrong start", Some("bytes 5-7/8")),
+            ("missing Content-Range", None),
+            ("missing end", Some("bytes 4-/8")),
+            ("inverted end", Some("bytes 4-2/8")),
+            ("malformed end", Some("bytes 4-abc/8")),
+        ];
+        for (label, content_range) in cases {
+            with_custom_server(
+                move |n, _head| {
+                    if n == 1 {
+                        let mut out = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", BODY.len())
+                            .into_bytes();
+                        out.extend_from_slice(BODY);
+                        return (out, false);
+                    }
+                    let mut hdr = String::from("HTTP/1.1 206 Partial Content\r\n");
+                    if let Some(cr) = content_range {
+                        hdr.push_str(&format!("Content-Range: {cr}\r\n"));
+                    }
+                    hdr.push_str("Content-Length: 4\r\n\r\n");
+                    let mut out = hdr.into_bytes();
+                    out.extend_from_slice(b"EFGH");
+                    (out, false)
+                },
+                |port, _, _| {
+                    let mut src = CurlSource::open(&format!("http://127.0.0.1:{port}/f.mkv"), 0)
+                        .expect("open");
+                    assert!(
+                        !src.seek_range(4, Some(7)),
+                        "{label}: invalid Block 206 must be refused"
+                    );
+                    assert!(src.poisoned, "{label}: invalid Block 206 must poison");
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn a_block_with_unknown_total_keeps_the_previously_known_size() {
+        let Some(_gate) = curl_gate() else { return };
+        with_custom_server(
+            |n, _head| {
+                if n == 1 {
+                    let mut out = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", BODY.len())
+                        .into_bytes();
+                    out.extend_from_slice(BODY);
+                    return (out, false);
+                }
+                (
+                    b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-5/*\r\nContent-Length: 2\r\n\r\nEF"
+                        .to_vec(),
+                    false,
+                )
+            },
+            |port, _, _| {
+                let mut src =
+                    CurlSource::open(&format!("http://127.0.0.1:{port}/f.mkv"), 0).expect("open");
+                assert_eq!(src.size(), BODY.len() as i64);
+                assert!(src.seek_range(4, Some(5)));
+                assert_eq!(
+                    src.size(),
+                    BODY.len() as i64,
+                    "a Block with unknown total (`/*`) must never shrink size to at + Content-Length"
+                );
+                assert_eq!(src.response_last(), Some(5));
+                let mut buf = [0u8; 8];
+                assert_eq!(src.read(&mut buf), 2);
+                assert_eq!(&buf[..2], b"EF");
+                assert_eq!(src.read(&mut buf), 0);
+            },
+        );
+    }
+
+    #[test]
+    fn a_block_answered_shorter_reads_delivered_span_then_clean_eof() {
+        let Some(_gate) = curl_gate() else { return };
+        with_custom_server(
+            |n, _head| {
+                if n == 1 {
+                    let mut out = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", BODY.len())
+                        .into_bytes();
+                    out.extend_from_slice(BODY);
+                    return (out, false);
+                }
+                (
+                    b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-4/8\r\nContent-Length: 3\r\n\r\nCDE"
+                        .to_vec(),
+                    false,
+                )
+            },
+            |port, _, _| {
+                let mut src =
+                    CurlSource::open(&format!("http://127.0.0.1:{port}/f.mkv"), 0).expect("open");
+                assert!(src.seek_range(2, Some(7)));
+                assert_eq!(src.response_last(), Some(4));
+                let mut got = Vec::new();
+                let mut buf = [0u8; 8];
+                let terminal = loop {
+                    let n = src.read(&mut buf);
+                    if n <= 0 {
+                        break n;
+                    }
+                    got.extend_from_slice(&buf[..n as usize]);
+                };
+                assert_eq!(got, b"CDE");
+                assert_eq!(terminal, 0, "a shorter 206 ends cleanly at response_last, not -1");
+            },
+        );
+    }
+
+    #[test]
+    fn a_block_cut_mid_body_reports_partial_file_failure_and_short_done_is_error() {
+        let Some(_gate) = curl_gate() else { return };
+        use std::io::Read;
+        let srv = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = srv.local_addr().unwrap().port();
+        srv.set_nonblocking(true).expect("set_nonblocking");
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|sc| {
+            sc.spawn(|| {
+                let mut reqs = 0usize;
+                while !stop.load(Ordering::Acquire) {
+                    match plx_base::testnet::accept(&srv) {
+                        Ok((mut s, _)) => {
+                            let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(200)));
+                            let mut buf: Vec<u8> = Vec::new();
+                            loop {
+                                if let Some(i) = buf.windows(4).position(|x| x == b"\r\n\r\n") {
+                                    buf.drain(..i + 4);
+                                    reqs += 1;
+                                    if reqs == 1 {
+                                        let hdr = format!(
+                                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                                            BODY.len()
+                                        );
+                                        if s.write_all(hdr.as_bytes()).is_err()
+                                            || s.write_all(BODY).is_err()
+                                            || s.flush().is_err()
+                                        {
+                                            break;
+                                        }
+                                        continue;
+                                    }
+                                    // Headers first and a pause before the truncated body, so
+                                    // `seek_range` validates the headers before the cut arrives.
+                                    let _ = s.write_all(
+                                        b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-7/8\r\nContent-Length: 6\r\n\r\n",
+                                    );
+                                    let _ = s.flush();
+                                    std::thread::sleep(std::time::Duration::from_millis(150));
+                                    let _ = s.write_all(b"CDE");
+                                    let _ = s.flush();
+                                    let _ = s.shutdown(std::net::Shutdown::Both);
+                                    break;
+                                }
+                                let mut tmp = [0u8; 1024];
+                                match s.read(&mut tmp) {
+                                    Ok(0) => break,
+                                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                                    Err(ref e)
+                                        if matches!(
+                                            e.kind(),
+                                            std::io::ErrorKind::WouldBlock
+                                                | std::io::ErrorKind::TimedOut
+                                        ) =>
+                                    {
+                                        if stop.load(Ordering::Acquire) {
+                                            break;
+                                        }
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                        }
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            struct StopAll<'a>(&'a AtomicBool);
+            impl Drop for StopAll<'_> {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Release);
+                }
+            }
+            let _stop = StopAll(&stop);
+            let mut src =
+                CurlSource::open(&format!("http://127.0.0.1:{port}/f.mkv"), 0).expect("open");
+            assert_eq!(read_all(&mut src), BODY);
+            assert!(src.seek_range(2, Some(7)));
+            let mut got = Vec::new();
+            let mut buf = [0u8; 8];
+            let terminal = loop {
+                let n = src.read(&mut buf);
+                if n <= 0 {
+                    break n;
+                }
+                got.extend_from_slice(&buf[..n as usize]);
+            };
+            assert_eq!(got, b"CDE");
+            assert_eq!(terminal, -1, "a mid-body cut on a Block must return -1");
+            let failure = src.body_failure().expect("mid-body cut must record BodyFailure");
+            assert_eq!(failure.rc, 18, "CURLE_PARTIAL_FILE");
+        });
+
+        // Also check clean-DONE (`!failed`) short Block: `off <= last` is an error, `off > last` is 0.
+        with_custom_server(
+            |n, _head| {
+                if n == 1 {
+                    let mut out = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", BODY.len())
+                        .into_bytes();
+                    out.extend_from_slice(BODY);
+                    return (out, false);
+                }
+                (
+                    b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-5/8\r\nContent-Length: 4\r\n\r\nCDEF"
+                        .to_vec(),
+                    false,
+                )
+            },
+            |port, _, _| {
+                let mut src =
+                    CurlSource::open(&format!("http://127.0.0.1:{port}/f.mkv"), 0).expect("open");
+                assert!(src.seek_range(2, Some(5)));
+                let mut prefix = [0u8; 2];
+                assert_eq!(src.read(&mut prefix), 2);
+                assert_eq!(&prefix, b"CD");
+                src.xfer.buf.clear();
+                src.xfer.pos = 0;
+                src.done = true;
+                src.failed = false;
+                let mut rest = [0u8; 8];
+                assert_eq!(src.read_until(&mut rest, None, &mut NoCheckpoint), -1);
+                assert_eq!(src.drain_available(&mut rest), -1);
+                src.off = 6; // past last=5
+                assert_eq!(src.read_until(&mut rest, None, &mut NoCheckpoint), 0);
+                assert_eq!(src.drain_available(&mut rest), 0);
+            },
+        );
+    }
+
+    #[test]
+    fn a_finished_block_leaves_no_http2_backlog() {
+        let Some(_gate) = curl_gate() else { return };
+        with_custom_server(
+            |_n, head| {
+                let reply = match parse_request_range(head) {
+                    Some((at, end)) if at < BODY.len() => {
+                        let last = end.map_or(BODY.len() - 1, |e| e.min(BODY.len() - 1));
+                        let slice = &BODY[at..=last];
+                        let mut out = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {at}-{last}/{}\r\nContent-Length: {}\r\n\r\n",
+                            BODY.len(),
+                            slice.len(),
+                        )
+                        .into_bytes();
+                        out.extend_from_slice(slice);
+                        out
+                    }
+                    _ => {
+                        let mut out =
+                            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", BODY.len())
+                                .into_bytes();
+                        out.extend_from_slice(BODY);
+                        out
+                    }
+                };
+                (reply, false)
+            },
+            |port, accepts, _| {
+                let url = format!("http://127.0.0.1:{port}/f.mkv");
+                let mut src = CurlSource::open(&url, 0).expect("open");
+                assert_eq!(read_all(&mut src), BODY);
+                src.conns.saw_version(&origin_of(&url), CURL_HTTP_VERSION_2_0);
+                assert!(src.seek_range(2, Some(5)));
+                assert_eq!(read_all(&mut src), b"CDEF");
+                assert!(src.done && !src.failed);
+                assert!(src.seek_range(0, Some(3)));
+                assert!(
+                    !is_busy(&mut src, &url),
+                    "a finished Block must not mark its origin busy"
+                );
+                assert_eq!(read_all(&mut src), b"ABCD");
+                assert_eq!(accepts.load(Ordering::Acquire), 1);
+            },
+        );
     }
 }

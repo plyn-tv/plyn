@@ -590,6 +590,25 @@ mod join_page {
     }
 
     #[test]
+    fn an_address_typed_without_its_scheme_is_sent_with_it() {
+        let view = outside();
+        for (typed, sent) in [
+            ("relay.example.com", "https://relay.example.com"),
+            ("192.168.1.20:8080", "http://192.168.1.20:8080"),
+        ] {
+            let mut page = page_on_relay(&view);
+            let row = row_key(&page, RowId::Relay);
+            step_on(&mut page, &view, ScreenEvent::Activate(row));
+            step_on(&mut page, &view, text(TextEdit::Commit(typed.into())));
+            assert_eq!(relay_detail(&page), format!("{typed}|"), "the field shows what was typed");
+            let emitted = step_on(&mut page, &view, press(Key::Ok));
+            assert_eq!((keyboards(&emitted), relays(&emitted)), (vec![false], vec![Some(sent.to_owned())]));
+            tick_once(&mut page, PartyView { relay: Some(sent.to_owned()), ..view.clone() });
+            assert_eq!(relay_detail(&page), sent, "the row shows what is stored");
+        }
+    }
+
+    #[test]
     fn an_address_that_could_not_be_saved_is_still_in_the_field_to_try_again() {
         let view = outside();
         let mut page = page_on_relay(&view);
@@ -621,7 +640,7 @@ mod join_page {
     fn a_refused_address_says_why_and_keeps_the_keyboard_up_to_correct_it() {
         let view = outside();
         for (typed, said) in [
-            ("relay.example.com", msg::watch_party_relay_form()),
+            ("https//relay.example.com", msg::watch_party_relay_form()),
             ("http://relay.example.com", msg::settings_hud_address_lan()),
         ] {
             let mut page = page_on_relay(&view);
@@ -667,11 +686,11 @@ mod join_page {
         let row = row_key(&page, RowId::Relay);
         let create = row_key(&page, RowId::Create);
         step_on(&mut page, &view, ScreenEvent::Activate(row));
-        step_on(&mut page, &view, text(TextEdit::Commit("relay.example.com".into())));
+        step_on(&mut page, &view, text(TextEdit::Commit("relay".into())));
         step_on(&mut page, &view, press(Key::Ok));
         let emitted = step_on(&mut page, &view, ScreenEvent::Activate(row));
         assert!(keyboards(&emitted).is_empty(), "the open field is not raised again");
-        assert!(page.relay_error.is_some() && relay_detail(&page) == "relay.example.com|", "its text and the reason stay");
+        assert!(page.relay_error.is_some() && relay_detail(&page) == "relay|", "its text and the reason stay");
         let to = FocusKey { entry: EntryId(0), elem: create };
         step_on(&mut page, &view, ScreenEvent::FocusMoved { from: None, to, by: plx_machine::machine::By::Dir });
         let creates = |emitted: &[Fx<InnerHost>]| emitted.iter().any(|fx| matches!(fx, Fx::App(AppFx::WatchParty(WatchPartyReq::Create))));

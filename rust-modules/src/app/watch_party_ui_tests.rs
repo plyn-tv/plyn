@@ -22,7 +22,7 @@ fn an_own_relay_is_used_in_every_build_without_the_notice_and_never_gives_way_to
         for notice_accepted in [true, false] {
             let picked = |own: &str| relay_for(developer_build, None, Some(own), notice_accepted);
             assert_eq!(picked("https://relay.example.com/"), Relay::At("https://relay.example.com".to_owned()));
-            for broken in ["", "relay.example.com", "http://relay.example.com", "https://relay.example.com?x"] {
+            for broken in ["", "relay", "http://relay.example.com", "https://relay.example.com?x"] {
                 assert_eq!(picked(broken), Relay::Refused, "{broken:?}");
             }
         }
@@ -38,6 +38,8 @@ fn every_address_the_page_accepts_is_one_the_session_opens() {
         "https://192.0.2.1",
         "http://192.168.1.20:8080",
         "http://10.0.0.2",
+        "relay.example.com:8443/owp",
+        "192.168.1.20:8080",
     ] {
         let base = plx_data::web_address::base(typed).unwrap_or_else(|why| panic!("{typed:?}: {why:?}"));
         assert!(plx_owp::party::Relays::at(base.url()).is_ok(), "{typed:?} reads as {:?}", base.url());

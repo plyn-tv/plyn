@@ -16105,21 +16105,25 @@ impl SubtitlePick {
     /// `metadata::sub_render_ordinal`'s (negative for an external file, and for Off, where
     /// `stream_id == 0` tells them apart), `client_renderable` whether the app can draw it.
     pub fn new(render_ordinal: i32, stream_id: i64, client_renderable: bool) -> Self {
-        SubtitlePick {
-            sid: stream_id,
-            drawable: stream_id != 0 && client_renderable,
-            sidecar: stream_id != 0 && render_ordinal < 0,
+        Self::of(stream_id, client_renderable, render_ordinal < 0)
+    }
+
+    /// The pick of `subs[i]`, exactly what the Subtitles menu commits for that row: an external
+    /// file is the one track with no render ordinal (`metadata::sub_render_ordinal` is negative
+    /// for it alone), and a track is drawable when it has one or is a text sidecar
+    /// (`metadata::Stream::sidecar_renderable`, `route::commit_subtitle_and_sidecar`). Read off the
+    /// stream itself, not by counting the list: the menu asks it of every track on every live
+    /// poll. Off for an index past the end.
+    pub fn of_track(subs: &[plx_data::metadata::Stream], i: usize) -> Self {
+        match subs.get(i) {
+            Some(s) => Self::of(s.id, !s.external || s.sidecar_renderable(), s.external),
+            None => Self::of(0, false, false),
         }
     }
 
-    /// The pick of `subs[i]`, exactly what the Subtitles menu commits for that row: the track's
-    /// render ordinal, and drawable when it has one or is a text sidecar
-    /// (`metadata::Stream::sidecar_renderable`, `route::commit_subtitle_and_sidecar`). Off for an
-    /// index past the end.
-    pub fn of_track(subs: &[plx_data::metadata::Stream], i: usize) -> Self {
-        let Some(s) = subs.get(i) else { return Self::new(-1, 0, false) };
-        let ordinal = plx_data::metadata::sub_render_ordinal(subs, i);
-        Self::new(ordinal, s.id, ordinal >= 0 || s.sidecar_renderable())
+    /// The one constructor: Off (`sid == 0`) is neither drawable nor a sidecar.
+    fn of(sid: i64, drawable: bool, sidecar: bool) -> Self {
+        SubtitlePick { sid, drawable: sid != 0 && drawable, sidecar: sid != 0 && sidecar }
     }
 
     /// The pick the session holds now.

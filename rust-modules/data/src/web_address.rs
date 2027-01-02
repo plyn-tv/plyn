@@ -41,15 +41,30 @@ pub enum WebAddressError {
 
 pub fn base(text: &str) -> Result<WebAddress, WebAddressError> {
     let text = text.trim();
+    if text.len() > ADDRESS_LEN_LIMIT {
+        return Err(WebAddressError::Form);
+    }
     let (rest, secure) = match (strip_scheme(text, "https://"), strip_scheme(text, "http://")) {
         (Some(rest), _) => (rest, true),
         (None, Some(rest)) => (rest, false),
-        (None, None) => return Err(WebAddressError::Form),
+        (None, None) => return base(&format!("{}{text}", scheme_left_out(text)?)),
     };
-    if text.len() > ADDRESS_LEN_LIMIT || rest.contains(['?', '#']) {
+    if rest.contains(['?', '#']) {
         return Err(WebAddressError::Form);
     }
     web(rest.trim_end_matches('/'), secure)
+}
+
+fn scheme_left_out(text: &str) -> Result<&'static str, WebAddressError> {
+    let (host, _) = split_port(authority(text))?;
+    if !host.contains('.') && !host.starts_with('[') {
+        return Err(WebAddressError::Form);
+    }
+    Ok(if host.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_private()) { "http://" } else { "https://" })
+}
+
+fn authority(rest: &str) -> &str {
+    &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())]
 }
 
 /// `text` after `scheme`, when it begins with it in any case. The scheme is ASCII, so a byte slice
@@ -64,8 +79,7 @@ pub(crate) fn web(rest: &str, secure: bool) -> Result<WebAddress, WebAddressErro
     if !rest.bytes().all(url_byte) || !percent_escapes_whole(rest) {
         return Err(WebAddressError::Malformed);
     }
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let authority = &rest[..end];
+    let authority = authority(rest);
     if authority.contains('@') {
         return Err(WebAddressError::Userinfo);
     }

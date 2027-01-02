@@ -318,7 +318,9 @@ An address that cannot be used, such as one a hand edited, refuses the room (`no
 public relays. The view carries it as `relay`, and `notice_due` is false while it is set, since the notice describes
 the public relays. Choosing a relay clears the last `failure`. The address is `plx_data::web_address::base`'s: https
 to any host, http only to a literal RFC 1918 address (the rule of "Install from address"), with no user, query or
-fragment, and without its trailing slashes. The `watchparty:` lines never carry it.
+fragment, and without its trailing slashes. An address typed without its scheme gets `http://` when its host is a
+literal RFC 1918 address and `https://` otherwise, and is stored with it; a host with no dot is refused, so
+`https//relay.example.com` is not read as a host called `https`. The `watchparty:` lines never carry it.
 
 The page is a root of the Settings family, `SettingsPage::WatchParty` (`screens/src/watch_party.rs`), so
 `LoopReq::OpenSettings(SettingsPage::WatchParty)` presents it with the family's ground, stack and crumbs, and

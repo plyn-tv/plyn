@@ -1989,6 +1989,8 @@ fn finish_block(s: &mut AvioState, max_bytes: usize) -> bool {
         s.cache
             .append_with_kind(&scratch[..got], avio_window::ReceiveKind::Finish);
         if !s.credit_received(got, read_started) {
+            s.io_failed = true;
+            s.clear_bounce();
             return false;
         }
     }
@@ -2056,7 +2058,8 @@ fn read_through_to(s: &mut AvioState, target: i64) -> ReadThroughOutcome {
             if !s.credit_received(got, read_started) {
                 s.io_failed = true;
                 s.cache.on_transport_failed();
-                return ReadThroughOutcome::FallbackToReopen;
+                s.clear_bounce();
+                return ReadThroughOutcome::Aborted;
             }
             s.heal = HealBudget::default();
             continue;
@@ -2233,7 +2236,9 @@ fn reopen_at(
         return false;
     }
     s.cache.on_reopened(target, real_last, dialled, kind);
-    s.off = target;
+    if !matches!(kind, avio_window::ReopenKind::Continue) {
+        s.off = target;
+    }
     // This may be libavformat healing a failed read. A source validated at the requested byte
     // has recovered; a later callback failure will arm the bit again.
     s.io_failed = false;

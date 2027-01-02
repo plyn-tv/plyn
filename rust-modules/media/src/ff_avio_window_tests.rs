@@ -862,3 +862,237 @@ fn direct_play_stuck_206_server_is_bounded_by_heal_attempts_over_curl() {
     };
     run_stuck_server(true);
 }
+
+#[test]
+fn read_through_continuation_failure_and_fallback_reopen_failure_keep_off_and_window_in_sync() {
+    let _serial = plx_base::testlock::serial();
+    let size: u64 = 1024 * 1024;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).expect("set_nonblocking");
+    let stop = Arc::new(AtomicBool::new(false));
+    let req_count = Arc::new(AtomicUsize::new(0));
+    let (stop_t, req_t) = (stop.clone(), req_count.clone());
+    let server = std::thread::spawn(move || {
+        while !stop_t.load(Ordering::Acquire) {
+            match plx_base::testnet::accept(&listener) {
+                Ok((mut s, _)) => {
+                    let (stop_t, req_t) = (stop_t.clone(), req_t.clone());
+                    std::thread::spawn(move || {
+                        let _ = s.set_nonblocking(false);
+                        let _ = s.set_read_timeout(Some(Duration::from_millis(100)));
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 4096];
+                        loop {
+                            let head_end = loop {
+                                if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    break i;
+                                }
+                                match s.read(&mut tmp) {
+                                    Ok(0) => return,
+                                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                                    Err(ref e)
+                                        if matches!(
+                                            e.kind(),
+                                            std::io::ErrorKind::WouldBlock
+                                                | std::io::ErrorKind::TimedOut
+                                        ) =>
+                                    {
+                                        if stop_t.load(Ordering::Acquire) {
+                                            return;
+                                        }
+                                    }
+                                    Err(_) => return,
+                                }
+                            };
+                            let head =
+                                String::from_utf8_lossy(&buf[..head_end]).to_ascii_lowercase();
+                            buf.drain(..head_end + 4);
+                            let idx = req_t.fetch_add(1, Ordering::AcqRel);
+                            let range = head
+                                .lines()
+                                .find_map(|l| l.strip_prefix("range: bytes="))
+                                .and_then(|v| {
+                                    let (a, b) = v.trim().split_once('-')?;
+                                    let start = a.trim().parse::<u64>().ok()?;
+                                    let end = b.trim().parse::<u64>().ok();
+                                    Some((start, end))
+                                });
+                            match idx {
+                                0 => {
+                                    // Initial open at 0
+                                    let hdr = format!(
+                                        "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n"
+                                    );
+                                    let _ = s.write_all(hdr.as_bytes());
+                                    let mut chunk = vec![0u8; 4096];
+                                    fill_pattern(0, &mut chunk);
+                                    let _ = s.write_all(&chunk);
+                                    return;
+                                }
+                                1 => {
+                                    // Opening hop block [128 KiB, 192 KiB - 1]
+                                    let (at, end) = range.expect("hop 1 range");
+                                    let last = end.unwrap_or(size - 1).min(size - 1);
+                                    let len = (last - at + 1) as usize;
+                                    let mut body = vec![0u8; len];
+                                    fill_pattern(at, &mut body);
+                                    let hdr = format!(
+                                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {at}-{last}/{size}\r\nContent-Length: {len}\r\n\r\n"
+                                    );
+                                    if s.write_all(hdr.as_bytes()).is_err()
+                                        || s.write_all(&body).is_err()
+                                    {
+                                        return;
+                                    }
+                                    let _ = s.flush();
+                                }
+                                2 => {
+                                    // Continuation inside read_through_to: accept headers, then cut
+                                    // immediately with 0 bytes so read_through_to fails after
+                                    // reopen_at(..., ReopenKind::Continue) succeeded.
+                                    let (at, end) = range.expect("continue range");
+                                    let last = end.unwrap_or(size - 1).min(size - 1);
+                                    let len = last - at + 1;
+                                    let hdr = format!(
+                                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {at}-{last}/{size}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
+                                    );
+                                    let _ = s.write_all(hdr.as_bytes());
+                                    let _ = s.flush();
+                                    return;
+                                }
+                                _ => {
+                                    // Fallback ReopenKind::Seek fails.
+                                    let _ = s.write_all(
+                                        b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                    );
+                                    return;
+                                }
+                            }
+                        }
+                    });
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let mut aq = plx_play_feed::aq::aq_new(1 << 20);
+    let mut hs = plx_net::stream::http_stream_boxed();
+    let mut st = open_direct_play_socket(port, &mut *hs, &mut *aq);
+    let op = &mut st as *mut AvioState as *mut c_void;
+
+    // Seek to 128 KiB during Opening -> 64 KiB Block [131072, 196607].
+    let blk_start: i64 = 128 * 1024;
+    assert_eq!(seek_cb(op, blk_start, SEEK_SET), blk_start);
+    let mut blk = vec![0u8; 64 * 1024];
+    assert_eq!(read_exact_avio(op, &mut blk), blk.len());
+    assert_pattern_eq(blk_start as u64, &blk, "block fill");
+    // Transition Block -> Done at end = 196608.
+    assert!(!st.drain_wire());
+    assert!(st.cache.is_done(), "finished block must be Done before Playing seek");
+
+    // Enter Playing, seek back into window so off (131172) < end (196608).
+    st.note_open_finished();
+    let pre_seek_off = blk_start + 100;
+    assert_eq!(seek_cb(op, pre_seek_off, SEEK_SET), pre_seek_off);
+    assert_eq!(st.off, pre_seek_off);
+
+    // Seek past end -> triggers read_through_to -> Continue succeeds at 196608 -> read fails ->
+    // fallback Seek reopen fails -> seek_cb returns -1.
+    assert_eq!(seek_cb(op, 256 * 1024, SEEK_SET), -1);
+    assert_eq!(req_count.load(Ordering::Acquire), 4, "open + hop + continue + failed fallback");
+    assert_eq!(
+        st.off, pre_seek_off,
+        "failed read-through after continuation must leave s.off untouched"
+    );
+    assert_eq!(
+        st.cache.offset(),
+        pre_seek_off,
+        "s.off and cache.offset() must stay in sync"
+    );
+
+    // Reading next must serve exact bytes from pre_seek_off and advance s.off cleanly.
+    let mut after = [0u8; 256];
+    assert_eq!(read_exact_avio(op, &mut after), after.len());
+    assert_pattern_eq(pre_seek_off as u64, &after, "post-failed-seek window read");
+    assert_eq!(st.off, pre_seek_off + 256);
+
+    drop(st);
+    plx_net::stream::http_close(&mut *hs);
+    plx_play_feed::aq::aq_destroy(&mut *aq);
+    stop.store(true, Ordering::Release);
+    let _ = server.join();
+}
+
+#[test]
+fn read_through_stops_without_reopening_when_observer_rejects_retired_epoch() {
+    let _serial = plx_base::testlock::serial();
+    struct RetiringObserver {
+        inner: Arc<dyn DemuxObserver>,
+        retired: Arc<AtomicBool>,
+    }
+    impl DemuxObserver for RetiringObserver {
+        fn attempt(&self) -> plx_playback_contract::AttemptId { self.inner.attempt() }
+        fn with_active(&self, f: &mut dyn FnMut()) -> bool { self.inner.with_active(f) }
+        fn playpos_ns(&self) -> Option<i64> { self.inner.playpos_ns() }
+        fn caption_retention(&self) -> Option<plx_playback_contract::subtitle::CaptionRetention> {
+            self.inner.caption_retention()
+        }
+        fn hold_epoch(&self) -> Option<u64> { self.inner.hold_epoch() }
+        fn rebuffering(&self) -> Option<bool> { self.inner.rebuffering() }
+        fn audio_expected(&self) -> Option<bool> { self.inner.audio_expected() }
+        fn duration_ns(&self) -> Option<i64> { self.inner.duration_ns() }
+        fn declared_video_code(&self) -> Option<u8> { self.inner.declared_video_code() }
+        fn declared_audio_code(&self) -> Option<u8> { self.inner.declared_audio_code() }
+        fn paused(&self) -> Option<bool> { self.inner.paused() }
+        fn pause_clock(&self) -> Option<plx_playback_contract::demux::PauseClock> {
+            self.inner.pause_clock()
+        }
+        fn hls_buffer_ms(&self) -> Option<Option<i64>> { self.inner.hls_buffer_ms() }
+        fn hls_buffer_clocks(&self) -> Option<plx_playback_contract::demux::HlsBufferClocks> {
+            self.inner.hls_buffer_clocks()
+        }
+        fn remaining_playback_ms(&self) -> Option<i64> { self.inner.remaining_playback_ms() }
+        fn user_sequence(&self) -> Option<u64> { self.inner.user_sequence() }
+        fn publish(&self, effect: DemuxCallbackEffect) -> bool {
+            if self.retired.load(Ordering::Acquire) {
+                return false;
+            }
+            self.inner.publish(effect)
+        }
+    }
+
+    let srv = TraceServer::start(512 * 1024, ServerBehavior::KeepAlive);
+    let mut aq = plx_play_feed::aq::aq_new(1 << 20);
+    let mut hs = plx_net::stream::http_stream_boxed();
+    let mut st = open_direct_play_socket(srv.port, &mut *hs, &mut *aq);
+    let retired = Arc::new(AtomicBool::new(false));
+    st.observer = Arc::new(RetiringObserver {
+        inner: super::test_support::demux_observer(),
+        retired: retired.clone(),
+    });
+    st.note_open_finished();
+    let op = &mut st as *mut AvioState as *mut c_void;
+
+    let mut head = [0u8; 4096];
+    assert_eq!(read_exact_avio(op, &mut head), 4096);
+    assert_eq!(srv.requests.load(Ordering::Acquire), 1);
+
+    // Retire the observer epoch before a read-through seek: must abort without dialling a reopen.
+    retired.store(true, Ordering::Release);
+    assert_eq!(seek_cb(op, 64 * 1024, SEEK_SET), -1);
+    assert!(st.io_failed);
+    assert_eq!(
+        srv.requests.load(Ordering::Acquire),
+        1,
+        "retired demux epoch must not dial a fallback reopen"
+    );
+
+    drop(st);
+    plx_net::stream::http_close(&mut *hs);
+    plx_play_feed::aq::aq_destroy(&mut *aq);
+}

@@ -90,3 +90,11 @@ mod body_heal_tests;
 #[cfg(test)]
 #[path = "ff_subs_tests.rs"]
 mod subs_tests;
+
+#[cfg(test)]
+#[path = "ff_coarse_interleave_tests.rs"]
+mod coarse_interleave_tests;
+
+#[cfg(test)]
+#[path = "ff_avio_window_tests.rs"]
+mod avio_window_tests;

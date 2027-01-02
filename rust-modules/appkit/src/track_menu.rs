@@ -2605,7 +2605,7 @@ fn audio_sub_line(ps: &plx_media::route::PlaybackSession, sub: String, s: &metad
 
 // ---- the route's marks on a subtitle row ----
 
-/// What the route would do to each subtitle track of the playing item, for its sub-line ([`track_rows::sub_line`]
+/// What the route would do to each subtitle track of the playing item, for its sub-line ([`track_rows::with_sub_line`]
 /// words it): picking a track the server would draw into the picture says so on its row, before the pick, in the
 /// words Timing and Style use after it ("Drawn by your server"). Whether it would is the presenter's own rule asked
 /// of that track (`route::subtitle_drawn_by_server_if_picked` with the pick the row commits,
@@ -7212,8 +7212,15 @@ mod sub_mark_tests {
     }
 
     fn open(ps: &plx_media::route::PlaybackSession) -> (TrackMenuState, plx_data::stores::metadata::MetadataStore) {
+        open_with(ps, subs())
+    }
+
+    fn open_with(
+        ps: &plx_media::route::PlaybackSession,
+        subs: Vec<metadata::Stream>,
+    ) -> (TrackMenuState, plx_data::stores::metadata::MetadataStore) {
         let _ = plx_media::player::sidecar::reset();
-        let store = store_with(subs());
+        let store = store_with(subs);
         let menu = TrackMenuState::new(ps, store.view(), 1, vec!["eng".into()]);
         (menu, store)
     }
@@ -7248,11 +7255,11 @@ mod sub_mark_tests {
 
     /// The tracks whose rows carry the mark, and the rule that the mark is on track rows alone.
     fn marked(listing: &[(TrackRow, String)]) -> Vec<usize> {
-        let alone = plx_os::i18n::msg::widgets_tracks_drawn_by_server_alone();
-        let after = plx_os::i18n::msg::widgets_tracks_drawn_by_server("");
+        let drawn = plx_os::i18n::msg::widgets_tracks_drawn_by_server();
+        let lead = format!("{drawn} \u{b7} ");
         let mut out: Vec<usize> = listing
             .iter()
-            .filter(|(_, d)| d == alone || d.ends_with(after.as_str()))
+            .filter(|(_, d)| d == drawn || d.starts_with(lead.as_str()))
             .map(|(id, d)| match id {
                 TrackRow::Sub(i) => *i,
                 other => panic!("{other:?} is not a track, yet reads {d:?}"),
@@ -7273,8 +7280,9 @@ mod sub_mark_tests {
         let remux = listing(EnhTestFixture::default());
         assert_eq!(marked(&remux), [0, 2, 3, 4, 5]);
         let line = |id: TrackRow| remux.iter().find(|(r, _)| *r == id).map(|(_, d)| d.as_str());
-        assert_eq!(line(TrackRow::Sub(0)), Some(msg::widgets_tracks_drawn_by_server_alone()), "a row with no sub-line");
-        assert_eq!(line(TrackRow::Sub(2)), Some(msg::widgets_tracks_drawn_by_server("Netflix").as_str()), "after its own");
+        let drawn = msg::widgets_tracks_drawn_by_server();
+        assert_eq!(line(TrackRow::Sub(0)), Some(drawn), "a row with no sub-line");
+        assert_eq!(line(TrackRow::Sub(2)), Some(format!("{drawn} \u{b7} Netflix").as_str()), "before its own");
         // The side reader admitted: the app draws the embedded tracks over the remux too.
         let admitted = listing(EnhTestFixture { side_reader: true, ..Default::default() });
         assert_eq!(marked(&admitted), [5]);
@@ -7305,7 +7313,8 @@ mod sub_mark_tests {
     }
 
     /// **The marked sub-lines fit the panel in every shipped language**, on a re-encode where every track row
-    /// carries one: a row's own sub-line with the mark after it, and the mark alone.
+    /// carries one: the mark alone, and the mark before a row's own sub-line, a long release name among them
+    /// (the release name is what gets cut, never the app's words).
     #[test]
     fn drawn_by_server_sub_lines_fit_the_panel_in_every_language() {
         use plx_os::i18n::language_on_this_thread_for_test;
@@ -7314,7 +7323,9 @@ mod sub_mark_tests {
             let _g = plx_base::testlock::serial();
             let _guard = language_on_this_thread_for_test(language);
             let (ps, _sid) = enhancement_test_session(EnhTestFixture { remux: Some(false), base_present: false, ..Default::default() });
-            let (mut menu, store) = open(&ps);
+            let mut subs = subs();
+            subs.push(stream(16, 6, "Spanish", "spa", "Amazon.WEB-DL.2160p.DDP5.1.Atmos.DV.HDR10Plus.H.265-FLUX"));
+            let (mut menu, store) = open_with(&ps, subs);
             let fit = |menu: &TrackMenuState| menu.menu.form().table.app_fit_failures(plx_ui::table::MENU_MAX_W, language.tag());
             out.extend(fit(&menu));
             push(&mut menu, &store, TrackRow::OpenOther);

@@ -112,15 +112,8 @@
     }
   },
   "widgets.tracks.drawn_by_server": {
-    "value": "{track} · drawn by your server",
-    "description": "Sub-line under a subtitle track in the player's Subtitles menu, BEFORE the viewer picks it: picking this track means the server draws it into the picture (the Timing and Style rows then say so too, with widgets.tracks.sub_burn_audio / sub_burn_quality). {track} is the row's own sub-line, e.g. the release name or Track 2. No jargon: never say burn/remux/transcode.",
-    "args": {
-      "track": "str"
-    }
-  },
-  "widgets.tracks.drawn_by_server_alone": {
     "value": "Drawn by your server",
-    "description": "The same sub-line as widgets.tracks.drawn_by_server, for a subtitle row that has no sub-line of its own: picking this track means the server draws it into the picture. No jargon: never say burn/remux/transcode."
+    "description": "Sub-line of a subtitle track in the player's Subtitles menu, BEFORE the viewer picks it: picking this track means the server draws it into the picture (the Timing and Style rows then say so too, with widgets.tracks.sub_burn_audio / sub_burn_quality). On a row with a sub-line of its own it comes first, followed by \" · \" and that sub-line (a release name such as Netflix, which may be cut when long). No jargon: never say burn/remux/transcode."
   },
   "widgets.action.mark_watched": {
     "value": "Mark as Watched",

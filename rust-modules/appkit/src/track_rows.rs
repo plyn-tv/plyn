@@ -517,8 +517,8 @@ fn mark(marks: &[SubMark], t: &SubTrack) -> SubMark {
     marks.get(t.i).copied().unwrap_or_default()
 }
 
-/// A flat row: label = language, detail = source/region (+ "Track N" when this track needed one) and the route's
-/// `mark` ([`sub_line`]), one badge. Used for a single-track "yours" language, and for every "Other languages" row.
+/// A flat row: label = language, detail = source/region (+ "Track N" when this track needed one) with the route's
+/// `mark` ([`with_sub_line`]), one badge. Used for a single-track "yours" language, and for every "Other languages" row.
 pub(crate) fn flat_row(t: &SubTrack, checked: Option<usize>, mark: SubMark) -> Row {
     let mut row = Row::new(t.lang.clone()).checked(checked == Some(t.i));
     let mut parts: Vec<String> = Vec::new();
@@ -528,10 +528,7 @@ pub(crate) fn flat_row(t: &SubTrack, checked: Option<usize>, mark: SubMark) -> R
     if let Some(n) = t.ordinal {
         parts.push(plx_os::i18n::msg::widgets_tracks_track_ordinal(n as i64));
     }
-    let detail = sub_line(parts.join(" \u{b7} "), mark);
-    if !detail.is_empty() {
-        row = row.detail(detail);
-    }
+    row = with_sub_line(row, parts.join(" \u{b7} "), mark);
     for b in &t.badges {
         row = row.badge(row_badge(b));
     }
@@ -541,13 +538,9 @@ pub(crate) fn flat_row(t: &SubTrack, checked: Option<usize>, mark: SubMark) -> R
 /// A row inside a several-track language's section (`player.html:1110-1115`): label = the source (+ "Track N" if
 /// needed), or — for a NAMELESS track — the kind word itself ("Forced", "SDH", "Full", "Commentary"), in which
 /// case a Forced/SDH badge that would only repeat the label is dropped. It has no sub-line but the route's `mark`
-/// ([`sub_line`]).
+/// ([`with_sub_line`]).
 pub(crate) fn in_lang_row(t: &SubTrack, checked: Option<usize>, mark: SubMark) -> Row {
-    let mut row = Row::new(in_lang_label(t)).checked(checked == Some(t.i));
-    let detail = sub_line(String::new(), mark);
-    if !detail.is_empty() {
-        row = row.detail(detail);
-    }
+    let mut row = with_sub_line(Row::new(in_lang_label(t)).checked(checked == Some(t.i)), String::new(), mark);
     // a Forced/SDH chip that would only repeat the kind word the label already is, is dropped; the image codec
     // never is
     let label_is_kind = t.detail.is_empty() && t.ordinal.is_none();
@@ -559,14 +552,21 @@ pub(crate) fn in_lang_row(t: &SubTrack, checked: Option<usize>, mark: SubMark) -
     row
 }
 
-/// A subtitle row's sub-line for the route's `mark`: the row's own `detail`, with what the route would do to the
-/// track after it, or that alone for a row that has none. Always ONE line: the longest is graded against the panel
-/// by `drawn_by_server_sub_lines_fit_the_panel_in_every_language`.
-pub(crate) fn sub_line(detail: String, mark: SubMark) -> String {
-    match mark {
-        SubMark::Plain => detail,
-        SubMark::DrawnByServer if detail.is_empty() => plx_os::i18n::msg::widgets_tracks_drawn_by_server_alone().into(),
-        SubMark::DrawnByServer => plx_os::i18n::msg::widgets_tracks_drawn_by_server(&detail),
+/// `row` with its sub-line for the route's `mark`: the row's own `detail`, or, where the server would draw the
+/// track, "Drawn by your server" before it (alone on a row that has none). The mark LEADS because a sub-line elides
+/// from its end: a long release name after it is the server's text and may be cut, the app's words never are
+/// ([`Row::detail_app_prefix`] declares them, so the fit report still checks them). Always ONE line, graded against
+/// the panel by `drawn_by_server_sub_lines_fit_the_panel_in_every_language`.
+pub(crate) fn with_sub_line(row: Row, detail: String, mark: SubMark) -> Row {
+    let drawn = plx_os::i18n::msg::widgets_tracks_drawn_by_server();
+    match (mark, detail.is_empty()) {
+        (SubMark::Plain, true) => row,
+        (SubMark::Plain, false) => row.detail(detail),
+        (SubMark::DrawnByServer, true) => row.detail(drawn),
+        (SubMark::DrawnByServer, false) => {
+            let lead = format!("{drawn} \u{b7}");
+            row.detail(format!("{lead} {detail}")).server_detail().detail_app_prefix(lead)
+        }
     }
 }
 

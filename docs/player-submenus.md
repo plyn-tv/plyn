@@ -73,7 +73,8 @@ where every caption setting is stepped in a list panel over sample pictures.
   nothing about the stream. A track the server leaves out (ASS, picture formats) is read by the side
   reader (`plx_play_feed::side_reader`) from the film's own Part beside the stream.
 - A track row says it BEFORE the pick: where picking it would have the server draw it, its sub-line
-  ends "· drawn by your server" (or reads "Drawn by your server" on a row with no sub-line of its own),
+  reads "Drawn by your server", ahead of the row's own sub-line when it has one ("Drawn by your
+  server · Netflix": the mark leads, so a long release name is what gets cut, `Row::detail_app_prefix`),
   on the root, Other languages and a language page alike; Off, Forced only and the drill-in rows never.
   It is the presenter's own rule asked of that track on the route the pick plays on
   (`route::subtitle_drawn_by_server_if_picked`): never on direct play; on a remux, every track the app

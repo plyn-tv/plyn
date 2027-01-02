@@ -446,7 +446,8 @@ impl AvioWindowMachine {
                     AvioCursor::FailedStreaming { at } => AvioCursor::FailedStreaming { at },
                     AvioCursor::FailedBlock { at, last } => AvioCursor::FailedBlock { at, last },
                 };
-                effects.push(AvioWindowEffect::Append { len });
+                // Emit EvictTo before Append so the driver drains evicted bytes before extending
+                // its VecDeque (prevents capacity doubling from 8 MiB to 16 MiB once full).
                 match self.mode {
                     AvioWindowMode::DirectPlay => {
                         let target_base = self
@@ -460,6 +461,7 @@ impl AvioWindowMachine {
                     }
                     AvioWindowMode::Off => {}
                 }
+                effects.push(AvioWindowEffect::Append { len });
             }
             AvioWindowEvent::Consumed { len } => {
                 if len == 0 {
@@ -763,16 +765,19 @@ impl AvioWindow {
         if bytes.is_empty() {
             return;
         }
+        let old_end = self.buf_base.saturating_add(self.buf.len() as i64);
         let fx = self.machine.step(AvioWindowEvent::Received {
             len: bytes.len(),
             kind,
         });
         for effect in fx {
             match effect {
-                AvioWindowEffect::Append { len } => {
-                    self.buf.extend(&bytes[..len]);
-                }
                 AvioWindowEffect::EvictTo { base } => self.apply_evict(base),
+                AvioWindowEffect::Append { len } => {
+                    let skip = self.buf_base.saturating_sub(old_end).max(0) as usize;
+                    let start = skip.min(len);
+                    self.buf.extend(&bytes[start..len]);
+                }
                 AvioWindowEffect::Reset { at } => self.apply_reset(at),
                 AvioWindowEffect::Serve { .. }
                 | AvioWindowEffect::ReadThrough { .. }
@@ -1247,8 +1252,8 @@ mod tests {
         assert_eq!(
             fx,
             vec![
-                AvioWindowEffect::Append { len: 1400 },
                 AvioWindowEffect::EvictTo { base: 100 },
+                AvioWindowEffect::Append { len: 1400 },
             ]
         );
         assert_eq!((m.base(), m.off(), m.end()), (100, 100, 1500));
@@ -1359,5 +1364,23 @@ mod tests {
         let mut out2 = [0u8; 300];
         assert_eq!(w.serve(&mut out2), 300);
         assert_eq!(&out2[..], &data[100..400]);
+    }
+
+    #[test]
+    fn driver_evicts_before_append_keeping_vecdeque_capacity_bounded() {
+        let mut w = AvioWindow::direct_play(AvioCursor::Streaming { at: 0 });
+        let chunk = vec![0xA5u8; 64 * 1024];
+        // Stream 12 MiB (> 8 MiB WINDOW_BYTES) in 64 KiB reads.
+        for _ in 0..(12 * 1024 / 64) {
+            w.record_read(&chunk);
+        }
+        assert_eq!(w.end(), 12 * 1024 * 1024);
+        assert_eq!(w.base(), 4 * 1024 * 1024);
+        assert_eq!(w.buf.len(), WINDOW_BYTES);
+        assert!(
+            w.buf.capacity() <= WINDOW_BYTES,
+            "VecDeque capacity {} must not double past WINDOW_BYTES ({WINDOW_BYTES})",
+            w.buf.capacity()
+        );
     }
 }

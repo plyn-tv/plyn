@@ -700,12 +700,17 @@ fn coarse_interleaved_mp4_demuxes_with_window_and_keepalive_over_http() {
         plain.net_rx_bytes,
         plain.net_rx_bytes as f64 / file_size as f64,
     );
-    // The single abandoned initial open-ended `200 OK` can leave up to one loopback kernel TCP
-    // socket buffer (~1-2 MiB) already written by the server thread before peer close.
+    // Linux loopback autotunes a multi-MiB TCP buffer, so the unpaced server thread can enqueue
+    // up to one abandoned initial open-ended `200 OK` (`file_size`) before peer close on hop #1.
     assert!(
-        plain_wire <= wire_limit + 2 * 1024 * 1024,
-        "HTTP: server wire bytes {plain_wire} ({:.2}x) exceeded 1.3x file + one TCP buffer",
+        plain_wire <= wire_limit + file_size,
+        "HTTP: server wire bytes {plain_wire} ({:.2}x) exceeded 1.3x file + one abandoned initial 200",
         plain_wire as f64 / file_size as f64,
+    );
+    assert!(
+        plain_requests <= top_atoms + 10,
+        "HTTP: requests {plain_requests} exceeded top_atoms + 10 ({})",
+        top_atoms + 10
     );
     assert!(
         plain.open_reopens <= top_atoms + 2,
